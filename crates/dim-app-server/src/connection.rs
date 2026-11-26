@@ -3237,23 +3237,60 @@ impl RpcService {
                 .await
                 .map_err(|error| model_selection_error(error, default_preview));
         }
-        if !preferences.is_empty() {
+        if !preferences.is_empty() && self.config.fun_catalog.is_none() {
             return Err(provider_error(
                 dim_agent_capabilities::host::HostError::failed(
                     "Model preferences require a catalog with capability declarations; configure the API-key model's generation settings in --model-config",
                 ),
             ));
         }
-        self.index
+        let provider = self
+            .index
             .provider_service()
-            .ok_or_else(RpcError::reloading)?
+            .ok_or_else(RpcError::reloading)?;
+        let mut selection = provider
             .resolve(ResolveRequest {
                 explicit,
                 cwd: cwd.map(|path| path.to_string_lossy().into_owned()),
                 reasoning_effort: None,
             })
             .await
-            .map_err(port_error)
+            .map_err(port_error)?;
+        let preferences = preferences.values();
+        if preferences != Default::default() {
+            let snapshot = selection.capability_snapshot.as_ref().ok_or_else(|| {
+                RpcError::invalid(
+                    "Model preferences require a catalog with capability declarations; configure the API-key model's generation settings in --model-config",
+                )
+            })?;
+            let protocol = selection
+                .metadata
+                .as_ref()
+                .and_then(|metadata| metadata.extensions.get("providerProtocol"))
+                .and_then(serde_json::Value::as_str)
+                .and_then(|value| {
+                    serde_json::from_value::<dim_agent_types::ModelProtocol>(
+                        serde_json::Value::String(value.to_owned()),
+                    )
+                    .ok()
+                });
+            let protocol =
+                protocol.ok_or_else(|| RpcError::invalid("Model protocol is not configured"))?;
+            let base = selection.config.clone().unwrap_or_default();
+            selection.config = Some(
+                dim_agent_capabilities::host::reasoning_config(
+                    &base,
+                    snapshot,
+                    protocol,
+                    preferences
+                        .reasoning_effort
+                        .as_deref()
+                        .unwrap_or("provider-default"),
+                )
+                .map_err(|error| RpcError::invalid(error))?,
+            );
+        }
+        Ok(selection)
     }
 }
 

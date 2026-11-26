@@ -1281,7 +1281,7 @@ impl AgentIndex {
                     .expect("AgentsPlugin apply sets its context")
                     .clone();
                 tokio::spawn(async move {
-                    let session = host
+                    let session = match host
                         .agent
                         .restore_session(
                             restoring.clone(),
