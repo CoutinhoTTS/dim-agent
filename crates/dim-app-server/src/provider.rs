@@ -1258,8 +1258,23 @@ fn static_models(
     account_available: bool,
 ) -> Vec<ProviderModel> {
     let entries = static_entries(bundled, provider_id, record);
-    let chat_unavailable = bundled.chat_unavailable(provider_id);
+    let chat_unavailable = bundled_chat_unavailable(bundled, provider_id, record);
     static_models_from_entries(record, account_available, entries, &chat_unavailable)
+}
+
+/// The bundled route's chat statement, for a builtin record only. A record the
+/// user created is its own route, with its own discovered models, so it has no
+/// such statement even when it reuses a bundled provider id.
+fn bundled_chat_unavailable(
+    bundled: &BundledCatalog,
+    provider_id: &str,
+    record: &StaticProviderRecord,
+) -> BTreeSet<String> {
+    if record.kind == StaticRecordKind::Builtin {
+        bundled.chat_unavailable(provider_id)
+    } else {
+        BTreeSet::new()
+    }
 }
 
 fn static_models_from_entries(
