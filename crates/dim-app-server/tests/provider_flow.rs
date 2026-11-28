@@ -1765,12 +1765,21 @@ async fn a_service_tier_declaration_states_only_a_usable_set() {
             "tier-declared",
             json!({"supported": true, "default": "default", "options": ["default", "priority"]})
         ),
+        function(
+            "tier-options-only",
+            json!({"supported": true, "options": ["default", "priority"]})
+        ),
         function("tier-unenumerated", json!(true)),
         function(
             "tier-empty-options",
             json!({"supported": true, "default": "priority", "options": []})
         ),
+        function(
+            "tier-empty-option",
+            json!({"supported": true, "options": [""]})
+        ),
         function("tier-off", json!(false)),
+        function("tier-blank", json!("")),
         function(
             "tier-default-outside",
             json!({"supported": true, "default": "flex", "options": ["default", "priority"]})
@@ -1779,13 +1788,29 @@ async fn a_service_tier_declaration_states_only_a_usable_set() {
     .await;
     let declared =
         json!({"supported": true, "default": "default", "options": ["default", "priority"]});
+    let options_only = json!({"supported": true, "options": ["default", "priority"]});
     assert_eq!(listing.served_tier("tier-declared"), Some(declared.clone()));
     assert_eq!(
         listing.tier_read_back("tier-declared").await,
         Some(declared.clone()),
         "the edit-view read states the same capability as the catalog"
     );
-    for id in ["tier-unenumerated", "tier-empty-options", "tier-off"] {
+    assert_eq!(
+        listing.served_tier("tier-options-only"),
+        Some(options_only.clone()),
+        "a declaration that names no default keeps none"
+    );
+    assert_eq!(
+        listing.served_tier("tier-default-outside"),
+        Some(options_only.clone()),
+        "a default outside the options is not stated as another tier"
+    );
+    for id in [
+        "tier-unenumerated",
+        "tier-empty-options",
+        "tier-empty-option",
+        "tier-off",
+    ] {
         assert_eq!(
             listing.served_tier(id),
             Some(json!({"supported": false})),
@@ -1798,9 +1823,30 @@ async fn a_service_tier_declaration_states_only_a_usable_set() {
         );
     }
     assert_eq!(
-        listing.served_tier("tier-default-outside"),
-        Some(declared.clone()),
-        "a default outside the options gives way to one of them"
+        listing.served_tier("tier-blank"),
+        None,
+        "an empty tier is no declaration at all"
+    );
+    let stored: Value = serde_json::from_str(&stored_record_json(&listing.home, LISTED)).unwrap();
+    let stored_tier = |id: &str| {
+        stored["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|model| model["modelId"] == id)
+            .and_then(|model| model.get("metadata"))
+            .and_then(|metadata| metadata.get("serviceTier"))
+            .cloned()
+    };
+    assert_eq!(
+        stored_tier("tier-unenumerated"),
+        Some(json!({"supported": true})),
+        "the record keeps the unresolved declaration so a later row can enumerate it"
+    );
+    assert_eq!(
+        stored_tier("tier-off"),
+        Some(json!({"supported": false})),
+        "an explicit denial stays a denial"
     );
 
     let accepted = listing
@@ -1825,8 +1871,10 @@ async fn a_service_tier_declaration_states_only_a_usable_set() {
     for (id, tier) in [
         ("tier-unenumerated", "priority"),
         ("tier-empty-options", "priority"),
+        ("tier-empty-option", "priority"),
         ("tier-off", "default"),
         ("tier-default-outside", "flex"),
+        ("tier-options-only", "flex"),
     ] {
         let refused = listing
             .provider
@@ -1844,24 +1892,97 @@ async fn a_service_tier_declaration_states_only_a_usable_set() {
             "{id} refuses the tier {tier} it does not offer: {refused:?}"
         );
     }
-    let accepted = listing
+    let mut version = accepted.info.version.unwrap();
+    for id in ["tier-default-outside", "tier-options-only"] {
+        let accepted = listing
+            .provider
+            .update_preferences(
+                LISTED.into(),
+                version,
+                id.into(),
+                serde_json::from_value(json!({"serviceTier":{"action":"set","value":"priority"}}))
+                    .unwrap(),
+                &listing.cancel,
+            )
+            .await
+            .unwrap();
+        version = accepted.info.version.unwrap();
+        assert_eq!(
+            accepted.preferences[id].service_tier.as_deref(),
+            Some("priority"),
+            "the options a declaration keeps are still offered: {id}"
+        );
+    }
+
+    let mut typed = model("tier-typed", 900);
+    typed.metadata = Some(
+        serde_json::from_value(json!({
+            "serviceTier":{"supported":true,"default":"flex","options":[""," priority "]}
+        }))
+        .unwrap(),
+    );
+    listing
         .provider
-        .update_preferences(
-            LISTED.into(),
-            accepted.info.version.unwrap(),
-            "tier-default-outside".into(),
-            serde_json::from_value(json!({"serviceTier":{"action":"set","value":"priority"}}))
-                .unwrap(),
-            &listing.cancel,
-        )
+        .create_model(LISTED.into(), version, typed, &listing.cancel)
         .await
         .unwrap();
     assert_eq!(
-        accepted.preferences["tier-default-outside"]
-            .service_tier
-            .as_deref(),
-        Some("priority"),
-        "the options a declaration keeps are still offered"
+        listing.tier_read_back("tier-typed").await,
+        Some(json!({"supported": true, "options": ["priority"]})),
+        "a typed entry is held to the same set: no empty option, no unoffered default"
+    );
+
+    let mut anthropic = input(
+        "00000000-0000-4000-8000-0000000000a1",
+        "https://api.anthropic.example/v1",
+        StaticAuth::ApiKey {
+            header_name: "x-api-key".into(),
+            prefix: String::new(),
+        },
+        Some("fixture-key"),
+        "tiers",
+        900,
+    );
+    anthropic.connection.driver_kind = "anthropic".into();
+    let mut entry = model("anthropic-tier", 900);
+    entry.metadata = Some(
+        serde_json::from_value(json!({
+            "serviceTier":{"supported":true,"default":"priority","options":["priority"]}
+        }))
+        .unwrap(),
+    );
+    anthropic.models = vec![entry];
+    listing
+        .provider
+        .create(anthropic, &listing.cancel)
+        .await
+        .unwrap();
+    let id = "00000000-0000-4000-8000-0000000000a1";
+    let view = listing
+        .provider
+        .management(id.into(), None, &listing.cancel)
+        .await
+        .unwrap();
+    assert_eq!(
+        published_tier(
+            view.providers[0].models.as_ref().unwrap()[0]
+                .model
+                .metadata
+                .as_ref(),
+        ),
+        Some(json!({"supported": false})),
+        "a protocol that cannot send a tier offers none"
+    );
+    let catalog = listing
+        .provider
+        .catalog_for(id.into(), &listing.cancel)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        published_tier(catalog.models[0].metadata.as_ref()),
+        Some(json!({"supported": false})),
+        "the catalog states the same capability as the edit-view read"
     );
     listing.close().await;
 }

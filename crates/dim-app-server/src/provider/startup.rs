@@ -341,10 +341,11 @@ impl ProviderService {
                     .collect(),
                 ..Default::default()
             };
-            let entry = self
+            let mut entry = self
                 .bundled
                 .project(&projection, &descriptor)
                 .map_err(failure)?;
+            entry.resolve_service_tier(Some(source.api_format));
             let mut snapshot = match previous {
                 Some(model) => model.capability_snapshot.clone().ok_or_else(|| failure("Model capabilities are not adopted"))?,
                 None => ModelCapabilitySnapshot {

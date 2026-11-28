@@ -216,11 +216,12 @@ fn media_lookup_and_explicit_capabilities_survive_editing() {
     assert_eq!(edited.metadata, model.metadata);
 }
 
-/// A service-tier declaration is a capability: `supported: true` states a
-/// usable set, and a declaration that names none of its own is filled by the
-/// row it is identified with before the capability is read (#2248).
+/// A service-tier declaration is kept as the model states it — `supported`
+/// plus the options and default it names — so a row identified later can
+/// still enumerate it, and a declaration that names no option is never
+/// silently read as an explicit denial (#2248).
 #[test]
-fn a_service_tier_declaration_states_only_a_usable_set() {
+fn a_service_tier_declaration_keeps_the_set_it_states() {
     let catalog = BundledCatalog::load().unwrap();
     let codex = ProviderProjection {
         provider_id: "openai-codex".into(),
@@ -259,11 +260,17 @@ fn a_service_tier_declaration_states_only_a_usable_set() {
         source: Some(ModelSource::Custom),
         ..Default::default()
     };
-    for declaration in [
-        json!(true),
-        json!({"supported": true, "options": []}),
-        json!({"supported": true, "default": "priority", "options": []}),
-        json!(false),
+    for (declaration, kept) in [
+        (json!(true), json!({"supported": true})),
+        (
+            json!({"supported": true, "options": []}),
+            json!({"supported": true}),
+        ),
+        (
+            json!({"supported": true, "default": "priority", "options": []}),
+            json!({"supported": true, "default": "priority"}),
+        ),
+        (json!(false), json!({"supported": false})),
     ] {
         let entry = catalog
             .project(
@@ -273,14 +280,14 @@ fn a_service_tier_declaration_states_only_a_usable_set() {
             .unwrap();
         assert_eq!(
             tier(&entry),
-            Some(json!({"supported": false})),
-            "a declaration whose options nothing enumerates is no capability: {declaration}"
+            Some(kept.clone()),
+            "the declaration is kept as stated: {declaration}"
         );
         let effective = catalog.effective_models(&custom, &[entry], &[]);
         assert_eq!(
             tier(&effective[0]),
-            Some(json!({"supported": false})),
-            "the effective entry states the same capability: {declaration}"
+            Some(kept),
+            "nothing enumerates the declaration, so it stays unresolved: {declaration}"
         );
     }
     let outside = catalog
@@ -294,8 +301,29 @@ fn a_service_tier_declaration_states_only_a_usable_set() {
         .unwrap();
     assert_eq!(
         tier(&outside),
-        Some(json!({"supported": true, "default": "default", "options": ["default", "priority"]})),
-        "a default outside the options gives way to one of them"
+        Some(json!({"supported": true, "default": "flex", "options": ["default", "priority"]})),
+        "a declared default is kept as stated until a read resolves it"
+    );
+
+    for declaration in [json!(""), json!("   ")] {
+        let entry = catalog
+            .project(
+                &custom,
+                &json!({"id": "zzzz-private-tier", "serviceTier": declaration}),
+            )
+            .unwrap();
+        assert_eq!(tier(&entry), None, "an empty tier names no declaration");
+    }
+    let trimmed = catalog
+        .project(
+            &custom,
+            &json!({"id": "zzzz-private-tier", "serviceTier": {"supported": true, "options": ["", " priority "]}}),
+        )
+        .unwrap();
+    assert_eq!(
+        tier(&trimmed),
+        Some(json!({"supported": true, "options": ["priority"]})),
+        "an empty option is not a tier, and a stated one is trimmed"
     );
 }
 

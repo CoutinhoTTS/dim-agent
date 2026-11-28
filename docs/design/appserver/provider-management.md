@@ -561,9 +561,12 @@ A service-tier declaration is a capability, not a hint: `supported: true` states
 a usable set, so `options` is non-empty and a `default` is one of them when the
 declaration names one. A declaration whose options neither the descriptor nor
 the row it is identified with enumerates is `supported: false` with no
-`default` and no `options`, and the preference patch then refuses every tier. A
-`default` the options do not offer gives way to the option named `default`, else
-the first one; a declaration that names no default offers none at adoption.
+`default` and no `options`, and the preference patch then refuses every tier.
+An option is a tier name, so an empty one is no option, and a declared default
+the options do not offer is not stated; a declaration that names no default
+keeps none, and an adoption of such a model sends no tier until a preference
+names one. A route whose protocol cannot send a service tier states no
+capability either, so every option a reply advertises is one that route accepts.
 
 Existing `delete` keeps its builtin-disable/custom-delete behavior. `models.edit`
 keeps `ModelEdit` and adds `endpoint: {action:"set",value:NewApiEndpoint} |

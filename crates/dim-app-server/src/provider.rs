@@ -10,6 +10,7 @@ pub(crate) mod naming;
 mod new_api;
 pub(crate) mod persistence;
 mod preferences;
+pub(crate) use preferences::expresses_service_tier;
 mod query;
 #[cfg(feature = "testing")]
 pub mod read_work;
@@ -578,7 +579,7 @@ impl ProviderRecord {
                     None => source.entry.clone(),
                 };
                 bundled.identify_entry(&projection, &mut entry);
-                entry.resolve_service_tier();
+                entry.resolve_service_tier(Some(source.protocol));
                 let missing_limits = entry.capabilities.missing_limits();
                 let unavailable = if source.excluded_from_every_use() {
                     // A stored limits reason is the weaker derived fact and
@@ -1177,6 +1178,10 @@ fn static_entries_with_overrides(
                 .iter()
                 .chain(&record.user_models)
                 .any(|m| m.model_id == entry.model_id)
+        })
+        .map(|mut entry| {
+            entry.resolve_service_tier(record.routes.get(&entry.model_id).copied());
+            entry
         })
         .collect()
 }
