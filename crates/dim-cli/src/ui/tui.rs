@@ -2750,35 +2750,41 @@ impl App {
                 ],
             )),
             Update::Ready(configuration) => {
-                // The editor's draft is bound to the model it opened on:
-                // saving it after a switch would write one model's entry
-                // into another's key, so a switch discards it (#2235 PR 1b
-                // E3). The row re-reads, because the capacity it shapes
-                // against is the new model's.
+                // Every configuration event re-resolves the open row, not
+                // only a model switch: a same-model adoption still replaces
+                // the startup compaction choice and the capacity snapshot
+                // the row reasons with — another client resuming this
+                // Session with `--autocompact` arrives exactly this way
+                // (#2235 PR 1b). The editor's draft is bound to the model it
+                // opened on: a switch discards it because saving it would
+                // write one model's entry into another's key, while the
+                // same model keeps it because the key the editor writes is
+                // unchanged (E3). The row re-reads whenever the panel is
+                // open: the snapshot the capacity resolved against may have
+                // been replaced with the model itself, and a read the source
+                // once failed recovers here.
                 let switched = self.compaction_adopted.as_ref().is_some_and(|shown| {
                     configuration.provider_id != shown.provider_id
                         || configuration.model_id != shown.model_id
                 });
-                if switched && let Some(Prompt::Settings(panel)) = &mut self.prompt {
-                    panel.cancel_compaction_edit();
-                }
-                let read = switched
-                    && self.compaction_setting.is_some()
-                    && matches!(&self.prompt, Some(Prompt::Settings(_)));
                 self.compaction_adopted = Some(configuration.clone());
                 self.label = Some(ModelLabel::new(&configuration));
-                if read {
+                let open = matches!(&self.prompt, Some(Prompt::Settings(_)));
+                if switched && open {
                     self.compaction_setting = None;
+                }
+                if open {
                     self.host.send(Command::ReadCompactionSetting);
                 }
-                if switched {
-                    let row = self.compaction_row();
-                    if let Some(Prompt::Settings(panel)) = &mut self.prompt {
-                        if let Some(row) = row {
-                            panel.set_compaction(row);
-                        } else {
-                            panel.set_compaction_unavailable();
-                        }
+                let row = self.compaction_row();
+                if let Some(Prompt::Settings(panel)) = &mut self.prompt {
+                    if switched {
+                        panel.cancel_compaction_edit();
+                    }
+                    if let Some(row) = row {
+                        panel.set_compaction(row);
+                    } else {
+                        panel.set_compaction_unavailable();
                     }
                 }
             }
@@ -3466,7 +3472,29 @@ impl App {
                     self.set_notice(tf("Prompt suggestion: {error}", &[("error", &error)]));
                 }
             },
-            Update::CompactionSetting { result, raised } => match result {
+            Update::CompactionRead(result) => match result {
+                Ok(setting) => {
+                    self.compaction_setting = Some(setting);
+                    let row = self.compaction_row();
+                    if let Some(Prompt::Settings(panel)) = &mut self.prompt
+                        && let Some(row) = row
+                    {
+                        panel.set_compaction(row);
+                    }
+                }
+                Err(error) => {
+                    // A failed read retires the cached document: the row
+                    // must not keep editing against a value the source no
+                    // longer confirms, and it reads fresh — never the stale
+                    // cache — the next time it can (#2235 PR 1b).
+                    self.compaction_setting = None;
+                    if let Some(Prompt::Settings(panel)) = &mut self.prompt {
+                        panel.set_compaction_unavailable();
+                    }
+                    self.set_notice(tf("Compaction window: {error}", &[("error", &error)]));
+                }
+            },
+            Update::CompactionWrite { result, raised } => match result {
                 Ok(setting) => {
                     self.compaction_setting = Some(setting);
                     let row = self.compaction_row();
@@ -3486,14 +3514,9 @@ impl App {
                     }
                 }
                 Err(error) => {
-                    let row = self.compaction_row();
-                    if let Some(Prompt::Settings(panel)) = &mut self.prompt {
-                        if self.compaction_setting.is_none() {
-                            panel.set_compaction_unavailable();
-                        } else if let Some(row) = row {
-                            panel.set_compaction(row);
-                        }
-                    }
+                    // A refused write says the write was declined, not that
+                    // the source is unreadable: the row keeps the value it
+                    // last read and stays editable (#2235 PR 1b).
                     self.set_notice(tf("Compaction window: {error}", &[("error", &error)]));
                 }
             },
@@ -14928,14 +14951,11 @@ mod tests {
         }
 
         fn read_update(entries: &[(&str, CompactionWindowSpec)]) -> Update {
-            Update::CompactionSetting {
-                result: Ok(CompactionSetting {
-                    revision: "r1".into(),
-                    document: document(entries),
-                    capacity: None,
-                }),
-                raised: None,
-            }
+            Update::CompactionRead(Ok(CompactionSetting {
+                revision: "r1".into(),
+                document: document(entries),
+                capacity: None,
+            }))
         }
 
         fn panel_text(app: &mut App) -> String {
@@ -14997,17 +15017,14 @@ mod tests {
                 "the bare model key is the window in force: {}",
                 row(&mut app)
             );
-            app.apply(Update::CompactionSetting {
-                result: Ok(CompactionSetting {
-                    revision: "r1".into(),
-                    document: CompactionSettings {
-                        default: CompactionWindowSpec::Tokens(400_000),
-                        models: std::collections::BTreeMap::new(),
-                    },
-                    capacity: None,
-                }),
-                raised: None,
-            });
+            app.apply(Update::CompactionRead(Ok(CompactionSetting {
+                revision: "r1".into(),
+                document: CompactionSettings {
+                    default: CompactionWindowSpec::Tokens(400_000),
+                    models: std::collections::BTreeMap::new(),
+                },
+                capacity: None,
+            })));
             assert!(
                 row(&mut app).starts_with("400000"),
                 "the default is the window in force: {}",
@@ -15067,7 +15084,19 @@ mod tests {
             );
             // No exact key: r writes nothing, and an empty editor submits nothing.
             sent.borrow_mut().clear();
-            app.apply(read_update(&[]));
+            app.apply(Update::CompactionWrite {
+                result: Ok(CompactionSetting {
+                    revision: "r2".into(),
+                    document: document(&[]),
+                    capacity: None,
+                }),
+                raised: None,
+            });
+            assert!(
+                row(&mut app).starts_with("auto"),
+                "the removal repaints the row to the fallback: {}",
+                row(&mut app)
+            );
             app.handle_input(key(KeyCode::Char('r')));
             assert!(
                 !matches!(
@@ -15108,10 +15137,7 @@ mod tests {
             );
             // A model in force but the read failed.
             let (mut app, _home, _sent) = fixture();
-            app.apply(Update::CompactionSetting {
-                result: Err("fixture".into()),
-                raised: None,
-            });
+            app.apply(Update::CompactionRead(Err("fixture".into())));
             assert!(
                 row(&mut app).starts_with("Not available"),
                 "read failed: {}",
@@ -15156,7 +15182,7 @@ mod tests {
         #[test]
         fn a_floor_raise_the_write_answered_reports_once() {
             let (mut app, _home, _sent) = fixture();
-            app.apply(Update::CompactionSetting {
+            app.apply(Update::CompactionWrite {
                 result: Ok(CompactionSetting {
                     revision: "r2".into(),
                     document: document(&[("prov/mod", CompactionWindowSpec::Tokens(1_000))]),
@@ -15182,14 +15208,11 @@ mod tests {
         #[test]
         fn the_row_names_why_the_saved_preference_is_not_what_runs() {
             let read = |entries: &[(&str, CompactionWindowSpec)], capacity: Option<u64>| {
-                Update::CompactionSetting {
-                    result: Ok(CompactionSetting {
-                        revision: "r1".into(),
-                        document: document(entries),
-                        capacity,
-                    }),
-                    raised: None,
-                }
+                Update::CompactionRead(Ok(CompactionSetting {
+                    revision: "r1".into(),
+                    document: document(entries),
+                    capacity,
+                }))
             };
             // Raised to the floor: 4% of 64000 is 2560, under the 6400 floor.
             let (mut app, _home, _sent) = fixture();
@@ -15469,6 +15492,210 @@ mod tests {
                     .iter()
                     .any(|command| matches!(command, Command::SaveCompactionSetting { .. })),
                 "no save carried the discarded draft"
+            );
+        }
+
+        /// The configuration of the same model still re-resolves the open
+        /// row: another client resuming this Session with a different
+        /// explicit startup window arrives exactly as this `Ready`, and the
+        /// row repaints its window in force and its reason without a close
+        /// or a model switch (#2235 PR 1b). The draft survives because the
+        /// exact key it saves into is the same model's.
+        #[test]
+        fn a_same_model_ready_recomputes_the_row_and_keeps_the_draft() {
+            let ready = |window: Option<u64>, explicit: bool| {
+                Update::Ready(Configuration {
+                    catalog_provider_id: None,
+                    provider_id: "prov".into(),
+                    model_id: "mod".into(),
+                    model_preferences: None,
+                    capability_snapshot: None,
+                    auto_compact_window: window,
+                    auto_compact_window_explicit: explicit,
+                })
+            };
+            // Without a draft: the row moves with the adoption at once.
+            let (mut app, _home, sent) = fixture();
+            app.apply(Update::CompactionRead(Ok(CompactionSetting {
+                revision: "r1".into(),
+                document: document(&[("prov/mod", CompactionWindowSpec::Tokens(50_000))]),
+                capacity: None,
+            })));
+            assert!(row(&mut app).starts_with("50000"), "{}", row(&mut app));
+            sent.borrow_mut().clear();
+            app.apply(ready(Some(64_000), false));
+            assert!(
+                row(&mut app).starts_with("64000 · saved 50000 (set at startup)"),
+                "the adoption repaints the open row: {}",
+                row(&mut app)
+            );
+            assert!(
+                matches!(sent.borrow().last(), Some(Command::ReadCompactionSetting)),
+                "the row re-reads: the capacity snapshot may have moved with the model"
+            );
+            // An explicit auto is a replacement in the other direction, and
+            // the draft typed meanwhile stays because its key is unchanged.
+            let (mut app, _home, sent) = fixture();
+            app.apply(ready(Some(64_000), false));
+            app.apply(Update::CompactionRead(Ok(CompactionSetting {
+                revision: "r1".into(),
+                document: document(&[("prov/mod", CompactionWindowSpec::Tokens(50_000))]),
+                capacity: None,
+            })));
+            app.handle_input(key(KeyCode::Enter));
+            for c in "9".chars() {
+                app.handle_input(key(KeyCode::Char(c)));
+            }
+            assert!(app.frame((100, 40)).cursor.is_some(), "editing has a caret");
+            sent.borrow_mut().clear();
+            app.apply(ready(None, true));
+            assert!(
+                app.frame((100, 40)).cursor.is_some(),
+                "the same model keeps the draft"
+            );
+            assert!(
+                matches!(sent.borrow().last(), Some(Command::ReadCompactionSetting)),
+                "the row re-reads on the adoption"
+            );
+            // The read the adoption asked for answers with the document as
+            // the daemon now serves it: the row moves to the fresh facts.
+            app.apply(Update::CompactionRead(Ok(CompactionSetting {
+                revision: "r2".into(),
+                document: document(&[("prov/mod", CompactionWindowSpec::Tokens(50_000))]),
+                capacity: None,
+            })));
+            app.handle_input(key(KeyCode::Esc));
+            assert!(
+                row(&mut app).starts_with("auto · saved 50000 (set at startup)"),
+                "the explicit auto reaches the row: {}",
+                row(&mut app)
+            );
+        }
+
+        /// A read that fails after a successful one retires the row: the
+        /// cached value no longer edits and the row shows what every
+        /// unreadable row in the panel shows, until a successful read
+        /// restores it (#2235 PR 1b). A refused write is not a failed read:
+        /// the row keeps its value and stays editable.
+        #[test]
+        fn a_failed_read_disables_editing_until_a_read_recovers() {
+            let (mut app, _home, sent) = fixture();
+            app.apply(read_update(&[(
+                "prov/mod",
+                CompactionWindowSpec::Tokens(50_000),
+            )]));
+            assert!(
+                row(&mut app).starts_with("50000"),
+                "the read value: {}",
+                row(&mut app)
+            );
+            app.apply(Update::CompactionRead(Err("daemon gone".into())));
+            assert!(
+                row(&mut app).starts_with("Not available"),
+                "the failure reads like every unreadable row: {}",
+                row(&mut app)
+            );
+            let text = panel_text(&mut app);
+            assert!(
+                text.contains("↑↓ move · Esc close"),
+                "the hint stops offering the edit: {text}"
+            );
+            app.handle_input(key(KeyCode::Enter));
+            assert!(
+                app.frame((100, 40)).cursor.is_none(),
+                "editing is refused: no caret"
+            );
+            app.handle_input(key(KeyCode::Enter));
+            assert!(
+                !sent
+                    .borrow()
+                    .iter()
+                    .any(|command| matches!(command, Command::SaveCompactionSetting { .. })),
+                "editing is refused: nothing saves"
+            );
+            app.apply(Update::CompactionRead(Ok(CompactionSetting {
+                revision: "r3".into(),
+                document: document(&[("prov/mod", CompactionWindowSpec::Tokens(50_000))]),
+                capacity: None,
+            })));
+            assert!(
+                row(&mut app).starts_with("50000"),
+                "the recovery reads fresh: {}",
+                row(&mut app)
+            );
+            let text = panel_text(&mut app);
+            assert!(
+                text.contains("Enter edit · r reset"),
+                "the hint offers the edit again: {text}"
+            );
+            app.handle_input(key(KeyCode::Enter));
+            assert!(
+                app.frame((100, 40)).cursor.is_some(),
+                "editing is restored: the caret is back"
+            );
+        }
+
+        /// A narrow terminal shrinks the detail column, and the draft
+        /// scrolls inside it with the caret still inside the frame (#2235
+        /// PR 1b).
+        #[test]
+        fn a_narrow_terminal_scrolls_the_draft_with_a_visible_caret() {
+            let (mut app, _home, _sent) = fixture();
+            app.apply(read_update(&[(
+                "prov/mod",
+                CompactionWindowSpec::Tokens(400_000),
+            )]));
+            app.handle_input(key(KeyCode::Enter));
+            for c in "abcdef".chars() {
+                app.handle_input(key(KeyCode::Char(c)));
+            }
+            let frame = app.frame((40, 40));
+            let Some((row_at, column)) = frame.cursor else {
+                panic!("the caret still shows in a narrow frame");
+            };
+            assert!(column < 40, "the caret stays inside the frame: {column}");
+            let live = crate::ui::render::panel::strip_escapes(&frame.live.join("\n"));
+            let line = live.lines().nth(row_at as usize).unwrap_or_default();
+            assert!(
+                line.contains("Compaction") && line.contains("def"),
+                "the caret is on the compaction row whose narrow draft scrolls: {live}"
+            );
+        }
+
+        /// A refused write keeps the row editable on the value it last
+        /// read: the write was declined, not the source unreadable (#2235
+        /// PR 1b).
+        #[test]
+        fn a_refused_write_keeps_the_row_editable_on_its_read_value() {
+            let (mut app, _home, _sent) = fixture();
+            app.apply(read_update(&[(
+                "prov/mod",
+                CompactionWindowSpec::Tokens(50_000),
+            )]));
+            app.apply(Update::CompactionWrite {
+                result: Err("revision conflict".into()),
+                raised: None,
+            });
+            assert!(
+                row(&mut app).starts_with("50000"),
+                "the refusal changes no display: {}",
+                row(&mut app)
+            );
+            let live =
+                crate::ui::render::panel::strip_escapes(&app.frame((100, 40)).live.join("\n"));
+            assert!(
+                live.contains("Compaction window: revision conflict"),
+                "the refusal is reported: {live}"
+            );
+            app.handle_input(key(KeyCode::Enter));
+            assert!(
+                app.frame((100, 40)).cursor.is_some(),
+                "editing stays open to the value the row read"
+            );
+            assert!(
+                row(&mut app).starts_with("50000"),
+                "the editor drafts from the read value: {}",
+                row(&mut app)
             );
         }
     }

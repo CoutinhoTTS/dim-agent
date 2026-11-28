@@ -271,6 +271,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Not available" => "利用不可",
         "Compaction window" => "圧縮ウィンドウ",
         "Enter edit · r reset" => "Enter 編集 · r リセット",
+        "↑↓ move · Esc close" => "↑↓ 移動 · Esc 閉じる",
         "Compaction window: {error}" => "圧縮ウィンドウ: {error}",
         "Enter save the saved preference · Esc cancel" => {
             "Enter 保存済みの設定を保存 · Esc キャンセル"

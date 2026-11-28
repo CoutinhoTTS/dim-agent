@@ -259,6 +259,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Not available" => "사용 불가",
         "Compaction window" => "압축 창",
         "Enter edit · r reset" => "Enter 편집 · r 초기화",
+        "↑↓ move · Esc close" => "↑↓ 이동 · Esc 닫기",
         "Compaction window: {error}" => "압축 창: {error}",
         "Enter save the saved preference · Esc cancel" => "Enter 저장된 기본값 저장 · Esc 취소",
         "set at startup" => "시작 시 설정됨",

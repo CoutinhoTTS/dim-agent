@@ -130,8 +130,8 @@ impl Columns {
 const UNAVAILABLE: &str = " (unavailable)";
 
 /// A row's inline editor state while it owns the detail column: the draft
-/// text, the cursor's byte offset in it, and whether the detail stays
-/// visible before the draft so the reader keeps the row's context.
+/// text replaces the detail and the cursor's byte offset in it places the
+/// caret (#2235 PR 1b).
 pub struct RowEdit {
     pub draft: String,
     /// Byte offset of the cursor in `draft`.
@@ -152,65 +152,7 @@ impl RowEdit {
 /// the label and is drawn unbolded and faint throughout, including on the
 /// selection highlight.
 pub fn panel_row(row: &Row, selected: bool, inner: usize, columns: Columns, p: &Palette) -> String {
-    if !row.selectable() {
-        return paint(
-            &truncate_cells(&row.label, inner),
-            Paint {
-                fg: Some(&p.muted),
-                bold: true,
-                ..Paint::default()
-            },
-        );
-    }
-    let marker = if row.unavailable { t(UNAVAILABLE) } else { "" };
-    let marker_width = display_width(marker);
-    let key = row
-        .key
-        .as_deref()
-        .map(|key| format!("{}{key}", " ".repeat(DETAIL_GAP)))
-        .filter(|key| {
-            ROW_INDENT + display_width(&row.label) + marker_width + display_width(key) <= inner
-        })
-        .unwrap_or_default();
-    let room = inner
-        .saturating_sub(ROW_INDENT + display_width(&key))
-        .max(1);
-    let limit = if row.detail.is_empty() || columns.label >= room {
-        room
-    } else {
-        room.min(columns.label.saturating_sub(DETAIL_GAP).max(1))
-    };
-    let min_head = match row.kind {
-        Kind::Command(command) => {
-            display_width(command.name) + 1 + usize::from(command.argument.is_some())
-        }
-        _ => 1,
-    };
-    let label = if !row.unavailable {
-        truncate_cells(&row.label, limit)
-    } else if limit < min_head + marker_width {
-        truncate_cells(&format!("{}{marker}", row.label), room)
-    } else {
-        format!(
-            "{}{marker}",
-            truncate_cells(&row.label, limit - marker_width)
-        )
-    };
-    let detail = if row.detail.is_empty() {
-        String::new()
-    } else {
-        let gap = columns
-            .label
-            .saturating_sub(display_width(&label))
-            .max(DETAIL_GAP);
-        let available = room.saturating_sub(display_width(&label));
-        if available <= gap {
-            String::new()
-        } else {
-            truncate_cells(&format!("{}{}", " ".repeat(gap), row.detail), available)
-        }
-    };
-    finish_row(row, selected, inner, key, label, detail, p)
+    panel_row_caret(row, None, selected, inner, columns, p).0
 }
 
 /// [`panel_row`], and the caret's column inside the row when the row is
@@ -224,6 +166,19 @@ pub fn panel_row_caret(
     columns: Columns,
     p: &Palette,
 ) -> (String, Option<usize>) {
+    if !row.selectable() {
+        return (
+            paint(
+                &truncate_cells(&row.label, inner),
+                Paint {
+                    fg: Some(&p.muted),
+                    bold: true,
+                    ..Paint::default()
+                },
+            ),
+            None,
+        );
+    }
     let marker = if row.unavailable { t(UNAVAILABLE) } else { "" };
     let marker_width = display_width(marker);
     let key = row

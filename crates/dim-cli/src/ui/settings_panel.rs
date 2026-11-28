@@ -306,6 +306,16 @@ fn hint_for(setting: Setting) -> &'static str {
     }
 }
 
+/// The compaction row's hint: the edit and reset keys exist only while the
+/// read they act on is in force (#2235 PR 1b).
+fn compaction_hint(available: bool) -> &'static str {
+    if available {
+        "Enter edit · r reset"
+    } else {
+        "↑↓ move · Esc close"
+    }
+}
+
 fn prompt_origin(prompt: Option<bool>) -> String {
     match prompt {
         Some(true) => format!("{} ›", t("custom")),
@@ -418,7 +428,12 @@ impl SettingsPanel {
         }
         let mut list = ListPanel::new("Settings", HINT, "", "", "", false).without_filter();
         list.set_items(Ok(items), Some(select.id()));
-        list.set_hint(t(hint_for(select)).to_owned());
+        let hint = if select == Setting::Compaction {
+            compaction_hint(values.compaction.is_some())
+        } else {
+            hint_for(select)
+        };
+        list.set_hint(t(hint).to_owned());
         Self {
             list,
             prompts: values.prompts,
@@ -482,6 +497,9 @@ impl SettingsPanel {
                 .compaction
                 .map_or_else(|| t("Not available").to_owned(), |row| row.detail());
             self.list.set_detail(Setting::Compaction.id(), detail);
+            if self.selected() == Setting::Compaction {
+                self.set_hint();
+            }
         }
     }
 
@@ -495,6 +513,9 @@ impl SettingsPanel {
         }
         self.list
             .set_detail(Setting::Compaction.id(), t("Not available"));
+        if self.selected() == Setting::Compaction {
+            self.set_hint();
+        }
     }
 
     /// Shows a value that was read after the panel opened.
@@ -641,7 +662,13 @@ impl SettingsPanel {
     }
 
     fn set_hint(&mut self) {
-        self.list.set_hint(t(hint_for(self.selected())).to_owned());
+        let selected = self.selected();
+        let hint = if selected == Setting::Compaction {
+            compaction_hint(self.compaction.is_some())
+        } else {
+            hint_for(selected)
+        };
+        self.list.set_hint(t(hint).to_owned());
     }
 
     /// Where the terminal cursor goes in the rendered rows of `width`

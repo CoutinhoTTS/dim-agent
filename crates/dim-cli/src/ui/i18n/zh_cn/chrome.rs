@@ -271,6 +271,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Not available" => "不可用",
         "Compaction window" => "压缩窗口",
         "Enter edit · r reset" => "Enter 编辑 · r 重置",
+        "↑↓ move · Esc close" => "↑↓ 移动 · Esc 关闭",
         "Compaction window: {error}" => "压缩窗口：{error}",
         "Enter save the saved preference · Esc cancel" => "Enter 保存已存偏好 · Esc 取消",
         "set at startup" => "启动时设置",

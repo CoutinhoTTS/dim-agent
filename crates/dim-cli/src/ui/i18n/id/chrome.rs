@@ -273,6 +273,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Not available" => "Tak tersedia",
         "Compaction window" => "Jendela pemadatan",
         "Enter edit · r reset" => "Enter ubah · r reset",
+        "↑↓ move · Esc close" => "↑↓ pindah · Esc tutup",
         "Compaction window: {error}" => "Jendela pemadatan: {error}",
         "Enter save the saved preference · Esc cancel" => {
             "Enter simpan preferensi tersimpan · Esc batal"

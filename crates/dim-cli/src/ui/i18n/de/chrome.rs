@@ -283,6 +283,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Not available" => "Nicht verfügbar",
         "Compaction window" => "Kompaktierungsfenster",
         "Enter edit · r reset" => "Enter bearbeiten · r zurücksetzen",
+        "↑↓ move · Esc close" => "↑↓ bewegen · Esc schließen",
         "Compaction window: {error}" => "Kompaktierungsfenster: {error}",
         "Enter save the saved preference · Esc cancel" => {
             "Enter gespeicherte Vorgabe speichern · Esc abbrechen"

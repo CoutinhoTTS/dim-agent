@@ -1498,11 +1498,17 @@ pub enum Update {
     SuggestionMethods(bool),
     /// The `prompt-suggestion` switch, as last read or written.
     SuggestionSetting(Result<SuggestionSetting, String>),
-    /// The `compaction` source, as last read or written. `raised` is the
-    /// written window's shaping-floor raise — the configured tokens and what
-    /// they became — so the interface can report it once (#2235 PR 1b); a
-    /// read carries none.
-    CompactionSetting {
+    /// The `compaction` source as it last read: a failed read retires the
+    /// cached document because the row must not edit against what the
+    /// source no longer confirms, while a refused write says nothing about
+    /// readability (#2235 PR 1b).
+    CompactionRead(Result<CompactionSetting, String>),
+    /// The `compaction` source as a write answered. `raised` is the
+    /// written window's shaping-floor raise — the configured tokens and
+    /// what they became — so the interface can report it once (#2235 PR
+    /// 1b). A refusal keeps the row editable on the value it last read:
+    /// the write was declined, not the source unreadable.
+    CompactionWrite {
         result: Result<CompactionSetting, String>,
         raised: Option<(u64, u64)>,
     },

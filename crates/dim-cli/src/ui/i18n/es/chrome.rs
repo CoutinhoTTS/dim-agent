@@ -279,6 +279,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Not available" => "No disponible",
         "Compaction window" => "Ventana de compactación",
         "Enter edit · r reset" => "Enter editar · r restablecer",
+        "↑↓ move · Esc close" => "↑↓ mover · Esc cerrar",
         "Compaction window: {error}" => "Ventana de compactación: {error}",
         "Enter save the saved preference · Esc cancel" => {
             "Enter guardar la preferencia guardada · Esc cancelar"

@@ -2357,10 +2357,9 @@ impl Worker {
             }
             Command::ReadCompactionSetting => {
                 if !self.client.supports(&["settings.read", "settings.update"]) {
-                    self.send(Update::CompactionSetting {
-                        result: Err("This daemon does not support compaction settings".into()),
-                        raised: None,
-                    });
+                    self.send(Update::CompactionRead(Err(
+                        "This daemon does not support compaction settings".into(),
+                    )));
                 } else {
                     let result = self
                         .client
@@ -2387,10 +2386,7 @@ impl Worker {
                         }
                         Err(error) => Err(error),
                     };
-                    self.send(Update::CompactionSetting {
-                        result,
-                        raised: None,
-                    });
+                    self.send(Update::CompactionRead(result));
                 }
             }
             Command::SaveCompactionSetting {
@@ -2400,27 +2396,25 @@ impl Worker {
                 model_id,
                 entry,
             } => {
-                // The one-time floor raise report computes the written
-                // entry's shaping against the model's window the same pure
-                // function the server shapes with (#2235 PR 1b); without a
-                // window the document writes as-is and shows its literal.
-                let raised = match entry {
-                    Some(spec) => match self.compaction_window(&provider_id, &model_id).await {
-                        Some(context_window) => {
-                            match dim_agent_types::compaction_settings::shape_compaction_window(
-                                spec,
-                                context_window,
-                            ) {
-                                dim_agent_types::compaction_settings::ShapedWindow::Shaped {
-                                    tokens,
-                                    raised_from: Some(configured),
-                                } => Some((configured, tokens)),
-                                _ => None,
-                            }
+                // The model's window shapes the one-time floor raise report
+                // and the row the write answers with; one read serves both
+                // (#2235 PR 1b). Without a window the document writes as-is
+                // and shows its literal.
+                let capacity = self.compaction_window(&provider_id, &model_id).await;
+                let raised = match (entry, capacity) {
+                    (Some(spec), Some(context_window)) => {
+                        match dim_agent_types::compaction_settings::shape_compaction_window(
+                            spec,
+                            context_window,
+                        ) {
+                            dim_agent_types::compaction_settings::ShapedWindow::Shaped {
+                                tokens,
+                                raised_from: Some(configured),
+                            } => Some((configured, tokens)),
+                            _ => None,
                         }
-                        None => None,
-                    },
-                    None => None,
+                    }
+                    _ => None,
                 };
                 let result = self
                     .client
@@ -2438,12 +2432,12 @@ impl Worker {
                     .and_then(compaction_setting);
                 let result = match result {
                     Ok(mut setting) => {
-                        setting.capacity = self.compaction_window(&provider_id, &model_id).await;
+                        setting.capacity = capacity;
                         Ok(setting)
                     }
                     Err(error) => Err(error),
                 };
-                self.send(Update::CompactionSetting { result, raised });
+                self.send(Update::CompactionWrite { result, raised });
             }
             Command::ReadPromptSettings => {
                 let result = if self.client.supports(&["settings.read", "settings.update"]) {
@@ -6751,9 +6745,9 @@ mod tests {
         assert_eq!(writes[0]["params"]["document"]["models"]["prov/mod"], "4%");
         let update = receiver
             .try_iter()
-            .find(|update| matches!(update, Update::CompactionSetting { .. }))
+            .find(|update| matches!(update, Update::CompactionWrite { .. }))
             .expect("the save answers");
-        let Update::CompactionSetting { result, raised } = update else {
+        let Update::CompactionWrite { result, raised } = update else {
             unreachable!()
         };
         let Ok(setting) = result else {
@@ -6792,9 +6786,9 @@ mod tests {
             .expect("the save is handled");
         let update = receiver
             .try_iter()
-            .find(|update| matches!(update, Update::CompactionSetting { .. }))
+            .find(|update| matches!(update, Update::CompactionWrite { .. }))
             .expect("the save answers");
-        let Update::CompactionSetting { result, raised } = update else {
+        let Update::CompactionWrite { result, raised } = update else {
             unreachable!()
         };
         assert!(result.is_ok());
@@ -6826,9 +6820,9 @@ mod tests {
             .expect("the save is handled");
         let update = receiver
             .try_iter()
-            .find(|update| matches!(update, Update::CompactionSetting { .. }))
+            .find(|update| matches!(update, Update::CompactionWrite { .. }))
             .expect("the save answers");
-        let Update::CompactionSetting { result, raised } = update else {
+        let Update::CompactionWrite { result, raised } = update else {
             unreachable!()
         };
         assert!(result.is_ok());
@@ -6907,9 +6901,9 @@ mod tests {
             .expect("the save is handled");
         let update = receiver
             .try_iter()
-            .find(|update| matches!(update, Update::CompactionSetting { .. }))
+            .find(|update| matches!(update, Update::CompactionWrite { .. }))
             .expect("the save answers");
-        let Update::CompactionSetting { result, raised } = update else {
+        let Update::CompactionWrite { result, raised } = update else {
             unreachable!()
         };
         assert!(result.is_ok());
@@ -6947,9 +6941,9 @@ mod tests {
             .expect("the save is handled");
         let update = receiver
             .try_iter()
-            .find(|update| matches!(update, Update::CompactionSetting { .. }))
+            .find(|update| matches!(update, Update::CompactionWrite { .. }))
             .expect("the save answers");
-        let Update::CompactionSetting { result, raised } = update else {
+        let Update::CompactionWrite { result, raised } = update else {
             unreachable!()
         };
         assert!(result.is_ok());
@@ -7005,9 +6999,9 @@ mod tests {
             .expect("the save is handled");
         let update = receiver
             .try_iter()
-            .find(|update| matches!(update, Update::CompactionSetting { .. }))
+            .find(|update| matches!(update, Update::CompactionWrite { .. }))
             .expect("the save answers");
-        let Update::CompactionSetting { result, raised } = update else {
+        let Update::CompactionWrite { result, raised } = update else {
             unreachable!()
         };
         assert!(result.is_ok());
