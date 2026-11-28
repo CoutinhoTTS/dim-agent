@@ -364,9 +364,17 @@ impl ProviderService {
                 };
                 validate_static_record(&id, &mut record)
                     .map_err(|error| ProviderError::InvalidConfig(error.to_string()))?;
-                Ok(ProbeResult {
-                    models: owner.discover(&id, &record, &cancel).await?,
-                })
+                let mut models = owner.discover(&id, &record, &cancel).await?;
+                let routes = drivers::routes(
+                    &record.driver_kind,
+                    &models,
+                    &record.endpoint_types,
+                    &record.endpoint_overrides,
+                )?;
+                for model in &mut models {
+                    model.resolve_service_tier(routes.get(&model.model_id).copied());
+                }
+                Ok(ProbeResult { models })
             })
         })
         .await

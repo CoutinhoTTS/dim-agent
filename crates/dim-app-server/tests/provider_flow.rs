@@ -1385,6 +1385,13 @@ fn bundled_efforts(catalog: &BundledCatalog, provider_id: &str, id: &str) -> Vec
 
 const LISTED: &str = "00000000-0000-4000-8000-000000000022";
 
+/// One listing request a served fixture answers: the request and where its
+/// reply goes.
+type ListingRequest = (
+    axum::http::Uri,
+    tokio::sync::oneshot::Sender<(axum::http::StatusCode, Json<Value>)>,
+);
+
 /// One served listing and the Provider that listed it, closed by the case.
 struct ServedListing {
     provider: Arc<ProviderService>,
@@ -1392,6 +1399,8 @@ struct ServedListing {
     root: Ctx,
     server: tokio::task::JoinHandle<()>,
     home: PathBuf,
+    base: String,
+    requests: tokio::sync::mpsc::Receiver<ListingRequest>,
     cancel: CancellationToken,
 }
 
@@ -1404,8 +1413,7 @@ impl ServedListing {
             routing::get,
         };
         use tokio::sync::{mpsc, oneshot};
-        type Exchange = (Uri, oneshot::Sender<(StatusCode, Json<Value>)>);
-        let (send, mut requests) = mpsc::channel::<Exchange>(8);
+        let (send, mut requests) = mpsc::channel::<ListingRequest>(8);
         let app = Router::new().route(
             "/{*path}",
             get(move |uri: Uri| {
@@ -1475,8 +1483,22 @@ impl ServedListing {
             root,
             server,
             home,
+            base,
+            requests,
             cancel,
         }
+    }
+
+    /// Answers one more listing the Provider asks for after the refresh, such
+    /// as a probe.
+    async fn serve(&mut self, models: Value) {
+        self.requests
+            .recv()
+            .await
+            .unwrap()
+            .1
+            .send((axum::http::StatusCode::OK, Json(json!({ "data": models }))))
+            .unwrap();
     }
 
     /// The efforts `id` offers, as the refresh reply reports them.
@@ -1760,7 +1782,7 @@ async fn a_service_tier_declaration_states_only_a_usable_set() {
             "serviceTier": service_tier
         })
     };
-    let listing = ServedListing::refreshed(json!([
+    let mut listing = ServedListing::refreshed(json!([
         function(
             "tier-declared",
             json!({"supported": true, "default": "default", "options": ["default", "priority"]})
@@ -1930,6 +1952,33 @@ async fn a_service_tier_declaration_states_only_a_usable_set() {
         listing.tier_read_back("tier-typed").await,
         Some(json!({"supported": true, "options": ["priority"]})),
         "a typed entry is held to the same set: no empty option, no unoffered default"
+    );
+
+    let probe = {
+        let provider = listing.provider.clone();
+        let cancel = listing.cancel.clone();
+        let input = serde_json::from_value(json!({
+            "providerId": "00000000-0000-4000-8000-0000000000a2",
+            "connection": {
+                "driverKind": "openai-compatible",
+                "auth": {"type": "bearer"},
+                "baseUrl": format!("{}/v1", listing.base),
+                "credential": {"action": "set", "value": "probe-key"}
+            }
+        }))
+        .unwrap();
+        tokio::spawn(async move { provider.probe(input, &cancel).await })
+    };
+    listing
+        .serve(
+            json!([{"id":"probe-tier","limit":{"context":9000,"output":900},"serviceTier":true}]),
+        )
+        .await;
+    let probed = probe.await.unwrap().unwrap();
+    assert_eq!(
+        published_tier(probed.models[0].metadata.as_ref()),
+        Some(json!({"supported": false})),
+        "a probe reply states only what the connection's route accepts"
     );
 
     let mut anthropic = input(
