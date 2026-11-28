@@ -1,5 +1,11 @@
 # Rust 会话存储格式
 
+## v54：`context/configured` 携带显式 auto 压缩窗口的标记
+
+v54 是一条**只升标记**的格式决定 `(53, &[])`：不建表、不改列、不扫业务表、不迁移数据，启动时在既有的原生准入事务里只重写 `agent_store_format` 那一行（#2235 PR 1b）。
+
+显式 `--autocompact auto` 的采用在 `ModelStartup` 里多出 `auto_compact_window_explicit` 字段；它写进 `agent_sessions.config` 的启动输入、以及 durable 的 `context/configured`、`context/prepare`、`model/call` 事件。这些类型都严格拒绝未知字段，而启动不解码已存事件，所以 v53 的 daemon 会接受一个带这些行的库，然后在恢复或实时回放第一次解码时失败；升一次标记让它在打开时就干净拒绝并保留数据。降级是单向的：v53 及更早的程序拒读 v54。
+
 ## v53：主线的主线指针
 
 v53 是一条**只升标记**的格式决定 `(52, &[])`：不建表、不改列、不扫业务表、不迁移数据，启动时在既有的原生准入事务里只重写 `agent_store_format` 那一行。
