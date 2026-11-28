@@ -1,6 +1,6 @@
 # 客户端 Session 目录
 
-Issue：[#556](https://github.com/arcships/dim/issues/556)，要求有界的 `/resume` 首页，以及不重复解码完整有效上下文替换的目录元数据；[#557](https://github.com/arcships/dim/issues/557) 加入本合同为之预留位置的分类过滤。总览：[附录 B.2](../overview.md#b2-app-server-进程插件)的 Rpc 与 SessionStore 行。范围：[ADR 002](../../adr/002-plugin-scope.md) 的进程作用域，在既有 Agents 与 Rpc 内建方法内，新增一个 Rpc 内建方法。使用方：经 `session.catalog` 与 `session.summaries` 列目录的客户端，首先是 CLI 的 `/resume` 选择面板。规则：[设计规则](../../../architecture/rust-agent/principles.md)、[ADR 002](../../adr/002-plugin-scope.md)。
+Issue：[#556](https://github.com/arcships/dim/issues/556)，要求有界的 `/resume` 首页，以及不重复解码完整有效上下文替换的目录元数据；[#557](https://github.com/arcships/dim/issues/557) 加入本合同为之预留位置的分类过滤；[#2245](https://github.com/arcships/dim/issues/2245) 加入项目列表读取的工作区聚合（§3.7）。总览：[附录 B.2](../overview.md#b2-app-server-进程插件)的 Rpc 与 SessionStore 行。范围：[ADR 002](../../adr/002-plugin-scope.md) 的进程作用域，在既有 Agents 与 Rpc 内建方法内，新增一个 Rpc 内建方法。使用方：经 `session.catalog` 与 `session.summaries` 列目录的客户端，首先是 CLI 的 `/resume` 选择面板。规则：[设计规则](../../../architecture/rust-agent/principles.md)、[ADR 002](../../adr/002-plugin-scope.md)。
 
 ## 1. 概要
 
@@ -10,6 +10,7 @@ Issue：[#556](https://github.com/arcships/dim/issues/556)，要求有界的 `/r
 
 - **投影。** 归 SessionStore，随它的批次、并从创建起写入；本页只拥有目录如何被读取（§4）。
 - **方法。** `session.catalog {limit?, cursor?, query?, cwd?, withPreview?, withInternal?, withAcpSessions?, withAutomationSessions?, includeClosed?} -> {sessions, nextCursor?}`（§3.1）。
+- **工作区聚合。** `session.workspace.summaries` 按最新活动分页工作区，给出每个工作区的 Session 数、非 ACP 数与最早创建时间，项目列表因此不必逐行走目录（§3.7）。
 - **无租约。** 列目录不装载、不恢复任何 Session，也不启动模型、工具或 MCP 服务器（§3.4）。
 - **客户端。** 选择面板分页、在服务端搜索，并放弃未完成的读取（§6）。
 
@@ -81,13 +82,41 @@ Issue：[#556](https://github.com/arcships/dim/issues/556)，要求有界的 `/r
 
 ### 3.6 取消读取
 
-`session.catalog.cancel {requestId} -> {}` 取消同一连接上尚未完成的 `session.catalog` 或 `session.summaries` 读取。不存在、已完成或非目录请求均为空操作。协议 v3 与原生目录一起公布该方法；它不能取消其他连接或写请求。被取消的读取返回 `cancelled`，已经完成的结果不变。
+`session.catalog.cancel {requestId} -> {}` 取消同一连接上尚未完成的 `session.catalog`、`session.summaries` 或 `session.workspace.summaries` 读取。不存在、已完成或非目录请求均为空操作。协议 v3 与原生目录一起公布该方法；它不能取消其他连接或写请求。被取消的读取返回 `cancelled`，已经完成的结果不变。
 
 连接关闭也取消其读取。SessionStore 在排队读取执行前检查取消，并中断正在执行的 SQLite 目录查询。共享连接释放前移除该查询的取消钩子，避免中断后续写入。RPC 的所有权持续到 SQL 操作结束。
 
+### 3.7 `session.workspace.summaries`
+
+`session.workspace.summaries {cwds?, limit?, cursor?} -> {workspaces: WorkspaceSummary[], nextCursor?: string}`
+
+`WorkspaceSummary = {cwd: string, sessionCount: number, nonAcpSessionCount: number, createdAt: number, latestUpdatedAt: number}`
+
+| 项 | 规则 |
+| --- | --- |
+| 形态 | Rpc 内建方法。Agents 经 SessionStore 从目录投影与存储的 Session 记录回答；Rpc 校验信封 |
+| 协议 | v3。v1 与 v2 回复 `unknown_method`（"Method requires protocol v3"），与 `session.catalog` 相同 |
+| 发现 | `hello.features` 只在原生存储打开时、与 `session.catalog` 并列且在同一条件下列出它；看不到它的客户端继续走目录。方法本身就是能力，没有单独的标志 |
+| `cwds` | 精确的工作区路径，在页边界之前应用，形状与规范集合同目录的 `cwd`（§3.1）：字符串选择一个工作区；非空的字符串数组选择其中任意一个，去重并按路径顺序持有。空数组，或含非字符串元素的数组，被拒绝为 `invalid_params`。不发送时，一页列出整个目录里的工作区 |
+| `limit` | 1 到 200，缺省 50。更大的值被拒绝而不是截断，与 `history` 的 `limit` 相同 |
+| `cursor` | 不透明。它编码上一条返回工作区的 `(latestUpdatedAt, cwd)` 与请求 `cwds` 的摘要，按键集分页；调用方原样回传。`cwds` 以它的规范集合进入摘要。它不是工作区路径，也不是 Session ID |
+| 顺序 | `latestUpdatedAt` 降序，再 `cwd` 升序 |
+| 计入的 Session | 只计来源 `client`、`unknown`、`acp` 与 `automation`：`internal` Session 属于另一个 Session，不计入。本守护进程关闭的 Session 也不计入，因为默认目录读取已去掉它（§3.3）；本方法没有 `includeClosed`，需要这些行的客户端读 `session.catalog {includeClosed: true}` |
+| `sessionCount` | 工作区恰好为 `cwd` 的计入 Session 数 |
+| `nonAcpSessionCount` | 其中来源不是 `acp` 的数量，因此 `sessionCount - nonAcpSessionCount` 就是 ACP 数；隐藏 ACP 工作的客户端不需要第二次读取 |
+| `createdAt` | 计入 Session 中最早的 `createdAt`，即 `session.catalog` 报告的值 |
+| `latestUpdatedAt` | 其中最新的 `updatedAt`，即目录的活动时间（§3.2） |
+| 回复 | `WorkspaceSummary` 条目，每个至少有一个计入 Session 的工作区一条，以及 `nextCursor`，最后一页没有它。除这些字段外不带 Session ID、标题、预览或其他内容 |
+
+读不出的 `cursor`，或摘要与请求 `cwds` 不符的 `cursor`，被拒绝为 `invalid_params`，而不是当作第一页。两页之间最新活动发生移动的工作区移到第一页，后续页既不重复也不跳过其他工作区。在一组工作区下取出的游标，在同一集合的任意顺序下继续可用，在其他集合或单个工作区下不继续；单个工作区的游标在该工作区写成一个元素的数组时继续可用。
+
+读取与目录一样从不装载或恢复 Session（§3.4）：它只分组投影的行与存储的创建、来源记录。带 `cwds` 的读取以这些工作区为界：`session_catalog_by_workspace` 索引 `(cwd, updated_at_ms DESC, session_id)`，因此它只访问所请求工作区里的计入 Session（[原生存储格式](../../../design/appserver/native-storage-format.md#554-v54-格式决定)）。不带 `cwds` 的读取遍历投影一次做分组，再对排好序的工作区列表分页。两种情况回复都只有每个工作区一行，而不是每个 Session 一行，因此项目列表的代价不再随它分组的 Session 数增长。
+
+**项目作用域（#1956）。** 项目列表把一个源工作区（含其托管工作树）的 Session 分在一起。这个身份是 `sourceCwd`，即托管工作树的规范源工作区，由 [#1956](https://github.com/arcships/dim/issues/1956) 加入目录行；本方法不第二次推导它。等到 #1956 可用时，本方法新增 `projectCwd?: string`：它选择项目恰为该工作区的 Session——有 `sourceCwd` 的 Session 以它为项目，否则以自己的 `cwd` 为项目——并且每条回复报告它分组所用的 `projectCwd`。它是精确的工作区路径而不是前缀：工作树自己的工作区不匹配它的项目，也不按路径前缀匹配。在那之前，本方法没有项目维度，只按 `cwd` 列工作区。
+
 ## 4. 事件与状态
 
-本部分不写事件，也不拥有状态。投影是派生状态：每一列都由 Timeline 已有的事件蕴含，升级时按它们为整个库重建一次（[原生存储格式](../../../design/appserver/native-storage-format.md#556-v23-格式决定)）。这里没有任何东西进入 Timeline：目录是给选择面板显示的数据，[设计规则 §4 第 9 条](../../../architecture/rust-agent/principles.md)把它挡在 Timeline 之外。
+本部分不写事件，也不拥有状态。投影是派生状态：每一列都由 Timeline 已有的事件蕴含，升级时按它们为整个库重建一次（[原生存储格式](../../../design/appserver/native-storage-format.md#556-v23-格式决定)）。创建来源与父链不取自投影：它们是创建输入，记在存储的 Session 记录上，由同一条查询联结的行读出。工作区聚合（§3.7）只分组同一批行；它的新索引也是派生状态，不持有自己的事实。这里没有任何东西进入 Timeline：目录是给选择面板显示的数据，[设计规则 §4 第 9 条](../../../architecture/rust-agent/principles.md)把它挡在 Timeline 之外。
 
 ## 5. 依赖
 
@@ -97,7 +126,8 @@ Issue：[#556](https://github.com/arcships/dim/issues/556)，要求有界的 `/r
 | [标题元数据](session-title-metadata.md) | 存储的标题，用于显示与 `query`，从不从 Session 读取 |
 | `hello.features`（App Server） | 客户端发现目录所用的方法清单：目录在列出 `session.summaries` 的条件下列出，再加上 `session.fork` 同样要求的原生存储条件 |
 | Agents 的目录 | Agent 过滤，以及协议版本上界：Session 的记录版本不超过连接的版本时才会列出，与 `session.summaries` 相同 |
-| Agents 的索引与连接 hub | 列出 Session 的实时 `running` 与 `attachedClients`，从进程状态读取、不取租约，与 `session.summaries` 相同 |
+| Agents 的索引与连接 hub | 列出 Session 的实时 `running` 与 `attachedClients`，从进程状态读取、不取租约，与 `session.summaries` 相同；聚合不把进程内已关闭的 Session 计入（§3.7） |
+| SessionStore 工作区索引 | `session_catalog_by_workspace`，即 `(cwd, updated_at_ms DESC, session_id)`，随投影的表一起维护（[原生存储格式](../../../design/appserver/native-storage-format.md#554-v54-格式决定)）；它把带 `cwds` 的聚合读限定在那些工作区 |
 | [Approval](../../../architecture/rust-agent/plugins/Permission.md#approval-data-face) 和 [Questions](../plugins/Questions.md#2-数据与状态) | Agents 从已加载 Session 的所有者读取待处理数量与最早开始时间。 |
 
 ## 6. 客户端
@@ -108,6 +138,7 @@ Issue：[#556](https://github.com/arcships/dim/issues/556)，要求有界的 `/r
 - **分页。** 选择接近已装载行的末尾时取下一页，跨页保持服务端的顺序。它发送 `withPreview`，因为它今天隐藏没有预览的行，于是首页是它显示的整页行，末尾附近的触发始终有行可取。每次冷启动都创建一个可能永远收不到消息的 Session，没有这个过滤，最新的若干行往往正是它隐藏的那些。
 - **搜索。** 过滤以去抖的 `query` 发到服务端，而不是只缩小它已经持有的行；服务端匹配它今天搜索的字段——Session ID、工作区、model ID 与预览——加上标题与 provider ID，用相同的 Unicode 折叠，因此还没取的页上的匹配也会出现。
 - **取消。** 关闭、刷新或替换搜索时，若守护进程公布了 `session.catalog.cancel`，先用它取消未完成的读取，再丢弃本地请求标识。之后的命令不等待过期查询。没有公布取消方法的旧守护进程保留原行为。
+- **项目列表。** 画工作区或项目列表的客户端向所有者询问计数与最新活动，而不是逐行走目录：一页 `session.workspace.summaries` 覆盖一批已声明的工作区，游标继续分页其余部分。它只在方法被公布时读取，并自己保留归档与固定状态，所有者不知道这些状态。没有该方法的守护进程，由今天的按工作区翻页 `session.catalog` 服务。
 - **回落。** 不宣告该方法的守护进程经 `session.summaries` 列出。
 
 ```text
@@ -132,10 +163,13 @@ Issue：[#556](https://github.com/arcships/dim/issues/556)，要求有界的 `/r
 | C7 | 预览即今天的规则，作用于按批次完整的窗口，实时批次与回填应用得完全相同 | 无上限的实时规则，随带第一条用户输入的批次写入预览；在第 256 个事件之后硬性截止 | 对第一条用户消息在窗口之后的 Session，或第一条用户输入是承载 256 的那个批次里紧接 256 之后的那条，它会改变 `session.summaries` 列出的内容，并让回填行与实时行不同。去掉或收窄窗口是另一次可见的变更 |
 | C8 | `withPreview` 在目录查询里丢掉无预览的行，走投影的局部索引 | 客户端一直取页，直到凑够它显示的行 | 冷启动创建的 Session 可能永远收不到消息，最新的行往往没有预览，那种循环会读到无界的一串；局部索引让服务端的读取保持有界 |
 | C9 | `query` 在查询时用 Unicode `str::to_lowercase` 折叠两侧，与选择面板相同 | 经 SQLite `LIKE` 只做 ASCII 匹配，它只折叠 ASCII | 它会静默漏掉选择面板今天能命中的重音与非拉丁大小写对 |
+| C11 | 工作区计数是对同一投影的一次分组读取，由新的 `(cwd, updated_at_ms DESC, session_id)` 索引服务；不建工作区表 | 由每个目录写入维护的工作区汇总表，或客户端按请求工作区逐页走目录 | 计数从目录已在维护的行推导；第二张表需要同一批写入事务，并且可能与它们不一致；而客户端走目录要在每个窗口、每次刷新都读每个 Session 的行。索引把一组请求工作区的读取限定在那些工作区 |
+| C12 | 计数包含 `client`、`unknown`、`acp` 与 `automation`，排除 `internal` 与本守护进程已关闭的 Session | 只计用户来源、按每个来源分别计数，或加 `includeClosed` 标志 | 项目列表显示恢复列表显示的 Session，加上今天已出现在其中的 ACP 与自动化工作；`internal` Session 属于另一个 Session 的工作。ACP 拆分只是一次减法，隐藏 ACP 工作的客户端因此不需要第二次读取；已关闭的 Session 在本进程不可附着，必须看到它们的客户端用 `includeClosed` 读目录 |
 
 ## 8. 对其他文档的修改
 
 - [原生存储格式](../../../design/appserver/native-storage-format.md#556-v23-格式决定)：目录表、它的两个索引、从创建起的同一事务写入、删除与分叉维护，以及升级回填与它的一次性代价。
+- [原生存储格式](../../../design/appserver/native-storage-format.md#554-v54-格式决定)：工作区聚合读取的 `(cwd, updated_at_ms DESC, session_id)` 索引，以及把它加进既有库的标记步。
 - [Session 删除与分叉](session-deletion-and-fork.md#32-顺序)：它的删除与分叉行清单在各自移除与写入的行旁列出 `session_catalog`。
 - [文档索引](../../../INDEX.md)列出本页。
 - [客户端](../clients.md#32-session-管理) §5 在实时 Session 列表那一行用 `session.catalog` 取代 `session.summaries`；CLI 文档记录 `/resume` 的分页、服务端搜索与取消。两者描述的行为只在客户端实现后才存在，所以由客户端的实现做这两处修改。
@@ -151,7 +185,7 @@ Issue：[#556](https://github.com/arcships/dim/issues/556)，要求有界的 `/r
 | §4 第 5 条（批次） | 行写进 SessionStore 已有的批次事务；目录不加批次、不加事件 |
 | §4 第 6 条（模型上下文） | 不变：没有事件，因此没有上下文路径 |
 | §4 第 7 条（公开事件与服务） | Agents 从 SessionStore 存储的行回答，与 `session.summaries` 相同；Rpc 不直接访问存储或别的插件的状态 |
-| §4 第 8 条（基础设施不变） | Timeline、Dispatcher、事件信封与格式、装配、Session 门面都不变。存储按存储页自己的格式决定新增一张派生表和零个事件 |
+| §4 第 8 条（基础设施不变） | Timeline、Dispatcher、事件信封与格式、装配、Session 门面都不变。存储按存储页自己的格式决定新增一张派生表与它的索引，零个事件 |
 | §4 第 9 条（只有后续决定要用的事实才进 Timeline） | 目录是选择面板的显示数据，因此留在 Timeline 之外；不新增事件 |
 | ADR 002 D2（不设接线模块） | 不新增插件：由 Rpc 的内建方法与 Agents 已有的目录回答 |
 | ADR 002 D5（合同语言中立） | §3 即以数据表达的合同；Rust 写法归实现 |
@@ -175,3 +209,10 @@ Issue：[#556](https://github.com/arcships/dim/issues/556)，要求有界的 `/r
 - `main` 末尾是完整 `context/compaction` 的 Session 用存储的预览列出，不解码那个事件。
 - Session 空闲已卸载时列出的存储字段与已装载时相同，读作未运行，且不启动模型、工具或 MCP 服务器。
 - `session.summaries` 对协议 v3 保持回复形态；内容扩展到记录版本不高于连接版本的每个 Session。
+- 工作区缺省一页 50 条，显式 `limit` 在 1 到 200 内，最后一页不带 `nextCursor`；用游标分页时，按 `latestUpdatedAt` 再 `cwd` 的顺序不重不漏地返回其余每个工作区。
+- 一个含各来源各一个 Session 的工作区，`sessionCount` 计入 `client`、`unknown`、`acp` 与 `automation` 且排除 `internal`，`nonAcpSessionCount` 是其中减掉 ACP 的数量；`createdAt` 是最早创建时间，`latestUpdatedAt` 是目录对同一工作区报告的最新活动时间。
+- 本守护进程关闭的 Session 不进入计数，也不移动 `latestUpdatedAt`，与它离开缺省目录页相同；重启后它重新被计入。
+- `cwds` 精确选择命名的工作区；空数组与含非字符串元素的数组被拒绝为 `invalid_params`；在一个规范集合下取得的游标在另一个集合下被拒绝，在同一集合的任意顺序下、以及单个工作区写成一个元素的数组时被接受。
+- 工作区汇总与同一工作区的 `session.catalog` 行一致：计入的行、最早的 `createdAt` 与最新的 `updatedAt` 是相同的事实。
+- 带 `cwds` 的查询走 `session_catalog_by_workspace`，不扫描整个目录。
+- 没有原生存储的守护进程不宣告 `session.workspace.summaries`。
