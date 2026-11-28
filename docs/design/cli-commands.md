@@ -1087,9 +1087,13 @@ they agree the line shows the one value. Without a model in force, or when the d
 serves no `settings.read`/`settings.update` or the read itself fails, the row shows
 `Not available` like every unreadable row in the panel, the hint offers no edit keys,
 and edits are refused; a successful read restores the row and its edit keys. The
-window in force follows every configuration event of the session, not only a model
-switch: another client resuming the session with a different `--autocompact` is one,
-and the open row repaints with the adoption and re-reads the source at once.
+window in force follows every configuration event of the session's default branch,
+not only a model switch: another client resuming the session with a different
+`--autocompact` is one, and the open row repaints with the adoption and re-reads the
+source at once. One boundary of the default branch belongs to the panel: `p` on
+`/lines` continues the session from that line and makes it the default branch, and
+the row follows it; inspecting another line with Enter does not. While a non-default
+line is on display the row keeps showing the main line's facts.
 
 ```text
 Settings
@@ -1112,11 +1116,17 @@ leaves the editor for the panel list without closing the panel. A model switch w
 open discards the draft and reverts the row to the new model's value: saving it would write one
 model's entry into another model's key. The same model's configuration keeps the draft, because
 the exact key the editor writes is unchanged. A removal never touches
-`default` or another model's entries. Every write reads the revision and the document first and
-writes the whole document back with `settings.update`, so a concurrent change is reported rather
-than overwritten; a refused write reports the error and leaves the row editable on the value it
-read, because the refusal is not a failed read
+`default` or another model's entries. The panel reads the document and its revision when
+the panel opens and when a configuration event of the default branch arrives. Saving passes the
+revision that read produced to `settings.update` and writes the whole document back, so a
+concurrent change is reported rather than overwritten; a conflict only reports the error and
+never overwrites, and a refused write does not refresh the row: the source is read again only
+when the panel is closed and reopened or the next configuration event arrives, while the row
+stays editable on the value it read, because the refusal is not a failed read
 ([ContextCompaction §5.1.1](plugins/ContextCompaction.md#511-the-persisted-window-2235-pr-1b)).
+One boundary belongs to the panel as a whole: the settings service keeps no push toward clients,
+so changing the settings source from another client or an external editor does not by itself
+refresh the open row, exactly like the panel's other settings rows.
 
 ```text
 Settings
