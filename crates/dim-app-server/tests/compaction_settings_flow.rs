@@ -466,7 +466,10 @@ async fn a_resume_without_a_window_keeps_the_adopted_startup_compaction_choice()
             .unwrap();
         let startup = startup_of(&resumed.model);
         assert_eq!(
-            (startup.auto_compact_window, startup.auto_compact_window_explicit),
+            (
+                startup.auto_compact_window,
+                startup.auto_compact_window_explicit
+            ),
             expected,
             "{window}: a resume without a replacement window keeps the adopted choice"
         );
@@ -494,7 +497,10 @@ async fn a_resume_without_a_window_keeps_the_adopted_startup_compaction_choice()
             .unwrap();
         let startup = startup_of(&replaced.model);
         assert_eq!(
-            (startup.auto_compact_window, startup.auto_compact_window_explicit),
+            (
+                startup.auto_compact_window,
+                startup.auto_compact_window_explicit
+            ),
             (Some(64_000), false),
             "{window}: the replacement window wins over the carried choice"
         );

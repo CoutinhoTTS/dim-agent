@@ -2758,7 +2758,11 @@ impl App {
                 // E3). The row re-reads, because the capacity it shapes
                 // against is the new model's.
                 let switched = self.compaction_model.as_ref().is_some_and(|shown| {
-                    *shown != (configuration.provider_id.clone(), configuration.model_id.clone())
+                    *shown
+                        != (
+                            configuration.provider_id.clone(),
+                            configuration.model_id.clone(),
+                        )
                 });
                 if switched && let Some(Prompt::Settings(panel)) = &mut self.prompt {
                     panel.cancel_compaction_edit();
@@ -5637,9 +5641,10 @@ impl App {
         // not the document: an explicit startup window exempts the model
         // from it, and the row says so rather than dressing the document
         // up as the window in force (#2235 PR 1b E7).
-        let adopted = self.compaction_adopted.as_ref().filter(|adopted| {
-            adopted.provider_id == *provider_id && adopted.model_id == *model_id
-        });
+        let adopted = self
+            .compaction_adopted
+            .as_ref()
+            .filter(|adopted| adopted.provider_id == *provider_id && adopted.model_id == *model_id);
         Some(crate::ui::settings_panel::CompactionRow {
             effective,
             entry,
@@ -15194,7 +15199,10 @@ mod tests {
             };
             // Raised to the floor: 4% of 64000 is 2560, under the 6400 floor.
             let (mut app, _home, _sent) = fixture();
-            app.apply(read(&[("prov/mod", CompactionWindowSpec::Percent(4.0))], Some(64_000)));
+            app.apply(read(
+                &[("prov/mod", CompactionWindowSpec::Percent(4.0))],
+                Some(64_000),
+            ));
             assert!(
                 row(&mut app).starts_with("6400 · saved 4% (raised to the floor)"),
                 "{}",
@@ -15214,12 +15222,11 @@ mod tests {
             // An unmodified percentage resolves to one value: nothing is
             // saved-but-not-running, so nothing is suffixed.
             let (mut app, _home, _sent) = fixture();
-            app.apply(read(&[("prov/mod", CompactionWindowSpec::Percent(50.0))], Some(128_000)));
-            assert!(
-                row(&mut app).starts_with("64000"),
-                "{}",
-                row(&mut app)
-            );
+            app.apply(read(
+                &[("prov/mod", CompactionWindowSpec::Percent(50.0))],
+                Some(128_000),
+            ));
+            assert!(row(&mut app).starts_with("64000"), "{}", row(&mut app));
 
             // A startup window overrides the document, and the row keeps
             // the saved literal in sight with its reason.
@@ -15236,7 +15243,10 @@ mod tests {
             };
             let (mut app, _home, _sent) = fixture();
             app.apply(startup_ready(Some(100_000), false));
-            app.apply(read(&[("prov/mod", CompactionWindowSpec::Tokens(50_000))], None));
+            app.apply(read(
+                &[("prov/mod", CompactionWindowSpec::Tokens(50_000))],
+                None,
+            ));
             assert!(
                 row(&mut app).starts_with("100000 · saved 50000 (set at startup)"),
                 "{}",
@@ -15246,7 +15256,10 @@ mod tests {
             // choice the document does not override.
             let (mut app, _home, _sent) = fixture();
             app.apply(startup_ready(None, true));
-            app.apply(read(&[("prov/mod", CompactionWindowSpec::Tokens(50_000))], None));
+            app.apply(read(
+                &[("prov/mod", CompactionWindowSpec::Tokens(50_000))],
+                None,
+            ));
             assert!(
                 row(&mut app).starts_with("auto · saved 50000 (set at startup)"),
                 "{}",
@@ -15255,12 +15268,11 @@ mod tests {
             // The startup window equal to the saved one is one value.
             let (mut app, _home, _sent) = fixture();
             app.apply(startup_ready(Some(50_000), false));
-            app.apply(read(&[("prov/mod", CompactionWindowSpec::Tokens(50_000))], None));
-            assert!(
-                row(&mut app).starts_with("50000"),
-                "{}",
-                row(&mut app)
-            );
+            app.apply(read(
+                &[("prov/mod", CompactionWindowSpec::Tokens(50_000))],
+                None,
+            ));
+            assert!(row(&mut app).starts_with("50000"), "{}", row(&mut app));
         }
 
         /// The inline editor draws a terminal caret in the draft's own

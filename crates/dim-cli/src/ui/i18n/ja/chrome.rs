@@ -272,7 +272,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Compaction window" => "圧縮ウィンドウ",
         "Enter edit · r reset" => "Enter 編集 · r リセット",
         "Compaction window: {error}" => "圧縮ウィンドウ: {error}",
-        "Enter save the saved preference · Esc cancel" => "Enter 保存済みの設定を保存 · Esc キャンセル",
+        "Enter save the saved preference · Esc cancel" => {
+            "Enter 保存済みの設定を保存 · Esc キャンセル"
+        }
         "set at startup" => "起動時に設定",
         "raised to the floor" => "下限まで引き上げ",
         "over capacity" => "容量超過",

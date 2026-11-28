@@ -24,10 +24,10 @@ use std::{
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use declared::Declared;
-pub(crate) use declared::{Read, Update};
 pub use declared::{
     DocumentCheck, Settings, SourceDeclaration, Writer, holds_write_only, without_write_only,
 };
+pub(crate) use declared::{Read, Update};
 
 #[derive(Debug, thiserror::Error)]
 pub enum SettingsError {

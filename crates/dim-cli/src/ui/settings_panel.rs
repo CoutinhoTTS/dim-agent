@@ -118,12 +118,12 @@ impl CompactionRow {
         let Some(capacity) = self.capacity else {
             return (None, None);
         };
-        match dim_agent_types::compaction_settings::shape_compaction_window(self.effective, capacity)
-        {
+        match dim_agent_types::compaction_settings::shape_compaction_window(
+            self.effective,
+            capacity,
+        ) {
             ShapedWindow::ModelDerived => match self.effective {
-                CompactionWindowSpec::Tokens(_) => {
-                    (Some(Window::Auto), Some("over capacity"))
-                }
+                CompactionWindowSpec::Tokens(_) => (Some(Window::Auto), Some("over capacity")),
                 _ => (Some(Window::Auto), None),
             },
             ShapedWindow::Shaped {
@@ -603,7 +603,8 @@ impl SettingsPanel {
                 // The detail holds the draft alone: editing writes the
                 // saved preference, never the window in force the row
                 // shows otherwise (#2235 PR 1b).
-                self.list.set_detail(Setting::Compaction.id(), String::new());
+                self.list
+                    .set_detail(Setting::Compaction.id(), String::new());
                 self.list
                     .set_hint(t("Enter save the saved preference · Esc cancel").to_owned());
                 return Effect::None;

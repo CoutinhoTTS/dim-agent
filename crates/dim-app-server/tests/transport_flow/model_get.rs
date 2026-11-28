@@ -1161,7 +1161,9 @@ async fn the_startup_compaction_choice_reaches_every_configuration_face() {
         "session.model.get: {got}"
     );
     assert!(
-        got["result"]["configuration"].get("autoCompactWindowExplicit").is_none()
+        got["result"]["configuration"]
+            .get("autoCompactWindowExplicit")
+            .is_none()
             || got["result"]["configuration"]["autoCompactWindowExplicit"] == json!(false),
         "a token window carries its own explicitness: {got}"
     );
@@ -1179,7 +1181,9 @@ async fn the_startup_compaction_choice_reaches_every_configuration_face() {
         "context/configured: {configured}"
     );
     assert!(
-        configured["data"].get("auto_compact_window_explicit").is_none(),
+        configured["data"]
+            .get("auto_compact_window_explicit")
+            .is_none(),
         "false stays out of the fact: {configured}"
     );
 
@@ -1188,7 +1192,9 @@ async fn the_startup_compaction_choice_reaches_every_configuration_face() {
     let got = read(&mut client, &id, "main", None).await;
     assert_ok(&got);
     assert!(
-        got["result"]["configuration"].get("autoCompactWindow").is_none(),
+        got["result"]["configuration"]
+            .get("autoCompactWindow")
+            .is_none(),
         "explicit auto holds no window: {got}"
     );
     assert_eq!(
@@ -1209,9 +1215,7 @@ async fn the_startup_compaction_choice_reaches_every_configuration_face() {
     );
 
     // A second terminal attaching reads the same choice on the reply.
-    let attached = client
-        .rpc("session.attach", json!({"sessionId":id}))
-        .await;
+    let attached = client.rpc("session.attach", json!({"sessionId":id})).await;
     assert_ok(&attached);
     assert_eq!(
         attached["result"]["autoCompactWindowExplicit"],
@@ -1225,8 +1229,12 @@ async fn the_startup_compaction_choice_reaches_every_configuration_face() {
     let got = read(&mut client, &id, "main", None).await;
     assert_ok(&got);
     assert!(
-        got["result"]["configuration"].get("autoCompactWindow").is_none()
-            && got["result"]["configuration"].get("autoCompactWindowExplicit").is_none(),
+        got["result"]["configuration"]
+            .get("autoCompactWindow")
+            .is_none()
+            && got["result"]["configuration"]
+                .get("autoCompactWindowExplicit")
+                .is_none(),
         "no choice, no fields: {got}"
     );
     let events = history_events(&mut client, &id).await;
@@ -1237,16 +1245,18 @@ async fn the_startup_compaction_choice_reaches_every_configuration_face() {
         .expect("a configured fact");
     assert!(
         configured["data"].get("auto_compact_window").is_none()
-            && configured["data"].get("auto_compact_window_explicit").is_none(),
+            && configured["data"]
+                .get("auto_compact_window_explicit")
+                .is_none(),
         "no choice, no fields on the fact: {configured}"
     );
-    let attached = client
-        .rpc("session.attach", json!({"sessionId":id}))
-        .await;
+    let attached = client.rpc("session.attach", json!({"sessionId":id})).await;
     assert_ok(&attached);
     assert!(
         attached["result"].get("autoCompactWindow").is_none()
-            && attached["result"].get("autoCompactWindowExplicit").is_none(),
+            && attached["result"]
+                .get("autoCompactWindowExplicit")
+                .is_none(),
         "no choice, no fields on attach: {attached}"
     );
 
@@ -1261,7 +1271,8 @@ async fn the_startup_compaction_choice_reaches_every_configuration_face() {
 /// without either field gains no startup record from the same switch.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_model_switch_carries_over_the_startup_compaction_choice_it_replaces() {
-    let directory = std::env::temp_dir().join(format!("dim-switch-startup-{}", uuid::Uuid::new_v4()));
+    let directory =
+        std::env::temp_dir().join(format!("dim-switch-startup-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&directory).unwrap();
     let (server, agent) = launch_with_agent(
         Arc::new(MockTools),
@@ -1344,8 +1355,12 @@ async fn a_model_switch_carries_over_the_startup_compaction_choice_it_replaces()
     let got = read(&mut client, &id, "main", None).await;
     assert_ok(&got);
     assert!(
-        got["result"]["configuration"].get("autoCompactWindow").is_none()
-            && got["result"]["configuration"].get("autoCompactWindowExplicit").is_none(),
+        got["result"]["configuration"]
+            .get("autoCompactWindow")
+            .is_none()
+            && got["result"]["configuration"]
+                .get("autoCompactWindowExplicit")
+                .is_none(),
         "an ordinary switch invents no startup compaction choice: {got}"
     );
     let events = history_events(&mut client, &id).await;
@@ -1356,7 +1371,9 @@ async fn a_model_switch_carries_over_the_startup_compaction_choice_it_replaces()
         .expect("a configured fact");
     assert!(
         configured["data"].get("auto_compact_window").is_none()
-            && configured["data"].get("auto_compact_window_explicit").is_none(),
+            && configured["data"]
+                .get("auto_compact_window_explicit")
+                .is_none(),
         "and none on the durable fact: {configured}"
     );
 

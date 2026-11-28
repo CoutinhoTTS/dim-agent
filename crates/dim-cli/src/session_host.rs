@@ -4730,7 +4730,10 @@ impl Worker {
             // about to be replaced by keeps it until the adopted fact reads
             // the exact fields back.
             let inherited = self.model.as_ref().map(|shown| {
-                (shown.auto_compact_window, shown.auto_compact_window_explicit)
+                (
+                    shown.auto_compact_window,
+                    shown.auto_compact_window_explicit,
+                )
             });
             let configuration = Configuration {
                 catalog_provider_id: None,
@@ -4746,8 +4749,7 @@ impl Worker {
                     .and_then(|shown| shown.capability_snapshot.clone()),
                 model_preferences,
                 auto_compact_window: inherited.and_then(|(window, _)| window),
-                auto_compact_window_explicit: inherited
-                    .is_some_and(|(_, explicit)| explicit),
+                auto_compact_window_explicit: inherited.is_some_and(|(_, explicit)| explicit),
             };
             self.model = Some(configuration.clone());
             self.send(Update::Ready(configuration));

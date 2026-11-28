@@ -410,10 +410,8 @@ impl ListPanel {
     /// cursor; `None` closes it. The editor draws in the detail column of
     /// its row (#2235 PR 1b).
     pub fn set_row_edit(&self, id: &str, edit: Option<RowEdit>) {
-        *self.row_edit.borrow_mut() =
-            edit.map(|edit| (id.to_owned(), edit, Cell::new(None)));
+        *self.row_edit.borrow_mut() = edit.map(|edit| (id.to_owned(), edit, Cell::new(None)));
     }
-
 
     /// `width` columns including borders; `rows` is the panel's row budget.
     pub fn render(&self, width: usize, rows: usize, p: &Palette) -> Vec<String> {
@@ -562,17 +560,13 @@ impl ListPanel {
                         &p.muted,
                     ));
                 } else {
-                    let is_edit = editing
-                        .is_some_and(|(id, _, _)| *id == shown[start + offset].id);
+                    let is_edit = editing.is_some_and(|(id, _, _)| *id == shown[start + offset].id);
                     let is_selected = start + offset == current_at;
                     let (drawn, caret) = if is_edit {
                         let (_, edit, _) = editing.expect("checked");
                         panel_row_caret(row, Some(edit), is_selected, inner, columns, p)
                     } else {
-                        (
-                            panel_row(row, is_selected, inner, columns, p),
-                            None,
-                        )
+                        (panel_row(row, is_selected, inner, columns, p), None)
                     };
                     // The caret is a panel coordinate: the border's one
                     // column and row, plus the row's place in the content.

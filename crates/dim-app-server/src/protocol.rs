@@ -1382,7 +1382,10 @@ pub struct AttachResult {
     /// adopted configuration has no startup compaction choice.
     #[serde(rename = "autoCompactWindow", skip_serializing_if = "Option::is_none")]
     pub auto_compact_window: Option<u64>,
-    #[serde(rename = "autoCompactWindowExplicit", skip_serializing_if = "std::ops::Not::not")]
+    #[serde(
+        rename = "autoCompactWindowExplicit",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
     pub auto_compact_window_explicit: bool,
 }
 #[derive(Debug, Serialize)]
