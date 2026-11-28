@@ -180,8 +180,12 @@ Rust documents:
   `{}` with defaults applied. The written and returned document is the filled one.
 - **Validation**: after defaults, against the schema. Settings applies no rule of its own to
   member names or values (§1.2).
-- Consumers use the document as delivered. They do not validate again or add defaults. A rule
-  that JSON Schema cannot express (such as a CIDR) is the owner's diagnostic at use time.
+- **Owner check**: a rule JSON Schema cannot express stays the owner's. An in-process Rust owner
+  whose document has a typed reader registers the reader's own decode as the check at
+  declaration; it runs after the schema on every write and on every read of a persisted file or
+  native row, including the first import, so an accepted write always reads back (#2235 PR 1b).
+  Without a registered check, the rule is the owner's diagnostic at use time.
+- Consumers use the document as delivered. They do not validate again or add defaults.
 
 ### 3.3 Persistence and revisions
 
