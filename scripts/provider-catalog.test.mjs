@@ -987,3 +987,32 @@ test("a chat-unavailable marker that disagrees with its policy fails offline", a
   assert.equal(unknown.status, 1);
   assert.match(unknown.stderr, /Provider openrouter: chatUnavailable names missing model no-such-model/);
 });
+
+test("a sync emits a rule added after the committed marker", async (t) => {
+  const { cwd, env, upstream } = await checkout(t);
+  const path = join(cwd, bundled);
+  const previous = JSON.parse(await readFile(path, "utf8"));
+  const openrouter = previous.providers.find((provider) => provider.providerId === "openrouter");
+  const declared = await policies(cwd);
+  declared.openrouter.keepDefaultModel = true;
+  declared.openrouter.chatUnavailable = [
+    { ids: ["mistralai/mistral-small-2603"], reason: "a rule that arrives before its sync" },
+  ];
+  await writeFile(join(cwd, policy), JSON.stringify({ providers: declared }, null, 2));
+  const model = (id) => openrouter.models.find((entry) => entry.modelId === id).metadata.raw;
+  await writeFile(join(upstream, "openrouter.json"), JSON.stringify({
+    api: openrouter.metadata.raw.api,
+    models: [
+      model(openrouter.metadata.defaultModelId),
+      model("mistralai/mistral-small-2603"),
+      model("mistralai/mistral-small-2603:batch"),
+    ],
+  }));
+  execFileSync(process.execPath, [script, "--sync", "openrouter"], { cwd, env });
+
+  const synced = JSON.parse(await readFile(path, "utf8"))
+    .providers.find((provider) => provider.providerId === "openrouter");
+  assert.deepEqual(synced.metadata.chatUnavailable, ["mistralai/mistral-small-2603"]);
+  // The offline run now accepts the catalog and the policy as one statement.
+  execFileSync(process.execPath, [script], { cwd, env });
+});

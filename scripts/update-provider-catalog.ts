@@ -56,17 +56,26 @@ async function loadPolicies(catalog): Promise<Record<string, ProviderPolicy>> {
       throw new Error(`Provider ${provider.providerId}: metadata.source is ${provider.metadata.source ?? "absent"}, and its policy makes it ${expected}`)
     }
     assertVendorNamespaceAgrees(provider, providers[provider.providerId])
+  }
+  return providers
+}
+
+/// The marker the offline run reads back must be the id set its policy states
+/// for the committed models. A sync computes it from the rows it just fetched,
+/// so this runs only when nothing is being synced: a new rule is allowed to
+/// arrive before the sync that emits it.
+function assertChatUnavailableAgrees(catalog, policies) {
+  for (const provider of catalog.providers) {
     const stated = provider.metadata.chatUnavailable ?? []
-    const expectedChatUnavailable = chatUnavailableIds(
+    const expected = chatUnavailableIds(
       provider.providerId,
-      providers[provider.providerId].chatUnavailable,
+      policies[provider.providerId].chatUnavailable,
       provider.models.map((model) => model.modelId),
     )
-    if (!isDeepStrictEqual(stated, expectedChatUnavailable)) {
+    if (!isDeepStrictEqual(stated, expected)) {
       throw new Error(`Provider ${provider.providerId}: metadata.chatUnavailable does not match its chatUnavailable policy`)
     }
   }
-  return providers
 }
 
 /// The catalog's own namespace is the policy's, so a hand edit of one file
@@ -218,6 +227,7 @@ async function main() {
   const remote = Object.keys(policies).filter((id) => policies[id].source === "remote")
   const overrides = await loadModelOverrides(policies)
   if (command === undefined) {
+    assertChatUnavailableAgrees(catalog, policies)
     console.log(`Validated catalog: ${catalogOutput}`)
     return
   }
