@@ -423,7 +423,7 @@ async fn workspace_summaries_need_the_native_store_and_protocol_v3() {
 /// itself reads every Session row of the requested workspaces, while the
 /// aggregate answers one row per workspace. Ignored because it measures
 /// rather than asserts; run it with
-/// `cargo test -p dim-app-server --test transport_flow -- --ignored --nocapture workspace_summaries_cost`.
+/// `cargo test -p dim-app-server --test transport_flow workspace_summaries_cost -- --ignored --nocapture`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "measurement, not an assertion"]
 async fn workspace_summaries_cost() {
@@ -505,10 +505,16 @@ async fn workspace_summaries_cost() {
     let summarized = started.elapsed();
     assert_eq!(summaries, WORKSPACES);
     eprintln!(
-        "catalog walk for {WORKSPACES} workspaces: {} Sessions in {} rows-pages, {walked:?}, {walked_bytes} reply bytes; \
-         session.workspace.summaries: {summaries} workspaces in {} pages, {summarized:?}, {summary_bytes} reply bytes",
-        ids.len(),
+        "fixture: {WORKSPACES} workspaces, {} counted Sessions (90% client, 5% acp, 5% automation), page {PAGE}",
+        ids.len()
+    );
+    eprintln!(
+        "session.catalog walk: {} pages, {} Session rows, {walked:?}, {walked_bytes} reply bytes",
         ids.len().div_ceil(PAGE),
+        ids.len(),
+    );
+    eprintln!(
+        "session.workspace.summaries: {} pages, {summaries} workspace rows, {summarized:?}, {summary_bytes} reply bytes",
         summaries.div_ceil(PAGE),
     );
     drop(client);
