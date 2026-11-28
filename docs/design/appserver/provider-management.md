@@ -1126,8 +1126,9 @@ model; a `type` of `image-edit` declares `image.edit` alone, and
 `imageGeneration: false` recognizes nothing. The connection rule below reads
 the same declaration. The read applies the same provider, account, model,
 route, credential and status rules as `selectableModels`, without its
-text-modality, chat-kind and declared-text-limit requirements: a model without
-a `text` modality, a non-chat model and a model with `limits_undeclared`
+text-modality, chat-kind, bundled-chat-route and declared-text-limit
+requirements: a model without a `text` modality, a non-chat model, a model the
+bundled route does not serve for chat and a model with `limits_undeclared`
 remain candidates when they declare a modality operation, while an unavailable
 status, a disabled Provider or model, a missing route, a signed-out account and
 a missing static credential still exclude them. It carries no reason field: the
@@ -1143,17 +1144,28 @@ included only when the existing
 `ProviderCatalog::selectable` accepts it: `unavailableReason` is absent and its ID
 is not in `disabledModelIds`. That reason already covers every exclusion: a model
 with `ModelStatus::Unavailable`, a model that declares no `text` modality, a
-non-chat model on a driver other than `new-api-router`, a disabled Provider
+non-chat model on a driver other than `new-api-router`, a model id the bundled
+provider states its own route does not serve for chat, a disabled Provider
 record, a model with no route, a signed-out account, a missing static credential,
 and an undeclared limit (`limits_undeclared`). The read adds no second predicate:
 it reads the one selection already applies. The modality read is that same rule
-minus the three requirements above, and both catalog builders derive an entry's
+minus the four requirements above, and both catalog builders derive an entry's
 conversational and modality reasons from one classification of the entry, so a
 new exclusion reason states its class once and the two reads cannot drift apart.
 A model appears only if `select`, `configuration`, `apply_preferences`, the
 per-request check and `auxiliaryModel` accept it at the same read. Execution
 remains authoritative: a later write can make a model unselectable, and the
 consumer passes the ID back to Provider, which re-checks.
+
+**Bundled chat availability.** A bundled provider's `metadata.chatUnavailable`
+names the model ids its own default route does not serve for real-time chat, as
+the catalog sync policy states them ([Build](../../architecture/build.md#bundled-provider-catalog)).
+The row stays in the catalog with its descriptor, so discovery is unchanged;
+only conversational selection refuses it, as `provider_unavailable`. The
+statement belongs to that bundled route record. A route the user configures as
+a separate Provider has no such statement, so the same model id remains
+selectable there: availability follows the configured route, never the id
+alone.
 
 **Rules the configured profile applies.** Its candidates are every provider and
 model entry of the model file, ordered by provider and then model id. The file
@@ -1334,7 +1346,8 @@ It adds no second admission path.
 `ProviderCatalog::selectable`. The effective descriptor — bundled substitution, descriptor
 overrides, user models and declared limits — is the same one that catalog projects, and
 the existing reason covers every exclusion: `ModelStatus::Unavailable`, no `text`
-modality, a non-chat model on a driver other than `new-api-router`, a disabled Provider
+modality, a non-chat model on a driver other than `new-api-router`, a model id the
+bundled provider states its route does not serve for chat, a disabled Provider
 record, no route (unsupported, missing or ambiguous New API endpoint), an unsupported
 driver, a missing static credential and an undeclared limit. Disabled model IDs are the
 catalog's `disabledModelIds`, not another list. The route is the catalog entry's

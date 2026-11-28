@@ -247,7 +247,12 @@ impl ProviderService {
             .is_some_and(|c| c.credential_configured)
             || record.credential_authority == CredentialAuthority::Static;
         let entries = static_entries(&self.bundled, &provider_id, &record);
-        let catalog = static_models_from_entries(&record, available, entries.clone());
+        let catalog = static_models_from_entries(
+            &record,
+            available,
+            entries.clone(),
+            &self.bundled.chat_unavailable(&provider_id),
+        );
         let models = entries
             .into_iter()
             .zip(catalog)

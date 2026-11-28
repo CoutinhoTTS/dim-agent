@@ -2139,6 +2139,201 @@ async fn selectable_models_match_execution_and_hide_unavailable_models() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
+/// The bundled route states which of its rows it does not serve for chat. Those
+/// rows stay discoverable, the picker omits them and an explicit chat id is
+/// refused, while the provider's default and any unsuffixed counterpart stay
+/// selectable. The statement belongs to the bundled route: a separately
+/// configured route can still select the same id.
+#[tokio::test]
+async fn bundled_chat_unavailability_marks_the_route_without_ruling_out_another_one() {
+    let home = std::env::temp_dir().join(format!(
+        "provider-chat-unavailable-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&home).unwrap();
+    let home = home.canonicalize().unwrap();
+    let root = Ctx::root().unwrap();
+    root.plugin(
+        dim_app_server::methods::ManagementMethodsPlugin::typed(&dim_app_server::catalog())
+            .unwrap(),
+    );
+    root.plugin(FileStoragePlugin::new(vec![home.clone()]));
+    root.plugin(SqliteStoragePlugin::new(home.join("native.sqlite")));
+    root.plugin(ManagedProvidersPlugin::new(None));
+    root.plugin(dim_app_server::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0).unwrap());
+    root.plugin(dim_app_server::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap());
+    root.plugin(dim_agent_aimux::AimuxPlugin::default());
+    let view = root.plugin(provider_part(ProviderPlugin::new));
+    tokio::time::timeout(std::time::Duration::from_secs(30), active(&view))
+        .await
+        .unwrap();
+    let provider = root.get::<ProviderService>().unwrap();
+    let selectable = root.get::<SelectableModelsHost>().unwrap();
+    let cancel = CancellationToken::new();
+    for id in ["openrouter", "fireworks", "huggingface"] {
+        let seeded = provider
+            .management(id.into(), None, &cancel)
+            .await
+            .unwrap()
+            .providers
+            .remove(0);
+        provider
+            .update(
+                id.into(),
+                seeded.info.version.unwrap(),
+                serde_json::from_value(json!({
+                    "baseUrl": "http://127.0.0.1:1/v1",
+                    "credential": {"action": "set", "value": "route-key"},
+                    "enabled": true
+                }))
+                .unwrap(),
+                &cancel,
+            )
+            .await
+            .unwrap();
+    }
+    let routes = [
+        (
+            "openrouter",
+            "~anthropic/claude-fable-latest",
+            "mistralai/mistral-small-2603",
+            "mistralai/mistral-small-2603:batch",
+        ),
+        (
+            "fireworks",
+            "accounts/fireworks/routers/deepseek-v4p1-flash-1017-flex",
+            "accounts/fireworks/routers/deepseek-v4p1-flash-1017-flex",
+            "accounts/fireworks/models/nemotron-3-ultra-nvfp4",
+        ),
+        (
+            "huggingface",
+            "NousResearch/Hermes-4-405B",
+            "NousResearch/Hermes-4-405B",
+            "Qwen/Qwen3.8-Flash-Next",
+        ),
+    ];
+    let listed = selectable
+        .selectable_models(cancel.clone())
+        .await
+        .unwrap()
+        .models;
+    let is_listed = |provider_id: &str, model_id: &str| {
+        listed.iter().any(|model| {
+            model.target.provider_id == provider_id && model.target.model_id == model_id
+        })
+    };
+    for (provider_id, default, supported, excluded) in routes {
+        let catalog = provider
+            .catalog_for(provider_id.into(), &cancel)
+            .await
+            .unwrap()
+            .unwrap();
+        let row = catalog
+            .models
+            .iter()
+            .find(|model| model.id == excluded)
+            .unwrap_or_else(|| panic!("{provider_id}/{excluded} must stay discoverable"));
+        assert_eq!(
+            row.unavailable_reason.as_deref(),
+            Some("provider_unavailable"),
+            "{provider_id}/{excluded}"
+        );
+        assert!(
+            !is_listed(provider_id, excluded),
+            "{provider_id}/{excluded} must not be listed"
+        );
+        assert!(
+            is_listed(provider_id, default),
+            "{provider_id}/{default} must stay listed"
+        );
+        assert!(
+            is_listed(provider_id, supported),
+            "{provider_id}/{supported} must stay listed"
+        );
+        let error = provider
+            .configuration(
+                Some(ModelId {
+                    provider_id: provider_id.into(),
+                    model_id: excluded.into(),
+                }),
+                None,
+                ModelPreferences::default(),
+                &cancel,
+            )
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(
+            error.to_string(),
+            "Explicit model is unavailable",
+            "{provider_id}/{excluded}"
+        );
+        for model_id in [default, supported] {
+            provider
+                .configuration(
+                    Some(ModelId {
+                        provider_id: provider_id.into(),
+                        model_id: model_id.into(),
+                    }),
+                    None,
+                    ModelPreferences::default(),
+                    &cancel,
+                )
+                .await
+                .unwrap();
+        }
+    }
+
+    const DEDICATED: &str = "00000000-0000-4000-8000-000000000050";
+    let mut dedicated = input(
+        DEDICATED,
+        "http://127.0.0.1:1/v1",
+        StaticAuth::Bearer,
+        Some("dedicated-key"),
+        "dedicated",
+        1000,
+    );
+    dedicated.models = [
+        "accounts/fireworks/models/nemotron-3-ultra-nvfp4",
+        "mistralai/mistral-small-2603:batch",
+        "Qwen/Qwen3.8-Flash-Next",
+    ]
+    .map(|id| model(id, 1000))
+    .to_vec();
+    provider.create(dedicated, &cancel).await.unwrap();
+    let listed = selectable
+        .selectable_models(cancel.clone())
+        .await
+        .unwrap()
+        .models;
+    for model_id in [
+        "accounts/fireworks/models/nemotron-3-ultra-nvfp4",
+        "mistralai/mistral-small-2603:batch",
+        "Qwen/Qwen3.8-Flash-Next",
+    ] {
+        assert!(
+            listed.iter().any(|model| {
+                model.target.provider_id == DEDICATED && model.target.model_id == model_id
+            }),
+            "a separately configured route selects {model_id}"
+        );
+        provider
+            .configuration(
+                Some(ModelId {
+                    provider_id: DEDICATED.into(),
+                    model_id: model_id.into(),
+                }),
+                None,
+                ModelPreferences::default(),
+                &cancel,
+            )
+            .await
+            .unwrap();
+    }
+    root.shutdown().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
 /// The non-conversational read lists models execution rejects (text modality,
 /// chat kind, text limits) when they declare a modality operation, and keeps
 /// every other selectability rule: provider enablement, model enablement,

@@ -8,7 +8,7 @@ use self::id::{Lookup, variants};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 pub use dim_agent_types::{
     CatalogCapabilities, ModelCapabilities, ModelReasoning, ModelServiceTier, ReasoningBudget,
@@ -286,6 +286,12 @@ pub(crate) struct CatalogMetadata {
     /// sync policy so the rows of a vendor provider can be told apart.
     vendor_namespace: Option<String>,
     pub(crate) raw: Option<CatalogRawMetadata>,
+    /// Model ids this provider's bundled route does not serve for chat. The
+    /// bundled catalog still discovers them; this statement is what its chat
+    /// selection refuses. A route the user configures as its own provider
+    /// record has no such statement.
+    #[serde(default)]
+    chat_unavailable: BTreeSet<String>,
 }
 
 /// Whether a provider serves its own vendor's models or resells other
@@ -539,6 +545,16 @@ impl BundledCatalog {
     /// them. `None` when the provider is not bundled or lists no models.
     pub fn role(&self, provider_id: &str) -> Option<ProviderRole> {
         self.provider_header(provider_id)?.metadata.as_ref()?.role
+    }
+
+    /// The model ids this provider's bundled route does not serve for chat,
+    /// as its provider metadata states them. Empty when it states none, which
+    /// every provider a user configured separately does.
+    pub(crate) fn chat_unavailable(&self, provider_id: &str) -> BTreeSet<String> {
+        self.provider_header(provider_id)
+            .and_then(|provider| provider.metadata)
+            .map(|metadata| metadata.chat_unavailable)
+            .unwrap_or_default()
     }
 
     /// Whether the bundled declarations for `provider_id` belong to a

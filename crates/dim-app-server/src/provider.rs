@@ -1258,13 +1258,15 @@ fn static_models(
     account_available: bool,
 ) -> Vec<ProviderModel> {
     let entries = static_entries(bundled, provider_id, record);
-    static_models_from_entries(record, account_available, entries)
+    let chat_unavailable = bundled.chat_unavailable(provider_id);
+    static_models_from_entries(record, account_available, entries, &chat_unavailable)
 }
 
 fn static_models_from_entries(
     record: &StaticProviderRecord,
     account_available: bool,
     entries: Vec<ModelEntry>,
+    chat_unavailable: &BTreeSet<String>,
 ) -> Vec<ProviderModel> {
     let names = naming::unique(&entries);
     entries
@@ -1274,9 +1276,10 @@ fn static_models_from_entries(
             let missing_limits = entry.capabilities.missing_limits();
             let status_unavailable =
                 matches!(entry.status, crate::model_catalog::ModelStatus::Unavailable);
-            // Rules that exclude a model from execution but not from a
-            // non-conversational use: it needs neither a text modality, nor
-            // the chat kind, nor the two chat limits.
+            let chat_route_unavailable = chat_unavailable.contains(&entry.model_id);
+            // Rules that exclude a model from chat but not from a
+            // non-conversational use: a non-text modality, a non-chat kind, or
+            // the bundled route's statement that it does not serve the id.
             let chat_only_unavailable = !entry.capabilities.modalities.iter().any(|m| m == "text")
                 || (record.driver_kind != "new-api-router"
                     && entry
@@ -1292,7 +1295,7 @@ fn static_models_from_entries(
                     && record.credential.is_none());
             let unavailable = if status_unavailable || provider_unavailable {
                 Some(Unavailable::every_use("provider_unavailable"))
-            } else if chat_only_unavailable {
+            } else if chat_only_unavailable || chat_route_unavailable {
                 Some(Unavailable::conversational("provider_unavailable"))
             } else if !missing_limits.is_empty() {
                 Some(Unavailable::conversational("limits_undeclared"))
