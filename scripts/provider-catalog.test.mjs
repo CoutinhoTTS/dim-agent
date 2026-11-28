@@ -895,3 +895,95 @@ test("a plan provider states it and an API entry beside it does not", async (t) 
   assert.equal(empty.status, 1);
   assert.match(empty.stderr, /Provider ollama: only a provider with bundled models states a plan/);
 });
+
+/// The catalog still discovers a row its configured route cannot serve for
+/// chat: the row stays and its provider states the ids the route does not
+/// serve, so the App Server can mark availability without dropping discovery.
+test("the bundled catalog marks chat-unavailable rows and keeps them discoverable", async () => {
+  const catalog = JSON.parse(await readFile(join(root, bundled), "utf8"));
+  const provider = (id) => catalog.providers.find((entry) => entry.providerId === id);
+  const openrouter = provider("openrouter");
+  const batch = openrouter.models
+    .map((model) => model.modelId)
+    .filter((id) => id.endsWith(":batch"));
+  assert.ok(batch.length > 0, "openrouter must list :batch variants");
+  assert.deepEqual(openrouter.metadata.chatUnavailable, batch);
+  assert.equal(openrouter.metadata.chatUnavailable.includes(openrouter.metadata.defaultModelId), false);
+  assert.equal(openrouter.metadata.chatUnavailable.includes("mistralai/mistral-small-2603"), false);
+
+  const fireworks = provider("fireworks");
+  assert.deepEqual(fireworks.metadata.chatUnavailable, ["accounts/fireworks/models/nemotron-3-ultra-nvfp4"]);
+  assert.equal(fireworks.metadata.chatUnavailable.includes(fireworks.metadata.defaultModelId), false);
+
+  const huggingface = provider("huggingface");
+  assert.deepEqual(huggingface.metadata.chatUnavailable, ["Qwen/Qwen3.8-Flash-Next"]);
+  assert.equal(huggingface.metadata.chatUnavailable.includes(huggingface.metadata.defaultModelId), false);
+
+  for (const entry of [openrouter, fireworks, huggingface]) {
+    for (const id of entry.metadata.chatUnavailable) {
+      assert.ok(entry.models.some((model) => model.modelId === id), `${entry.providerId}/${id} stays discoverable`);
+    }
+  }
+});
+
+test("a chat-unavailable rule marks a synced row beside its unsuffixed counterpart", async (t) => {
+  const { cwd, env, upstream } = await checkout(t);
+  const path = join(cwd, bundled);
+  const previous = JSON.parse(await readFile(path, "utf8"));
+  const openrouter = previous.providers.find((provider) => provider.providerId === "openrouter");
+  const declared = await policies(cwd);
+  declared.openrouter.keepDefaultModel = true;
+  await writeFile(join(cwd, policy), JSON.stringify({ providers: declared }, null, 2));
+  const model = (id) => openrouter.models.find((entry) => entry.modelId === id).metadata.raw;
+  const batchId = "mistralai/mistral-small-2603:batch";
+  await writeFile(join(upstream, "openrouter.json"), JSON.stringify({
+    api: openrouter.metadata.raw.api,
+    models: [model(openrouter.metadata.defaultModelId), model("mistralai/mistral-small-2603"), model(batchId)],
+  }));
+  execFileSync(process.execPath, [script, "--sync", "openrouter"], { cwd, env });
+
+  const synced = JSON.parse(await readFile(path, "utf8"))
+    .providers.find((provider) => provider.providerId === "openrouter");
+  assert.deepEqual(synced.metadata.chatUnavailable, [batchId]);
+  assert.equal(synced.metadata.defaultModelId, openrouter.metadata.defaultModelId);
+  assert.ok(synced.models.some((entry) => entry.modelId === "mistralai/mistral-small-2603"));
+  assert.ok(synced.models.some((entry) => entry.modelId === batchId));
+
+  const again = execFileSync(process.execPath, [script, "--sync", "openrouter"], { cwd, env, encoding: "utf8" });
+  assert.match(again, /Catalog is up to date/);
+});
+
+test("a chat-unavailable rule that names no model fails the run", async (t) => {
+  const { cwd, env } = await checkout(t);
+  const declared = await policies(cwd);
+  declared.openrouter.chatUnavailable = [{ ids: ["missing-model"], reason: "a rule nothing matches" }];
+  await writeFile(join(cwd, policy), JSON.stringify({ providers: declared }, null, 2));
+  const absent = spawnSync(process.execPath, [script], { cwd, env, encoding: "utf8" });
+  assert.equal(absent.status, 1);
+  assert.match(absent.stderr, /Provider openrouter: chatUnavailable names missing model missing-model/);
+
+  declared.openrouter.chatUnavailable = [{ patterns: ["^missing"], reason: "a pattern nothing matches" }];
+  await writeFile(join(cwd, policy), JSON.stringify({ providers: declared }, null, 2));
+  const unmatched = spawnSync(process.execPath, [script], { cwd, env, encoding: "utf8" });
+  assert.equal(unmatched.status, 1);
+  assert.match(unmatched.stderr, /Provider openrouter: chatUnavailable pattern \^missing matches no model/);
+});
+
+test("a chat-unavailable marker that disagrees with its policy fails offline", async (t) => {
+  const { cwd, env } = await checkout(t);
+  const path = join(cwd, bundled);
+  const catalog = JSON.parse(await readFile(path, "utf8"));
+  const openrouter = catalog.providers.find((provider) => provider.providerId === "openrouter");
+  openrouter.metadata.chatUnavailable.pop();
+  await writeFile(path, JSON.stringify(catalog, null, 2));
+  const dropped = spawnSync(process.execPath, [script], { cwd, env, encoding: "utf8" });
+  assert.equal(dropped.status, 1);
+  assert.match(dropped.stderr, /Provider openrouter: metadata\.chatUnavailable does not match its chatUnavailable policy/);
+
+  const declared = await policies(cwd);
+  declared.openrouter.chatUnavailable = [{ ids: ["no-such-model"], reason: "x" }];
+  await writeFile(join(cwd, policy), JSON.stringify({ providers: declared }, null, 2));
+  const unknown = spawnSync(process.execPath, [script], { cwd, env, encoding: "utf8" });
+  assert.equal(unknown.status, 1);
+  assert.match(unknown.stderr, /Provider openrouter: chatUnavailable names missing model no-such-model/);
+});
