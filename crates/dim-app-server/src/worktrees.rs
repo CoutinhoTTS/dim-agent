@@ -74,10 +74,10 @@ pub struct WorktreeView {
     pub task_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repository: Option<String>,
-    /// The canonical source workspace the directory was created from, in the
-    /// form [the association names it](source_workspace); absent when no
-    /// associated Session was created with it, or when the stored repository
-    /// is not its working tree's `.git` directory.
+    /// The canonical source workspace the directory was created from, as the
+    /// stored association names it; absent when no associated Session was
+    /// created with it, or when the stored repository is not its working
+    /// tree's `.git` directory.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_cwd: Option<String>,
     pub root: String,
@@ -177,7 +177,7 @@ impl From<AgentError> for WorktreeError {
 /// subtree's path inside the root is the launch subdirectory. A common
 /// directory elsewhere (a separate Git directory, a submodule's module
 /// directory) names no working tree, so nothing is derived.
-pub(crate) fn source_workspace(repository: &Path, root: &Path, subtree: &Path) -> Option<PathBuf> {
+fn source_workspace(repository: &Path, root: &Path, subtree: &Path) -> Option<PathBuf> {
     if repository.file_name() != Some(OsStr::new(".git")) {
         return None;
     }
@@ -656,7 +656,7 @@ impl ManagedWorktrees {
     /// The source workspace of each Session a catalog page lists, for the
     /// Sessions created in a managed worktree. A Session created outside one,
     /// or whose association was removed with it, has no entry.
-    pub async fn session_sources(
+    pub(crate) async fn session_sources(
         &self,
         sessions: &[String],
     ) -> Result<Vec<(String, String)>, WorktreeError> {
