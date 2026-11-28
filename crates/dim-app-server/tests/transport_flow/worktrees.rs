@@ -2714,7 +2714,9 @@ async fn managed_worktree_reports_its_source_workspace_on_every_read() {
     let work = Work::new();
     let server = host(&work).await;
     let mut client = Client::new_version(&server, false, 3).await;
-    let plain = client.rpc("session.create", json!({"cwd": work.repo})).await;
+    let plain = client
+        .rpc("session.create", json!({"cwd": work.repo}))
+        .await;
     assert_ok(&plain);
     let plain_id = plain["result"]["sessionId"].as_str().unwrap().to_owned();
 
@@ -2865,4 +2867,3 @@ async fn a_worktree_row_names_the_session_it_was_created_for() {
     server.shutdown();
     server.join().await.unwrap();
 }
-

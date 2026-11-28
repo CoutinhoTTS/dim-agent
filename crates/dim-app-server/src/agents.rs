@@ -1453,6 +1453,26 @@ impl AgentIndex {
                 }
             }
         }
+        if let Some(managed) = self
+            .ctx
+            .get()
+            .and_then(|ctx| ctx.get::<crate::worktrees::ManagedWorktrees>())
+        {
+            let sessions: Vec<String> = page
+                .sessions
+                .iter()
+                .map(|summary| summary.session.session_id.clone())
+                .collect();
+            let sources: HashMap<_, _> = managed
+                .session_sources(&sessions)
+                .await
+                .map_err(|error| AgentError::Storage(error.message().to_owned()))?
+                .into_iter()
+                .collect();
+            for summary in &mut page.sessions {
+                summary.source_cwd = sources.get(&summary.session.session_id).cloned();
+            }
+        }
         Ok(page)
     }
 

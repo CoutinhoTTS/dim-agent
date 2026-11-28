@@ -2240,6 +2240,43 @@ impl SessionStore {
             })
             .await
     }
+
+    /// The worktree association each of the given Sessions was created with:
+    /// the association whose `subtree` is that Session's workspace. Creation
+    /// writes the new Session's workspace as the worktree's mapped subtree in
+    /// the same transaction, while an association the file-access owner writes
+    /// later records the prefix it mapped inside the detected directory.
+    pub async fn created_worktrees(&self, sessions: &[String]) -> Result<Vec<WorktreeAssociation>> {
+        if sessions.is_empty() {
+            return Ok(Vec::new());
+        }
+        let sessions = serde_json::to_string(sessions).map_err(error)?;
+        self.timeline
+            .db
+            .run_read(move |connection| {
+                connection
+                    .prepare(
+                        "SELECT w.session_id, w.repository, w.root, w.subtree \
+                         FROM session_worktrees w JOIN session_catalog c \
+                         ON c.session_id=w.session_id AND c.cwd=w.subtree \
+                         WHERE w.session_id IN (SELECT value FROM json_each(?1)) \
+                         ORDER BY w.session_id, w.root",
+                    )
+                    .map_err(error)?
+                    .query_map(params![sessions], |row| {
+                        Ok(WorktreeAssociation {
+                            session_id: row.get(0)?,
+                            repository: row.get(1)?,
+                            root: row.get(2)?,
+                            subtree: row.get(3)?,
+                        })
+                    })
+                    .map_err(error)?
+                    .collect::<rusqlite::Result<_>>()
+                    .map_err(error)
+            })
+            .await
+    }
 }
 
 fn stored_worktree_path(path: &Path) -> Result<&str> {

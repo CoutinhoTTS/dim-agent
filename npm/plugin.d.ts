@@ -636,6 +636,8 @@ export interface ManagedSearch {
 }
 
 export interface WorktreeDirectory { repository: string; root: string }
+/** One Session's verified worktree association: the Session, the Git common directory, the worktree root and the Session's subtree. */
+export type WorktreeAssociation = { sessionId: string; repository: string; root: string; subtree: string }
 export interface TimelineReadScope {
   key: { sessionId: string; branchId: string };
   through: number;
@@ -700,6 +702,8 @@ export interface Store {
   sessionsUnderWorkspace(request: { root: string }): Promise<{ sessionIds: string[] }>;
   removeWorktreeDirectory(request: WorktreeDirectory): Promise<{ removed: boolean }>;
   worktreeUsages(request: WorktreeDirectory): Promise<{ usages: { sessionId: string; subtree: string }[] }>;
+  /** The association each given Session was created with: the one whose subtree is its workspace. */
+  createdWorktrees(request: { sessionIds: string[] }): Promise<{ associations: WorktreeAssociation[] }>;
   /** The root is checked and registered under the native ownership mutex, then the callback runs outside it; creation, fork, association, directory-record deletion and removal at, under or above the root stay refused until it returns. */
   removeWorktree(request: WorktreeDirectory, remove: (path: string) => Promise<void>): Promise<{ removed: boolean }>;
   /** Removes an unregistered directory after the final workspace check; the callback runs outside the native ownership mutex and the path stays refused as above until it returns. */

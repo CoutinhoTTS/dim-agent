@@ -3,7 +3,7 @@ use crate::protocol::SessionOrigin;
 use dim_agent_runtime::{AgentError, ReplyLanguage, SessionConfig};
 use dim_agent_types::grant::{GrantKind, GrantMode};
 use rutis_bridge::session::{Error, HostDispatch, Reply, Value};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::{WorktreeDirectoryRecord, WorktreeUsage};
@@ -154,6 +154,14 @@ impl Store {
     ) -> impl Future<Output = Result<Vec<WorktreeUsage>>> {
         self.0.worktree_usages(directory)
     }
+    pub fn created_worktrees(
+        &self,
+        sessions: Vec<String>,
+    ) -> impl Future<Output = Result<Vec<dim_agent_capabilities::file_access::WorktreeAssociation>>>
+    {
+        let store = self.0.clone();
+        async move { store.created_worktrees(&sessions).await }
+    }
     pub fn remove_worktree(
         &self,
         directory: WorktreeDirectory,
@@ -210,6 +218,7 @@ enum Request {
     SessionsUnderWorkspace(Root),
     RemoveWorktreeDirectory(Directory),
     WorktreeUsages(Directory),
+    CreatedWorktrees(Sessions),
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -277,6 +286,18 @@ struct Directory {
 struct Root {
     root: String,
 }
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Sessions {
+    session_ids: Vec<String>,
+}
+/// The `createdWorktrees` reply: one association per Session that was created
+/// with one, each with the paths as stored.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CreatedWorktreesReply {
+    associations: Vec<dim_agent_capabilities::file_access::WorktreeAssociation>,
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -323,7 +344,7 @@ impl HostDispatch for Store {
             "hasRecords":"async", "delete":"async", "fork":"async",
             "sessionConfigText":"async", "createOwnedSession":"async",
             "worktreeDirectories":"async", "sessionsUnderWorkspace":"async",
-            "removeWorktreeDirectory":"async", "worktreeUsages":"async", "removeWorktree":"async",
+            "removeWorktreeDirectory":"async", "worktreeUsages":"async", "createdWorktrees":"async", "removeWorktree":"async",
             "removeUnregisteredDirectory":"async"
         }))
     }
@@ -530,6 +551,10 @@ impl HostDispatch for Store {
                             .collect();
                         json!({"usages":usages})
                     }
+                    Request::CreatedWorktrees(p) => serde_json::to_value(CreatedWorktreesReply {
+                        associations: owner.created_worktrees(p.session_ids).await?,
+                    })
+                    .map_err(|error| AgentError::Storage(error.to_string()))?,
                 })
             }
             .await;

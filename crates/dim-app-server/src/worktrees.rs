@@ -74,6 +74,12 @@ pub struct WorktreeView {
     pub task_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repository: Option<String>,
+    /// The canonical source workspace the directory was created from, in the
+    /// form [the association names it](source_workspace); absent when no
+    /// associated Session was created with it, or when the stored repository
+    /// is not its working tree's `.git` directory.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_cwd: Option<String>,
     pub root: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
@@ -158,6 +164,28 @@ impl From<AgentError> for WorktreeError {
             other => Self::Store(other.to_string()),
         }
     }
+}
+
+/// The source workspace one Session association names, in realpath form: the
+/// working-tree directory its launch subdirectory maps to.
+///
+/// The record holds the Git common directory (`repository`), the worktree
+/// root and the Session's subtree, never the launch spelling: the entry
+/// canonicalizes `cwd`, and the Session row stores the worktree subtree. For
+/// the layouts creation accepts the common directory is the source working
+/// tree's own `.git`, so its parent is the source repository directory and the
+/// subtree's path inside the root is the launch subdirectory. A common
+/// directory elsewhere (a separate Git directory, a submodule's module
+/// directory) names no working tree, so nothing is derived.
+pub(crate) fn source_workspace(repository: &Path, root: &Path, subtree: &Path) -> Option<PathBuf> {
+    if repository.file_name() != Some(OsStr::new(".git")) {
+        return None;
+    }
+    let project = repository.parent()?;
+    Some(match subtree.strip_prefix(root).ok()? {
+        relative if relative.as_os_str().is_empty() => project.to_path_buf(),
+        relative => project.join(relative),
+    })
 }
 
 impl ManagedWorktrees {
@@ -596,7 +624,76 @@ impl ManagedWorktrees {
                 .cmp(&right.task_id)
                 .then(left.root.cmp(&right.root))
         });
+        let listed = views
+            .iter()
+            .flat_map(|view| view.sessions.iter().cloned())
+            .collect::<Vec<_>>();
+        if !listed.is_empty() {
+            let created = self
+                .sessions
+                .created_worktrees(listed)
+                .await
+                .map_err(WorktreeError::from)?;
+            for view in &mut views {
+                let creation = created
+                    .iter()
+                    .filter(|association| association.root == view.root)
+                    .min_by(|left, right| left.session_id.cmp(&right.session_id));
+                view.source_cwd = creation
+                    .and_then(|association| {
+                        source_workspace(
+                            Path::new(&association.repository),
+                            Path::new(&association.root),
+                            Path::new(&association.subtree),
+                        )
+                    })
+                    .map(|source| source.to_string_lossy().into_owned());
+            }
+        }
         Ok(views)
+    }
+
+    /// The source workspace of each Session a catalog page lists, for the
+    /// Sessions created in a managed worktree. A Session created outside one,
+    /// or whose association was removed with it, has no entry.
+    pub async fn session_sources(
+        &self,
+        sessions: &[String],
+    ) -> Result<Vec<(String, String)>, WorktreeError> {
+        let root = match canonical(self.root.clone()).await {
+            Ok(root) => root,
+            Err(error @ WorktreeError::Store(_)) => {
+                if path_exists(&self.root).await? {
+                    return Err(error);
+                }
+                return Ok(Vec::new());
+            }
+            Err(error) => return Err(error),
+        };
+        let mut sources = Vec::new();
+        for association in self
+            .sessions
+            .created_worktrees(sessions.to_vec())
+            .await
+            .map_err(WorktreeError::from)?
+        {
+            let association_root = Path::new(&association.root);
+            if !association_root.starts_with(&root) {
+                continue;
+            }
+            let Some(source) = source_workspace(
+                Path::new(&association.repository),
+                association_root,
+                Path::new(&association.subtree),
+            ) else {
+                continue;
+            };
+            sources.push((
+                association.session_id,
+                source.to_string_lossy().into_owned(),
+            ));
+        }
+        Ok(sources)
     }
 
     async fn view(
@@ -613,6 +710,7 @@ impl ManagedWorktrees {
             repository: repository
                 .as_ref()
                 .map(|repository| repository.to_string_lossy().into_owned()),
+            source_cwd: None,
             root: root.to_string_lossy().into_owned(),
             branch: None,
             head: None,
@@ -1522,22 +1620,29 @@ pub struct CreatedWorktreeReply {
     pub root: String,
     pub cwd: String,
     pub repository: String,
+    /// The canonical source workspace this creation started from, as the
+    /// association names it; absent when the stored repository is not its
+    /// working tree's `.git` directory.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_cwd: Option<String>,
     pub base: String,
     pub branch: String,
 }
 
 impl CreatedWorktree {
     pub fn reply(&self) -> CreatedWorktreeReply {
+        let directory = &self.prepared.directory;
         CreatedWorktreeReply {
             task_id: self.task_id.clone(),
-            root: self.prepared.directory.root.to_string_lossy().into_owned(),
+            root: directory.root.to_string_lossy().into_owned(),
             cwd: self.prepared.subtree.to_string_lossy().into_owned(),
-            repository: self
-                .prepared
-                .directory
-                .repository
-                .to_string_lossy()
-                .into_owned(),
+            repository: directory.repository.to_string_lossy().into_owned(),
+            source_cwd: source_workspace(
+                &directory.repository,
+                &directory.root,
+                &self.prepared.subtree,
+            )
+            .map(|source| source.to_string_lossy().into_owned()),
             base: self.base.clone(),
             branch: self.branch.clone(),
         }

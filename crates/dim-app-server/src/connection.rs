@@ -1326,6 +1326,8 @@ impl Connection {
                         session: record,
                         preview,
                         updated_at,
+                        // A daemon without a store has no association to read.
+                        source_cwd: None,
                     });
                 }
                 Ok(Reply::Summaries(summaries))
