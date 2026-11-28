@@ -276,7 +276,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "set at startup" => "启动时设置",
         "raised to the floor" => "已抬升至下限",
         "over capacity" => "超出容量",
-        "{main} · saved {literal} ({reason})" => "{main} · 已存 {literal}（{reason}）",
+        "{effective} · saved {literal} ({reason})" => "{effective} · 已存 {literal}（{reason}）",
         "Compaction settings are not available" => "压缩设置不可用",
         "Compaction window {configured} raised to the shaping floor {tokens} for the current model" => {
             "压缩窗口 {configured} 已被抬升至当前模型的塑形下限 {tokens}"

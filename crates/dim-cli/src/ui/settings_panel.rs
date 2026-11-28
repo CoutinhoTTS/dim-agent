@@ -162,14 +162,14 @@ impl CompactionRow {
         let Some(window) = startup.or(shaped).or_else(|| self.literal_window()) else {
             return literal;
         };
-        let main = window.text();
+        let effective = window.text();
         match startup {
             None => match shape_reason {
-                None => main,
+                None => effective,
                 Some(reason) => tf(
-                    "{main} · saved {literal} ({reason})",
+                    "{effective} · saved {literal} ({reason})",
                     &[
-                        ("main", &main),
+                        ("effective", &effective),
                         ("literal", &literal),
                         ("reason", t(reason)),
                     ],
@@ -178,12 +178,12 @@ impl CompactionRow {
             Some(_) => {
                 let saved = shaped.or_else(|| self.literal_window());
                 if saved == Some(window) {
-                    return main;
+                    return effective;
                 }
                 tf(
-                    "{main} · saved {literal} ({reason})",
+                    "{effective} · saved {literal} ({reason})",
                     &[
-                        ("main", &main),
+                        ("effective", &effective),
                         ("literal", &literal),
                         ("reason", t("set at startup")),
                     ],

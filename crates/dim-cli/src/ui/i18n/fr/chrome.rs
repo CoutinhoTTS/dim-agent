@@ -280,7 +280,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "set at startup" => "défini au démarrage",
         "raised to the floor" => "relevé au plancher",
         "over capacity" => "au-delà de la capacité",
-        "{main} · saved {literal} ({reason})" => "{main} · sauvegardé {literal} ({reason})",
+        "{effective} · saved {literal} ({reason})" => {
+            "{effective} · sauvegardé {literal} ({reason})"
+        }
         "Compaction settings are not available" => {
             "Les réglages de compaction ne sont pas disponibles"
         }

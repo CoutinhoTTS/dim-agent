@@ -284,7 +284,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "set at startup" => "definido na inicialização",
         "raised to the floor" => "elevado ao mínimo",
         "over capacity" => "acima da capacidade",
-        "{main} · saved {literal} ({reason})" => "{main} · salvo {literal} ({reason})",
+        "{effective} · saved {literal} ({reason})" => "{effective} · salvo {literal} ({reason})",
         "Compaction settings are not available" => {
             "As configurações de compactação não estão disponíveis"
         }

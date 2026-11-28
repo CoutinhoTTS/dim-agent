@@ -264,7 +264,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "set at startup" => "시작 시 설정됨",
         "raised to the floor" => "하한으로 올림",
         "over capacity" => "용량 초과",
-        "{main} · saved {literal} ({reason})" => "{main} · 저장됨 {literal} ({reason})",
+        "{effective} · saved {literal} ({reason})" => "{effective} · 저장됨 {literal} ({reason})",
         "Compaction settings are not available" => "압축 설정을 사용할 수 없습니다",
         "Compaction window {configured} raised to the shaping floor {tokens} for the current model" => {
             "현재 모델에서 압축 창 {configured}이(가) 셰이핑 하한 {tokens}(으)로 상향되었습니다"

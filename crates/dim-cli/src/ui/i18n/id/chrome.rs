@@ -280,7 +280,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "set at startup" => "ditetapkan saat mulai",
         "raised to the floor" => "dinaikkan ke batas bawah",
         "over capacity" => "melebihi kapasitas",
-        "{main} · saved {literal} ({reason})" => "{main} · tersimpan {literal} ({reason})",
+        "{effective} · saved {literal} ({reason})" => {
+            "{effective} · tersimpan {literal} ({reason})"
+        }
         "Compaction settings are not available" => "Pengaturan pemadatan tak tersedia",
         "Compaction window {configured} raised to the shaping floor {tokens} for the current model" => {
             "Jendela pemadatan {configured} dinaikkan ke batas minimum pembentukan {tokens} untuk model saat ini"
