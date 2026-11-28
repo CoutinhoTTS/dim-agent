@@ -2770,7 +2770,11 @@ impl App {
                 self.compaction_adopted = Some(configuration.clone());
                 self.label = Some(ModelLabel::new(&configuration));
                 let open = matches!(&self.prompt, Some(Prompt::Settings(_)));
-                if switched && open {
+                if switched {
+                    // The cache resolves against the old model's capacity:
+                    // a switch retires it whether or not the panel is open,
+                    // or reopening the panel would shape the row with the
+                    // outgoing model's window (#2235 PR 1b).
                     self.compaction_setting = None;
                 }
                 if open {
@@ -2793,6 +2797,9 @@ impl App {
                     panel.cancel_compaction_edit();
                     panel.set_compaction_unavailable();
                 }
+                // Without a model the capacity snapshot is gone with it:
+                // the cache is the old model's reading of the source.
+                self.compaction_setting = None;
                 self.compaction_adopted = None;
                 self.label = None;
             }
@@ -15492,6 +15499,47 @@ mod tests {
                     .iter()
                     .any(|command| matches!(command, Command::SaveCompactionSetting { .. })),
                 "no save carried the discarded draft"
+            );
+        }
+
+        /// A switch retires the cache even while the panel is closed: the
+        /// cache is the outgoing model's reading of the source, so a
+        /// reopened panel reads fresh rather than shaping the new model's
+        /// row with the old capacity (#2235 PR 1b).
+        #[test]
+        fn a_closed_panel_switch_retires_the_cache_for_the_reopen() {
+            let (mut app, _home, _sent) = fixture();
+            app.apply(Update::CompactionRead(Ok(CompactionSetting {
+                revision: "r1".into(),
+                document: document(&[("prov/mod", CompactionWindowSpec::Tokens(50_000))]),
+                capacity: Some(64_000),
+            })));
+            assert!(row(&mut app).starts_with("50000"), "{}", row(&mut app));
+            app.prompt = None;
+            app.apply(Update::Ready(Configuration {
+                catalog_provider_id: None,
+                provider_id: "prov".into(),
+                model_id: "other".into(),
+                model_preferences: None,
+                capability_snapshot: None,
+                auto_compact_window: None,
+                auto_compact_window_explicit: false,
+            }));
+            app.run_command("settings", "");
+            assert!(
+                row(&mut app).starts_with("Not available"),
+                "the reopened row reads fresh for the new model: {}",
+                row(&mut app)
+            );
+            app.apply(Update::CompactionRead(Ok(CompactionSetting {
+                revision: "r2".into(),
+                document: document(&[("prov/other", CompactionWindowSpec::Tokens(30_000))]),
+                capacity: Some(100_000),
+            })));
+            assert!(
+                row(&mut app).starts_with("30000"),
+                "the new model's own read paints its value: {}",
+                row(&mut app)
             );
         }
 
