@@ -628,7 +628,10 @@ Reset 要求确认后把两个布尔值都写为 false。Off 可保留无效的�
 偏好不同时，同一行在主值后附上已保存的值与原因：`set at startup`（启动时显式给了值，包括显式
 auto）、`raised to the floor`（已保存窗口低于塑形下限）或 `over capacity`（已保存窗口超出模型容量，
 回退模型默认塑形）；两者相同则只显一个值。没有模型生效时，或守护进程不提供
-`settings.read`/`settings.update` 时，行显示 `Not available` 并拒绝编辑。
+`settings.read`/`settings.update` 时，或读取本身失败时，行显示 `Not available`（与面板中其他读不出的行
+相同），提示行不再提供编辑键，编辑被拒绝；读取成功后行与编辑键恢复。生效窗口跟随会话的每一个
+configuration 事件，而不只是模型切换：另一客户端用不同的 `--autocompact` 恢复本会话就是其中之一，
+打开着的行立即随采用重绘并重读该源。
 
 ```text
 Settings
@@ -644,9 +647,11 @@ Enter 打开该行的行内单行编辑器，编辑的是精确键的已保存�
 `Enter save the saved preference · Esc cancel`。文本为 `auto`、token 数（如 `128000`、`400k`）或
 百分比（如 `40%`）。Enter 先校验再保存：畸形值就地拒绝，草稿与光标原样保留，拒绝原因显示在列表下方，
 下一次击键时消失。合法时 Enter 保存到精确键，空提交在键存在时删除它，行上按 `r` 同样删除，Esc
-只退出编辑器回到面板列表而不关闭面板。编辑中途模型切换时草稿作废，行恢复为新模型的值。
-删除从不动 `default` 或其他模型的条目。每次写都先读取 revision 与文档，用 `settings.update`
-写回整份文档，所以并发修改是被报告的，而不是被覆盖的
+只退出编辑器回到面板列表而不关闭面板。编辑中途模型切换时草稿作废，行恢复为新模型的值：
+保存草稿会把一个模型的条目写进另一个模型的键。同一模型的 configuration 保留草稿，因为编辑器写入的
+精确键未变。删除从不动 `default` 或其他模型的条目。每次写都先读取 revision 与文档，用 `settings.update`
+写回整份文档，所以并发修改是被报告的，而不是被覆盖的；写被拒只报告错误，行保持其所读的值且仍可编辑，
+因为写被拒不等于读不出
 （[ContextCompaction §5.1.1](plugins/ContextCompaction.md#511-持久化窗口2235-pr-1b)）。
 
 ```text

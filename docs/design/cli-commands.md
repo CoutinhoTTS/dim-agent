@@ -1084,8 +1084,12 @@ value and why they differ: `set at startup` (an explicit startup window or the e
 `raised to the floor` (the saved window sits below the shaping floor) or `over capacity` (the saved
 window exceeds the model's capacity, so the window falls back to the model's default shaping); when
 they agree the line shows the one value. Without a model in force, or when the daemon
-serves no `settings.read`/`settings.update`, the row shows `Not available` and refuses
-edits.
+serves no `settings.read`/`settings.update` or the read itself fails, the row shows
+`Not available` like every unreadable row in the panel, the hint offers no edit keys,
+and edits are refused; a successful read restores the row and its edit keys. The
+window in force follows every configuration event of the session, not only a model
+switch: another client resuming the session with a different `--autocompact` is one,
+and the open row repaints with the adoption and re-reads the source at once.
 
 ```text
 Settings
@@ -1105,10 +1109,13 @@ before saving: a malformed value is refused in place, the draft and the caret st
 and the rejection is reported under the list until the next keystroke. A valid Enter saves to the
 exact key, an empty submission removes it when it exists, `r` on the row does the same, and Esc
 leaves the editor for the panel list without closing the panel. A model switch while the editor is
-open discards the draft and reverts the row to the new model's value. A removal never touches
+open discards the draft and reverts the row to the new model's value: saving it would write one
+model's entry into another model's key. The same model's configuration keeps the draft, because
+the exact key the editor writes is unchanged. A removal never touches
 `default` or another model's entries. Every write reads the revision and the document first and
 writes the whole document back with `settings.update`, so a concurrent change is reported rather
-than overwritten
+than overwritten; a refused write reports the error and leaves the row editable on the value it
+read, because the refusal is not a failed read
 ([ContextCompaction §5.1.1](plugins/ContextCompaction.md#511-the-persisted-window-2235-pr-1b)).
 
 ```text
