@@ -493,7 +493,7 @@ impl SessionStore {
                  WHERE o.protocol_version<=?1 \
                  AND o.agent_id IN (SELECT value FROM json_each(?2)) \
                  AND s.origin!='internal' \
-                 AND c.session_id NOT IN (SELECT value FROM json_each(?3))") ;
+                 AND c.session_id NOT IN (SELECT value FROM json_each(?3))");
             let hosts = serde_json::to_string(&hosts).map_err(error)?.into();
             let closed = serde_json::to_string(&closed).map_err(error)?.into();
             let mut values: Vec<rusqlite::types::Value> =
