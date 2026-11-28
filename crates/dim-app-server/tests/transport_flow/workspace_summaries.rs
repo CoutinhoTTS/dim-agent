@@ -85,6 +85,7 @@ async fn workspace_summaries_count_each_origin_and_agree_with_the_catalog() {
         ("/workspace/mixed", "acp", 600, 7_000),
         ("/workspace/mixed", "automation", 800, 6_500),
         ("/workspace/mixed", "internal", 100, 9_000),
+        ("/workspace/internal-only", "internal", 100, 9_500),
         ("/workspace/other", "client", 1_500, 3_000),
     ])
     .await;
@@ -124,6 +125,18 @@ async fn workspace_summaries_count_each_origin_and_agree_with_the_catalog() {
         )
         .await;
     assert_ok(&both);
+    let internal_only = client
+        .rpc(
+            "session.workspace.summaries",
+            json!({"cwds":["/workspace/internal-only"]}),
+        )
+        .await;
+    assert_ok(&internal_only);
+    assert_eq!(
+        internal_only["result"]["workspaces"],
+        json!([]),
+        "a workspace of internal members alone has no counted Session: {internal_only}"
+    );
     let listed: Vec<String> = workspaces(&both)
         .into_iter()
         .map(|row| row["cwd"].as_str().unwrap().to_owned())
