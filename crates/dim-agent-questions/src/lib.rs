@@ -610,7 +610,7 @@ fn ask_user_definition() -> ToolDefinition {
 pub struct QuestionsPlugin {
     identity: Key<dim_agent_runtime::SessionIdentity>,
     questions: Key<Questions>,
-    config: Key<SessionConfig>,
+    config: Key<SessionScope>,
     tools: Key<ToolRegistry>,
     methods: Key<SessionMethods>,
     tree: Key<TreeCommands>,
