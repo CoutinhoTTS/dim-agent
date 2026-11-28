@@ -360,7 +360,8 @@ impl Job {
     }
 
     /// The job as an owner reports it (A.1, A.3): the normalised record
-    /// shape with its target, and none of the legacy fields.
+    /// shape with its target, its derived schedule text, and none of the
+    /// legacy fields.
     pub fn reported(&self) -> serde_json::Value {
         serde_json::json!({
             "id": self.id,
@@ -373,6 +374,7 @@ impl Job {
             "enabled_at": self.enabled_at,
             "revision": self.revision,
             "created_by": self.created_by,
+            "schedule_text": self.schedule.canonical_text(),
         })
     }
 
@@ -438,6 +440,23 @@ impl Job {
 }
 
 impl Schedule {
+    /// The canonical display text reported beside the structured schedule
+    /// (A.1): fixed English, derived, never stored.
+    fn canonical_text(&self) -> String {
+        match self {
+            Self::Cron(CronSchedule {
+                cron,
+                tz: Some(zone),
+            }) => format!("cron {cron} in {zone}"),
+            Self::Cron(CronSchedule { cron, tz: None }) => format!("cron {cron}"),
+            Self::Every(EverySchedule { every_minutes: 1 }) => "every 1 minute".to_owned(),
+            Self::Every(EverySchedule { every_minutes }) => {
+                format!("every {every_minutes} minutes")
+            }
+            Self::At(at) => format!("at {}", dim_agent_capabilities::timestamp::format(at.at)),
+        }
+    }
+
     fn validate(&self) -> Result<(), SettingsError> {
         match self {
             Self::Cron(cron) => cron_for(cron).map(|_| ()).map_err(SettingsError::Invalid),
