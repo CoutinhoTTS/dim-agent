@@ -1542,7 +1542,6 @@ struct App {
     /// The `compaction` source as last read or written, and the model the
     /// `/settings` compaction row writes its exact key for (#2235 PR 1b).
     compaction_setting: Option<CompactionSetting>,
-    compaction_model: Option<(String, String)>,
     /// The adopted configuration as `Update::Ready` last reported it: the
     /// compaction row reads the startup compaction choice out of it to tell
     /// the window in force from the saved preference (#2235 PR 1b r4).
@@ -1955,7 +1954,6 @@ impl App {
             suggestion_methods: false,
             suggestion_flip: false,
             compaction_setting: None,
-            compaction_model: None,
             compaction_adopted: None,
             prompt_setting: None,
             prompt_draft: None,
@@ -2757,12 +2755,9 @@ impl App {
                 // into another's key, so a switch discards it (#2235 PR 1b
                 // E3). The row re-reads, because the capacity it shapes
                 // against is the new model's.
-                let switched = self.compaction_model.as_ref().is_some_and(|shown| {
-                    *shown
-                        != (
-                            configuration.provider_id.clone(),
-                            configuration.model_id.clone(),
-                        )
+                let switched = self.compaction_adopted.as_ref().is_some_and(|shown| {
+                    configuration.provider_id != shown.provider_id
+                        || configuration.model_id != shown.model_id
                 });
                 if switched && let Some(Prompt::Settings(panel)) = &mut self.prompt {
                     panel.cancel_compaction_edit();
@@ -2770,10 +2765,6 @@ impl App {
                 let read = switched
                     && self.compaction_setting.is_some()
                     && matches!(&self.prompt, Some(Prompt::Settings(_)));
-                self.compaction_model = Some((
-                    configuration.provider_id.clone(),
-                    configuration.model_id.clone(),
-                ));
                 self.compaction_adopted = Some(configuration.clone());
                 self.label = Some(ModelLabel::new(&configuration));
                 if read {
@@ -2796,7 +2787,6 @@ impl App {
                     panel.cancel_compaction_edit();
                     panel.set_compaction_unavailable();
                 }
-                self.compaction_model = None;
                 self.compaction_adopted = None;
                 self.label = None;
             }
@@ -4947,7 +4937,11 @@ impl App {
                 });
             }
             Effect::SaveCompaction(text) => {
-                let Some(model) = self.compaction_model.clone() else {
+                let Some(model) = self
+                    .compaction_adopted
+                    .as_ref()
+                    .map(|adopted| (adopted.provider_id.clone(), adopted.model_id.clone()))
+                else {
                     self.set_notice(t("Compaction settings are not available"));
                     return Outcome::Continue;
                 };
@@ -4993,7 +4987,11 @@ impl App {
                 });
             }
             Effect::ResetCompaction => {
-                let Some(model) = self.compaction_model.clone() else {
+                let Some(model) = self
+                    .compaction_adopted
+                    .as_ref()
+                    .map(|adopted| (adopted.provider_id.clone(), adopted.model_id.clone()))
+                else {
                     return Outcome::Continue;
                 };
                 let Some(setting) = self.compaction_setting.clone() else {
@@ -5630,7 +5628,8 @@ impl App {
     /// while editing still writes only the exact key (#2235 PR 1b).
     fn compaction_row(&self) -> Option<crate::ui::settings_panel::CompactionRow> {
         let setting = self.compaction_setting.as_ref()?;
-        let (provider_id, model_id) = self.compaction_model.as_ref()?;
+        let adopted = self.compaction_adopted.as_ref()?;
+        let (provider_id, model_id) = (&adopted.provider_id, &adopted.model_id);
         let effective = setting.document.spec_for(provider_id, model_id);
         let entry = setting
             .document
@@ -5641,17 +5640,12 @@ impl App {
         // not the document: an explicit startup window exempts the model
         // from it, and the row says so rather than dressing the document
         // up as the window in force (#2235 PR 1b E7).
-        let adopted = self
-            .compaction_adopted
-            .as_ref()
-            .filter(|adopted| adopted.provider_id == *provider_id && adopted.model_id == *model_id);
         Some(crate::ui::settings_panel::CompactionRow {
             effective,
             entry,
             capacity: setting.capacity,
-            startup_window: adopted.and_then(|adopted| adopted.auto_compact_window),
-            startup_window_explicit: adopted
-                .is_some_and(|adopted| adopted.auto_compact_window_explicit),
+            startup_window: adopted.auto_compact_window,
+            startup_window_explicit: adopted.auto_compact_window_explicit,
         })
     }
 
