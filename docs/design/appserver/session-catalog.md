@@ -200,6 +200,19 @@ no model, tool or MCP startup. `running` and `attachedClients` come from the pro
 `session.summaries` reads them: an unloaded Session reads as not running, and neither field is stored, so reading them
 takes no lease and loads nothing.
 
+When `hello.features` includes `session.summaries.attention`, each row of
+`session.summaries` and `session.catalog` includes two live counts across all
+branches. `pendingApprovalCount` counts unanswered approval requests and
+`pendingQuestionCount` counts answerable `ask_user` calls whose tool-call batch is published. One call can ask
+several questions and takes one response. `lastAttentionAt` is the oldest
+start time among those requests, in Unix milliseconds. With no pending requests
+both counts are zero and the timestamp is absent. This includes unloaded Sessions.
+
+A fresh read samples the live owners even if the client has never attached.
+Each page samples its own rows. Changes to the counts do not move a row, change
+its activity timestamp, or invalidate its pagination cursor. To inspect a
+request, open the Session and use the existing approval replay or question read.
+
 ### 3.5 Catalog filters (#557)
 
 Visibility filters are conditions of the same catalog query and apply before the page boundary, so a match on a later
@@ -240,9 +253,11 @@ Timeline: the catalog is display data for a picker, which
 | Agents' catalog read | The agent filtering, and the protocol-version bound: a Session is listed when its recorded version does not exceed the connection's, as `session.summaries` applies it |
 | Agents' index and the connection hub | The live `running` and `attachedClients` of the listed Sessions, read from the process's state without a lease, as `session.summaries` reads them |
 | [Managed worktrees](../worktree-management.md#41-来源工作区sourcecwd) | The managed worktree root, and the creation association of each listed Session (`session_worktrees` joined with the Session's workspace), from which `sourceCwd` is derived once (§3.1). Read after the page, for the page's Session ids, and absent where the process has no managed root |
+| [Approval](../../architecture/rust-agent/plugins/Permission.md#approval-data-face) and [Questions](../plugins/Questions.md#2-data-and-state) | Agents reads each live owner's pending summary through the loaded Session to count requests and select the oldest start. |
 
-No Session facade call and no lease. The page read itself uses no other plugin service; Agents fills `sourceCwd` from
-the ManagedWorktrees part after the page is read, as it fills `running` and `closed` from the process's own state.
+The page read takes no lease and no other plugin service. After it, Agents derives `sourceCwd` from the
+ManagedWorktrees part for the page's Session ids, and reads each loaded Session's pending approvals and questions
+for the attention fields; both reach the row as reply data, not as another catalog query.
 
 ## 6. Clients
 
