@@ -473,10 +473,6 @@ impl SettingsPanel {
         }
     }
 
-    pub fn editing_compaction(&self) -> bool {
-        self.compaction_edit.is_some()
-    }
-
     /// Shows the compaction row's read state; while its editor is open the
     /// row keeps the draft.
     pub fn set_compaction(&mut self, state: CompactionRow) {
@@ -651,9 +647,8 @@ impl SettingsPanel {
     /// Where the terminal cursor goes in the rendered rows of `width`
     /// columns: the inline editor's caret, or nothing when no edit is open.
     pub fn cursor(&self, width: usize) -> Option<(usize, usize)> {
-        if self.compaction_edit.is_none() {
-            return None;
-        }
+        self.compaction_edit.as_ref()?;
+
         self.list.cursor(width)
     }
 

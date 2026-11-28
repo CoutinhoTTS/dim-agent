@@ -210,7 +210,7 @@ pub fn panel_row(row: &Row, selected: bool, inner: usize, columns: Columns, p: &
             truncate_cells(&format!("{}{}", " ".repeat(gap), row.detail), available)
         }
     };
-    finish_row(row, selected, inner, key, label, detail, None, p).0
+    finish_row(row, selected, inner, key, label, detail, p)
 }
 
 /// [`panel_row`], and the caret's column inside the row when the row is
@@ -282,7 +282,8 @@ pub fn panel_row_caret(
             None,
         ),
     };
-    finish_row(row, selected, inner, key, label, detail, caret, p)
+    let painted = finish_row(row, selected, inner, key, label, detail, p);
+    (painted, caret)
 }
 
 /// The paint half of a row, shared by the plain and the edited path.
@@ -293,9 +294,8 @@ fn finish_row(
     key: String,
     label: String,
     detail: String,
-    caret: Option<usize>,
     p: &Palette,
-) -> (String, Option<usize>) {
+) -> String {
     let used = ROW_INDENT + display_width(&label) + display_width(&detail) + display_width(&key);
     let fill = " ".repeat(inner.saturating_sub(used));
     let part = |text: &str, fg: &str, bold: bool| {
@@ -325,15 +325,12 @@ fn finish_row(
     } else {
         (&p.text, &p.muted, &p.keybind)
     };
-    (
-        format!(
-            "{}{}{}{}",
-            part(IDLE_MARKER, text, false),
-            part(&label, text, true),
-            part(&format!("{detail}{fill}"), faint, false),
-            part(&key, keyed, true),
-        ),
-        caret,
+    format!(
+        "{}{}{}{}",
+        part(IDLE_MARKER, text, false),
+        part(&label, text, true),
+        part(&format!("{detail}{fill}"), faint, false),
+        part(&key, keyed, true),
     )
 }
 

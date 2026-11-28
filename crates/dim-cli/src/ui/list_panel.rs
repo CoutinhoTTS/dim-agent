@@ -110,10 +110,15 @@ pub struct ListPanel {
     /// caret's column the last render computed for it (#2235 PR 1b). The
     /// editor consumes every key, so the selection cannot move away from
     /// the row while it is open.
-    row_edit: std::cell::RefCell<Option<(String, RowEdit, Cell<Option<(usize, usize)>>)>>,
+    row_edit: std::cell::RefCell<Option<EditingRow>>,
     refreshable: bool,
     notes: Vec<String>,
 }
+
+/// A row with its inline editor open: the item the edit is bound to, the
+/// editor state, and the caret's column the last render computed (#2235 PR
+/// 1b).
+struct EditingRow(String, RowEdit, Cell<Option<(usize, usize)>>);
 
 impl ListPanel {
     pub fn new(
@@ -395,7 +400,7 @@ impl ListPanel {
     /// row is inline-edited: then the caret the last render computed for
     /// the draft, in the same coordinates (#2235 PR 1b).
     pub fn cursor(&self, width: usize) -> Option<(usize, usize)> {
-        if let Some((_, _, caret)) = self.row_edit.borrow().as_ref()
+        if let Some(EditingRow(_, _, caret)) = self.row_edit.borrow().as_ref()
             && let Some((row, column)) = caret.get()
         {
             return Some((row, column));
@@ -410,7 +415,8 @@ impl ListPanel {
     /// cursor; `None` closes it. The editor draws in the detail column of
     /// its row (#2235 PR 1b).
     pub fn set_row_edit(&self, id: &str, edit: Option<RowEdit>) {
-        *self.row_edit.borrow_mut() = edit.map(|edit| (id.to_owned(), edit, Cell::new(None)));
+        *self.row_edit.borrow_mut() =
+            edit.map(|edit| EditingRow(id.to_owned(), edit, Cell::new(None)));
     }
 
     /// `width` columns including borders; `rows` is the panel's row budget.
@@ -547,7 +553,9 @@ impl ListPanel {
             let start = follow_window(self.window.get(), current_at, fitted.list, list.len());
             self.window.set(start);
             let edit = self.row_edit.borrow();
-            let editing = edit.as_ref().map(|(id, edit, caret)| (id, edit, caret));
+            let editing = edit
+                .as_ref()
+                .map(|EditingRow(id, edit, caret)| (id, edit, caret));
             if let Some((_, _, caret)) = editing {
                 caret.set(None);
             }
