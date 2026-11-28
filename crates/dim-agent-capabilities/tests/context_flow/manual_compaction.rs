@@ -1093,7 +1093,7 @@ struct OpeningReads {
     armed: Arc<AtomicBool>,
     reads: Arc<std::sync::Mutex<Option<ContextReads>>>,
     timeline: Key<Timeline>,
-    identity: Key<TimelineContext>,
+    identity: Key<BranchLifecycle>,
 }
 impl OpeningReads {
     fn new(

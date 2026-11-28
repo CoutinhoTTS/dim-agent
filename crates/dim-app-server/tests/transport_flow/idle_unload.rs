@@ -150,10 +150,11 @@ struct LoadsPart(
     Loads,
     rutis::host::Key<SessionScope>,
     rutis::host::Key<dyn TimelineTreeControl>,
+    rutis::host::Key<dim_agent_runtime::SessionLifecycle>,
 );
 impl LoadsPart {
     fn new(names: &dim_agent_runtime::Names<'_>, a0: Loads) -> rutis::Result<Self> {
-        Ok(Self(a0, names.key()?, names.key()?))
+        Ok(Self(a0, names.key()?, names.key()?, names.key()?))
     }
 }
 impl rutis::host::DynPlugin for LoadsPart {
@@ -161,7 +162,7 @@ impl rutis::host::DynPlugin for LoadsPart {
         "test.loads"
     }
     fn injects(&self) -> Vec<rutis::host::TypeKey> {
-        vec![self.1.erase(), self.2.erase()]
+        vec![self.1.erase(), self.2.erase(), self.3.erase()]
     }
     fn apply<'a>(
         &'a self,
@@ -170,17 +171,21 @@ impl rutis::host::DynPlugin for LoadsPart {
         Box::pin(async move {
             let identity = ctx.require_at(&self.1)?;
             let tree = ctx.require_at(&self.2)?;
+            let lifecycle = ctx.require_at(&self.3)?;
             let state = self.0.0.clone();
+            // `restored` says the Session came from storage, not that it is
+            // leaving by idle release: the lifecycle answers that.
+            let restored = identity
+                .describe()
+                .map(|description| description.restored)
+                .unwrap_or(false);
             state.loads.lock().unwrap().push((
                 identity.session_id(),
-                identity.describe().expect("the Session is live").restored,
+                restored,
                 Arc::downgrade(&tree),
             ));
             ctx.effect(move || async move {
-                let held = identity
-                    .describe()
-                    .map(|description| description.restored)
-                    .unwrap_or(false)
+                let held = lifecycle.unloading()
                     && state
                         .held
                         .lock()

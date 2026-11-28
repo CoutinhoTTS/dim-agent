@@ -453,7 +453,13 @@ impl SessionScope {
     /// it. The values are the ones the Session was assembled from, so a part
     /// reads them without a second lookup.
     pub fn describe(&self) -> Routed<crate::config::SessionDescription> {
-        let session = self.live()?;
+        // The description stays readable while the Session closes: its values
+        // are the ones the assembly was built from, and teardown code (mounted
+        // cleanup, idle release) asks for them after the close starts.
+        let session = self
+            .session
+            .upgrade()
+            .ok_or_else(|| RouteError::SessionClosing(self.session_id.clone()))?;
         Ok(crate::config::SessionDescription {
             session_id: session.id.clone(),
             restored: session.restored,
