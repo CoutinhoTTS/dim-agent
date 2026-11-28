@@ -324,10 +324,12 @@ impl DynPlugin for ConfiguredModelPlugin {
             let description = scope.describe().map_err(|error| {
                 rutis::Error::msg(format!("Session description unavailable: {error}"))
             })?;
-            let agent_model = description.agent.model;
+            // The defaults are the selected Session model's, not the owning
+            // Agent's: the request is prepared for the Session's model.
+            let model = description.config.model.clone();
             let config = Arc::new(description.config);
             let defaults = models
-                .get(&agent_model.provider_id, &agent_model.model_id)
+                .get(&model.provider_id, &model.model_id)
                 .map_err(|error| {
                     rutis::Error::from(ErrorKind::Validation {
                         issues: vec![error.to_string()],
