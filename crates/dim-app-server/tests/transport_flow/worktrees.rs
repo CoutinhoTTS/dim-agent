@@ -2670,3 +2670,199 @@ async fn a_creation_cannot_take_the_path_a_failed_creation_rolls_back() {
     server.shutdown();
     server.join().await.unwrap();
 }
+
+/// The element of `rows` whose `key` names `value`.
+fn row<'a>(rows: &'a Value, key: &str, value: &str) -> &'a Value {
+    rows.as_array()
+        .unwrap_or_else(|| panic!("not an array: {rows}"))
+        .iter()
+        .find(|row| row[key] == json!(value))
+        .unwrap_or_else(|| panic!("no row with {key} {value}: {rows}"))
+}
+
+async fn worktree_row(client: &mut Client, task_id: &str) -> Value {
+    let listed = client.rpc("worktree.list", json!({})).await;
+    assert_ok(&listed);
+    row(&listed["result"]["worktrees"], "taskId", task_id).clone()
+}
+
+async fn catalog_row(client: &mut Client, session_id: &str) -> Value {
+    let page = client.rpc("session.catalog", json!({})).await;
+    assert_ok(&page);
+    row(&page["result"]["sessions"], "sessionId", session_id).clone()
+}
+
+async fn summary_row(client: &mut Client, session_id: &str) -> Value {
+    let page = client.rpc("session.summaries", json!({})).await;
+    assert_ok(&page);
+    row(&page["result"], "sessionId", session_id).clone()
+}
+
+fn session_ids(row: &Value) -> Vec<String> {
+    let mut ids: Vec<String> = row["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|id| id.as_str().unwrap().to_owned())
+        .collect();
+    ids.sort();
+    ids
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn managed_worktree_reports_its_source_workspace_on_every_read() {
+    let work = Work::new();
+    let server = host(&work).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let plain = client.rpc("session.create", json!({"cwd": work.repo})).await;
+    assert_ok(&plain);
+    let plain_id = plain["result"]["sessionId"].as_str().unwrap().to_owned();
+
+    let mut cases = vec![(work.repo.clone(), work.repo.clone())];
+    cases.push((work.repo.join("packages/a"), work.repo.join("packages/a")));
+    #[cfg(unix)]
+    {
+        let link = work.home.join("source-link");
+        std::os::unix::fs::symlink(work.repo.join("packages/b"), &link).unwrap();
+        cases.push((link, work.repo.join("packages/b")));
+    }
+
+    let mut created = Vec::new();
+    for (source, source_cwd) in cases {
+        let reply = client
+            .rpc("session.create", json!({"cwd": source, "worktree": {}}))
+            .await;
+        assert_ok(&reply);
+        let session_id = reply["result"]["sessionId"].as_str().unwrap().to_owned();
+        let task_id = reply["result"]["worktree"]["taskId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(
+            reply["result"]["worktree"]["sourceCwd"],
+            json!(source_cwd),
+            "{reply}"
+        );
+        let listed = worktree_row(&mut client, &task_id).await;
+        assert_eq!(listed["sourceCwd"], json!(source_cwd), "{listed}");
+        assert_eq!(listed["sessions"], json!([session_id]));
+        assert_eq!(
+            catalog_row(&mut client, &session_id).await["sourceCwd"],
+            json!(source_cwd)
+        );
+        assert_eq!(
+            summary_row(&mut client, &session_id).await["sourceCwd"],
+            json!(source_cwd)
+        );
+        created.push((task_id, session_id, source_cwd));
+    }
+
+    let plain_catalog = catalog_row(&mut client, &plain_id).await;
+    assert!(plain_catalog.get("sourceCwd").is_none(), "{plain_catalog}");
+    let plain_summary = summary_row(&mut client, &plain_id).await;
+    assert!(plain_summary.get("sourceCwd").is_none(), "{plain_summary}");
+
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let server = host(&work).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    for (task_id, session_id, source_cwd) in &created {
+        assert_eq!(
+            worktree_row(&mut client, task_id).await["sourceCwd"],
+            json!(source_cwd),
+            "the association and its source workspace survive a restart"
+        );
+        assert_eq!(
+            catalog_row(&mut client, session_id).await["sourceCwd"],
+            json!(source_cwd)
+        );
+    }
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_worktree_row_names_the_session_it_was_created_for() {
+    let work = Work::new();
+    let server = host(&work).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let source = work.repo.join("packages/a");
+    let mut created = Vec::new();
+    for _ in 0..2 {
+        let reply = client
+            .rpc("session.create", json!({"cwd": source, "worktree": {}}))
+            .await;
+        assert_ok(&reply);
+        created.push((
+            reply["result"]["worktree"]["taskId"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+            reply["result"]["worktree"]["root"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+            reply["result"]["sessionId"].as_str().unwrap().to_owned(),
+        ));
+    }
+    for (task_id, _, session_id) in &created {
+        assert_eq!(
+            worktree_row(&mut client, task_id).await["sourceCwd"],
+            json!(source),
+            "one repository may own several managed worktrees"
+        );
+        assert_eq!(
+            catalog_row(&mut client, session_id).await["sourceCwd"],
+            json!(source)
+        );
+    }
+
+    let (task_id, root, session_id) = created.pop().unwrap();
+    std::fs::write(Path::new(&root).join("marker.txt"), "marker").unwrap();
+    let shared = session(&server, &work.repo).await;
+    succeeded(
+        run(
+            &shared,
+            "read",
+            json!({"path": Path::new(&root).join("marker.txt")}),
+        )
+        .await,
+    );
+    let listed = worktree_row(&mut client, &task_id).await;
+    let mut expected = vec![session_id.clone(), shared.id().to_owned()];
+    expected.sort();
+    assert_eq!(session_ids(&listed), expected, "{listed}");
+    assert_eq!(
+        listed["sourceCwd"],
+        json!(source),
+        "a discovery association maps the worktree root, not the source workspace"
+    );
+    assert!(
+        catalog_row(&mut client, shared.id())
+            .await
+            .get("sourceCwd")
+            .is_none(),
+        "a Session outside the managed worktree names no source workspace"
+    );
+
+    assert_ok(
+        &client
+            .rpc("session.delete", json!({"sessionId": session_id}))
+            .await,
+    );
+    let listed = worktree_row(&mut client, &task_id).await;
+    assert_eq!(
+        session_ids(&listed),
+        vec![shared.id().to_owned()],
+        "{listed}"
+    );
+    assert!(
+        listed.get("sourceCwd").is_none(),
+        "without the Session it was created for, a row names no source workspace: {listed}"
+    );
+    server.shutdown();
+    server.join().await.unwrap();
+}
+

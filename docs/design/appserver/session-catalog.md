@@ -28,6 +28,8 @@ boundary. `session.summaries` keeps its contract and reads the same projection, 
   read (§4).
 - **Method.** `session.catalog` with `limit`, `cursor`, `query`, `cwd`, `withPreview` and `includeClosed` (§3.1).
 - **Lease-free.** A listing loads no Session, restores none, and starts no model, tool or MCP server (§3.4).
+- **Worktree source.** A row of a Session created in a managed worktree names the source workspace it was created
+  from (`sourceCwd`, §3.1), so a client groups worktrees with their project without stripping `.git` or running Git.
 - **Clients.** The picker pages, searches on the server and drops a pending read (§6).
 
 For a computer's active-session picker, `session.active {}` returns an array of
@@ -72,7 +74,7 @@ It does not own:
 | `withAcpHistory` | Boolean, default `false`, advertised by `session.catalog.acpHistory`. With `withAcpSessions: true`, ACP rows bypass both `withPreview` and the process-local closed exclusion, so ACP visibility is independent of Session state. All other origins keep those filters. With `withAcpSessions: false`, ACP rows remain excluded. Applied before pagination, included in the cursor digest, and never loads or reopens a Session. Existing callers that omit it are unchanged |
 | `withAutomationSessions` | Boolean, default `false`. `true` lists the Sessions whose origin is `automation` — work a saved configuration launched with no person present; `false` drops them, applied before the page boundary. It selects that class alone: it lists neither `internal` rows nor the ACP class, and `withInternal` does not list `automation` rows. What the class means and who writes it: [Session classification §3.5](session-classification.md#35-catalog-visibility) |
 | `includeClosed` | Boolean, default `false`, with the meaning `session.summaries` gives it (§3.3): `true` removes the process-local closed filter and marks a closed Session's row `closed: true`. It is part of the cursor's filter set |
-| Reply | `SessionSummary` entries, the shape `session.summaries` returns: a `SessionInfo` record — `origin` and `parentSessionId` among its fields ([Session classification](session-classification.md#33-reported-fields)) — with `preview`, `updatedAt` and `closed`, false for a Session this daemon did not close (§3.3). `nextCursor` is absent on the last page |
+| Reply | `SessionSummary` entries, the shape `session.summaries` returns: a `SessionInfo` record — `origin` and `parentSessionId` among its fields ([Session classification](session-classification.md#33-reported-fields)) — with `preview`, `updatedAt` and `closed`, false for a Session this daemon did not close (§3.3), and `sourceCwd` for a Session created in a managed worktree (§3.1 below). `nextCursor` is absent on the last page |
 
 A `cursor` that does not decode, or whose digest does not match the request's `query`, `cwd`, `withPreview`,
 `withInternal`, `withAcpSessions`, `withAcpHistory`, `withAutomationSessions` and `includeClosed`, is rejected as `invalid_params` rather than treated as the
@@ -92,6 +94,20 @@ The three classification filters prune rows while the query walks its activity i
 past its limit, so a filtered page costs one page plus the rows it hides, and visits only the `agent_sessions` row it
 already joins. They add no index: the cost and the reason are
 [Session classification §3.6](session-classification.md#36-cost-of-a-listing).
+
+**A row of a managed worktree names its source workspace.** A Session created through `session.create`'s or
+`sessions.launch`'s `worktree` option carries `sourceCwd`: the canonical source workspace that creation started from,
+as [Managed worktrees §4.1](../worktree-management.md#41-来源工作区sourcecwd) defines it. The field is derived once,
+by the App Server, from the Session's `session_worktrees` association whose `subtree` is its workspace and whose
+`root` lies under the managed worktree root; `worktree.list` rows report the same value through the same definition.
+One extra store read answers the whole page with the page's Session ids, so the listing is still bounded by the page
+and decodes no event and runs no Git. A Session with no such association, or one whose stored repository is not its
+working tree's `.git` directory, has no `sourceCwd`; a client then falls back to the row's workspace, as it does for
+every Session today. `session.summaries` returns the same rows and so the same field.
+
+The field is additive and needs no `hello.features` entry: a feature names a method or a request member an older
+daemon would refuse, while a client that does not read `sourceCwd` ignores it, and one that reads it sees an absent
+field on every daemon that does not answer it.
 
 ### 3.2 Order, cursor and paging
 
@@ -223,8 +239,10 @@ Timeline: the catalog is display data for a picker, which
 | `hello.features` (App Server) | The method list a client discovers the catalog through: the catalog is listed under the conditions that list `session.summaries`, plus the native-store condition `session.fork` also requires |
 | Agents' catalog read | The agent filtering, and the protocol-version bound: a Session is listed when its recorded version does not exceed the connection's, as `session.summaries` applies it |
 | Agents' index and the connection hub | The live `running` and `attachedClients` of the listed Sessions, read from the process's state without a lease, as `session.summaries` reads them |
+| [Managed worktrees](../worktree-management.md#41-来源工作区sourcecwd) | The managed worktree root, and the creation association of each listed Session (`session_worktrees` joined with the Session's workspace), from which `sourceCwd` is derived once (§3.1). Read after the page, for the page's Session ids, and absent where the process has no managed root |
 
-No Session facade call, no lease and no other plugin service is used.
+No Session facade call and no lease. The page read itself uses no other plugin service; Agents fills `sourceCwd` from
+the ManagedWorktrees part after the page is read, as it fills `running` and `closed` from the process's own state.
 
 ## 6. Clients
 
@@ -348,6 +366,10 @@ page boundary. The CLI's `/resume` owns its scopes and the key that cycles them
   Sessions as today.
 - A Session whose `main` ends in a full `context/compaction` is listed with its stored preview without decoding that
   event.
+- A Session created in a managed worktree lists with `sourceCwd` equal to the canonical source workspace, and
+  `session.summaries` and `worktree.list` report the same value; a worktree of a repository subdirectory reports that
+  subdirectory, and one launched through a symlinked path reports its real path. A Session with no managed worktree
+  association has no `sourceCwd`.
 - A listing taken while the Session is idle unloaded replies the same stored fields as while it is loaded, reads it
   as not running, and starts no model, tool or MCP server.
 - `session.summaries` keeps its reply shape for protocol v3; its contents widen to the Sessions of every recorded version at or below the connection's.
