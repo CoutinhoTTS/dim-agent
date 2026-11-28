@@ -4187,6 +4187,8 @@ async fn a_client_cancel_from_another_branch_leaves_the_owning_branch_turn_runni
     // request joins the branch's `open` and is refused `busy`; the barrier
     // committed with it keeps the refusal's `delivered` from being
     // dispatched, so `open` still holds the member when the client cancels.
+    // The cut must not land inside the delegation turn's model output.
+    idle(&mut client, &lead).await;
     let history = client
         .rpc(
             "session.history",
