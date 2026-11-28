@@ -25,9 +25,7 @@ use dim_agent_capabilities::{
     },
 };
 use dim_agent_runtime::{AgentBuilder, CAPABILITY_RELOADING, Names, SessionConfig, SessionScope};
-use dim_agent_types::{
-    PendingRequestSummary, ToolCall, ToolDefinition, ToolResult, ToolSource,
-};
+use dim_agent_types::{PendingRequestSummary, ToolCall, ToolDefinition, ToolResult, ToolSource};
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use serde::{Deserialize, Serialize};
