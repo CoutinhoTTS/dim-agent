@@ -766,5 +766,10 @@
       "item": "DimOAuth"
     }
   ],
-  "removed": []
+  "removed": [
+    "agentConfig",
+    "sessionConfig",
+    "sessionIdentity",
+    "timelineIdentity"
+  ]
 }

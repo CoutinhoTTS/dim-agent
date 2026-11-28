@@ -107,11 +107,19 @@ fn retired(root: &std::path::Path, catalog: &ServiceCatalog) -> Result<()> {
     let layer = xtask_check::access::load(root)?;
     // A catalog name is known at the process, as a shared name, or inside an
     // instance group: `key_in` answers `OutsideInstance` for the last.
-    // `Catalog::name_key` answers a key for any name, so the catalog cannot
-    // tell a retired name that came back from one that never existed; the
-    // guard covers the names it can (global keys and shared names) and the
-    // gap is recorded in #2025.
-    let known = |name: &str| catalog.key(name).is_some() || catalog.is_shared(name);
+    // `key_in` answers `OutsideInstance` for a name registered inside an
+    // instance group and `Ok` for anything the process can resolve - including
+    // a name nobody registered, because the catalog synthesizes a bridge key
+    // for every name. So a retired instance name is refused, while a name that
+    // was never registered is accepted; a retired *global* name that came back
+    // still answers `Ok` and is not detected, which #2025 records.
+    let build = rutis_loader::resolve::Build::default();
+    let known = |name: &str| {
+        matches!(
+            catalog.key_in(name, &build),
+            Err(rutis_loader::LoaderError::OutsideInstance { .. })
+        )
+    };
     let _ = &known;
     let back: Vec<&String> = layer.removed.iter().filter(|name| known(name)).collect();
     if !back.is_empty() {
@@ -630,20 +638,25 @@ mod retired_tests {
     use super::*;
 
     #[test]
-    fn a_retired_shared_name_is_refused() {
+    fn a_retired_instance_name_is_refused_and_an_unknown_one_is_accepted() {
         let directory = std::env::temp_dir().join(format!("dim-retired-{}", std::process::id()));
         std::fs::create_dir_all(directory.join("xtask")).unwrap();
-        // `timelineStore` is shared in the runtime catalog, which the guard
-        // covers; an instance-only registration is the gap #2025 records.
         std::fs::write(
             directory.join("xtask/access-layer.json"),
-            r#"{"allow": [], "removed": ["timelineStore"]}"#,
+            r#"{"allow": [], "removed": ["sessionScope"]}"#,
         )
         .unwrap();
         let catalog = dim_agent_runtime::names::catalog();
         let error = retired(&directory, &catalog).expect_err("an instance name is covered");
-        assert!(error.to_string().contains("timelineStore"), "{error}");
+        assert!(error.to_string().contains("sessionScope"), "{error}");
 
+        // A name nobody registered is accepted.
+        std::fs::write(
+            directory.join("xtask/access-layer.json"),
+            r#"{"allow": [], "removed": ["nobodyRegistersThis"]}"#,
+        )
+        .unwrap();
+        retired(&directory, &catalog).expect("a name nobody registered is accepted");
         let _ = std::fs::remove_dir_all(&directory);
     }
 }
