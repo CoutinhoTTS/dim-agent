@@ -478,6 +478,12 @@ fn settings_shows_no_suggestion_row_without_the_methods() {
             &compaction,
             json!({"revision":"r1","document":{"default":"auto"}}),
         );
+        // The capacity probe the compaction row's read resolves with
+        // (#2235 PR 1b r4): the usage fact answers unknown on this daemon.
+        let usage = wire.read("session.context.usage");
+        wire.send(json!({"jsonrpc":"2.0","id":usage["id"],"error":{
+            "code":-32601,"message":"Unknown method",
+            "data":{"appError":"unknown_method"}}}));
         let read = wire.read("settings.read");
         assert_eq!(read["params"]["source"], "prompts");
         wire.reply(&read, json!({"revision":"r1","document":{}}));
@@ -528,6 +534,12 @@ fn settings_toggles_the_switch_through_the_daemon() {
             &compaction,
             json!({"revision":"r1","document":{"default":"auto"}}),
         );
+        // The capacity probe the compaction row's read resolves with
+        // (#2235 PR 1b r4): the usage fact answers unknown on this daemon.
+        let usage = wire.read("session.context.usage");
+        wire.send(json!({"jsonrpc":"2.0","id":usage["id"],"error":{
+            "code":-32601,"message":"Unknown method",
+            "data":{"appError":"unknown_method"}}}));
         // `/settings` also reads the prompt texts when it opens.
         let prompts = wire.read("settings.read");
         assert_eq!(prompts["params"]["source"], "prompts");
