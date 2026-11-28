@@ -1,5 +1,6 @@
 use super::{PreparedWorktree, SessionStore, WorktreeCreation, WorktreeDirectory};
 use crate::protocol::SessionOrigin;
+use dim_agent_capabilities::file_access::WorktreeAssociation;
 use dim_agent_runtime::{AgentError, ReplyLanguage, SessionConfig};
 use dim_agent_types::grant::{GrantKind, GrantMode};
 use rutis_bridge::session::{Error, HostDispatch, Reply, Value};
@@ -157,8 +158,7 @@ impl Store {
     pub fn created_worktrees(
         &self,
         sessions: Vec<String>,
-    ) -> impl Future<Output = Result<Vec<dim_agent_capabilities::file_access::WorktreeAssociation>>>
-    {
+    ) -> impl Future<Output = Result<Vec<WorktreeAssociation>>> {
         let store = self.0.clone();
         async move { store.created_worktrees(&sessions).await }
     }
@@ -291,12 +291,13 @@ struct Root {
 struct Sessions {
     session_ids: Vec<String>,
 }
+
 /// The `createdWorktrees` reply: one association per Session that was created
 /// with one, each with the paths as stored.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct CreatedWorktreesReply {
-    associations: Vec<dim_agent_capabilities::file_access::WorktreeAssociation>,
+    associations: Vec<WorktreeAssociation>,
 }
 
 #[derive(Deserialize)]
