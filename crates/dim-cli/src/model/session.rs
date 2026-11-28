@@ -54,12 +54,15 @@ pub struct SuggestionSetting {
 }
 
 /// The `compaction` source as `settings.read` and `settings.update` answer
-/// it (#2235 PR 1b): the revision the next write expects, and the document
-/// whose exact `<provider>/<model>` keys the settings row edits.
+/// it (#2235 PR 1b): the revision the next write expects, the document
+/// whose exact `<provider>/<model>` keys the settings row edits, and the
+/// context window the current model shapes with when the read could
+/// compute one — the row's floor and capacity labels shape against it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CompactionSetting {
     pub revision: String,
     pub document: dim_agent_types::compaction_settings::CompactionSettings,
+    pub capacity: Option<u64>,
 }
 
 /// One field of the `prompts` source.

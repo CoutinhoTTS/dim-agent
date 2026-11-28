@@ -622,24 +622,41 @@ Reset 要求确认后把两个布尔值都写为 false。Off 可保留无效的�
 ## 压缩窗口设置
 
 `/settings` 在 Interface 行尾部、Prompts 分组之前提供 `Compaction window` 行（#2235 PR 1b）。
-行显示当前模型生效的窗口：按运行时自己的解析顺序读取守护进程 `compaction` 设置源——先精确的
-`<provider>/<model>` 键，再裸 `<model>` 键，再 `default`；文档未设置 `default` 时为 `auto`。
-没有模型生效时，或守护进程不提供 `settings.read`/`settings.update`
-时，行显示 `Not available` 并拒绝编辑。Enter 打开该行的行内单行编辑器，编辑精确键：文本为
-`auto`、token 数（如 `128000`、`400k`）或百分比（如 `40%`）；畸形值就地拒绝。Enter 保存到精确键，
-空提交在键存在时删除它，行上按 `r` 同样删除，Esc 只退出编辑器回到面板列表而不关闭面板。
+行只有一条，主值是本会话当前模型生效的窗口。解析按运行时自己的顺序读取守护进程 `compaction`
+设置源——先精确的 `<provider>/<model>` 键，再裸 `<model>` 键，再 `default`；文档未设置 `default`
+时为 `auto`——并按模型容量塑形；启动的 `--autocompact` 采用优先于已保存偏好。生效窗口与已保存
+偏好不同时，同一行在主值后附上已保存的值与原因：`set at startup`（启动时显式给了值，包括显式
+auto）、`raised to the floor`（已保存窗口低于塑形下限）或 `over capacity`（已保存窗口超出模型容量，
+回退模型默认塑形）；两者相同则只显一个值。没有模型生效时，或守护进程不提供
+`settings.read`/`settings.update` 时，行显示 `Not available` 并拒绝编辑。
+
+```text
+Settings
+  Prompt suggestion    on
+> Compaction window    6400 · saved 4% (raised to the floor)
+  Prompts
+  ...
+Enter edit · r reset
+```
+
+Enter 打开该行的行内单行编辑器，编辑的是精确键的已保存偏好——编辑器不改启动覆盖，启动优先级不变。
+草稿在详情列内横向滚动，光标停在草稿的编辑位置；编辑期间提示行为
+`Enter save the saved preference · Esc cancel`。文本为 `auto`、token 数（如 `128000`、`400k`）或
+百分比（如 `40%`）。Enter 先校验再保存：畸形值就地拒绝，草稿与光标原样保留，拒绝原因显示在列表下方，
+下一次击键时消失。合法时 Enter 保存到精确键，空提交在键存在时删除它，行上按 `r` 同样删除，Esc
+只退出编辑器回到面板列表而不关闭面板。编辑中途模型切换时草稿作废，行恢复为新模型的值。
 删除从不动 `default` 或其他模型的条目。每次写都先读取 revision 与文档，用 `settings.update`
-写回整份文档，所以并发修改是被报告的，而不是被覆盖的。写入的值低于当前模型的塑形下限时，
-保存那一刻行内报告一次抬升后的窗口
+写回整份文档，所以并发修改是被报告的，而不是被覆盖的
 （[ContextCompaction §5.1.1](plugins/ContextCompaction.md#511-持久化窗口2235-pr-1b)）。
 
 ```text
 Settings
   Prompt suggestion    on
-> Compaction window    40%
+> Compaction window    45▌
   Prompts
   ...
-Enter edit · r reset
+Compaction window: compaction window must be "auto", a positive percentage of at most 100% or a positive token count
+Enter save the saved preference · Esc cancel
 ```
 
 ## 管理界面

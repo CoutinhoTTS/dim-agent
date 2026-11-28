@@ -284,6 +284,13 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Compaction window" => "Kompaktierungsfenster",
         "Enter edit · r reset" => "Enter bearbeiten · r zurücksetzen",
         "Compaction window: {error}" => "Kompaktierungsfenster: {error}",
+        "Enter save the saved preference · Esc cancel" => {
+            "Enter gespeicherte Vorgabe speichern · Esc abbrechen"
+        }
+        "set at startup" => "beim Start gesetzt",
+        "raised to the floor" => "auf die Untergrenze angehoben",
+        "over capacity" => "über der Kapazität",
+        "{main} · saved {literal} ({reason})" => "{main} · gespeichert {literal} ({reason})",
         "Compaction settings are not available" => {
             "Kompaktierungseinstellungen sind nicht verfügbar"
         }

@@ -28,7 +28,7 @@
 //! ```
 
 use crate::model::session::{PromptField, PromptSetting, SubmitMode};
-use crate::ui::i18n::t;
+use crate::ui::i18n::{t, tf};
 use crate::ui::line_input::LineInput;
 use crate::ui::list_panel::{Event, Item, ListPanel};
 use crate::ui::prompts::Effect;
@@ -71,10 +71,126 @@ pub struct Values {
 /// `<provider>/<model>` key first, then the bare `<model>` key, then
 /// `default` — and the exact key's configured window when the document
 /// carries one, which editing writes and deleting targets (#2235 PR 1b).
+///
+/// `capacity` is the context window the model shapes its compaction with,
+/// when the daemon could read it; the startup fields are the adopted
+/// Session's compaction choice (#2235 PR 1b r4): an explicit startup window
+/// exempts the model from the document, and the row says so beside the
+/// value rather than reading the document as the window in force.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CompactionRow {
     pub effective: CompactionWindowSpec,
     pub entry: Option<CompactionWindowSpec>,
+    /// The model's context window in tokens, when the read could shape
+    /// against one.
+    pub capacity: Option<u64>,
+    /// The adopted startup compaction window in tokens; with
+    /// `startup_window_explicit` it holds no value because an explicit
+    /// `auto` carries no number.
+    pub startup_window: Option<u64>,
+    /// The startup choice was an explicit `auto` (#2235 PR 1b).
+    pub startup_window_explicit: bool,
+}
+
+/// The window in force as one comparable value: `auto` when the model
+/// derives it, else the tokens it fires at.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Window {
+    Auto,
+    Tokens(u64),
+}
+
+impl Window {
+    fn text(&self) -> String {
+        match self {
+            Window::Auto => "auto".to_owned(),
+            Window::Tokens(tokens) => tokens.to_string(),
+        }
+    }
+}
+
+impl CompactionRow {
+    /// The window the document resolves for the model after shaping, and
+    /// the reason shaping changed it when it did. Both are `None` when the
+    /// capacity needed to shape is unknown.
+    fn shaped_saved(&self) -> (Option<Window>, Option<&'static str>) {
+        use dim_agent_types::compaction_settings::ShapedWindow;
+        let Some(capacity) = self.capacity else {
+            return (None, None);
+        };
+        match dim_agent_types::compaction_settings::shape_compaction_window(self.effective, capacity)
+        {
+            ShapedWindow::ModelDerived => match self.effective {
+                CompactionWindowSpec::Tokens(_) => {
+                    (Some(Window::Auto), Some("over capacity"))
+                }
+                _ => (Some(Window::Auto), None),
+            },
+            ShapedWindow::Shaped {
+                tokens,
+                raised_from,
+            } => (
+                Some(Window::Tokens(tokens)),
+                raised_from.map(|_| "raised to the floor"),
+            ),
+        }
+    }
+
+    /// The window the literal means without shaping: `auto` and a token
+    /// count resolve, a percentage does not without its capacity.
+    fn literal_window(&self) -> Option<Window> {
+        match self.effective {
+            CompactionWindowSpec::Auto => Some(Window::Auto),
+            CompactionWindowSpec::Tokens(tokens) => Some(Window::Tokens(tokens)),
+            CompactionWindowSpec::Percent(_) => None,
+        }
+    }
+
+    /// The row's detail: the window in force, and — when the saved
+    /// preference is not what runs — the saved literal with why (#2235 PR
+    /// 1b): the startup override wins over it, the floor raised it, or it
+    /// fell back to the model's default over capacity. One value only when
+    /// the two are the same.
+    pub fn detail(&self) -> String {
+        let literal = self.effective.display();
+        let (shaped, shape_reason) = self.shaped_saved();
+        let startup = if self.startup_window_explicit {
+            Some(Window::Auto)
+        } else {
+            self.startup_window.map(Window::Tokens)
+        };
+        let Some(window) = startup.or(shaped).or_else(|| self.literal_window()) else {
+            return literal;
+        };
+        let main = window.text();
+        match startup {
+            None => match shape_reason {
+                None => main,
+                Some(reason) => tf(
+                    "{main} · saved {literal} ({reason})",
+                    &[
+                        ("main", &main),
+                        ("literal", &literal),
+                        ("reason", t(reason)),
+                    ],
+                ),
+            },
+            Some(_) => {
+                let saved = shaped.or_else(|| self.literal_window());
+                if saved == Some(window) {
+                    return main;
+                }
+                tf(
+                    "{main} · saved {literal} ({reason})",
+                    &[
+                        ("main", &main),
+                        ("literal", &literal),
+                        ("reason", t("set at startup")),
+                    ],
+                )
+            }
+        }
+    }
 }
 
 /// One row: a switch flips in place, a link opens its picker.
@@ -190,16 +306,6 @@ fn hint_for(setting: Setting) -> &'static str {
     }
 }
 
-/// The compaction row's value text and whether Enter may edit it: the
-/// window in force for the current model, or the unavailable text when the
-/// source is unread or there is no model (#2235 PR 1b).
-fn compaction_detail(state: Option<CompactionRow>) -> (String, bool) {
-    match state {
-        Some(row) => (row.effective.display(), true),
-        None => (t("Not available").to_owned(), false),
-    }
-}
-
 fn prompt_origin(prompt: Option<bool>) -> String {
     match prompt {
         Some(true) => format!("{} ›", t("custom")),
@@ -216,6 +322,10 @@ pub struct SettingsPanel {
     compaction: Option<CompactionRow>,
     /// The row's inline editor while Enter has it open.
     compaction_edit: Option<LineInput>,
+    /// The validation error the last Enter answered with, drawn under the
+    /// list until the draft changes or the editor closes (#2235 PR 1b):
+    /// an invalid value never reaches the save.
+    compaction_error: Option<String>,
 }
 
 impl SettingsPanel {
@@ -282,7 +392,9 @@ impl SettingsPanel {
             ));
         }
         {
-            let (detail, _) = compaction_detail(values.compaction);
+            let detail = values
+                .compaction
+                .map_or_else(|| t("Not available").to_owned(), |row| row.detail());
             items.push(row(Setting::Compaction, "Compaction window", detail));
         }
         items.push(Item::heading(t("Prompts")));
@@ -312,19 +424,57 @@ impl SettingsPanel {
             prompts: values.prompts,
             compaction: values.compaction,
             compaction_edit: None,
+            compaction_error: None,
         }
     }
 
     /// A paste goes into the inline editor while it is open, else the
     /// filter.
     pub fn paste(&mut self, text: &str) {
-        if let Some(input) = &mut self.compaction_edit {
+        if self.compaction_edit.is_some() {
+            let input = self.compaction_edit.as_mut().expect("checked");
             input.paste(text);
-            self.list
-                .set_detail(Setting::Compaction.id(), input.text().to_owned());
+            self.sync_edit();
         } else {
             self.list.paste(text);
         }
+    }
+
+    /// The editor's draft into the row's detail and caret, and clears the
+    /// validation error: it answers one submission, not the next draft.
+    fn sync_edit(&mut self) {
+        let input = self.compaction_edit.as_ref().expect("the editor is open");
+        self.list.set_row_edit(
+            Setting::Compaction.id(),
+            Some(crate::ui::rows::RowEdit::new(input.text(), input.cursor())),
+        );
+        self.compaction_error = None;
+    }
+
+    /// Closes the editor: the row returns to its read detail, the caret and
+    /// the error go with the draft.
+    fn close_edit(&mut self) {
+        self.compaction_edit = None;
+        self.compaction_error = None;
+        self.list.set_row_edit(Setting::Compaction.id(), None);
+        let detail = self
+            .compaction
+            .map_or_else(|| t("Not available").to_owned(), |row| row.detail());
+        self.list.set_detail(Setting::Compaction.id(), detail);
+        self.set_hint();
+    }
+
+    /// Drops the draft when the model it was bound to changes: saving it
+    /// would write one model's entry into another's key (#2235 PR 1b), so
+    /// the editor closes and the row reads fresh.
+    pub fn cancel_compaction_edit(&mut self) {
+        if self.compaction_edit.is_some() {
+            self.close_edit();
+        }
+    }
+
+    pub fn editing_compaction(&self) -> bool {
+        self.compaction_edit.is_some()
     }
 
     /// Shows the compaction row's read state; while its editor is open the
@@ -332,7 +482,9 @@ impl SettingsPanel {
     pub fn set_compaction(&mut self, state: CompactionRow) {
         self.compaction = Some(state);
         if self.compaction_edit.is_none() {
-            let (detail, _) = compaction_detail(self.compaction);
+            let detail = self
+                .compaction
+                .map_or_else(|| t("Not available").to_owned(), |row| row.detail());
             self.list.set_detail(Setting::Compaction.id(), detail);
         }
     }
@@ -340,10 +492,13 @@ impl SettingsPanel {
     /// Shows that the compaction source could not be read.
     pub fn set_compaction_unavailable(&mut self) {
         self.compaction = None;
-        if self.compaction_edit.is_none() {
-            let (detail, _) = compaction_detail(None);
-            self.list.set_detail(Setting::Compaction.id(), detail);
+        if self.compaction_edit.is_some() {
+            // The row's entry can no longer be written, so the draft has no
+            // key left to land in (#2235 PR 1b).
+            self.close_edit();
         }
+        self.list
+            .set_detail(Setting::Compaction.id(), t("Not available"));
     }
 
     /// Shows a value that was read after the panel opened.
@@ -393,26 +548,40 @@ impl SettingsPanel {
         if self.compaction_edit.is_some() {
             match key.code {
                 KeyCode::Enter => {
-                    let input = self.compaction_edit.take().expect("checked");
-                    let (detail, _) = compaction_detail(self.compaction);
-                    self.list.set_detail(Setting::Compaction.id(), detail);
-                    self.set_hint();
-                    return Effect::SaveCompaction(input.text().to_owned());
+                    let text = self
+                        .compaction_edit
+                        .as_ref()
+                        .expect("checked")
+                        .text()
+                        .to_owned();
+                    let trimmed = text.trim();
+                    // The draft validates before it leaves the editor: an
+                    // invalid value never reaches the save, and the draft
+                    // stays where the mistake is (#2235 PR 1b). An empty
+                    // submission is the documented removal of the exact
+                    // key, not a value.
+                    if !trimmed.is_empty()
+                        && let Err(error) =
+                            dim_agent_types::compaction_settings::CompactionWindowSpec::parse(
+                                trimmed,
+                            )
+                    {
+                        self.compaction_error = Some(error.to_string());
+                        return Effect::None;
+                    }
+                    self.close_edit();
+                    return Effect::SaveCompaction(text);
                 }
                 KeyCode::Esc => {
                     // Inline editing's Esc leaves the editor for the panel
                     // list; the panel stays open (#2235 PR 1b B1).
-                    self.compaction_edit = None;
-                    let (detail, _) = compaction_detail(self.compaction);
-                    self.list.set_detail(Setting::Compaction.id(), detail);
-                    self.set_hint();
+                    self.close_edit();
                     return Effect::None;
                 }
                 _ => {
                     let input = self.compaction_edit.as_mut().expect("checked");
                     input.handle_key(key);
-                    self.list
-                        .set_detail(Setting::Compaction.id(), input.text().to_owned());
+                    self.sync_edit();
                     return Effect::None;
                 }
             }
@@ -428,10 +597,15 @@ impl SettingsPanel {
             if key.mods.0 == 0 && key.code == KeyCode::Enter {
                 let exact = self.compaction.and_then(|row| row.entry);
                 let input = LineInput::new(&exact.map_or(String::new(), |spec| spec.display()));
-                self.list
-                    .set_detail(Setting::Compaction.id(), input.text().to_owned());
                 self.compaction_edit = Some(input);
-                self.list.set_hint(t("Enter save · Esc cancel").to_owned());
+                self.compaction_error = None;
+                self.sync_edit();
+                // The detail holds the draft alone: editing writes the
+                // saved preference, never the window in force the row
+                // shows otherwise (#2235 PR 1b).
+                self.list.set_detail(Setting::Compaction.id(), String::new());
+                self.list
+                    .set_hint(t("Enter save the saved preference · Esc cancel").to_owned());
                 return Effect::None;
             }
         }
@@ -473,7 +647,30 @@ impl SettingsPanel {
         self.list.set_hint(t(hint_for(self.selected())).to_owned());
     }
 
+    /// Where the terminal cursor goes in the rendered rows of `width`
+    /// columns: the inline editor's caret, or nothing when no edit is open.
+    pub fn cursor(&self, width: usize) -> Option<(usize, usize)> {
+        if self.compaction_edit.is_none() {
+            return None;
+        }
+        self.list.cursor(width)
+    }
+
     pub fn render(&self, width: usize, rows: usize, p: &Palette) -> Vec<String> {
-        self.list.render(width, rows, p)
+        let footer = self
+            .compaction_error
+            .as_ref()
+            .map(|error| {
+                let inner = width.saturating_sub(4).max(1);
+                vec![crate::ui::theme::ansi::fg(
+                    &crate::ui::text::truncate_cells(
+                        &tf("Compaction window: {error}", &[("error", error)]),
+                        inner,
+                    ),
+                    &p.danger,
+                )]
+            })
+            .unwrap_or_default();
+        self.list.render_with_footer(width, rows, p, &footer)
     }
 }

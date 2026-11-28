@@ -280,6 +280,13 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Compaction window" => "Ventana de compactación",
         "Enter edit · r reset" => "Enter editar · r restablecer",
         "Compaction window: {error}" => "Ventana de compactación: {error}",
+        "Enter save the saved preference · Esc cancel" => {
+            "Enter guardar la preferencia guardada · Esc cancelar"
+        }
+        "set at startup" => "establecido al iniciar",
+        "raised to the floor" => "elevado al mínimo",
+        "over capacity" => "sobre la capacidad",
+        "{main} · saved {literal} ({reason})" => "{main} · guardado {literal} ({reason})",
         "Compaction settings are not available" => {
             "Los ajustes de compactación no están disponibles"
         }

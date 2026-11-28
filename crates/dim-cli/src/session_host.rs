@@ -2371,6 +2371,22 @@ impl Worker {
                         .await
                         .map_err(|error| error.to_string())
                         .and_then(compaction_setting);
+                    // The read resolves the row against the current model:
+                    // its capacity — the snapshot first, then the catalog
+                    // (#2235 PR 1b r4) — shapes the floor and capacity
+                    // labels before the row ever draws them.
+                    let result = match result {
+                        Ok(mut setting) => {
+                            if let Some(model) = self.model.as_ref() {
+                                let provider_id = model.provider_id.clone();
+                                let model_id = model.model_id.clone();
+                                setting.capacity =
+                                    self.compaction_window(&provider_id, &model_id).await;
+                            }
+                            Ok(setting)
+                        }
+                        Err(error) => Err(error),
+                    };
                     self.send(Update::CompactionSetting {
                         result,
                         raised: None,
@@ -2420,6 +2436,13 @@ impl Worker {
                     .await
                     .map_err(|error| error.to_string())
                     .and_then(compaction_setting);
+                let result = match result {
+                    Ok(mut setting) => {
+                        setting.capacity = self.compaction_window(&provider_id, &model_id).await;
+                        Ok(setting)
+                    }
+                    Err(error) => Err(error),
+                };
                 self.send(Update::CompactionSetting { result, raised });
             }
             Command::ReadPromptSettings => {
@@ -6313,7 +6336,11 @@ fn compaction_setting(value: serde_json::Value) -> Result<CompactionSetting, Str
         .ok_or_else(|| "compaction settings response has no document".to_string())?;
     let document = serde_json::from_value(document)
         .map_err(|error| format!("compaction settings: {error}"))?;
-    Ok(CompactionSetting { revision, document })
+    Ok(CompactionSetting {
+        revision,
+        document,
+        capacity: None,
+    })
 }
 
 /// The `runtime.*` calls a change makes, in order: the configuration write

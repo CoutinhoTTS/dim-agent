@@ -1074,29 +1074,51 @@ The command menu is unchanged: the entry lives inside `/settings`, not as a new 
 ## Compaction window settings
 
 `/settings` lists the `Compaction window` row at the tail of the Interface
-rows, before the Prompts section (#2235 PR 1b). The row shows the window in force for the current model,
-read from the daemon's `compaction` settings source with the runtime's own resolution order: the exact
-`<provider>/<model>` key first, then the bare `<model>` key, then `default`, and a default the document
-never sets is `auto`. Without a model in force, or when the daemon
+rows, before the Prompts section (#2235 PR 1b). The row is one line, and its main value is the
+window in force for this session's current model. The resolution reads the daemon's `compaction`
+settings source with the runtime's own order — the exact `<provider>/<model>` key first, then the
+bare `<model>` key, then `default`, and a default the document never sets is `auto` — shaped by the
+model's capacity, and a startup `--autocompact` adoption outranks the saved preference. When the
+window in force is not the saved preference, the same line follows the main value with the saved
+value and why they differ: `set at startup` (an explicit startup window or the explicit `auto`),
+`raised to the floor` (the saved window sits below the shaping floor) or `over capacity` (the saved
+window exceeds the model's capacity, so the window falls back to the model's default shaping); when
+they agree the line shows the one value. Without a model in force, or when the daemon
 serves no `settings.read`/`settings.update`, the row shows `Not available` and refuses
-edits. Enter opens the row's inline single-line editor for the exact key: the text is
-`auto`, a token count such as `128000` or `400k`, or a percentage such as `40%`; a
-malformed value is refused in place. Enter saves to the exact key, an empty submission
-removes it when it exists, `r` on the row does the same, and Esc leaves the editor for
-the panel list without closing the panel. A removal never touches `default` or another
-model's entries. Every write reads the revision and the document first and writes the
-whole document back with `settings.update`, so a concurrent change is reported rather
-than overwritten. When the written value sits below the shaping floor of the current
-model, the row reports the raised window once at save time
+edits.
+
+```text
+Settings
+  Prompt suggestion    on
+> Compaction window    6400 · saved 4% (raised to the floor)
+  Prompts
+  ...
+Enter edit · r reset
+```
+
+Enter opens the row's inline single-line editor, whose draft is the saved preference of the exact
+key — the editor never edits the startup override, and the startup priority is unchanged. The draft
+scrolls horizontally within the detail column and the caret sits at the draft's editing position;
+the hint row reads `Enter save the saved preference · Esc cancel` for the edit's duration. The text
+is `auto`, a token count such as `128000` or `400k`, or a percentage such as `40%`. Enter validates
+before saving: a malformed value is refused in place, the draft and the caret stay where they are
+and the rejection is reported under the list until the next keystroke. A valid Enter saves to the
+exact key, an empty submission removes it when it exists, `r` on the row does the same, and Esc
+leaves the editor for the panel list without closing the panel. A model switch while the editor is
+open discards the draft and reverts the row to the new model's value. A removal never touches
+`default` or another model's entries. Every write reads the revision and the document first and
+writes the whole document back with `settings.update`, so a concurrent change is reported rather
+than overwritten
 ([ContextCompaction §5.1.1](plugins/ContextCompaction.md#511-the-persisted-window-2235-pr-1b)).
 
 ```text
 Settings
   Prompt suggestion    on
-> Compaction window    40%
+> Compaction window    45▌
   Prompts
   ...
-Enter edit · r reset
+Compaction window: compaction window must be "auto", a positive percentage of at most 100% or a positive token count
+Enter save the saved preference · Esc cancel
 ```
 
 ## Management surfaces

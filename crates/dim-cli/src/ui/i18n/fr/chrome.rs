@@ -274,6 +274,13 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Compaction window" => "Fenêtre de compaction",
         "Enter edit · r reset" => "Entrée modifier · r réinitialiser",
         "Compaction window: {error}" => "Fenêtre de compaction : {error}",
+        "Enter save the saved preference · Esc cancel" => {
+            "Entrée enregistrer la préférence sauvegardée · Échap annuler"
+        }
+        "set at startup" => "défini au démarrage",
+        "raised to the floor" => "relevé au plancher",
+        "over capacity" => "au-delà de la capacité",
+        "{main} · saved {literal} ({reason})" => "{main} · sauvegardé {literal} ({reason})",
         "Compaction settings are not available" => {
             "Les réglages de compaction ne sont pas disponibles"
         }

@@ -1543,6 +1543,10 @@ struct App {
     /// `/settings` compaction row writes its exact key for (#2235 PR 1b).
     compaction_setting: Option<CompactionSetting>,
     compaction_model: Option<(String, String)>,
+    /// The adopted configuration as `Update::Ready` last reported it: the
+    /// compaction row reads the startup compaction choice out of it to tell
+    /// the window in force from the saved preference (#2235 PR 1b r4).
+    compaction_adopted: Option<crate::wire::Configuration>,
     /// The `prompts` source as last read or written.
     prompt_setting: Option<PromptSetting>,
     /// A draft a refused prompt write kept, for the next edit of its field.
@@ -1952,6 +1956,7 @@ impl App {
             suggestion_flip: false,
             compaction_setting: None,
             compaction_model: None,
+            compaction_adopted: None,
             prompt_setting: None,
             prompt_draft: None,
             pending_prompt: None,
@@ -2747,14 +2752,48 @@ impl App {
                 ],
             )),
             Update::Ready(configuration) => {
+                // The editor's draft is bound to the model it opened on:
+                // saving it after a switch would write one model's entry
+                // into another's key, so a switch discards it (#2235 PR 1b
+                // E3). The row re-reads, because the capacity it shapes
+                // against is the new model's.
+                let switched = self.compaction_model.as_ref().is_some_and(|shown| {
+                    *shown != (configuration.provider_id.clone(), configuration.model_id.clone())
+                });
+                if switched && let Some(Prompt::Settings(panel)) = &mut self.prompt {
+                    panel.cancel_compaction_edit();
+                }
+                let read = switched
+                    && self.compaction_setting.is_some()
+                    && matches!(&self.prompt, Some(Prompt::Settings(_)));
                 self.compaction_model = Some((
                     configuration.provider_id.clone(),
                     configuration.model_id.clone(),
                 ));
+                self.compaction_adopted = Some(configuration.clone());
                 self.label = Some(ModelLabel::new(&configuration));
+                if read {
+                    self.compaction_setting = None;
+                    self.host.send(Command::ReadCompactionSetting);
+                }
+                if switched {
+                    let row = self.compaction_row();
+                    if let Some(Prompt::Settings(panel)) = &mut self.prompt {
+                        if let Some(row) = row {
+                            panel.set_compaction(row);
+                        } else {
+                            panel.set_compaction_unavailable();
+                        }
+                    }
+                }
             }
             Update::NoModel => {
+                if let Some(Prompt::Settings(panel)) = &mut self.prompt {
+                    panel.cancel_compaction_edit();
+                    panel.set_compaction_unavailable();
+                }
                 self.compaction_model = None;
+                self.compaction_adopted = None;
                 self.label = None;
             }
             Update::ModelFeatures {
@@ -5594,7 +5633,21 @@ impl App {
             .models
             .get(&format!("{provider_id}/{model_id}"))
             .copied();
-        Some(crate::ui::settings_panel::CompactionRow { effective, entry })
+        // The startup compaction choice belongs to the adopted session,
+        // not the document: an explicit startup window exempts the model
+        // from it, and the row says so rather than dressing the document
+        // up as the window in force (#2235 PR 1b E7).
+        let adopted = self.compaction_adopted.as_ref().filter(|adopted| {
+            adopted.provider_id == *provider_id && adopted.model_id == *model_id
+        });
+        Some(crate::ui::settings_panel::CompactionRow {
+            effective,
+            entry,
+            capacity: setting.capacity,
+            startup_window: adopted.and_then(|adopted| adopted.auto_compact_window),
+            startup_window_explicit: adopted
+                .is_some_and(|adopted| adopted.auto_compact_window_explicit),
+        })
     }
 
     /// Each prompt text's origin, as the last read or write reported it.
@@ -7157,6 +7210,7 @@ impl App {
             Some(Prompt::Models(prompt)) => Some(prompt.cursor(width)),
             Some(Prompt::Providers(prompt)) => Some(prompt.cursor(width, height)),
             Some(Prompt::Login(prompt)) => Some(prompt.cursor(width, height)),
+            Some(Prompt::Settings(prompt)) => Some(prompt.cursor(width)),
             _ if command_entry => None,
             Some(Prompt::Ask(prompt)) => Some(prompt.cursor(width, panel_rows)),
             Some(_) => Some(None),
@@ -14879,14 +14933,28 @@ mod tests {
                 result: Ok(CompactionSetting {
                     revision: "r1".into(),
                     document: document(entries),
+                    capacity: None,
                 }),
                 raised: None,
             }
         }
 
+        fn panel_text(app: &mut App) -> String {
+            let frame = app.frame((100, 40));
+            let rows = frame
+                .overlay
+                .as_ref()
+                .map_or(&frame.live, |overlay| &overlay.rows);
+            crate::ui::render::panel::strip_escapes(&rows.join("\n"))
+        }
+
         fn row(app: &mut App) -> String {
-            let live =
-                crate::ui::render::panel::strip_escapes(&app.frame((100, 40)).live.join("\n"));
+            let frame = app.frame((100, 40));
+            let rows = frame
+                .overlay
+                .as_ref()
+                .map_or(&frame.live, |overlay| &overlay.rows);
+            let live = crate::ui::render::panel::strip_escapes(&rows.join("\n"));
             let line = live
                 .lines()
                 .find(|line| line.contains("Compaction window "))
@@ -14937,6 +15005,7 @@ mod tests {
                         default: CompactionWindowSpec::Tokens(400_000),
                         models: std::collections::BTreeMap::new(),
                     },
+                    capacity: None,
                 }),
                 raised: None,
             });
@@ -15092,6 +15161,7 @@ mod tests {
                 result: Ok(CompactionSetting {
                     revision: "r2".into(),
                     document: document(&[("prov/mod", CompactionWindowSpec::Tokens(1_000))]),
+                    capacity: None,
                 }),
                 raised: Some((1_000, 32_000)),
             });
@@ -15102,6 +15172,298 @@ mod tests {
                 "the one-time report: {live}"
             );
             assert!(row(&mut app).starts_with("1000"), "{}", row(&mut app));
+        }
+
+        /// The read carries the model's capacity: floor raises and
+        /// over-capacity fallbacks shape the row's window in force, and the
+        /// saved literal appears beside it with the reason it is not what
+        /// runs; a startup override wins over the document and says so
+        /// (#2235 PR 1b E4). What the saved preference already is shows
+        /// once, without a suffix.
+        #[test]
+        fn the_row_names_why_the_saved_preference_is_not_what_runs() {
+            let read = |entries: &[(&str, CompactionWindowSpec)], capacity: Option<u64>| {
+                Update::CompactionSetting {
+                    result: Ok(CompactionSetting {
+                        revision: "r1".into(),
+                        document: document(entries),
+                        capacity,
+                    }),
+                    raised: None,
+                }
+            };
+            // Raised to the floor: 4% of 64000 is 2560, under the 6400 floor.
+            let (mut app, _home, _sent) = fixture();
+            app.apply(read(&[("prov/mod", CompactionWindowSpec::Percent(4.0))], Some(64_000)));
+            assert!(
+                row(&mut app).starts_with("6400 · saved 4% (raised to the floor)"),
+                "{}",
+                row(&mut app)
+            );
+            // Over capacity the token window falls back to the model's own.
+            let (mut app, _home, _sent) = fixture();
+            app.apply(read(
+                &[("prov/mod", CompactionWindowSpec::Tokens(200_000))],
+                Some(128_000),
+            ));
+            assert!(
+                row(&mut app).starts_with("auto · saved 200000 (over capacity)"),
+                "{}",
+                row(&mut app)
+            );
+            // An unmodified percentage resolves to one value: nothing is
+            // saved-but-not-running, so nothing is suffixed.
+            let (mut app, _home, _sent) = fixture();
+            app.apply(read(&[("prov/mod", CompactionWindowSpec::Percent(50.0))], Some(128_000)));
+            assert!(
+                row(&mut app).starts_with("64000"),
+                "{}",
+                row(&mut app)
+            );
+
+            // A startup window overrides the document, and the row keeps
+            // the saved literal in sight with its reason.
+            let startup_ready = |window: Option<u64>, explicit: bool| {
+                Update::Ready(Configuration {
+                    catalog_provider_id: None,
+                    provider_id: "prov".into(),
+                    model_id: "mod".into(),
+                    model_preferences: None,
+                    capability_snapshot: None,
+                    auto_compact_window: window,
+                    auto_compact_window_explicit: explicit,
+                })
+            };
+            let (mut app, _home, _sent) = fixture();
+            app.apply(startup_ready(Some(100_000), false));
+            app.apply(read(&[("prov/mod", CompactionWindowSpec::Tokens(50_000))], None));
+            assert!(
+                row(&mut app).starts_with("100000 · saved 50000 (set at startup)"),
+                "{}",
+                row(&mut app)
+            );
+            // An explicit `auto` carries no number yet stays a deliberate
+            // choice the document does not override.
+            let (mut app, _home, _sent) = fixture();
+            app.apply(startup_ready(None, true));
+            app.apply(read(&[("prov/mod", CompactionWindowSpec::Tokens(50_000))], None));
+            assert!(
+                row(&mut app).starts_with("auto · saved 50000 (set at startup)"),
+                "{}",
+                row(&mut app)
+            );
+            // The startup window equal to the saved one is one value.
+            let (mut app, _home, _sent) = fixture();
+            app.apply(startup_ready(Some(50_000), false));
+            app.apply(read(&[("prov/mod", CompactionWindowSpec::Tokens(50_000))], None));
+            assert!(
+                row(&mut app).starts_with("50000"),
+                "{}",
+                row(&mut app)
+            );
+        }
+
+        /// The inline editor draws a terminal caret in the draft's own
+        /// column, edits in the middle of the text after cursor movement,
+        /// and validates on Enter: an invalid value keeps the draft where
+        /// it is, shows the error, and writes nothing; a valid one saves
+        /// (#2235 PR 1b E1).
+        #[test]
+        fn the_inline_edit_draws_a_caret_and_validates_before_saving() {
+            for fullscreen in [false, true] {
+                let (mut app, _home, sent) = fixture();
+                app.fullscreen = fullscreen;
+                app.apply(read_update(&[(
+                    "prov/mod",
+                    CompactionWindowSpec::Tokens(123_456),
+                )]));
+                let caret_of = |app: &mut App| {
+                    let frame = app.frame((100, 40));
+                    if fullscreen {
+                        frame.overlay.as_ref().and_then(|overlay| overlay.cursor)
+                    } else {
+                        frame.cursor
+                    }
+                };
+                // No edit: no caret.
+                assert_eq!(caret_of(&mut app), None, "fullscreen {fullscreen}");
+                app.handle_input(key(KeyCode::Enter));
+                let Some((row_at, base_col)) = caret_of(&mut app) else {
+                    panic!("the editor opens with a caret, fullscreen {fullscreen}");
+                };
+                // The caret sits on the compaction row itself.
+                let live =
+                    crate::ui::render::panel::strip_escapes(&app.frame((100, 40)).live.join("\n"));
+                let panel_row = live
+                    .lines()
+                    .nth(row_at as usize)
+                    .unwrap_or_default()
+                    .to_owned();
+                if !fullscreen {
+                    assert!(
+                        panel_row.contains("Compaction window"),
+                        "the caret is on the compaction row: {live}"
+                    );
+                }
+                // The pre-filled draft is the exact key's literal.
+                assert!(
+                    row(&mut app).starts_with("123456"),
+                    "the draft: {}",
+                    row(&mut app)
+                );
+                // Home moves the caret to the start of the draft; typing
+                // there inserts in the middle of the text, not at the end.
+                app.handle_input(key(KeyCode::Home));
+                let (_, home_col) = caret_of(&mut app).expect("the caret follows Home");
+                assert!(home_col < base_col, "Home moves the caret left");
+                app.handle_input(key(KeyCode::Char('9')));
+                let (_, after_type) = caret_of(&mut app).expect("the caret follows typing");
+                assert_eq!(after_type, home_col + 1, "typing advances the caret");
+                assert!(
+                    row(&mut app).starts_with("9123456"),
+                    "the insert landed at the cursor: {}",
+                    row(&mut app)
+                );
+                // Enter on an invalid value writes nothing, keeps the
+                // draft and the caret, and shows the error under the list.
+                app.handle_input(key(KeyCode::Home));
+                for _ in 0..7 {
+                    app.handle_input(key(KeyCode::Delete));
+                }
+                for c in "junk".chars() {
+                    app.handle_input(key(KeyCode::Char(c)));
+                }
+                app.handle_input(key(KeyCode::Enter));
+                assert!(
+                    !matches!(
+                        sent.borrow().last(),
+                        Some(Command::SaveCompactionSetting { .. })
+                    ),
+                    "an invalid value never reaches the save, fullscreen {fullscreen}"
+                );
+                assert!(
+                    caret_of(&mut app).is_some(),
+                    "the editor stays open on the mistake, fullscreen {fullscreen}"
+                );
+                assert!(
+                    row(&mut app).starts_with("junk"),
+                    "the draft survives Enter: {}",
+                    row(&mut app)
+                );
+                let text = panel_text(&mut app);
+                assert!(
+                    text.contains("Compaction window:"),
+                    "the error shows under the list: {text}"
+                );
+                // Editing the draft clears the error; a valid value saves.
+                app.handle_input(key(KeyCode::Home));
+                for _ in 0..4 {
+                    app.handle_input(key(KeyCode::Delete));
+                }
+                for c in "80%".chars() {
+                    app.handle_input(key(KeyCode::Char(c)));
+                }
+                assert!(
+                    !panel_text(&mut app).contains("Compaction window:"),
+                    "editing clears the answered error"
+                );
+                app.handle_input(key(KeyCode::Enter));
+                assert!(
+                    matches!(
+                        sent.borrow().last(),
+                        Some(Command::SaveCompactionSetting {
+                            entry: Some(CompactionWindowSpec::Percent(percent)),
+                            ..
+                        }) if *percent == 80.0
+                    ),
+                    "the corrected draft saves"
+                );
+                assert_eq!(
+                    caret_of(&mut app),
+                    None,
+                    "the caret closes with the editor, fullscreen {fullscreen}"
+                );
+                // The edit hint says what Enter writes: the saved
+                // preference, not the window in force.
+                app.handle_input(key(KeyCode::Enter));
+                let text = panel_text(&mut app);
+                assert!(
+                    text.contains("Enter save the saved preference · Esc cancel"),
+                    "the editing hint: {text}"
+                );
+                app.handle_input(key(KeyCode::Esc));
+            }
+        }
+
+        /// Esc leaves the editor for the list, the caret goes with the
+        /// draft, and nothing writes.
+        #[test]
+        fn esc_closes_the_caret_with_the_draft() {
+            let (mut app, _home, sent) = fixture();
+            app.apply(read_update(&[]));
+            app.handle_input(key(KeyCode::Enter));
+            app.handle_input(key(KeyCode::Char('5')));
+            assert!(app.frame((100, 40)).cursor.is_some(), "editing has a caret");
+            app.handle_input(key(KeyCode::Esc));
+            assert!(
+                app.frame((100, 40)).cursor.is_none(),
+                "Esc closes the caret"
+            );
+            assert!(
+                matches!(app.prompt, Some(Prompt::Settings(_))),
+                "the panel stays open"
+            );
+            assert!(
+                !matches!(
+                    sent.borrow().last(),
+                    Some(Command::SaveCompactionSetting { .. })
+                ),
+                "Esc writes nothing"
+            );
+        }
+
+        /// A model switch discards the draft: it was bound to the model it
+        /// opened on, and saving it into the new model's key would write
+        /// one model's entry under another's (#2235 PR 1b E3).
+        #[test]
+        fn a_model_switch_discards_the_draft_and_reverts_the_row() {
+            let (mut app, _home, sent) = fixture();
+            app.apply(read_update(&[(
+                "prov/mod",
+                CompactionWindowSpec::Tokens(123_456),
+            )]));
+            app.handle_input(key(KeyCode::Enter));
+            for c in "999".chars() {
+                app.handle_input(key(KeyCode::Char(c)));
+            }
+            app.apply(Update::Ready(Configuration {
+                catalog_provider_id: None,
+                provider_id: "prov".into(),
+                model_id: "other".into(),
+                model_preferences: None,
+                capability_snapshot: None,
+                auto_compact_window: None,
+                auto_compact_window_explicit: false,
+            }));
+            assert!(
+                app.frame((100, 40)).cursor.is_none(),
+                "the caret closes with the discarded draft"
+            );
+            assert!(
+                row(&mut app).starts_with("Not available"),
+                "the new model reads fresh rather than showing the draft: {}",
+                row(&mut app)
+            );
+            app.handle_input(key(KeyCode::Esc));
+            // Enter after the switch cannot save the old draft: nothing
+            // the user typed leaves under any key.
+            assert!(
+                !sent
+                    .borrow()
+                    .iter()
+                    .any(|command| matches!(command, Command::SaveCompactionSetting { .. })),
+                "no save carried the discarded draft"
+            );
         }
     }
 
