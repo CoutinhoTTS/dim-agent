@@ -1,6 +1,6 @@
 # Rust 会话存储格式
 
-## v54：工作区聚合索引
+## #2245 v54：工作区聚合索引
 
 v54 是格式决定 `(53, &["session_catalog_by_workspace"])`：只新增一个索引
 `CREATE INDEX session_catalog_by_workspace ON session_catalog(cwd, updated_at_ms DESC, session_id)`，不改表、不改列、不搬数据。它服务 `session.workspace.summaries` 带 `cwds` 的读取（[客户端 Session 目录 §3.7](../design/appserver/session-catalog.md#37-sessionworkspacesummaries)）。

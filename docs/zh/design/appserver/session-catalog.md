@@ -110,7 +110,7 @@ Issue：[#556](https://github.com/arcships/dim/issues/556)，要求有界的 `/r
 
 读不出的 `cursor`，或摘要与请求 `cwds` 不符的 `cursor`，被拒绝为 `invalid_params`，而不是当作第一页。两页之间最新活动发生移动的工作区移到第一页，后续页既不重复也不跳过其他工作区。在一组工作区下取出的游标，在同一集合的任意顺序下继续可用，在其他集合或单个工作区下不继续；单个工作区的游标在该工作区写成一个元素的数组时继续可用。
 
-读取与目录一样从不装载或恢复 Session（§3.4）：它只分组投影的行与存储的创建、来源记录。带 `cwds` 的读取以这些工作区为界：`session_catalog_by_workspace` 索引 `(cwd, updated_at_ms DESC, session_id)`，因此它只访问所请求工作区里的计入 Session（[原生存储格式](../../../design/appserver/native-storage-format.md#554-v54-格式决定)）。不带 `cwds` 的读取遍历投影一次做分组，再对排好序的工作区列表分页。两种情况回复都只有每个工作区一行，而不是每个 Session 一行，因此项目列表的代价不再随它分组的 Session 数增长。
+读取与目录一样从不装载或恢复 Session（§3.4）：它只分组投影的行与存储的创建、来源记录。带 `cwds` 的读取以这些工作区为界：`session_catalog_by_workspace` 索引 `(cwd, updated_at_ms DESC, session_id)`，因此它只访问所请求工作区里的计入 Session（[原生存储格式](../../../design/appserver/native-storage-format.md#2245-v54工作区聚合索引)）。不带 `cwds` 的读取遍历投影一次做分组，再对排好序的工作区列表分页。两种情况回复都只有每个工作区一行，而不是每个 Session 一行，因此项目列表的代价不再随它分组的 Session 数增长。
 
 **项目作用域（#1956）。** 项目列表把一个源工作区（含其托管工作树）的 Session 分在一起。这个身份是 `sourceCwd`，即托管工作树的规范源工作区，由 [#1956](https://github.com/arcships/dim/issues/1956) 加入目录行；本方法不第二次推导它。等到 #1956 可用时，本方法新增 `projectCwd?: string`：它选择项目恰为该工作区的 Session——有 `sourceCwd` 的 Session 以它为项目，否则以自己的 `cwd` 为项目——并且每条回复报告它分组所用的 `projectCwd`。它是精确的工作区路径而不是前缀：工作树自己的工作区不匹配它的项目，也不按路径前缀匹配。在那之前，本方法没有项目维度，只按 `cwd` 列工作区。
 
@@ -127,7 +127,7 @@ Issue：[#556](https://github.com/arcships/dim/issues/556)，要求有界的 `/r
 | `hello.features`（App Server） | 客户端发现目录所用的方法清单：目录在列出 `session.summaries` 的条件下列出，再加上 `session.fork` 同样要求的原生存储条件 |
 | Agents 的目录 | Agent 过滤，以及协议版本上界：Session 的记录版本不超过连接的版本时才会列出，与 `session.summaries` 相同 |
 | Agents 的索引与连接 hub | 列出 Session 的实时 `running` 与 `attachedClients`，从进程状态读取、不取租约，与 `session.summaries` 相同；聚合不把进程内已关闭的 Session 计入（§3.7） |
-| SessionStore 工作区索引 | `session_catalog_by_workspace`，即 `(cwd, updated_at_ms DESC, session_id)`，随投影的表一起维护（[原生存储格式](../../../design/appserver/native-storage-format.md#554-v54-格式决定)）；它把带 `cwds` 的聚合读限定在那些工作区 |
+| SessionStore 工作区索引 | `session_catalog_by_workspace`，即 `(cwd, updated_at_ms DESC, session_id)`，随投影的表一起维护（[原生存储格式](../../../design/appserver/native-storage-format.md#2245-v54工作区聚合索引)）；它把带 `cwds` 的聚合读限定在那些工作区 |
 | [Approval](../../../architecture/rust-agent/plugins/Permission.md#approval-data-face) 和 [Questions](../plugins/Questions.md#2-数据与状态) | Agents 从已加载 Session 的所有者读取待处理数量与最早开始时间。 |
 
 ## 6. 客户端
@@ -169,7 +169,7 @@ Issue：[#556](https://github.com/arcships/dim/issues/556)，要求有界的 `/r
 ## 8. 对其他文档的修改
 
 - [原生存储格式](../../../design/appserver/native-storage-format.md#556-v23-格式决定)：目录表、它的两个索引、从创建起的同一事务写入、删除与分叉维护，以及升级回填与它的一次性代价。
-- [原生存储格式](../../../design/appserver/native-storage-format.md#554-v54-格式决定)：工作区聚合读取的 `(cwd, updated_at_ms DESC, session_id)` 索引，以及把它加进既有库的标记步。
+- [原生存储格式](../../../design/appserver/native-storage-format.md#2245-v54工作区聚合索引)：工作区聚合读取的 `(cwd, updated_at_ms DESC, session_id)` 索引，以及把它加进既有库的索引步。
 - [Session 删除与分叉](session-deletion-and-fork.md#32-顺序)：它的删除与分叉行清单在各自移除与写入的行旁列出 `session_catalog`。
 - [文档索引](../../../INDEX.md)列出本页。
 - [客户端](../clients.md#32-session-管理) §5 在实时 Session 列表那一行用 `session.catalog` 取代 `session.summaries`；CLI 文档记录 `/resume` 的分页、服务端搜索与取消。两者描述的行为只在客户端实现后才存在，所以由客户端的实现做这两处修改。

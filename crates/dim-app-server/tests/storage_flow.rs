@@ -481,7 +481,16 @@ const V52_ADDITIONS: &[&str] = &[
     "CREATE TABLE provider_name_keys (provider_id TEXT NOT NULL, key TEXT NOT NULL, model_id TEXT NOT NULL, PRIMARY KEY(provider_id,key,model_id), FOREIGN KEY(provider_id,model_id) REFERENCES provider_names(provider_id,model_id) ON DELETE CASCADE)",
 ];
 
+const V54_ADDITIONS: &[&str] = &[
+    "CREATE INDEX session_catalog_by_workspace ON session_catalog(cwd, updated_at_ms DESC, session_id)",
+];
+
 fn drop_v51(connection: &Connection) {
+    // The live store is v54; every caller of this helper takes it below the
+    // workspace index that step adds.
+    connection
+        .execute_batch("DROP INDEX IF EXISTS session_catalog_by_workspace")
+        .unwrap();
     for table in [
         "provider_model_state",
         "provider_name_keys",
@@ -575,6 +584,7 @@ fn schema_of(version: u32) -> Vec<String> {
         .chain(V40_ADDITIONS.iter().filter(|_| version >= 40))
         .chain(V51_ADDITIONS.iter().filter(|_| version == 51))
         .chain(V52_ADDITIONS.iter().filter(|_| version >= 52))
+        .chain(V54_ADDITIONS.iter().filter(|_| version >= 54))
         .chain(["CREATE INDEX timeline_events_branch_interrupts ON timeline_events(session_id, branch_id, sequence) WHERE kind = 'stop/interrupt' AND json_extract(body, '$.record.event.data.scope') = 'branch'"].iter().filter(|_| version >= 47))
         .filter(|sql| version <= 24 || !sql.starts_with("CREATE INDEX timeline_events_by_end "))
         .map(|sql| sql.replace("(version = 13)", &format!("(version = {version})")))
@@ -10183,9 +10193,10 @@ async fn the_catalog_preview_follows_the_root_after_the_default_branch_moves() {
     db.close().await.unwrap();
 }
 
-/// A `FORMAT` 52 store is migrated in place by the marker-only step, so this
-/// daemon opens it and rewrites only the marker; an older daemon refuses the
-/// store a newer one wrote, which is what the bump is for (design §15, §20.28).
+/// A `FORMAT` 52 store is migrated in place by the v52 marker step and the
+/// v53 index step, so this daemon opens it and rewrites no business row; an
+/// older daemon refuses the store a newer one wrote, which is what each bump
+/// is for (design §15, §20.28).
 #[tokio::test]
 async fn a_format_52_store_is_refused_by_this_daemon_and_migrated_in_place() {
     let database = Database::new();
@@ -10231,5 +10242,59 @@ async fn a_format_52_store_is_refused_by_this_daemon_and_migrated_in_place() {
     assert!(
         SqliteStorage::open(newer.0.clone()).is_err(),
         "a store a newer daemon wrote is refused"
+    );
+}
+
+/// #2245: a `FORMAT` 53 store gains the workspace aggregate's index in place:
+/// the marker and schema move to this format, the one catalog row keeps its
+/// values, and a requested-workspace read is planned through the new index.
+#[tokio::test]
+async fn a_format_53_store_gains_the_workspace_index_in_place() {
+    let database = Database::new();
+    let connection = Connection::open(&database.0).unwrap();
+    let mut statements = schema_of(53);
+    statements.sort_by_key(|sql| {
+        !sql.starts_with("CREATE TABLE ") && !sql.starts_with("CREATE VIRTUAL TABLE ")
+    });
+    for sql in statements {
+        connection.execute_batch(&sql).unwrap();
+    }
+    connection
+        .execute("INSERT INTO agent_store_format VALUES (53)", [])
+        .unwrap();
+    connection
+        .execute_batch(
+            "INSERT INTO agent_sessions (session_id, config, created_at_ms) VALUES ('catalog-v53', '{}', 1);
+             INSERT INTO session_catalog VALUES ('catalog-v53', 7, 'kept', '/workspace/kept');",
+        )
+        .unwrap();
+    assert_eq!(marker(&connection), [53]);
+    let catalog = rows(&connection, "session_catalog");
+    drop(connection);
+    let db = SqliteStorage::open(database.0.clone()).unwrap();
+    assert_eq!(db.upgraded_from(), Some(53), "the index step ran");
+    db.close().await.unwrap();
+    let connection = Connection::open(&database.0).unwrap();
+    assert_eq!(marker(&connection), [i64::from(STORE_FORMAT)]);
+    assert_eq!(schema(&connection), schema_of(STORE_FORMAT));
+    assert_eq!(
+        rows(&connection, "session_catalog"),
+        catalog,
+        "the index step rewrites no catalog row"
+    );
+    let plan: Vec<String> = connection
+        .prepare(
+            "EXPLAIN QUERY PLAN SELECT cwd, COUNT(*), MAX(updated_at_ms) FROM session_catalog \
+             WHERE cwd IN ('/workspace/kept','/workspace/missing') GROUP BY cwd",
+        )
+        .unwrap()
+        .query_map([], |row| row.get(3))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert!(
+        plan.iter()
+            .any(|line| line.contains("session_catalog_by_workspace")),
+        "a requested-workspace read searches the new index: {plan:?}"
     );
 }

@@ -1,24 +1,29 @@
 use super::deletion::Store;
 use super::*;
-use dim_app_server::storage::initialize_session_catalog;
 use rusqlite::params;
 
 /// Writes Sessions straight into the catalog projection, one owner and one
 /// `main` branch each, so a test controls every value the aggregate reads.
-fn seed(store: &Store, seed_session: &str, sessions: &[(&'static str, &'static str, u64, u64)]) {
+fn seed(store: &Store, sessions: &[(&'static str, &'static str, u64, u64)]) {
     let mut connection = store.connection();
+    let agent: String = connection
+        .query_row(
+            "SELECT agent_id FROM agents ORDER BY agent_id LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .expect("a store holds its default Agent");
     let tx = connection.transaction().unwrap();
     for (index, (workspace, origin, created, updated)) in sessions.iter().enumerate() {
         let id = format!("workspace-{index:04}");
         tx.execute(
-            "INSERT INTO agent_sessions (session_id, config, created_at_ms, origin) \
-             SELECT ?1, config, ?3, ?4 FROM agent_sessions WHERE session_id=?2",
-            params![id, seed_session, *created as i64, origin],
+            "INSERT INTO agent_sessions (session_id, config, created_at_ms, origin) VALUES (?1, '{\"cwd\":\"/seeded\",\"model\":{\"providerId\":\"mock\",\"modelId\":\"mock\"}}', ?2, ?3)",
+            params![id, *created as i64, origin],
         )
         .unwrap();
         tx.execute(
-            "INSERT INTO session_owners SELECT ?1, agent_id, protocol_version FROM session_owners WHERE session_id=?2",
-            params![id, seed_session],
+            "INSERT INTO session_owners VALUES (?1, ?2, 3)",
+            params![id, agent],
         )
         .unwrap();
         tx.execute(
@@ -26,35 +31,29 @@ fn seed(store: &Store, seed_session: &str, sessions: &[(&'static str, &'static s
             [&id],
         )
         .unwrap();
-        initialize_session_catalog(&tx, &id).unwrap();
         tx.execute(
-            "UPDATE session_catalog SET cwd=?2, updated_at_ms=?3 WHERE session_id=?1",
-            params![id, workspace, *updated as i64],
+            "INSERT INTO session_catalog VALUES (?1, ?2, NULL, ?3)",
+            params![id, *updated as i64, workspace],
         )
         .unwrap();
     }
     tx.commit().unwrap();
 }
 
-/// Creates the store's database and one Session whose config the seeded rows
-/// copy, then stops the server so the test can write its own rows.
-async fn seedable_store() -> (Store, String) {
+/// Creates the store's database and stops the server so the test can write
+/// its own rows into the empty catalog.
+async fn seedable_store() -> Store {
     let store = Store::new();
     let (server, agent) = launch_with_agent(Arc::new(MockTools), store.config()).await;
-    let mut client = Client::new_version(&server, false, 3).await;
-    let seed = client.rpc("session.create", create(json!([]))).await;
-    assert_ok(&seed);
-    let seed = seed["result"]["sessionId"].as_str().unwrap().to_owned();
-    drop(client);
     drop(agent);
     server.shutdown();
     server.join().await.unwrap();
-    (store, seed)
+    store
 }
 
 async fn seeded_store(sessions: &[(&'static str, &'static str, u64, u64)]) -> Store {
-    let (store, seed_session) = seedable_store().await;
-    seed(&store, &seed_session, sessions);
+    let store = seedable_store().await;
+    seed(&store, sessions);
     store
 }
 
@@ -145,9 +144,7 @@ async fn workspace_summaries_count_each_origin_and_agree_with_the_catalog() {
     let rows = catalog["result"]["sessions"].as_array().unwrap();
     assert_eq!(rows.len() as u64, mixed["sessionCount"]);
     assert_eq!(
-        rows.iter()
-            .filter(|row| row["origin"] != "acp")
-            .count() as u64,
+        rows.iter().filter(|row| row["origin"] != "acp").count() as u64,
         mixed["nonAcpSessionCount"]
     );
     assert_eq!(
@@ -236,7 +233,8 @@ async fn workspace_summaries_page_in_activity_order_with_a_path_tie_break() {
         .await;
     assert_ok(&refreshed);
     assert_eq!(
-        workspaces(&refreshed)[0]["cwd"], "/workspace/two",
+        workspaces(&refreshed)[0]["cwd"],
+        "/workspace/two",
         "the moved workspace is first on a fresh read"
     );
     drop(client);
@@ -381,7 +379,8 @@ async fn workspace_summaries_leave_out_a_closed_session() {
         .await;
     assert_ok(&reply);
     assert_eq!(
-        row(&reply, workspace)["sessionCount"], 2,
+        row(&reply, workspace)["sessionCount"],
+        2,
         "a restart forgets the process-local close: {reply}"
     );
     drop(client);
@@ -407,10 +406,11 @@ async fn workspace_summaries_need_the_native_store_and_protocol_v3() {
     );
     let old = Client::new_version(&server, false, 2).await;
     assert!(
-        !old.features
+        old.features
             .as_array()
-            .unwrap()
-            .contains(&json!("session.workspace.summaries"))
+            .is_none_or(|features| !features.contains(&json!("session.workspace.summaries"))),
+        "protocol v2 does not see the method: {}",
+        old.features
     );
     let mut client = client;
     let reply = client.rpc("session.workspace.summaries", json!({})).await;
@@ -430,7 +430,7 @@ async fn workspace_summaries_cost() {
     const WORKSPACES: usize = 50;
     const PER_WORKSPACE: usize = 200;
     const PAGE: usize = 40;
-    let (store, seed_session) = seedable_store().await;
+    let store = seedable_store().await;
     let mut names = Vec::new();
     let mut sessions = Vec::new();
     let origins = ["client", "client", "client", "acp", "automation"];
@@ -448,7 +448,7 @@ async fn workspace_summaries_cost() {
             ));
         }
     }
-    seed(&store, &seed_session, &sessions);
+    seed(&store, &sessions);
     let (server, agent) = launch_with_agent(Arc::new(MockTools), store.config()).await;
     let mut client = Client::new_version(&server, false, 3).await;
 

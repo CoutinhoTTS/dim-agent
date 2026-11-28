@@ -681,8 +681,11 @@ impl Connection {
                 "Connection request limit reached",
             ));
         }
-        let cancel = matches!(request.call, Call::Catalog(_) | Call::Summaries(_))
-            .then(|| self.closed.child_token());
+        let cancel = matches!(
+            request.call,
+            Call::Catalog(_) | Call::Summaries(_) | Call::WorkspaceSummaries(_)
+        )
+        .then(|| self.closed.child_token());
         ids.insert(request.id.clone(), cancel);
         Ok(Inflight {
             connection: self.clone(),
@@ -763,6 +766,7 @@ impl Connection {
                     | Call::Summaries(_)
                     | Call::Catalog(_)
                     | Call::CatalogCancel(_)
+                    | Call::WorkspaceSummaries(_)
                     | Call::AgentList
             )
         {
@@ -783,6 +787,7 @@ impl Connection {
                     | Call::Summaries(_)
                     | Call::Catalog(_)
                     | Call::CatalogCancel(_)
+                    | Call::WorkspaceSummaries(_)
                     | Call::SessionMethods(_)
                     | Call::ModelPreview(_)
                     | Call::Delete(_)
@@ -1235,6 +1240,32 @@ impl Connection {
                 }
             }
             Call::ActiveSessions => self.active_sessions(rpc).await,
+            Call::WorkspaceSummaries(mut params) => {
+                let limit = params.limit.unwrap_or(50);
+                if !(1..=200).contains(&limit) {
+                    return Some(Err(RpcError::invalid(
+                        "workspace limit must be between 1 and 200",
+                    )));
+                }
+                params.limit = Some(limit);
+                let cancel = self.ids.lock().expect("request identities")[&id]
+                    .clone()
+                    .expect("workspace reads have cancellation");
+                match rpc
+                    .index
+                    .session_workspace_summaries(params, self.protocol_version(), cancel)
+                    .await
+                {
+                    Ok(page) => Ok(Reply::WorkspaceSummaries(page)),
+                    Err(AgentError::InvalidInput(reason)) => Err(RpcError::invalid(reason)),
+                    Err(AgentError::Cancelled(_)) => Err(RpcError::app(
+                        -32000,
+                        "cancelled",
+                        "Workspace summary read cancelled",
+                    )),
+                    Err(error) => Err(RpcError::from(error)),
+                }
+            }
             Call::Summaries(Summaries {
                 agent_id,
                 include_closed,

@@ -3,7 +3,10 @@ use super::{
     sqlite::error,
     timeline::{Row, read_sequence, stored_origin},
 };
-use crate::protocol::{Catalog, CatalogResult, SessionInfo, SessionSummary};
+use crate::protocol::{
+    Catalog, CatalogResult, SessionInfo, SessionSummary, WorkspaceSummaries,
+    WorkspaceSummariesResult, WorkspaceSummary,
+};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use dim_agent_runtime::{AgentError, Result};
 use dim_agent_types::{
@@ -11,6 +14,7 @@ use dim_agent_types::{
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
+use tokio_util::sync::CancellationToken;
 
 pub(super) fn create(connection: &Connection, session: &str) -> Result<()> {
     connection.execute(
@@ -444,6 +448,112 @@ impl SessionStore {
             };
             Ok(CatalogResult { sessions, next_cursor })
         }).await
+    }
+
+    /// One page of the workspace aggregate (session catalog §3.7): per
+    /// workspace the counted Sessions, their non-ACP split, the earliest
+    /// creation and the newest activity time, ordered by activity and then
+    /// workspace path.
+    pub(crate) async fn workspace_summaries(
+        &self,
+        request: WorkspaceSummaries,
+        version: u32,
+        hosts: Vec<String>,
+        closed: Vec<String>,
+        cancel: CancellationToken,
+    ) -> Result<WorkspaceSummariesResult> {
+        let digest = format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(&(&request.cwds,)).map_err(error)?)
+        );
+        let cursor = request
+            .cursor
+            .as_ref()
+            .map(|cursor| {
+                let invalid = || AgentError::InvalidInput("invalid workspace cursor".into());
+                let bytes = URL_SAFE_NO_PAD.decode(cursor).map_err(|_| invalid())?;
+                let (time, cwd, filters): (u64, String, String) =
+                    serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+                if filters != digest || time > i64::MAX as u64 {
+                    return Err(invalid());
+                }
+                Ok((time, cwd))
+            })
+            .transpose()?;
+        let limit = request.limit.unwrap_or(50);
+        self.timeline.db.run_read_cancellable(cancel, move |connection| {
+            let mut sql = String::from(
+                "SELECT cwd, session_count, non_acp_session_count, created_at, latest_updated_at FROM (\
+                 SELECT c.cwd AS cwd, COUNT(*) AS session_count, \
+                 SUM(CASE WHEN s.origin!='acp' THEN 1 ELSE 0 END) AS non_acp_session_count, \
+                 MIN(s.created_at_ms) AS created_at, MAX(c.updated_at_ms) AS latest_updated_at \
+                 FROM session_catalog c INDEXED BY session_catalog_by_workspace \
+                 CROSS JOIN agent_sessions s ON s.session_id=c.session_id \
+                 CROSS JOIN session_owners o ON o.session_id=c.session_id \
+                 WHERE o.protocol_version<=?1 \
+                 AND o.agent_id IN (SELECT value FROM json_each(?2)) \
+                 AND s.origin!='internal' \
+                 AND c.session_id NOT IN (SELECT value FROM json_each(?3))") ;
+            let hosts = serde_json::to_string(&hosts).map_err(error)?.into();
+            let closed = serde_json::to_string(&closed).map_err(error)?.into();
+            let mut values: Vec<rusqlite::types::Value> =
+                vec![i64::from(version).into(), hosts, closed];
+            if let Some(cwds) = request.cwds {
+                values.push(serde_json::to_string(&cwds).map_err(error)?.into());
+                sql.push_str(&format!(
+                    " AND c.cwd IN (SELECT value FROM json_each(?{}))",
+                    values.len()
+                ));
+            }
+            sql.push_str(" GROUP BY c.cwd) ");
+            if let Some((time, cwd)) = cursor {
+                values.push((time as i64).into());
+                let time = values.len();
+                values.push(cwd.into());
+                let cwd = values.len();
+                sql.push_str(&format!(
+                    "WHERE latest_updated_at<?{time} OR (latest_updated_at=?{time} AND cwd>?{cwd}) "
+                ));
+            }
+            sql.push_str(" ORDER BY latest_updated_at DESC, cwd");
+            values.push(((limit + 1) as i64).into());
+            sql.push_str(&format!(" LIMIT ?{}", values.len()));
+            let mut statement = connection.prepare_cached(&sql).map_err(error)?;
+            let mut rows = statement.query(rusqlite::params_from_iter(values)).map_err(error)?;
+            let mut workspaces = Vec::new();
+            let mut fetched = 0usize;
+            while let Some(row) = rows.next().map_err(error)? {
+                fetched += 1;
+                workspaces.push(WorkspaceSummary {
+                    cwd: row.get(0).map_err(error)?,
+                    session_count: read_sequence(row, 1).map_err(error)?,
+                    non_acp_session_count: read_sequence(row, 2).map_err(error)?,
+                    created_at: read_sequence(row, 3).map_err(error)?,
+                    latest_updated_at: read_sequence(row, 4).map_err(error)?,
+                });
+            }
+            let next_cursor = if fetched > limit {
+                workspaces.truncate(limit);
+                match workspaces.last() {
+                    Some(last) => Some(URL_SAFE_NO_PAD.encode(
+                        serde_json::to_vec(&(
+                            last.latest_updated_at,
+                            &last.cwd,
+                            &digest,
+                        ))
+                        .map_err(error)?,
+                    )),
+                    None => None,
+                }
+            } else {
+                None
+            };
+            Ok(WorkspaceSummariesResult {
+                workspaces,
+                next_cursor,
+            })
+        })
+        .await
     }
 }
 
