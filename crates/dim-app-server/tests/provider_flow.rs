@@ -2028,7 +2028,7 @@ async fn a_service_tier_declaration_states_only_a_usable_set() {
     );
     anthropic.connection.driver_kind = "anthropic".into();
     anthropic.models = probed.models.clone();
-    listing
+    let created = listing
         .provider
         .create(anthropic, &listing.cancel)
         .await
@@ -2059,10 +2059,40 @@ async fn a_service_tier_declaration_states_only_a_usable_set() {
         Some(json!({"supported": false})),
         "the catalog states the same capability as the edit-view read"
     );
+    listing
+        .provider
+        .update_model_config(
+            id.into(),
+            created.info.version.unwrap(),
+            "probe-tier".into(),
+            Some(serde_json::from_value(json!({"displayName":"Renamed"})).unwrap()),
+            &listing.cancel,
+        )
+        .await
+        .unwrap();
     let stored: Value = serde_json::from_str(&stored_record_json(&listing.home, id)).unwrap();
     assert_eq!(
         stored["models"][0]["metadata"]["serviceTier"], declared_set,
         "the record keeps the declaration a capable route can serve later"
+    );
+    assert_eq!(
+        stored["modelConfigOverrides"][0]["metadata"]["serviceTier"], declared_set,
+        "an edit on a route that cannot send tiers keeps the declaration too"
+    );
+    let view = listing
+        .provider
+        .management(id.into(), None, &listing.cancel)
+        .await
+        .unwrap();
+    assert_eq!(
+        published_tier(
+            view.providers[0].models.as_ref().unwrap()[0]
+                .model
+                .metadata
+                .as_ref(),
+        ),
+        Some(json!({"supported": false})),
+        "the renamed model still states only what its route can send"
     );
     listing.close().await;
 }

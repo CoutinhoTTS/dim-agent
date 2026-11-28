@@ -1179,10 +1179,6 @@ fn static_entries_with_overrides(
                 .chain(&record.user_models)
                 .any(|m| m.model_id == entry.model_id)
         })
-        .map(|mut entry| {
-            entry.resolve_service_tier(record.routes.get(&entry.model_id).copied());
-            entry
-        })
         .collect()
 }
 
@@ -1276,7 +1272,8 @@ fn static_models_from_entries(
     entries
         .into_iter()
         .zip(names)
-        .map(|(entry, name)| {
+        .map(|(mut entry, name)| {
+            entry.resolve_service_tier(record.routes.get(&entry.model_id).copied());
             let missing_limits = entry.capabilities.missing_limits();
             let status_unavailable =
                 matches!(entry.status, crate::model_catalog::ModelStatus::Unavailable);
