@@ -28,8 +28,8 @@ pub const COMPACTION_SOURCE: &str = "compaction";
 /// PR 1b, zerob13's review): the schema carries shape and defaults for
 /// introspection, and this owner check is the only rule a candidate or an
 /// import is judged by, so an accepted write is always one the model stacks
-/// read back. A number such as `400000.0` the schema's integer type admits
-/// but the reader rejects can no longer poison every model's read.
+/// read back. A float such as `400000.0` the reader's strict integer decode
+/// rejects can no longer poison every model's read.
 fn check(document: &serde_json::Value) -> Result<(), &'static str> {
     serde_json::from_value::<CompactionSettings>(document.clone())
         .map(|_| ())
