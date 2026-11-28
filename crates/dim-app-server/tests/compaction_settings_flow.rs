@@ -397,6 +397,13 @@ async fn a_resume_without_a_window_keeps_the_adopted_startup_compaction_choice()
         provider: None,
         model_id: Some("startup-fixture".into()),
     };
+    // `--resume <id> --model B` without `--autocompact`: the target moves off
+    // the adopted model, so the startup record cannot come from the adopted
+    // model's own line and only the prefill carries it (#2235 PR 1b r4).
+    let switched = || dim_app_server::protocol::ModelSelection {
+        provider: None,
+        model_id: Some("startup-other".into()),
+    };
     // The resume input a `--resume` launch carries: every startup field but
     // the compaction window, which the user never passed.
     let resume_input = || {
@@ -440,7 +447,7 @@ async fn a_resume_without_a_window_keeps_the_adopted_startup_compaction_choice()
             .unwrap();
         let resumed = provider
             .startup_configuration(
-                target(),
+                switched(),
                 &home,
                 ModelPreferences::default(),
                 resume_input(),
@@ -468,7 +475,7 @@ async fn a_resume_without_a_window_keeps_the_adopted_startup_compaction_choice()
         // the prefill must not survive the window input.
         let replaced = provider
             .startup_configuration(
-                target(),
+                switched(),
                 &home,
                 ModelPreferences::default(),
                 launch_input(json!(64_000u64)),
