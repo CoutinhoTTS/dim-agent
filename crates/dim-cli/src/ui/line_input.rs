@@ -81,10 +81,7 @@ impl LineInput {
 }
 
 /// `width` cells of `text` with the cursor's column inside them (one cell
-/// is kept for a cursor at the end), and that column within the window. A
-/// wide character the scroll start cuts in half keeps neither half: one
-/// blank cell stands in for its inside half so the cells after it stay on
-/// their own columns and the cursor column stays true (#2235 PR 1b).
+/// is kept for a cursor at the end), and that column within the window.
 pub(crate) fn window(text: &str, cursor: usize, width: usize) -> (String, usize) {
     let width = width.max(1);
     let column = display_width(&text[..cursor]);
@@ -96,10 +93,6 @@ pub(crate) fn window(text: &str, cursor: usize, width: usize) -> (String, usize)
         let w = display_width(&ch.to_string());
         if at >= start && at + w <= end {
             shown.push(ch);
-        } else if at < start && at + w > start {
-            // The scroll start cuts this wide character in half: the half
-            // inside the window cannot draw, so a blank stands in for it.
-            shown.push(' ');
         }
         at += w;
         if at >= end {
@@ -161,13 +154,5 @@ mod tests {
         assert_eq!(window("abcdefgh", 2, 4), ("abcd".into(), 2));
         assert_eq!(window("abcdefgh", 5, 4), ("cdef".into(), 3));
         assert_eq!(window("中文字", 6, 3), ("文".into(), 2));
-    }
-
-    #[test]
-    fn a_split_wide_character_keeps_the_columns_and_the_cursor_column() {
-        // The scroll start cutting a wide character in half keeps neither
-        // half: a blank stands in for the inside half, and the cursor
-        // column measures against the unshifted window (#2235 PR 1b).
-        assert_eq!(window("中文字", 6, 4), (" 文".into(), 3));
     }
 }
