@@ -117,6 +117,9 @@ async fn the_compaction_source_validates_writes_and_serves_typed_reads() {
             json!({"default": true}),
             json!({"default": "AUTO"}),
             json!({"models": {"p/m": -5}}),
+            json!({"models": {"p/m": 400000.0}}),
+            json!({"default": 400000.0}),
+            json!({"models": {"p/m": 400000.5}}),
             json!({"models": {"p/m": "200%"}}),
             json!({"models": {"p/m": null}}),
             json!({"models": {"p/m": "999999999999999999m"}}),
@@ -146,6 +149,10 @@ async fn the_compaction_source_validates_writes_and_serves_typed_reads() {
                 attempt.map(|read| read.document)
             );
         }
+        // The float cases fail the owner's check, not the schema: the
+        // schema's integer type admits 400000.0, but the typed reader's
+        // decode of the same document rejects it, so no write the model
+        // stacks cannot read can be accepted (E2's choice: reject).
         // nothing of the invalid writes landed
         let current = settings
             .read_declared(COMPACTION_SOURCE, SettingsScope::User, &cancel)

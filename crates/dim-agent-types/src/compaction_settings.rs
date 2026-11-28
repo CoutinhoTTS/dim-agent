@@ -50,6 +50,12 @@ fn format_percent(percent: f64) -> String {
     }
 }
 
+/// The one validation rule of a compaction window value, shared by the
+/// write boundary's owner check, the typed reader and the client editor, so
+/// all three name the same failure (#2235 PR 1b).
+pub const COMPACTION_WINDOW_RULE: &str =
+    "compaction window must be \"auto\", a positive percentage of at most 100% or a positive token count";
+
 /// A malformed compaction window value: neither `auto`, a percentage nor a
 /// token count within the safe-integer range.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -57,9 +63,7 @@ pub struct CompactionWindowSpecError;
 
 impl fmt::Display for CompactionWindowSpecError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(
-            "compaction window must be \"auto\", a positive percentage of at most 100% or a positive token count",
-        )
+        f.write_str(COMPACTION_WINDOW_RULE)
     }
 }
 

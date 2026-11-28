@@ -10,12 +10,12 @@
 //! [`dim_agent_types::compaction_settings`]; the row adds the write
 //! boundary's schema and the wiring.
 
-use crate::settings::{Settings, SettingsScope, SourceDeclaration};
+use crate::settings::{SettingsScope, SettingsService, SourceDeclaration};
 use dim_agent_capabilities::compaction_settings::{
     CompactionSettingsCell, CompactionSettingsError, CompactionSettingsHost,
 };
 use dim_agent_runtime::Names;
-use dim_agent_types::compaction_settings::CompactionSettings;
+use dim_agent_types::compaction_settings::{COMPACTION_WINDOW_RULE, CompactionSettings};
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use serde_json::json;
@@ -24,20 +24,20 @@ use std::sync::Arc;
 /// The source's name in `settings.sources` (#2235 PR 1b).
 pub const COMPACTION_SOURCE: &str = "compaction";
 
-/// The write boundary of the persisted compaction document: values are
-/// `auto`, a positive token count (an integer, or a string with an optional
-/// `k`/`m` suffix) or a positive percentage of at most 100.
-fn compaction_value() -> serde_json::Value {
-    json!({
-        "oneOf": [
-            {"type": "integer", "minimum": 1, "maximum": 9007199254740991u64},
-            {"type": "string", "pattern": "^(?:auto|(?:100(?:\\.0+)?|[1-9][0-9]?(?:\\.[0-9]+)?|0\\.[0-9]*[1-9][0-9]*)%|[1-9][0-9]{0,14}|[1-9][0-9]{0,11}[kK]|[1-9][0-9]{0,8}[mM])$"}
-        ]
-    })
+/// The write boundary validates with the typed reader's own decode (#2235
+/// PR 1b, zerob13's review): the schema carries shape and defaults for
+/// introspection, and this owner check is the only rule a candidate or an
+/// import is judged by, so an accepted write is always one the model stacks
+/// read back. A number such as `400000.0` the schema's integer type admits
+/// but the reader rejects can no longer poison every model's read.
+fn check(document: &serde_json::Value) -> Result<(), &'static str> {
+    serde_json::from_value::<CompactionSettings>(document.clone())
+        .map(|_| ())
+        .map_err(|_| COMPACTION_WINDOW_RULE)
 }
 
 pub struct CompactionSettingsPlugin {
-    settings: Key<Settings>,
+    settings: Key<SettingsService>,
     cell: CompactionSettingsCell,
 }
 
@@ -60,7 +60,7 @@ impl DynPlugin for CompactionSettingsPlugin {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let settings = ctx.require_at(&self.settings)?;
-            settings.register(
+            settings.register_declared_checked(
                 ctx,
                 SourceDeclaration {
                     source: COMPACTION_SOURCE.into(),
@@ -68,28 +68,21 @@ impl DynPlugin for CompactionSettingsPlugin {
                     project_file: None,
                     schema: json!({
                         "type": "object",
-                        "additionalProperties": false,
                         "properties": {
-                            "default": {
-                                "default": "auto",
-                                "oneOf": compaction_value()["oneOf"].clone()
-                            },
-                            "models": {
-                                "type": "object",
-                                "default": {},
-                                "additionalProperties": compaction_value()
-                            }
+                            "default": {"default": "auto"},
+                            "models": {"type": "object", "default": {}}
                         }
                     }),
                     user_only: Vec::new(),
                 },
+                Some(check),
             )?;
             self.cell
                 .set(CompactionSettingsHost(Arc::new(move |cancel| {
                     let settings = settings.clone();
                     Box::pin(async move {
                         let snapshot = settings
-                            .read(COMPACTION_SOURCE, SettingsScope::User, &cancel)
+                            .read_declared(COMPACTION_SOURCE, SettingsScope::User, &cancel)
                             .await
                             .map_err(|error| match error {
                                 crate::settings::SettingsError::Cancelled => {
