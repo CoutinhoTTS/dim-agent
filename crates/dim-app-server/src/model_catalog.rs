@@ -98,25 +98,40 @@ impl ModelEntry {
 
     /// The entry as a catalog read serves it on `protocol`: its service-tier
     /// declaration states a usable set, or no capability at all when the route
-    /// cannot send a tier. Identification fills a declaration that lists no
+    /// cannot send a tier or the model declares no limits and so has no
+    /// capability to adopt. Identification fills a declaration that lists no
     /// options first, so this runs after a merge.
     pub(crate) fn resolve_service_tier(
         &mut self,
         protocol: Option<dim_agent_types::ModelProtocol>,
     ) {
+        let adoptable = protocol.is_some_and(crate::provider::expresses_service_tier)
+            && self.capabilities.missing_limits().is_empty();
         let Some(metadata) = self.metadata.as_mut() else {
             return;
         };
         let Some(tier) = metadata.service_tier.take() else {
             return;
         };
-        metadata.service_tier = Some(
-            if protocol.is_some_and(crate::provider::expresses_service_tier) {
-                tier.usable()
-            } else {
-                ModelServiceTier::unavailable()
-            },
-        );
+        metadata.service_tier = Some(if adoptable {
+            tier.usable()
+        } else {
+            ModelServiceTier::unavailable()
+        });
+    }
+
+    /// A model a client creates out of a served entry arrives as the read
+    /// stated it, which is the capability its route offered, not the
+    /// declaration the source made. The listing's own item is still in `raw`,
+    /// so the entry a record stores keeps what the source stated and a later
+    /// route can serve it.
+    pub(crate) fn restore_service_tier(&mut self) {
+        let Some(metadata) = self.metadata.as_mut() else {
+            return;
+        };
+        if let Some(declared) = service_tier(None, &metadata.raw) {
+            metadata.service_tier = Some(declared);
+        }
     }
 }
 
@@ -1225,12 +1240,14 @@ fn merge_entry(mut current: ModelEntry, fallback: &ModelEntry, explicit: &[Strin
             (r, _) => r.clone(),
         };
         match (&mut cm.service_tier, &fm.service_tier) {
-            (Some(tier), Some(fallback)) if tier.supported => {
+            (Some(tier), Some(fallback)) if tier.supported && tier.options.is_empty() => {
+                // A declaration that states no set of its own is unresolved, so
+                // the row fills both what it offers and its default. One that
+                // states its own set keeps that set, and names a default only
+                // when it named one itself.
+                tier.options = fallback.options.clone();
                 if tier.default.is_none() {
                     tier.default = fallback.default.clone();
-                }
-                if tier.options.is_empty() {
-                    tier.options = fallback.options.clone();
                 }
             }
             (None, fallback) => cm.service_tier = fallback.clone(),

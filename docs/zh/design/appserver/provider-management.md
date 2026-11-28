@@ -324,9 +324,11 @@ driver、auth、默认模型只读。custom 的 driverKind/auth 创建后同样�
 serviceTier 声明是能力而非提示：`supported:true` 表示一套可用的档位，因此 `options` 非空，
 声明给出 `default` 时它必属于该集合。描述本身与为之识别出的行都无法枚举选项的声明为
 `supported:false`，且不带 `default` 与 `options`，此时偏好 patch 拒绝任何档位。选项即档位名，
-空串不构成选项，集合之外的 `default` 不予声明；未声明 `default` 的声明也不得到默认档位，
-采用这类模型时在偏好指定档位之前不发送档位。协议无法发送 serviceTier 的路由同样不声明
-能力，因此回复通告的每个选项都是该路由接受的。
+空串不构成选项。自行列出选项的声明保留该集合，且只在它自己声明了 `default` 时才给出默认；
+集合之外的 `default` 不予声明，采用这类模型时在偏好指定档位之前不发送档位。协议无法发送
+serviceTier 的路由、以及未声明上限因此无法采用（adopt）的模型同样不声明能力，因此回复通告
+的每个选项都是该路由接受的。probe 是该能力的预览：它隐藏的声明仍属于源，保存预览保留该声明，
+后续能发送档位的路由无需刷新即可提供它。
 
 已有 delete 保持内置禁用/自定义删除。models.edit 保留 `ModelEdit`，只为静态 New API
 模型增加 `endpoint:{action:"set",value:NewApiEndpoint}|{action:"clear"}`，限 §6 可执行子集。

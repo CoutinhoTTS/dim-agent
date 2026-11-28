@@ -254,6 +254,17 @@ fn a_service_tier_declaration_keeps_the_set_it_states() {
         declared,
         "a stored declaration is filled the same way"
     );
+    let own_set = catalog
+        .project(
+            &codex,
+            &json!({"id": "gpt-5.5", "serviceTier": {"supported": true, "options": ["priority"]}}),
+        )
+        .unwrap();
+    assert_eq!(
+        tier(&own_set),
+        Some(json!({"supported": true, "options": ["priority"]})),
+        "a declaration that states its own set keeps it, and names no default it did not state"
+    );
 
     let custom = ProviderProjection {
         provider_id: "custom".into(),

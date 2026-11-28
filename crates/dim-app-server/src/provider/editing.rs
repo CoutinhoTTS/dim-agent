@@ -403,6 +403,7 @@ impl ProviderService {
         // carry it into the record.
         for model in &mut models {
             model.normalized_override = false;
+            model.restore_service_tier();
             if model.capabilities.context_window.is_some() {
                 declare(model, "contextWindow");
             }

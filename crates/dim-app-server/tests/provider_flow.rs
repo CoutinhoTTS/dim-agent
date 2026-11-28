@@ -1806,6 +1806,10 @@ async fn a_service_tier_declaration_states_only_a_usable_set() {
             "tier-default-outside",
             json!({"supported": true, "default": "flex", "options": ["default", "priority"]})
         ),
+        json!({
+            "id": "tier-no-limits",
+            "serviceTier": {"supported": true, "default": "priority", "options": ["priority"]}
+        }),
     ]))
     .await;
     let declared =
@@ -1832,6 +1836,7 @@ async fn a_service_tier_declaration_states_only_a_usable_set() {
         "tier-empty-options",
         "tier-empty-option",
         "tier-off",
+        "tier-no-limits",
     ] {
         assert_eq!(
             listing.served_tier(id),
@@ -1897,6 +1902,7 @@ async fn a_service_tier_declaration_states_only_a_usable_set() {
         ("tier-off", "default"),
         ("tier-default-outside", "flex"),
         ("tier-options-only", "flex"),
+        ("tier-no-limits", "priority"),
     ] {
         let refused = listing
             .provider
@@ -1960,8 +1966,8 @@ async fn a_service_tier_declaration_states_only_a_usable_set() {
         let input = serde_json::from_value(json!({
             "providerId": "00000000-0000-4000-8000-0000000000a2",
             "connection": {
-                "driverKind": "openai-compatible",
-                "auth": {"type": "bearer"},
+                "driverKind": "anthropic",
+                "auth": {"type": "api_key", "headerName": "x-api-key", "prefix": ""},
                 "baseUrl": format!("{}/v1", listing.base),
                 "credential": {"action": "set", "value": "probe-key"}
             }
@@ -1969,10 +1975,13 @@ async fn a_service_tier_declaration_states_only_a_usable_set() {
         .unwrap();
         tokio::spawn(async move { provider.probe(input, &cancel).await })
     };
+    let declared_set = json!({"supported":true,"default":"flex","options":["priority","flex"]});
     listing
-        .serve(
-            json!([{"id":"probe-tier","limit":{"context":9000,"output":900},"serviceTier":true}]),
-        )
+        .serve(json!([{
+            "id": "probe-tier",
+            "limit": {"context": 9000, "output": 900},
+            "serviceTier": declared_set
+        }]))
         .await;
     let probed = probe.await.unwrap().unwrap();
     assert_eq!(
@@ -1981,8 +1990,33 @@ async fn a_service_tier_declaration_states_only_a_usable_set() {
         "a probe reply states only what the connection's route accepts"
     );
 
+    // The Web form sends the probe's models into create. The declaration the
+    // listing made is recovered from the item the entry was projected from, so
+    // a route that can send it serves the choices and one that cannot keeps
+    // them for a later route instead of storing a denial.
+    let mut capable = input(
+        "00000000-0000-4000-8000-0000000000a3",
+        &format!("{}/v1", listing.base),
+        StaticAuth::Bearer,
+        Some("probe-key"),
+        "tiers",
+        900,
+    );
+    capable.models = probed.models.clone();
+    let created = listing
+        .provider
+        .create(capable, &listing.cancel)
+        .await
+        .unwrap();
+    assert_eq!(
+        published_tier(created.models.as_ref().unwrap()[0].model.metadata.as_ref()),
+        Some(declared_set.clone()),
+        "a saved probe preview keeps the declaration its route can send"
+    );
+
+    let id = "00000000-0000-4000-8000-0000000000a1";
     let mut anthropic = input(
-        "00000000-0000-4000-8000-0000000000a1",
+        id,
         "https://api.anthropic.example/v1",
         StaticAuth::ApiKey {
             header_name: "x-api-key".into(),
@@ -1993,20 +2027,12 @@ async fn a_service_tier_declaration_states_only_a_usable_set() {
         900,
     );
     anthropic.connection.driver_kind = "anthropic".into();
-    let mut entry = model("anthropic-tier", 900);
-    entry.metadata = Some(
-        serde_json::from_value(json!({
-            "serviceTier":{"supported":true,"default":"priority","options":["priority"]}
-        }))
-        .unwrap(),
-    );
-    anthropic.models = vec![entry];
+    anthropic.models = probed.models.clone();
     listing
         .provider
         .create(anthropic, &listing.cancel)
         .await
         .unwrap();
-    let id = "00000000-0000-4000-8000-0000000000a1";
     let view = listing
         .provider
         .management(id.into(), None, &listing.cancel)
@@ -2032,6 +2058,11 @@ async fn a_service_tier_declaration_states_only_a_usable_set() {
         published_tier(catalog.models[0].metadata.as_ref()),
         Some(json!({"supported": false})),
         "the catalog states the same capability as the edit-view read"
+    );
+    let stored: Value = serde_json::from_str(&stored_record_json(&listing.home, id)).unwrap();
+    assert_eq!(
+        stored["models"][0]["metadata"]["serviceTier"], declared_set,
+        "the record keeps the declaration a capable route can serve later"
     );
     listing.close().await;
 }
