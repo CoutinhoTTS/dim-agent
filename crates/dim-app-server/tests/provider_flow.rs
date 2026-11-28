@@ -20,7 +20,7 @@ use dim_app_server::{
     managed_provider::ManagedProvidersPlugin,
     model_catalog::{BundledCatalog, ModelEntry, ModelStatus, ProviderRole},
     provider::{
-        ConnectionInput, CreateProvider, CredentialUpdate, LegacyRow, ModelPreferences,
+        ConnectionInput, CreateProvider, CredentialUpdate, LegacyRow, ModelPreferences, ModelQuery,
         ProviderCatalog, ProviderError, ProviderModel, ProviderPlugin, ProviderService, StaticAuth,
         StaticProviderRecord, StoredSelectionError, convert_legacy_provider, stored_selection,
     },
@@ -2250,6 +2250,35 @@ async fn bundled_chat_unavailability_marks_the_route_without_ruling_out_another_
             is_listed(provider_id, supported),
             "{provider_id}/{supported} must stay listed"
         );
+        let pageless = |model_id: &'static str| {
+            let provider = provider.clone();
+            let cancel = cancel.clone();
+            async move {
+                provider
+                    .query_models(
+                        ModelQuery {
+                            selectable_only: true,
+                            provider_id: Some(provider_id.into()),
+                            model_id: Some(model_id.into()),
+                            ..Default::default()
+                        },
+                        &cancel,
+                    )
+                    .await
+                    .unwrap()
+            }
+        };
+        assert!(
+            pageless(excluded).await.models.is_empty(),
+            "{provider_id}/{excluded} must not be in the picker"
+        );
+        for model_id in [default, supported] {
+            assert_eq!(
+                pageless(model_id).await.models.len(),
+                1,
+                "{provider_id}/{model_id} must be in the picker"
+            );
+        }
         let error = provider
             .configuration(
                 Some(ModelId {
