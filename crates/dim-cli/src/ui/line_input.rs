@@ -161,6 +161,10 @@ mod tests {
         assert_eq!(window("abcdefgh", 2, 4), ("abcd".into(), 2));
         assert_eq!(window("abcdefgh", 5, 4), ("cdef".into(), 3));
         assert_eq!(window("中文字", 6, 3), ("文".into(), 2));
+    }
+
+    #[test]
+    fn a_split_wide_character_keeps_the_columns_and_the_cursor_column() {
         // The scroll start cutting a wide character in half keeps neither
         // half: a blank stands in for the inside half, and the cursor
         // column measures against the unshifted window (#2235 PR 1b).
