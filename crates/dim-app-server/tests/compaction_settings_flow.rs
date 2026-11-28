@@ -364,3 +364,133 @@ async fn a_token_window_after_an_explicit_auto_resets_the_explicit_fact() {
     }
     fs::remove_dir_all(home).unwrap();
 }
+
+/// `--resume <id> --model B` without `--autocompact` keeps the startup
+/// compaction choice the session already adopted (#2235 PR 1b E6): the
+/// explicit `auto` of the original launch survives the resume, and so does
+/// an explicit token window; a startup that names its own window still
+/// replaces the carried one.
+#[tokio::test]
+async fn a_resume_without_a_window_keeps_the_adopted_startup_compaction_choice() {
+    let home = home();
+    fs::create_dir_all(&home).unwrap();
+    let catalog = dim_app_server::catalog();
+    let build = rutis_loader::resolve::Build::default();
+    let names = || dim_agent_runtime::Names::copy(&catalog, &build);
+    let root = Ctx::root().unwrap();
+    let views = vec![
+        root.plugin(ManagementMethodsPlugin::typed(&catalog).unwrap()),
+        root.plugin(FileStoragePlugin::new(vec![home.clone()])),
+        root.plugin(SqliteStoragePlugin::new(home.join("native.sqlite"))),
+        root.plugin(ManagedProvidersPlugin::new(None)),
+        root.plugin(OpenAICodexOAuthPlugin::new(&names(), 0).unwrap()),
+        root.plugin(GrokOAuthPlugin::new(&names(), 0).unwrap()),
+        root.plugin(dim_agent_aimux::AimuxPlugin::default()),
+        root.plugin(ProviderPlugin::new(&names()).unwrap()),
+    ];
+    let cancel = CancellationToken::new();
+    wait_active(&root, &views, Duration::from_secs(5), &cancel)
+        .await
+        .unwrap();
+    let provider = root.get::<ProviderService>().unwrap();
+    let target = || dim_app_server::protocol::ModelSelection {
+        provider: None,
+        model_id: Some("startup-fixture".into()),
+    };
+    // The resume input a `--resume` launch carries: every startup field but
+    // the compaction window, which the user never passed.
+    let resume_input = || {
+        serde_json::from_value(json!({
+            "connection": {"baseUrl": "http://127.0.0.1:1/v1", "apiFormat": "openai-compatible", "apiKey": "fixture"},
+            "contextWindow": 128_000,
+            "maxOutputTokens": 4_096,
+        }))
+        .unwrap()
+    };
+    let launch_input = |window: serde_json::Value| {
+        serde_json::from_value(json!({
+            "connection": {"baseUrl": "http://127.0.0.1:1/v1", "apiFormat": "openai-compatible", "apiKey": "fixture"},
+            "contextWindow": 128_000,
+            "maxOutputTokens": 4_096,
+            "autoCompactWindow": window,
+        }))
+        .unwrap()
+    };
+    let startup_of = |model: &dim_agent_types::ModelSelection| {
+        model
+            .metadata
+            .as_ref()
+            .and_then(|metadata| metadata.startup.clone())
+            .expect("a startup record")
+    };
+    for (window, expected) in [
+        (json!("auto"), (None, true)),
+        (json!(48_000u64), (Some(48_000), false)),
+    ] {
+        let launched = provider
+            .startup_configuration(
+                target(),
+                &home,
+                ModelPreferences::default(),
+                launch_input(window.clone()),
+                None,
+                &cancel,
+            )
+            .await
+            .unwrap();
+        let resumed = provider
+            .startup_configuration(
+                target(),
+                &home,
+                ModelPreferences::default(),
+                resume_input(),
+                Some(&dim_agent_types::ModelConfiguration {
+                    provider_id: launched.model.provider_id.clone(),
+                    model_id: launched.model.model_id.clone(),
+                    capability_snapshot: launched.model.capability_snapshot.clone(),
+                    tools: None,
+                    tool_sources: Vec::new(),
+                    config: launched.model.config.clone(),
+                    metadata: launched.model.metadata.clone(),
+                }),
+                &cancel,
+            )
+            .await
+            .unwrap();
+        let startup = startup_of(&resumed.model);
+        assert_eq!(
+            (startup.auto_compact_window, startup.auto_compact_window_explicit),
+            expected,
+            "{window}: a resume without a replacement window keeps the adopted choice"
+        );
+
+        // A resume that does name a window replaces the carried choice, so
+        // the prefill must not survive the window input.
+        let replaced = provider
+            .startup_configuration(
+                target(),
+                &home,
+                ModelPreferences::default(),
+                launch_input(json!(64_000u64)),
+                Some(&dim_agent_types::ModelConfiguration {
+                    provider_id: launched.model.provider_id.clone(),
+                    model_id: launched.model.model_id.clone(),
+                    capability_snapshot: launched.model.capability_snapshot.clone(),
+                    tools: None,
+                    tool_sources: Vec::new(),
+                    config: launched.model.config.clone(),
+                    metadata: launched.model.metadata.clone(),
+                }),
+                &cancel,
+            )
+            .await
+            .unwrap();
+        let startup = startup_of(&replaced.model);
+        assert_eq!(
+            (startup.auto_compact_window, startup.auto_compact_window_explicit),
+            (Some(64_000), false),
+            "{window}: the replacement window wins over the carried choice"
+        );
+    }
+    fs::remove_dir_all(home).unwrap();
+}

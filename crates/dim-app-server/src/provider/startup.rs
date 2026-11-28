@@ -459,6 +459,21 @@ impl ProviderService {
         let metadata = model.metadata.get_or_insert_default();
         let startup = metadata.startup.get_or_insert_default();
         let capacity = snapshot.capabilities.context_window;
+        // A resume or a model-only startup adoption names no window: the
+        // adopted configuration's own choice carries over (#2235 PR 1b), so
+        // `--resume <id> --model B` without `--autocompact` keeps the
+        // explicit value or explicit auto the session already ran with. A
+        // startup without either gains no fields here, and the window input
+        // below overwrites whatever carried over.
+        if input.auto_compact_window.is_none()
+            && let Some(adopted) = current
+                .and_then(|model| model.metadata.as_ref())
+                .and_then(|metadata| metadata.startup.as_ref())
+            && (adopted.auto_compact_window.is_some() || adopted.auto_compact_window_explicit)
+        {
+            startup.auto_compact_window = adopted.auto_compact_window;
+            startup.auto_compact_window_explicit = adopted.auto_compact_window_explicit;
+        }
         match input.auto_compact_window {
             Some(AutoCompactWindow::Auto(_)) => {
                 // An explicit `auto` holds no window, yet it is a choice: the

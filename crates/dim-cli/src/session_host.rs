@@ -981,6 +981,8 @@ impl Worker {
             model_id: preview.model.model_id,
             capability_snapshot: None,
             model_preferences: preview.model_preferences,
+            auto_compact_window: None,
+            auto_compact_window_explicit: false,
         };
         self.notice_elevation(preview.auto_compact_window_elevation);
         self.preview = Some(configuration.clone());
@@ -1141,6 +1143,8 @@ impl Worker {
             model_id: model.model_id.clone(),
             capability_snapshot: attached.capability_snapshot,
             model_preferences,
+            auto_compact_window: attached.auto_compact_window,
+            auto_compact_window_explicit: attached.auto_compact_window_explicit,
         };
         self.session_title = stored_title(attached.title.as_deref()).map(str::to_owned);
         self.title_revision = attached.title_revision;
@@ -4614,6 +4618,8 @@ impl Worker {
         ));
         let configuration = Configuration {
             model_preferences: Some(preferences),
+            auto_compact_window: None,
+            auto_compact_window_explicit: false,
             ..shown
         };
         self.preview = Some(configuration.clone());
@@ -4662,6 +4668,8 @@ impl Worker {
                 model_id: model.model_id.clone(),
                 capability_snapshot: None,
                 model_preferences: None,
+                auto_compact_window: None,
+                auto_compact_window_explicit: false,
             };
             self.model = Some(configuration.clone());
             self.preview = Some(configuration.clone());
@@ -4694,6 +4702,13 @@ impl Worker {
                         && shown.model_id == updated.model.model_id
                 })
                 .and_then(|shown| shown.model_preferences.clone());
+            // The server carries the adopted startup compaction choice over
+            // a model-only switch (#2235 PR 1b), so the configuration it is
+            // about to be replaced by keeps it until the adopted fact reads
+            // the exact fields back.
+            let inherited = self.model.as_ref().map(|shown| {
+                (shown.auto_compact_window, shown.auto_compact_window_explicit)
+            });
             let configuration = Configuration {
                 catalog_provider_id: None,
                 provider_id: updated.model.provider_id.clone(),
@@ -4707,6 +4722,9 @@ impl Worker {
                     })
                     .and_then(|shown| shown.capability_snapshot.clone()),
                 model_preferences,
+                auto_compact_window: inherited.and_then(|(window, _)| window),
+                auto_compact_window_explicit: inherited
+                    .is_some_and(|(_, explicit)| explicit),
             };
             self.model = Some(configuration.clone());
             self.send(Update::Ready(configuration));
@@ -6814,6 +6832,8 @@ mod tests {
                 .unwrap(),
             )),
             model_preferences: None,
+            auto_compact_window: None,
+            auto_compact_window_explicit: false,
         });
         // A different line's wider window is not the current model's: with a
         // 128k line window 4% of it is 5,120 and the floor is 12,800; the
@@ -6836,6 +6856,8 @@ mod tests {
                         .unwrap(),
                     )),
                     model_preferences: None,
+                    auto_compact_window: None,
+                    auto_compact_window_explicit: false,
                 },
                 sequence: 0,
             },
@@ -6935,6 +6957,8 @@ mod tests {
                 .unwrap(),
             )),
             model_preferences: None,
+            auto_compact_window: None,
+            auto_compact_window_explicit: false,
         });
         let mut document = CompactionSettings::default();
         document

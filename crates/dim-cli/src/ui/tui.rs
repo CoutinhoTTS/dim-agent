@@ -13914,6 +13914,8 @@ mod tests {
                 ..Default::default()
             }),
             capability_snapshot: None,
+            auto_compact_window: None,
+            auto_compact_window_explicit: false,
         }));
         (app, home)
     }
@@ -14518,6 +14520,8 @@ mod tests {
                         ..Default::default()
                     }),
                     capability_snapshot: None,
+                    auto_compact_window: None,
+                    auto_compact_window_explicit: false,
                 }));
                 app.composer.set_draft("keep draft");
                 let frame = app.frame(size);
@@ -14848,6 +14852,8 @@ mod tests {
                 provider_id: "prov".into(),
                 model_id: "mod".into(),
                 model_preferences: None,
+                auto_compact_window: None,
+                auto_compact_window_explicit: false,
                 capability_snapshot: None,
             }));
             app.open_settings(Setting::Compaction);
@@ -20050,6 +20056,8 @@ mod tests {
                 provider_id: "relay".into(),
                 model_id: "reasoner".into(),
                 model_preferences: None,
+                auto_compact_window: None,
+                auto_compact_window_explicit: false,
                 capability_snapshot: None,
             }));
             press(&mut app, KeyCode::Char(' '));
@@ -20106,6 +20114,8 @@ mod tests {
                         provider_id: "relay".into(),
                         model_id: "other".into(),
                         model_preferences: None,
+                        auto_compact_window: None,
+                        auto_compact_window_explicit: false,
                         capability_snapshot: None,
                     }));
                 }
