@@ -2776,9 +2776,20 @@ async fn managed_worktree_reports_its_source_workspace_on_every_read() {
             json!(source_cwd),
             "the association and its source workspace survive a restart"
         );
+        assert_ok(
+            &client
+                .rpc("session.attach", json!({"sessionId": session_id}))
+                .await,
+        );
         assert_eq!(
             catalog_row(&mut client, session_id).await["sourceCwd"],
-            json!(source_cwd)
+            json!(source_cwd),
+            "the field survives a restart and a reattach"
+        );
+        assert_ok(
+            &client
+                .rpc("session.detach", json!({"sessionId": session_id}))
+                .await,
         );
     }
     server.shutdown();
