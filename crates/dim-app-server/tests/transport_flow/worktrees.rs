@@ -3042,3 +3042,45 @@ async fn an_unavailable_managed_root_leaves_catalog_rows_listed() {
     server.shutdown();
     server.join().await.unwrap();
 }
+
+/// A cancelled read is answered without waiting for the managed-root lookup,
+/// while an active read still falls back when that root is unavailable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancelled_catalog_read_does_not_wait_for_the_managed_root() {
+    let work = Work::new();
+    let server = host(&work).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    assert_ok(
+        &client
+            .rpc("session.create", json!({"cwd": work.repo}))
+            .await,
+    );
+    let hold = server
+        .hold_next_worktree_source()
+        .expect("the ManagedWorktrees part exists");
+    struct Release(std::sync::Arc<dim_app_server::WorktreeCreationHold>);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            self.0.release.notify_one();
+        }
+    }
+    let _release = Release(hold.clone());
+    let catalog = client.send("session.catalog", json!({})).await;
+    tokio::time::timeout(Duration::from_secs(30), hold.reached.notified())
+        .await
+        .expect("the read reaches the managed-root lookup");
+    assert_ok(
+        &client
+            .rpc("session.catalog.cancel", json!({"requestId": catalog}))
+            .await,
+    );
+    let cancelled = client
+        .response_with_timeout(catalog, Duration::from_secs(5))
+        .await;
+    assert_eq!(
+        cancelled["error"]["data"]["appError"], "cancelled",
+        "the read must not wait for the held lookup: {cancelled}"
+    );
+    server.shutdown();
+    server.join().await.unwrap();
+}

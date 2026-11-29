@@ -49,6 +49,8 @@ pub struct ManagedWorktrees {
     #[cfg(feature = "testing")]
     rollback_hold: std::sync::Mutex<Option<Arc<crate::WorktreeCreationHold>>>,
     #[cfg(feature = "testing")]
+    source_hold: std::sync::Mutex<Option<Arc<crate::WorktreeCreationHold>>>,
+    #[cfg(feature = "testing")]
     task_id_hold: std::sync::Mutex<Option<String>>,
 }
 
@@ -75,10 +77,10 @@ pub struct WorktreeView {
     pub task_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repository: Option<String>,
-    /// The canonical source workspace the directory was created from, as the
-    /// stored association names it; absent when no associated Session was
-    /// created with it, or when the stored repository is not its working
-    /// tree's `.git` directory.
+    /// The canonical source workspace recorded for the Session this directory
+    /// was created for; absent when no associated Session recorded one (its
+    /// creating Session was deleted, it only has discovery associations, or
+    /// the association predates the recorded source).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_cwd: Option<String>,
     pub root: String,
@@ -167,6 +169,38 @@ impl From<AgentError> for WorktreeError {
     }
 }
 
+/// The canonical managed root, or `None` when the optional root is unavailable
+/// and an active read continues without enrichment. Cancellation is reported
+/// before the lookup, while it runs, and after it fails, so a cancelled read
+/// neither waits for the lookup nor falls back to unenriched rows.
+async fn managed_root(
+    lookup: impl std::future::Future<Output = Result<PathBuf, WorktreeError>>,
+    cancel: &CancellationToken,
+) -> Result<Option<PathBuf>, WorktreeError> {
+    let cancelled = || WorktreeError::Interrupted("the catalog read was cancelled".into());
+    if cancel.is_cancelled() {
+        return Err(cancelled());
+    }
+    let root = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(cancelled()),
+        root = lookup => root,
+    };
+    match root {
+        Ok(root) => Ok(Some(root)),
+        Err(error) => {
+            if cancel.is_cancelled() {
+                return Err(cancelled());
+            }
+            tracing::warn!(
+                error = error.message(),
+                "the managed worktree root is unavailable; rows are not enriched"
+            );
+            Ok(None)
+        }
+    }
+}
+
 impl ManagedWorktrees {
     pub fn new(root: PathBuf, sessions: Arc<Store>) -> Self {
         Self {
@@ -180,6 +214,8 @@ impl ManagedWorktrees {
             creation_check_hold: std::sync::Mutex::new(None),
             #[cfg(feature = "testing")]
             rollback_hold: std::sync::Mutex::new(None),
+            #[cfg(feature = "testing")]
+            source_hold: std::sync::Mutex::new(None),
             #[cfg(feature = "testing")]
             task_id_hold: std::sync::Mutex::new(None),
         }
@@ -208,6 +244,22 @@ impl ManagedWorktrees {
     #[cfg(feature = "testing")]
     pub(crate) fn prefer_next_task_id(&self, task_id: &str) {
         *self.task_id_hold.lock().expect("task id hold") = Some(task_id.to_owned());
+    }
+
+    #[cfg(feature = "testing")]
+    pub(crate) fn hold_next_source(&self) -> Arc<crate::WorktreeCreationHold> {
+        let hold = Arc::new(crate::WorktreeCreationHold::default());
+        *self.source_hold.lock().expect("source hold") = Some(hold.clone());
+        hold
+    }
+
+    #[cfg(feature = "testing")]
+    async fn wait_for_source_hold(&self) {
+        let hold = self.source_hold.lock().expect("source hold").take();
+        if let Some(hold) = hold {
+            hold.reached.notify_one();
+            hold.release.notified().await;
+        }
     }
 
     /// Holds the next creation after its directory check and before it builds
@@ -646,16 +698,13 @@ impl ManagedWorktrees {
         sessions: &[String],
         cancel: &CancellationToken,
     ) -> Result<Vec<(String, String)>, WorktreeError> {
-        let root = match canonical(self.root.clone()).await {
-            Ok(root) => root,
-            Err(error) => {
-                tracing::warn!(
-                    root = %self.root.display(),
-                    error = error.message(),
-                    "the managed worktree root is unavailable; rows are not enriched"
-                );
-                return Ok(Vec::new());
-            }
+        let lookup = async {
+            #[cfg(feature = "testing")]
+            self.wait_for_source_hold().await;
+            canonical(self.root.clone()).await
+        };
+        let Some(root) = managed_root(lookup, cancel).await? else {
+            return Ok(Vec::new());
         };
         let origins = match self
             .sessions
@@ -1847,7 +1896,6 @@ fn parse_duration(text: &str) -> Result<Duration, RpcError> {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(unix)]
     use super::*;
 
     #[cfg(unix)]
@@ -1946,5 +1994,45 @@ mod tests {
         );
         assert!(child.is_dir());
         std::fs::remove_dir_all(&entry).unwrap();
+    }
+
+    /// A cancelled read must report interruption even when the optional root
+    /// is unavailable; an active read is the only one that falls back.
+    #[tokio::test]
+    async fn a_cancelled_root_lookup_reports_interruption_instead_of_falling_back() {
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let result = managed_root(
+            async { Err::<PathBuf, _>(WorktreeError::Store("unavailable".into())) },
+            &cancel,
+        )
+        .await;
+        assert!(matches!(result, Err(WorktreeError::Interrupted(_))));
+    }
+
+    /// An active read keeps the optional enrichment: an unavailable root
+    /// leaves the rows unenriched rather than failing the read.
+    #[tokio::test]
+    async fn an_active_root_lookup_falls_back_when_the_root_is_unavailable() {
+        let result = managed_root(
+            async { Err::<PathBuf, _>(WorktreeError::Store("unavailable".into())) },
+            &CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(result.unwrap(), None);
+    }
+
+    /// Cancellation abandons a lookup that never answers instead of waiting
+    /// for it.
+    #[tokio::test]
+    async fn a_pending_root_lookup_is_abandoned_on_cancellation() {
+        let cancel = CancellationToken::new();
+        let later = cancel.clone();
+        tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            later.cancel();
+        });
+        let result = managed_root(std::future::pending(), &cancel).await;
+        assert!(matches!(result, Err(WorktreeError::Interrupted(_))));
     }
 }
