@@ -331,6 +331,118 @@ async fn workspace_summaries_invalidate_a_cursor_when_a_returned_workspace_falls
     server.join().await.unwrap();
 }
 
+/// #2330: four workspaces share one activity time; a three-row first page
+/// continues with the fourth in ascending path order and the cursor is not
+/// invalidated by the tie at its boundary.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn workspace_summaries_continue_through_tied_activity_times() {
+    let store = seeded_store(&[
+        ("/workspace/a", "client", 1_000, 4_000),
+        ("/workspace/b", "client", 1_000, 4_000),
+        ("/workspace/c", "client", 1_000, 4_000),
+        ("/workspace/d", "client", 1_000, 4_000),
+    ])
+    .await;
+    let (server, agent) = launch_with_agent(Arc::new(MockTools), store.config()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let first = client
+        .rpc("session.workspace.summaries", json!({"limit":3}))
+        .await;
+    assert_ok(&first);
+    let listed: Vec<String> = workspaces(&first)
+        .into_iter()
+        .map(|row| row["cwd"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(listed, ["/workspace/a", "/workspace/b", "/workspace/c"]);
+    let cursor = first["result"]["nextCursor"].as_str().unwrap().to_owned();
+    let second = client
+        .rpc(
+            "session.workspace.summaries",
+            json!({"limit":3,"cursor":cursor}),
+        )
+        .await;
+    assert_ok(&second);
+    let listed: Vec<String> = workspaces(&second)
+        .into_iter()
+        .map(|row| row["cwd"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        listed,
+        ["/workspace/d"],
+        "the tie continues in path order: {second}"
+    );
+    assert!(second["result"].get("nextCursor").is_none());
+    drop(client);
+    drop(agent);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+/// #2330: a close that lowers the returned workspace and a rise that lifts
+/// another workspace cancel in a count, so the cursor must still invalidate:
+/// the counted membership changed and the earlier page can no longer be
+/// guaranteed not to repeat.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn workspace_summaries_invalidate_a_cursor_when_a_close_and_a_rise_cancel() {
+    let store = Store::new();
+    let workspace_a = store.0.join("cancel-a");
+    let workspace_b = store.0.join("cancel-b");
+    std::fs::create_dir(&workspace_a).unwrap();
+    std::fs::create_dir(&workspace_b).unwrap();
+    let workspace_a = workspace_a.canonicalize().unwrap();
+    let workspace_b = workspace_b.canonicalize().unwrap();
+    let workspace_a = workspace_a.to_str().unwrap();
+    let workspace_b = workspace_b.to_str().unwrap();
+    let (server, agent) = launch_with_agent(Arc::new(MockTools), store.config()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let older = create_in(&mut client, workspace_a).await;
+    let newest = create_in(&mut client, workspace_a).await;
+    let other = create_in(&mut client, workspace_b).await;
+    let set = |session: &str, updated: i64| {
+        store
+            .connection()
+            .execute(
+                "UPDATE session_catalog SET updated_at_ms=?2 WHERE session_id=?1",
+                params![session, updated],
+            )
+            .unwrap();
+    };
+    set(&older, 1_000);
+    set(&newest, 2_000);
+    set(&other, 900);
+    let first = client
+        .rpc("session.workspace.summaries", json!({"limit":1}))
+        .await;
+    assert_ok(&first);
+    assert_eq!(workspaces(&first)[0]["cwd"], workspace_a);
+    let cursor = first["result"]["nextCursor"].as_str().unwrap().to_owned();
+    assert_ok(
+        &client
+            .rpc("session.close", json!({"sessionId":newest}))
+            .await,
+    );
+    set(&other, 6_000);
+    let second = client
+        .rpc(
+            "session.workspace.summaries",
+            json!({"limit":1,"cursor":cursor}),
+        )
+        .await;
+    assert_eq!(second["error"]["code"], -32602, "{second}");
+    assert_eq!(second["error"]["data"]["appError"], "invalid_params");
+    assert!(
+        second["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("restart from the first page"),
+        "the cancellation does not hide the changed membership: {second}"
+    );
+    drop(client);
+    drop(agent);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
 /// #2245: workspaces order by latest activity with the workspace path
 /// breaking a tie, and a cursor continues that one order across pages; a
 /// workspace whose activity moves between pages moves to the first page and

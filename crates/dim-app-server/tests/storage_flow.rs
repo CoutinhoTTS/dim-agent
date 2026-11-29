@@ -10319,6 +10319,10 @@ async fn a_format_54_store_gains_the_workspace_index_in_place() {
         )
         .unwrap();
     assert_eq!(marker(&connection), [54]);
+    assert!(
+        !indexed(&connection, "session_catalog_by_workspace"),
+        "a main-v54 store keeps the v53 object set"
+    );
     let catalog = rows(&connection, "session_catalog");
     drop(connection);
     let db = SqliteStorage::open(database.0.clone()).unwrap();
@@ -10331,6 +10335,10 @@ async fn a_format_54_store_gains_the_workspace_index_in_place() {
         rows(&connection, "session_catalog"),
         catalog,
         "the index step rewrites no catalog row"
+    );
+    assert!(
+        indexed(&connection, "session_catalog_by_workspace"),
+        "the opened store makes the workspace index available"
     );
     let plan: Vec<String> = connection
         .prepare(
