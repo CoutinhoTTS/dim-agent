@@ -1029,7 +1029,10 @@ async fn input_replies_after_publication_and_lookup_waits_for_committed_inputs()
         async move { sessions.lookup(request).await }
     });
     tokio::time::sleep(Duration::from_millis(50)).await;
-    assert!(!found.is_finished(), "a lookup waits for the publication");
+    assert!(
+        !found.is_finished(),
+        "a lookup waits for the publication: no reply within 50 ms"
+    );
     lock.execute_batch("COMMIT").unwrap();
     assert_eq!(found.await.unwrap(), receipt);
     server.shutdown();

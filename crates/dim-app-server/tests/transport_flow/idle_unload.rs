@@ -452,7 +452,10 @@ async fn calls_during_an_unload_wait_and_read_the_restored_session() {
         )
         .await;
     tokio::time::sleep(Duration::from_millis(100)).await;
-    assert!(!native.is_finished(), "the call waits for the release");
+    assert!(
+        !native.is_finished(),
+        "the call waits for the release: no reply within 100 ms"
+    );
     loads.release();
     unloaded(session).await;
     let native = native.await.unwrap();
