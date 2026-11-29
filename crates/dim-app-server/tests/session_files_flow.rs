@@ -495,6 +495,34 @@ async fn path_import_is_immutable_bounded_and_session_owned() {
     };
     let stored: StoredSessionFile =
         serde_json::from_value(reply.wait_async().await.unwrap().json().unwrap()).unwrap();
+    let Value::Reference(reply) = face
+        .invoke(
+            "size",
+            Value::List(vec![
+                serde_json::json!({"sessionId":"owner","fileId":stored.file_id}).into(),
+            ]),
+        )
+        .unwrap()
+    else {
+        panic!("Size is asynchronous");
+    };
+    assert_eq!(
+        reply.wait_async().await.unwrap().json().unwrap(),
+        stored.bytes
+    );
+    assert_eq!(
+        store
+            .files
+            .0
+            .size(
+                "owner".into(),
+                stored.file_id.clone(),
+                CancellationToken::new()
+            )
+            .await
+            .unwrap(),
+        stored.bytes
+    );
     let call = face
         .invoke(
             "read",

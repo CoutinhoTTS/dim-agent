@@ -83,6 +83,7 @@ pub enum HostErrorKind {
         code: Option<String>,
     },
     InvalidRequest,
+    RequestTooLarge,
     Unsupported,
     Transport,
     OwnerClosed,
@@ -797,7 +798,7 @@ impl From<HostError> for ModelPortError {
                 ..
             } => Self::OwnerClosed { message },
             HostError::Failed {
-                kind: HostErrorKind::InvalidRequest,
+                kind: HostErrorKind::InvalidRequest | HostErrorKind::RequestTooLarge,
                 ..
             } => Self::InvalidRequest { message },
             HostError::Failed {
@@ -1507,6 +1508,27 @@ pub trait SessionFilesService: Send + Sync + 'static {
             })
         })
     }
+    /// Returns the byte length of an immutable file owned by the Session.
+    fn size(
+        &self,
+        session_id: String,
+        file_id: String,
+        cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<u64, SessionFileError>> + Send + '_>> {
+        Box::pin(async move {
+            let mut offset = 0;
+            loop {
+                let chunk = self
+                    .read(session_id.clone(), file_id.clone(), offset, cancel.clone())
+                    .await?;
+                if chunk.is_empty() {
+                    return Ok(offset);
+                }
+                offset += chunk.len() as u64;
+            }
+        })
+    }
+
     /// Reads at most 64 KiB from an immutable file owned by the Session.
     fn read(
         &self,

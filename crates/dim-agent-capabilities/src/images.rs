@@ -81,6 +81,78 @@ pub fn image_reference_or_placeholder(source: &ImageSource) -> String {
     image_reference(source).unwrap_or_else(|| UNSENDABLE.into())
 }
 
+/// Maximum combined base64 image data in one model request.
+pub(crate) const REQUEST_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+
+/// The pixels still available in a single request, after destination format selection.
+pub struct RequestImageBudget {
+    count: usize,
+    bytes: usize,
+    max_count: usize,
+    max_bytes: usize,
+}
+
+impl RequestImageBudget {
+    pub fn new(limits: Option<dim_agent_types::ModelInputLimits>) -> Self {
+        let limits = limits.unwrap_or_default();
+        Self {
+            count: 0,
+            bytes: 0,
+            max_count: limits.max_images.map_or(usize::MAX, |n| n.get() as usize),
+            max_bytes: limits.max_request_bytes.map_or(REQUEST_IMAGE_BYTES, |n| {
+                REQUEST_IMAGE_BYTES.min(n.get() as usize)
+            }),
+        }
+    }
+
+    /// Charges an owned submission file when its format is known to reach the destination as pixels.
+    pub fn include_submission(
+        &mut self,
+        raw_bytes: u64,
+        media_type: &str,
+        protocol: Option<ModelProtocol>,
+        vision: bool,
+    ) -> Result<(), crate::host::HostError> {
+        let accepted = match protocol {
+            None | Some(ModelProtocol::OpenaiCompatible) => XAI_IMAGE_FORMATS.contains(&media_type),
+            Some(_) => {
+                REQUEST_IMAGE_FORMATS.contains(&media_type)
+                    && takes_image_format(protocol, None, media_type)
+            }
+        };
+        if vision && accepted && raw_bytes > 0 {
+            self.include(base64_len(raw_bytes) as usize)?;
+        }
+        Ok(())
+    }
+
+    /// Charges one image, leaving room unchanged on refusal.
+    pub fn include(&mut self, encoded: usize) -> Result<(), crate::host::HostError> {
+        use crate::host::{HostError, HostErrorKind};
+        if self.count == self.max_count {
+            return Err(HostError::classified(
+                HostErrorKind::InvalidRequest,
+                format!(
+                    "The model accepts at most {} images per request. Send fewer images at a time.",
+                    self.max_count
+                ),
+            ));
+        }
+        if encoded > self.max_bytes - self.bytes {
+            return Err(HostError::classified(
+                HostErrorKind::InvalidRequest,
+                format!(
+                    "Model request images exceed the {}-byte encoded limit. Send fewer or smaller images at a time.",
+                    self.max_bytes
+                ),
+            ));
+        }
+        self.bytes += encoded;
+        self.count += 1;
+        Ok(())
+    }
+}
+
 /// The longest edge an image may have and still be sent as it is, in pixels:
 /// within the 3,000 px the vision guide gives as safe for a many-image request
 /// on every platform.

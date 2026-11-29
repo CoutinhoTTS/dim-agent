@@ -788,6 +788,7 @@ fn declarations(root: &Path) -> Result<String> {
             "dim_agent_types::ModelConfig",
             "import('./plugin.js').ModelConfig",
         )
+        .declared("std::num::NonZeroU32", "number")
         .declared("std::num::NonZeroU64", "number | bigint")
         .declared(
             "dim_agent_types::ToolCall",

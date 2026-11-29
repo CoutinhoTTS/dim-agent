@@ -14,7 +14,7 @@ use dim_agent_capabilities::{
     workspace_tools::{self, WorkspaceToolsConfig},
 };
 use dim_agent_runtime::{AgentBuilder, AgentConfig, SessionConfig, testing::MinimalHost};
-use dim_agent_runtime::{TimelineStore, testing::chain_events};
+use dim_agent_runtime::{SessionLines, TimelineStore, testing::chain_events};
 use dim_agent_types::EventKind;
 use dim_app_server::{
     RunningServer, ServerConfig, serve,
@@ -588,5 +588,103 @@ async fn imported_image_is_a_session_reference_and_reads_are_scoped() {
             .get("error")
             .is_some()
     );
+    let active = server.agent().unwrap().get_session(&session).unwrap();
+    let mut selected = active.config().model.clone();
+    let mut capabilities = dim_agent_types::ModelCapabilities::with_limits(128000, 4096);
+    capabilities.vision = true;
+    capabilities.input_limits = Some(dim_agent_types::ModelInputLimits {
+        max_images: std::num::NonZeroU32::new(1),
+        ..Default::default()
+    });
+    selected.capability_snapshot = Some(dim_agent_types::ModelCapabilitySnapshot {
+        target: dim_agent_types::ModelId {
+            provider_id: selected.provider_id.clone(),
+            model_id: selected.model_id.clone(),
+        },
+        capabilities,
+        reasoning: None,
+        service_tier: None,
+    });
+    active
+        .configure(
+            dim_agent_runtime::ConfigureUpdate {
+                model: Some(selected.clone()),
+                ..Default::default()
+            },
+            "main",
+        )
+        .await
+        .unwrap();
+    active.idle("main").await.unwrap();
+    let batch_id = uuid::Uuid::new_v4().to_string();
+    let next_id = uuid::Uuid::new_v4().to_string();
+    let block = json!({"type":"image","source":image});
+    let rejected = client
+        .rpc(
+            "session.submit",
+            json!({"sessionId":session,"submissionId":batch_id,"user":{"content":[block,block]}}),
+        )
+        .await;
+    assert!(
+        rejected["error"]["message"]
+            .as_str()
+            .is_some_and(|s| s.contains("at most 1")),
+        "{rejected}"
+    );
+    assert!(!chain_events(&active, "main", ..).await.unwrap().iter().any(|event| matches!(&event.kind, EventKind::InputMessage(data) if data.submission_id.as_deref() == Some(batch_id.as_str()))));
+    let submitted = client
+        .rpc(
+            "session.submit",
+            json!({"sessionId":session,"submissionId":batch_id,"user":{"content":[block]}}),
+        )
+        .await;
+    assert!(submitted.get("error").is_none(), "{submitted}");
+    active.idle("main").await.unwrap();
+    selected
+        .capability_snapshot
+        .as_mut()
+        .unwrap()
+        .capabilities
+        .input_limits = Some(dim_agent_types::ModelInputLimits {
+        max_request_bytes: std::num::NonZeroU32::new(64),
+        ..Default::default()
+    });
+    active
+        .configure(
+            dim_agent_runtime::ConfigureUpdate {
+                model: Some(selected),
+                ..Default::default()
+            },
+            "main",
+        )
+        .await
+        .unwrap();
+    active.idle("main").await.unwrap();
+    let retry = client
+        .rpc(
+            "session.submit",
+            json!({"sessionId":session,"submissionId":batch_id,"user":{"content":[block]}}),
+        )
+        .await;
+    assert_eq!(retry["result"], submitted["result"]);
+    let rejected = client
+        .rpc(
+            "session.submit",
+            json!({"sessionId":session,"submissionId":next_id,"user":{"content":[block]}}),
+        )
+        .await;
+    assert!(
+        rejected["error"]["message"]
+            .as_str()
+            .is_some_and(|s| s.contains("64-byte")),
+        "{rejected}"
+    );
+    let text = client
+        .rpc(
+            "session.submit",
+            json!({"sessionId":session,"submissionId":next_id,"text":"continue"}),
+        )
+        .await;
+    assert!(text.get("error").is_none(), "{text}");
     server.shutdown();
 }

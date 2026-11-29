@@ -662,6 +662,12 @@ export type ModelId = {
   modelId: string
 }
 
+/** Declared limits of one model request on the selected provider. */
+export type ModelInputLimits = {
+  maxImages?: number | null
+  maxRequestBytes?: number | null
+}
+
 /**
  * The adopted capabilities of a model: an exact value a Session carries and
  * ContextCompaction reads. Both limits are required and positive; absence is
@@ -669,6 +675,7 @@ export type ModelId = {
  * converts through [`CatalogCapabilities::declared`].
  */
 export type ModelCapabilities = {
+  inputLimits?: ModelInputLimits | null
   modalities: string[]
   toolCalling: boolean
   streaming: boolean

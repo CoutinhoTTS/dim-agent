@@ -160,13 +160,17 @@ message, and a failed result's text starts with
 `[Error: this tool result reports a failed tool call.]` because that wire form
 carries no field which reports the outcome.
 
-Only images the request sends as pixels join its encoded-image budget as they
-are added: at most 32 MiB across user and tool-result images. An image that
-becomes a reference after its file is resolved adds no bytes. A request over
-the budget fails during adaptation, before the remaining images are read.
+The newest user message has first claim on the selected model's image count and
+encoded-byte budget. Earlier messages and tool results use the remaining space,
+newest message first. Each sendable image that fits travels as pixels. Excess
+history travels as its content reference in the same position. The Timeline
+retains the original blocks, including images from a failed turn.
 
-Only the request changes: history, the Timeline and adopted input retain their
-original image blocks. There is no persisted reference or cross-request cache.
+On submission, the App Server checks the owned file lengths before adopting
+a batch whose images alone would exceed a known limit. This counts base64
+padding and repeated occurrences. Formats the route may send as references
+are deferred to request preparation. The final HTTP encoder measures the entire
+body, including framing, text and tools. See [ModelProvider](../../architecture/rust-agent/plugins/ModelProvider.md).
 
 ### File import and read
 

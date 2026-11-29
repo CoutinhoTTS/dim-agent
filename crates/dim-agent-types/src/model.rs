@@ -61,6 +61,16 @@ pub struct ModelStartup {
     pub auto_compact_window_explicit: bool,
 }
 
+/// Declared limits of one model request on the selected provider.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ModelInputLimits {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_images: Option<std::num::NonZeroU32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_request_bytes: Option<std::num::NonZeroU32>,
+}
+
 /// The adopted capabilities of a model: an exact value a Session carries and
 /// ContextCompaction reads. Both limits are required and positive; absence is
 /// a property of the catalog, which carries [`CatalogCapabilities`] and
@@ -68,6 +78,8 @@ pub struct ModelStartup {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelCapabilities {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_limits: Option<ModelInputLimits>,
     pub modalities: Vec<String>,
     pub tool_calling: bool,
     pub streaming: bool,
@@ -86,6 +98,7 @@ impl ModelCapabilities {
     /// because a model's window is a declared fact.
     pub fn with_limits(context_window: u64, max_output_tokens: u64) -> Self {
         Self {
+            input_limits: None,
             modalities: vec!["text".into()],
             tool_calling: true,
             streaming: true,
@@ -106,6 +119,8 @@ impl ModelCapabilities {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CatalogCapabilities {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_limits: Option<ModelInputLimits>,
     pub modalities: Vec<String>,
     pub tool_calling: bool,
     pub streaming: bool,
@@ -124,6 +139,7 @@ pub struct CatalogCapabilities {
 impl Default for CatalogCapabilities {
     fn default() -> Self {
         Self {
+            input_limits: None,
             modalities: vec!["text".into()],
             tool_calling: true,
             streaming: true,
@@ -165,6 +181,7 @@ impl CatalogCapabilities {
     /// refuses a model with no declared window.
     pub fn declared(&self) -> Option<ModelCapabilities> {
         Some(ModelCapabilities {
+            input_limits: self.input_limits,
             modalities: self.modalities.clone(),
             tool_calling: self.tool_calling,
             streaming: self.streaming,

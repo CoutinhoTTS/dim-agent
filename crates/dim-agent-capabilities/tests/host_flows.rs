@@ -1584,7 +1584,7 @@ impl RecoveryProbe {
             402 => ModelFailureKind::QuotaExhausted,
             404 => ModelFailureKind::NotFound,
             408 | 500..=599 => ModelFailureKind::ServerError,
-            413 => ModelFailureKind::ContextTooLong,
+            413 => ModelFailureKind::InvalidRequest,
             429 => ModelFailureKind::RateLimited,
             400..=499 => ModelFailureKind::InvalidRequest,
             _ => ModelFailureKind::Unknown,
@@ -4316,6 +4316,7 @@ fn model_with_vision(model_id: &str, vision: bool) -> ModelSelection {
                 model_id: model_id.into(),
             },
             capabilities: ModelCapabilities {
+                input_limits: None,
                 modalities: vec!["text".into()],
                 tool_calling: true,
                 streaming: true,
@@ -4655,11 +4656,48 @@ async fn stored_attachment_and_tool_images_route_by_vision_capability() {
         .await
         .unwrap();
     session.idle("main").await.unwrap();
+    assert!(
+        requests.lock().unwrap().is_empty(),
+        "the over-budget vision request is refused before the model host"
+    );
+    let events = chain_events(&session, "main", ..).await.unwrap();
+    let failure = events
+        .iter()
+        .rev()
+        .find_map(|event| match &event.kind {
+            EventKind::ModelOutputEnd(data) => match &data.outcome {
+                ModelOutputOutcome::Failed {
+                    failure: Some(failure),
+                    ..
+                } => Some(failure.clone()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("the refused request settles with a failure");
+    assert!(
+        failure
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("Model request images exceed")),
+        "{:?}",
+        failure.reason
+    );
     for (model_id, vision) in [("vision", true), ("text", false)] {
+        let mut selected = model(model_id, vision);
+        selected
+            .capability_snapshot
+            .as_mut()
+            .unwrap()
+            .capabilities
+            .input_limits = Some(ModelInputLimits {
+            max_images: std::num::NonZeroU32::new(2),
+            ..Default::default()
+        });
         session
             .configure(
                 ConfigureUpdate {
-                    model: Some(model(model_id, vision)),
+                    model: Some(selected),
                     ..Default::default()
                 },
                 "main",
@@ -4672,32 +4710,23 @@ async fn stored_attachment_and_tool_images_route_by_vision_capability() {
             .unwrap();
         session.idle("main").await.unwrap();
         if vision {
+            let sent = requests
+                .lock()
+                .unwrap()
+                .last()
+                .expect("text after an oversized image turn reaches the model")
+                .clone();
+            let pixels = sent_image_sources(&sent);
+            assert_eq!(pixels.len(), 2);
             assert!(
-                requests.lock().unwrap().is_empty(),
-                "the over-budget vision request is refused before the model host"
+                pixels
+                    .iter()
+                    .any(|image| image.data.as_deref() == Some(TOOL_IMAGE))
             );
-            let events = chain_events(&session, "main", ..).await.unwrap();
-            let failure = events
-                .iter()
-                .rev()
-                .find_map(|event| match &event.kind {
-                    EventKind::ModelOutputEnd(data) => match &data.outcome {
-                        ModelOutputOutcome::Failed {
-                            failure: Some(failure),
-                            ..
-                        } => Some(failure.clone()),
-                        _ => None,
-                    },
-                    _ => None,
-                })
-                .expect("the refused request settles with a failure");
             assert!(
-                failure
-                    .reason
-                    .as_deref()
-                    .is_some_and(|reason| reason.contains("Model request images exceed 32 MiB")),
-                "{:?}",
-                failure.reason
+                sent_texts(&sent)
+                    .iter()
+                    .any(|text| text == "img:4739787cfd409e67")
             );
             continue;
         }
@@ -4717,8 +4746,8 @@ async fn stored_attachment_and_tool_images_route_by_vision_capability() {
                 .iter()
                 .filter(|text| *text == TOOL_IMAGE_REFERENCE)
                 .count(),
-            2,
-            "the attachment and this turn's tool image share one reference"
+            3,
+            "the attachment and both tool results share one reference"
         );
     }
     let events = chain_events(&session, "main", ..).await.unwrap();
@@ -5217,6 +5246,15 @@ async fn a_vision_model_receives_stored_attachment_and_tool_images_as_pixels() {
             .unwrap();
     }
     let mut model = model_with_vision("vision", true);
+    model
+        .capability_snapshot
+        .as_mut()
+        .unwrap()
+        .capabilities
+        .input_limits = Some(ModelInputLimits {
+        max_images: std::num::NonZeroU32::new(2),
+        ..Default::default()
+    });
     model.metadata = Some(RequestMetadata {
         session_id: Some(session.id().into()),
         ..Default::default()
@@ -5235,7 +5273,7 @@ async fn a_vision_model_receives_stored_attachment_and_tool_images_as_pixels() {
         .input(
             InputMessageData {
                 user: Some(UserInput {
-                    content: vec![attachment],
+                    content: vec![attachment.clone()],
                 }),
                 mode: Some(InputMode::Queue),
                 ..Default::default()
@@ -5299,6 +5337,31 @@ async fn a_vision_model_receives_stored_attachment_and_tool_images_as_pixels() {
             .any(|text| text.starts_with("img:") || text.starts_with("[Image omitted")),
         "no reference or placeholder replaces a pixel: {texts:?}"
     );
+    for _ in 0..3 {
+        session
+            .input(
+                InputMessageData {
+                    user: Some(UserInput {
+                        content: vec![attachment.clone()],
+                    }),
+                    ..Default::default()
+                },
+                "main",
+            )
+            .await
+            .unwrap();
+        session.idle("main").await.unwrap();
+        let sent = requests.lock().unwrap().last().unwrap().clone();
+        assert_eq!(sent_image_sources(&sent).len(), 2);
+        assert!(
+            matches!(&sent.messages.last().unwrap().content, MessageContent::Parts(parts) if parts.iter().any(|part| matches!(part, MessagePart::Image { .. })))
+        );
+        assert!(
+            sent_texts(&sent)
+                .iter()
+                .any(|text| text == TOOL_IMAGE_REFERENCE)
+        );
+    }
     agent.close().await.unwrap();
 }
 

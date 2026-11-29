@@ -46,14 +46,17 @@ impl Connection {
         let publication = self
             .line_ended_aware(&session, &branch)
             .map(|line| line.publication())?;
+        let adopted = session
+            .get::<dim_agent_capabilities::prompt_state::PromptSnapshot>(&branch)?
+            .and_then(|state| state.configuration);
+        let (metadata, snapshot) = match &adopted {
+            Some(model) => (model.metadata.as_ref(), model.capability_snapshot.as_ref()),
+            None => (
+                session.config().model.metadata.as_ref(),
+                session.config().model.capability_snapshot.as_ref(),
+            ),
+        };
         if let Some(provider) = rpc.ctx.get::<crate::provider::ProviderService>() {
-            let adopted = session
-                .get::<dim_agent_capabilities::prompt_state::PromptSnapshot>(&branch)?
-                .and_then(|state| state.configuration);
-            let metadata = match &adopted {
-                Some(model) => model.metadata.as_ref(),
-                None => session.config().model.metadata.as_ref(),
-            };
             provider.scoped_connection_owner(&self.id, metadata, false)?;
         }
         let user = params.user.or_else(|| {
@@ -82,6 +85,14 @@ impl Connection {
             if count > 20 {
                 return Err(RpcError::invalid("At most 20 images may be submitted"));
             }
+            let protocol = metadata
+                .and_then(|m| m.startup.as_ref()?.connection.as_ref())
+                .map(|c| c.api_format)
+                .or_else(|| crate::provider::provider_protocol(metadata));
+            let vision = snapshot.is_none_or(|snapshot| snapshot.capabilities.vision);
+            let mut budget = dim_agent_capabilities::images::RequestImageBudget::new(
+                snapshot.and_then(|snapshot| snapshot.capabilities.input_limits),
+            );
             for block in &user.content {
                 if let ContentBlock::Image { source } = block {
                     if source.source_type != dim_agent_types::ImageSourceType::File {
@@ -102,16 +113,32 @@ impl Connection {
                         .ctx
                         .get::<dim_agent_capabilities::host::SessionFiles>()
                         .ok_or_else(|| RpcError::invalid("Session file service is unavailable"))?;
-                    files
+                    let bytes = files
                         .0
-                        .read(
+                        .size(
                             params.session_id.clone(),
                             file_id,
-                            0,
                             rpc.unloading.child_token(),
                         )
                         .await
                         .map_err(|e| RpcError::invalid(e.to_string()))?;
+                    if let Err(error) =
+                        budget.include_submission(bytes, &source.media_type, protocol, vision)
+                    {
+                        if let Some(id) = &data.submission_id
+                            && let Some(event) = self
+                                .line_ended_aware(&session, &branch)?
+                                .context()
+                                .lookup(id.clone())
+                                .await?
+                        {
+                            return Ok(Reply::Submit(SubmitResult {
+                                event,
+                                warnings: Vec::new(),
+                            }));
+                        }
+                        return Err(RpcError::invalid(error.to_string()));
+                    }
                 }
             }
         }

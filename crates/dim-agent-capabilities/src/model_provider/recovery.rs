@@ -87,6 +87,7 @@ pub async fn invoke<S: Send + RetryObserver, T>(
         recovery_state.waited = Duration::from_millis(chain.waited_ms);
     }
     let mut retry_forbidden = false;
+    let mut request = request.clone();
     let result = if recovery_state.attempts >= MAX_ATTEMPTS || recovery_state.waited >= WAIT_BUDGET
     {
         Err(HostError::failed(SPENT_FAILURE_CHAIN))
@@ -105,7 +106,7 @@ pub async fn invoke<S: Send + RetryObserver, T>(
                 Err(error) => Err(error),
             };
             attempt.cancel();
-            let Err(error @ HostError::Failed { model, .. }) = &result else {
+            let Err(error @ HostError::Failed { model, kind, .. }) = &result else {
                 break result;
             };
             let forbidden = policy
@@ -117,6 +118,19 @@ pub async fn invoke<S: Send + RetryObserver, T>(
                 .map_or(CredentialRejection::Unrelated, |recovery| {
                     recovery.rejection(error, recovery_state.phase)
                 });
+            if rejection == CredentialRejection::Unrelated
+                && !forbidden
+                && replay_safe
+                && recovery_state.attempts < MAX_ATTEMPTS
+                && may_exceed_image_limits(kind, model.as_deref())
+            {
+                let reduced = super::images::without_history_pixels(&request, cancel).await?;
+                if !Arc::ptr_eq(&reduced, &request) {
+                    request = reduced;
+                    state.retrying();
+                    continue;
+                }
+            }
             let failure = model
                 .as_deref()
                 .map(|facts| (facts.kind, facts.reason.clone()));
@@ -215,6 +229,31 @@ pub async fn invoke<S: Send + RetryObserver, T>(
         }
         error
     })
+}
+
+fn may_exceed_image_limits(kind: &HostErrorKind, model: Option<&ModelFailureFacts>) -> bool {
+    if *kind == HostErrorKind::RequestTooLarge {
+        return true;
+    }
+    let (HostErrorKind::Http { status, code }, Some(model)) = (kind, model) else {
+        return false;
+    };
+    if model.kind != ModelFailureKind::InvalidRequest {
+        return false;
+    }
+    let codes = [code.as_deref(), model.provider_code.as_deref()];
+    *status == Some(413)
+        || codes.into_iter().flatten().any(|code| {
+            matches!(
+                code,
+                "too_many_images" | "request_too_large" | "request_too_large_error"
+            )
+        })
+        || (*status == Some(400)
+            && codes
+                .into_iter()
+                .flatten()
+                .all(|code| matches!(code, "invalid_request_error" | "invalid_argument")))
 }
 
 /// Invocation-local I/O control, not replayable business state or a service.
