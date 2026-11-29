@@ -116,6 +116,35 @@ impl SessionPermissions {
             })
             .await
     }
+
+    /// Reads the current host bound without creating or choosing a Session.
+    /// The bound is the stored default (`session-defaults`) when one is set,
+    /// else the process one: a client that shows the default before it opens a
+    /// Session reads what that Session would adopt.
+    pub async fn permission_defaults(
+        &self,
+        _request: Empty,
+    ) -> std::result::Result<PermissionPolicy, SessionsError> {
+        let index = self
+            .0
+            .get::<AgentIndex>()
+            .ok_or_else(|| SessionsError::reloading("the Agents index"))?;
+        index
+            .until_unloaded(async {
+                let settings = self.0.get::<crate::settings::Settings>();
+                let defaults = crate::session_defaults::read(
+                    settings.as_ref(),
+                    &tokio_util::sync::CancellationToken::new(),
+                )
+                .await;
+                let mut policy = index.session_defaults.permission_policy.clone();
+                if let Some(preset) = defaults.permission_preset {
+                    policy.preset = preset;
+                }
+                Ok(policy)
+            })
+            .await
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -660,6 +689,13 @@ impl AgentIndex {
                     let (host, cwd) = self
                         .launch_location(request.agent.as_deref(), &request.cwd)
                         .await?;
+                    // A launch starts under the same defaults a client-created
+                    // Session does: the stored `session-defaults` document bounds
+                    // the policy and names the model the new Session adopts. A
+                    // launch only reads: it never moves them.
+                    let defaults =
+                        crate::session_defaults::read(self.settings.as_ref(), &self.stopping)
+                            .await;
                     let bound = match &request.starter {
                         Some(starter) => {
                             let lease = self.acquire(&starter.session_id).await?;
@@ -672,7 +708,13 @@ impl AgentIndex {
                                 })?
                                 .policy
                         }
-                        None => self.session_defaults.permission_policy.clone(),
+                        None => {
+                            let mut policy = self.session_defaults.permission_policy.clone();
+                            if let Some(preset) = defaults.permission_preset {
+                                policy.preset = preset;
+                            }
+                            policy
+                        }
                     };
                     let requested = match request.policy {
                         Some(policy) => policy,
@@ -700,17 +742,46 @@ impl AgentIndex {
                     }
                     config.skills = request.skills.clone();
                     if self.selects_models {
-                        config.model = self
+                        // The stored default goes first; a catalog that dropped it
+                        // must not fail every launch, so it falls back to the host
+                        // profile and the stale member is forgotten.
+                        let from_defaults = request.model.is_none() && defaults.model.is_some();
+                        let resolved = match self
                             .resolve_launch_model(
                                 &host,
                                 ResolveRequest {
-                                    explicit: request.model,
+                                    explicit: request
+                                        .model
+                                        .clone()
+                                        .or_else(|| defaults.model.clone()),
                                     cwd: Some(config.cwd.clone()),
-                                    reasoning_effort: request.reasoning_effort,
+                                    reasoning_effort: request.reasoning_effort.clone(),
                                 },
                                 false,
                             )
-                            .await?;
+                            .await
+                        {
+                            Ok(resolved) => resolved,
+                            Err(_) if from_defaults => {
+                                crate::session_defaults::forget_model(
+                                    self.settings.as_ref(),
+                                    &self.stopping,
+                                )
+                                .await;
+                                self.resolve_launch_model(
+                                    &host,
+                                    ResolveRequest {
+                                        explicit: None,
+                                        cwd: Some(config.cwd.clone()),
+                                        reasoning_effort: request.reasoning_effort,
+                                    },
+                                    false,
+                                )
+                                .await?
+                            }
+                            Err(error) => return Err(error),
+                        };
+                        config.model = resolved;
                     } else if request.reasoning_effort.is_some() {
                         return Err(SessionsError::rejected(
                             "Reasoning effort requires a model catalog",

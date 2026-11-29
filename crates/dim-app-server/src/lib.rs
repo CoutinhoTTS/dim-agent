@@ -38,6 +38,7 @@ pub mod provider;
 pub mod provider_settings;
 pub mod runtime_manager;
 pub mod session_grants;
+mod session_defaults;
 pub mod session_language;
 mod session_tool_mode;
 mod session_tree;
@@ -1103,6 +1104,11 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         )?);
         rows.push(register_part(&mut builtins, builder.catalog(), |names| {
             Ok(Box::new(settings_methods::SettingsMethodsPlugin::new(
+                names,
+            )?))
+        })?);
+        rows.push(register_part(&mut builtins, builder.catalog(), |names| {
+            Ok(Box::new(session_defaults::SessionDefaultsPlugin::new(
                 names,
             )?))
         })?);

@@ -1778,6 +1778,16 @@ impl Connection {
                             RpcError::app(-32000, "permission_failed", error.to_string())
                         }
                     })?;
+                // The committed pick is this Session's, and the default of the
+                // Sessions created afterwards (`session-defaults`).
+                crate::session_defaults::remember_permission(
+                    rpc.ctx
+                        .get::<crate::settings::Settings>()
+                        .as_ref(),
+                    p.policy.preset,
+                    &self.closed,
+                )
+                .await;
                 Reply::Permission(PermissionResult {
                     version,
                     policy: p.policy,
@@ -2156,10 +2166,23 @@ impl Connection {
                     rollback.disarm();
                 }
                 drop(scoped_admission);
+                // The committed model is this Session's, and the default of
+                // the Sessions created afterwards (`session-defaults`).
+                crate::session_defaults::remember_model(
+                    rpc.ctx
+                        .get::<crate::settings::Settings>()
+                        .as_ref(),
+                    &id,
+                    &self.closed,
+                )
+                .await;
+                let auto_compact_window_elevation = startup_admission
+                    .as_ref()
+                    .and_then(|admission| admission.auto_compact_window_elevation.clone());
                 Reply::ModelUpdate(ModelUpdateResult {
                     model: id,
                     outcome,
-                    auto_compact_window_elevation: None,
+                    auto_compact_window_elevation,
                 })
             }
             Call::PromptRefresh(p) => {
@@ -2241,6 +2264,22 @@ impl Connection {
         })?;
         let mut config = crate::agents::session_config(&host.profile, &rpc.config.session_defaults);
         config.cwd = cwd.clone();
+        // A new Session starts with the user's last explicit selections: the
+        // `session-defaults` document names them, and this call may override
+        // them. A Session keeps its own model and policy afterwards: the
+        // update methods move these defaults, never another Session.
+        let settings = rpc.ctx.get::<crate::settings::Settings>();
+        let defaults = crate::session_defaults::read(settings.as_ref(), &self.closed).await;
+        let explicit_model = params.model.is_some() || params.model_from_session.is_some();
+        let explicit_preset = params.permission_policy.as_ref().map(|policy| policy.preset);
+        if let Some(preset) = explicit_preset.or(defaults.permission_preset) {
+            config.permission_policy.preset = preset;
+        }
+        let defaults_model = defaults.model.map(|model| crate::protocol::ModelSelection {
+            provider: Some(model.provider_id),
+            model_id: Some(model.model_id),
+        });
+        let model_from_defaults = params.model.is_none() && defaults_model.is_some();
         if let Some(prompt) = params.system_prompt {
             config.system_prompt = prompt;
         }
@@ -2296,7 +2335,7 @@ impl Connection {
                     .ctx
                     .get::<ProviderFace>()
                     .ok_or_else(RpcError::reloading)?;
-                let target = params.model.unwrap_or_else(|| {
+                let target = params.model.or(defaults_model).unwrap_or_else(|| {
                     host.profile
                         .model
                         .clone()
@@ -2448,15 +2487,41 @@ impl Connection {
                             .map_err(provider_error)?;
                     }
                 } else {
-                    rpc.session_model(
-                        &mut config,
-                        &host.profile,
-                        params.model,
-                        params.model_preferences.unwrap_or_default(),
-                        None,
-                        Some(&self.id),
-                    )
-                    .await?;
+                    let model = params.model.or(defaults_model);
+                    let preferences = params.model_preferences.unwrap_or_default();
+                    let resolved = rpc
+                        .session_model(
+                            &mut config,
+                            &host.profile,
+                            model,
+                            preferences.clone(),
+                            None,
+                            Some(&self.id),
+                        )
+                        .await;
+                    match resolved {
+                        Ok(_) => {}
+                        // A stored default the catalog no longer offers must not fail
+                        // every Session created afterwards: the process default takes
+                        // over and the stale member is dropped from the document.
+                        Err(_) if model_from_defaults => {
+                            crate::session_defaults::forget_model(
+                                settings.as_ref(),
+                                &self.closed,
+                            )
+                            .await;
+                            rpc.session_model(
+                                &mut config,
+                                &host.profile,
+                                None,
+                                preferences,
+                                None,
+                                Some(&self.id),
+                            )
+                            .await?;
+                        }
+                        Err(error) => return Err(error),
+                    }
                 }
                 if let Some(provider) = rpc.ctx.get::<crate::provider::ProviderService>()
                     && let Some(admission) = provider.scoped_model(&self.id, &config.model)?
@@ -2515,6 +2580,24 @@ impl Connection {
                 (session, worktree, None)
             };
         rpc.index.retain_versions();
+        // An explicit selection becomes the default for the Sessions created
+        // afterwards; the Session just created keeps what it adopted.
+        if explicit_model {
+            let adopted = session.config().model.clone();
+            crate::session_defaults::remember_model(
+                settings.as_ref(),
+                &dim_agent_types::ModelId {
+                    provider_id: adopted.provider_id,
+                    model_id: adopted.model_id,
+                },
+                &self.closed,
+            )
+            .await;
+        }
+        if let Some(preset) = explicit_preset {
+            crate::session_defaults::remember_permission(settings.as_ref(), preset, &self.closed)
+                .await;
+        }
         Ok(Reply::Create(CreateResult {
             session_id: session.id().to_owned(),
             model: dim_agent_types::ModelId {

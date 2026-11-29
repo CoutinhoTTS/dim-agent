@@ -197,6 +197,14 @@ impl SettingsEngine {
             },
         )
     }
+    /// Checks a declaration the way a registered source does, without
+    /// registering it: tests build an owner's declaration and assert it.
+    #[cfg(test)]
+    pub(crate) fn check_declaration(
+        declaration: &SourceDeclaration,
+    ) -> std::result::Result<(), String> {
+        Declared::compile(declaration.clone()).map(|_| ())
+    }
     pub(crate) fn register_declared_checked(
         &self,
         ctx: &Ctx,
