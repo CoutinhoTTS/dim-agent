@@ -136,6 +136,28 @@ fn set_stdin(home: &Home, source: &str, input: &[u8]) -> Output {
     child.wait_with_output().unwrap()
 }
 
+/// `--help` states the boundary the command family promises (#2235 §3.7):
+/// `dimcode settings` manages server-shared configuration, while
+/// `<home>/config.json` holds dimcode-TUI visual preferences only. The help
+/// prints before anything connects, so no daemon answers here.
+#[test]
+fn settings_help_states_the_config_json_boundary() {
+    let home = Home::new();
+    let output = command(&home).args(["--help"]).output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        text.contains("server-shared configuration")
+            && text.contains("<home>/config.json")
+            && text.contains("dimcode-TUI visual preferences"),
+        "{text}"
+    );
+}
+
 #[test]
 fn settings_list_reports_each_source_and_whether_it_diverges() {
     let home = Home::new();

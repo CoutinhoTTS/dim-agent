@@ -691,12 +691,13 @@ settings 服务的 `settings.sources`、`settings.read` 与 `settings.update`—
 - `dimcode settings set SOURCE PATH` 从 `PATH` 写入文档，`-` 表示标准输入。
 - `dimcode settings reset SOURCE` 写回源的 schema 生成的默认文档。
 
-写入永远是整份文档的比较并交换：命令在 `settings.update` 紧邻之前读取文档与其 revision，并把
-该 revision 作为 `expectedRevision` 传入，所以并发修改是命令报告的冲突，绝不静默覆盖。一切校验
-都在服务端：命令照原样发送文档，写入被拒时报告的是服务端的拒绝。与存储内容相同的文档什么都不写，
-回答 `No change.`；比较时把输入缺失的成员按 schema 默认值填充——与服务端自己的填充同一条规则
-——所以只省略默认值的文档写回去不算改动。文档已是默认值的 reset 回答
-`<source>: already at defaults`，什么都不写。
+写入永远是整份文档的比较并交换：随文档读到的 revision 作为 `expectedRevision` 传入，所以并发
+修改是命令报告的冲突，绝不静默覆盖。`edit` 在编辑器打开之前读取文档与其 revision，update 传入的
+仍是同一个 revision，所以编辑器运行期间别的客户端的写入是冲突；`set` 在读完输入之后读取 revision，
+`reset` 在 `settings.update` 紧邻之前读取。一切校验都在服务端：命令照原样发送文档，写入被拒时报告
+的是服务端的拒绝。与存储内容相同的文档什么都不写，回答 `No change.`；比较时把输入缺失的成员按
+schema 默认值填充——与服务端自己的填充同一条规则——所以只省略默认值的文档写回去不算改动。文档
+已是默认值的 reset 回答 `<source>: already at defaults`，什么都不写。
 
 `edit` 要求标准输入与输出都是终端；不满足时在读取任何东西之前拒绝，脚本应当用 `set`。用户已键入
 的内容在拒绝后存续：编辑的草稿，或 `set` 标准输入的草稿，留在错误指名的文件里；文件输入则无需
@@ -710,9 +711,10 @@ settings 服务的 `settings.sources`、`settings.read` 与 `settings.update`—
 要么还活着，要么不是本机的，命令保持安静。
 
 不 serving `settings.sources`、`settings.read` 与 `settings.update` 的守护进程在任何输入被读取或
-编辑器打开之前拒绝每个 settings 命令：`This daemon does not provide settings management`。守护进程
-没有声明的源是 `unknown settings source: SOURCE`——对写入而言在读取文档之前，因为写入需要源的
-schema。
+编辑器打开之前拒绝每个 settings 命令：`This daemon does not provide settings management`。`edit`、
+`set` 与 `reset` 在读取存储文档之前先查 `settings.sources`，因为写入需要源的 schema：守护进程没有
+声明的源是 `unknown settings source: SOURCE`。`get` 则直接调 `settings.read`，报的是服务自己的
+`settings_unknown_source`。
 
 ## 管理界面
 

@@ -1166,15 +1166,17 @@ discovery and revision-checked writing, and every document's owner keeps its val
   for `-`.
 - `dimcode settings reset SOURCE` writes back the default document the source's schema makes.
 
-A write is always the whole document as a compare-and-swap: the command reads the document and
-its revision immediately before `settings.update` and passes that revision as `expectedRevision`,
-so a concurrent change is a conflict the command reports and never silently overwrites. Every
-validation is the server's: the command sends the document as given, and a refused write reports
-the server's refusal. A document that already says what is stored writes nothing and answers
-`No change.`; the comparison fills the input's missing members with their schema defaults — the
-same rule the server's own fill applies — so writing back a document that only omits defaults is
-no change. A reset whose document already is the defaults answers `<source>: already at defaults`
-and writes nothing.
+A write is always the whole document as a compare-and-swap: the revision read with the document
+passes as `expectedRevision`, so a concurrent change is a conflict the command reports and never
+silently overwrites. `edit` reads the document and its revision before the editor opens, and the
+update passes that same revision, so what another client writes while the editor runs is a
+conflict; `set` reads the revision after the input is read, and `reset` immediately before
+`settings.update`. Every validation is the server's: the command sends the document as given,
+and a refused write reports the server's refusal. A document that already says what is stored
+writes nothing and answers `No change.`; the comparison fills the input's missing members with
+their schema defaults — the same rule the server's own fill applies — so writing back a document
+that only omits defaults is no change. A reset whose document already is the defaults answers
+`<source>: already at defaults` and writes nothing.
 
 `edit` needs a terminal on both standard input and output; without one the command is refused
 before anything is read, and `set` is the scripting answer. Whatever the user typed survives a
@@ -1193,9 +1195,10 @@ command stays quiet.
 
 A daemon that does not serve `settings.sources`, `settings.read` and `settings.update` refuses
 every settings command before any input is read or any editor opens: `This daemon does not
-provide settings management`. A source the daemon does not declare is `unknown settings source:
-SOURCE` — for the writes before the document is even read, because the write needs the source's
-schema.
+provide settings management`. `edit`, `set` and `reset` look the source up in `settings.sources`
+before touching the stored document, because the write needs the source's schema: an undeclared
+source is `unknown settings source: SOURCE`. `get` instead calls `settings.read` directly, and
+the service answers its own `settings_unknown_source`.
 
 ## Management surfaces
 

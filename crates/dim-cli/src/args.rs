@@ -120,6 +120,8 @@ Commands:
                                   or from stdin for -
   settings reset SOURCE           Write one settings document back to its
                                   defaults
+  dimcode settings manages server-shared configuration; <home>/config.json
+  holds dimcode-TUI visual preferences only
 
   scheduled list                  List scheduled jobs, their windows and
                                   last runs
