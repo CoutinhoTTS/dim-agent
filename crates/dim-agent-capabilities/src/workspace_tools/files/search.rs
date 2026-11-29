@@ -64,9 +64,7 @@ pub(super) fn glob_definition() -> Value {
                     "description": "Optional file or directory path to search in. Relative paths resolve against the current working directory.",
                 },
                 "limit": {
-                    "type": "number",
-                    "minimum": 1,
-                    "maximum": 100,
+                    "type": "integer",
                     "description": "Optional preview record limit from 1 to 100. A value outside that range is clamped, and the result states the limit it used.",
                 },
             },
@@ -121,9 +119,7 @@ pub(super) fn grep_definition() -> Value {
                 },
                 "-n": { "type": "boolean", "description": "Alias for lineNumbers." },
                 "limit": {
-                    "type": "number",
-                    "minimum": 1,
-                    "maximum": 100,
+                    "type": "integer",
                     "description": "Optional preview record limit from 1 to 100. A value outside that range is clamped, and the result states the limit it used.",
                 },
                 "multiline": {

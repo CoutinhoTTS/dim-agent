@@ -1068,6 +1068,18 @@ fn definitions_match_the_ts_tool_contracts() {
             .all(|definition| FileTools::handles(&definition.name))
     );
     assert!(!FileTools::handles("exec"));
+    for name in ["glob", "grep"] {
+        let definition = definitions
+            .iter()
+            .find(|definition| definition.name == name)
+            .unwrap();
+        let limit =
+            serde_json::to_value(&definition.input_schema.properties.as_ref().unwrap()["limit"])
+                .unwrap();
+        assert_eq!(limit["type"], "integer", "{name}: {limit}");
+        assert!(limit.get("minimum").is_none(), "{name}: {limit}");
+        assert!(limit.get("maximum").is_none(), "{name}: {limit}");
+    }
     assert_eq!(
         definitions[0].description,
         "Read a file from the filesystem. Text comes back with line numbers; use offset and limit for large files. A PNG, JPEG, WebP or GIF image comes back with one line giving its path and pixel size, and as an image itself when the model accepts images in that format; otherwise it comes back as an img: reference or an omission placeholder."
@@ -1964,6 +1976,11 @@ async fn glob_matches_the_ripgrep_runner() {
     assert!(ok(&clamped).starts_with(
         "Requested limit 500 is outside 1 to 100; using 100.\n\nMatched 8 files. Showing 8 files. Not truncated.\n\n"
     ));
+    let fractional = workspace
+        .call(&reads, "glob", json!({ "pattern": "*.ts", "limit": 1.5 }))
+        .await;
+    assert_eq!(code(&fractional), "invalid_input");
+    assert_eq!(text(&fractional), "limit must be an integer");
 
     let file = workspace
         .call(
