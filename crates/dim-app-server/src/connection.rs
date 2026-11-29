@@ -17,6 +17,7 @@ use dim_agent_runtime::{AgentError, Names, Session, TimelineQueryDirection, Time
 use dim_agent_types::{
     ContentBlock, DEFAULT_BRANCH_ID, InputMessageData, ROOT_BRANCH_ID, UserInput,
 };
+mod attention;
 mod mcp;
 mod subscription;
 mod tree;
@@ -138,6 +139,7 @@ pub(crate) struct Connection {
     /// is in flight and the window an attachment lives in is private.
     transitions: tokio::sync::Mutex<()>,
     next_attachment: AtomicU64,
+    attention_watch: OnceLock<()>,
 }
 struct Inflight {
     connection: Arc<Connection>,
@@ -315,6 +317,7 @@ impl Connection {
             attachments: Mutex::new(HashMap::new()),
             transitions: tokio::sync::Mutex::new(()),
             next_attachment: AtomicU64::new(1),
+            attention_watch: OnceLock::new(),
         });
         connection
             .hub
@@ -759,6 +762,8 @@ impl Connection {
                 Call::Hello(_)
                     | Call::Ping
                     | Call::Shutdown(_)
+                    | Call::AttentionList(_)
+                    | Call::AttentionWatch
                     | Call::ActiveSessions
                     | Call::Summaries(_)
                     | Call::Catalog(_)
@@ -779,6 +784,8 @@ impl Connection {
                     | Call::BranchGet(_)
                     | Call::ModelGet(_)
                     | Call::Keys(_)
+                    | Call::AttentionList(_)
+                    | Call::AttentionWatch
                     | Call::ActiveSessions
                     | Call::Summaries(_)
                     | Call::Catalog(_)
@@ -1210,6 +1217,13 @@ impl Connection {
                     )));
                 }
                 params.limit = Some(limit);
+                if let Some(session_ids) = &params.session_ids
+                    && session_ids.submitted() > CATALOG_SESSION_IDS_MAX
+                {
+                    return Some(Err(RpcError::invalid(format!(
+                        "catalog sessionIds must hold at most {CATALOG_SESSION_IDS_MAX} entries"
+                    ))));
+                }
                 let cancel = self.ids.lock().expect("request identities")[&id]
                     .clone()
                     .expect("catalog reads have cancellation");
@@ -1233,6 +1247,14 @@ impl Connection {
                     )),
                     Err(error) => Err(RpcError::from(error)),
                 }
+            }
+            Call::AttentionList(params) => rpc
+                .index
+                .attention_page(params, self.protocol_version())
+                .map(Reply::Attention),
+            Call::AttentionWatch => {
+                self.watch_attention(rpc);
+                Ok(Reply::empty())
             }
             Call::ActiveSessions => self.active_sessions(rpc).await,
             Call::Summaries(Summaries {
@@ -1327,6 +1349,8 @@ impl Connection {
                         session: record,
                         preview,
                         updated_at,
+                        // A daemon without a store has no association to read.
+                        source_cwd: None,
                     });
                 }
                 Ok(Reply::Summaries(summaries))
@@ -1819,6 +1843,7 @@ impl Connection {
                             Path::new(&session.config().cwd),
                             p.model_preferences.values(),
                             startup,
+                            Some(&self.id),
                             Some(&current),
                             &rpc.unloading,
                         )
@@ -1840,6 +1865,7 @@ impl Connection {
                                 }),
                                 Some(PathBuf::from(&session.config().cwd)),
                                 p.model_preferences.values().into(),
+                                Some(&self.id),
                             )
                             .await?
                         }
@@ -2107,6 +2133,7 @@ impl Connection {
                     params.model,
                     params.model_preferences.unwrap_or_default(),
                     params.startup,
+                    Some(&self.id),
                 )
                 .await?;
         }
@@ -2701,6 +2728,7 @@ impl RpcService {
                 params.model,
                 params.model_preferences.unwrap_or_default().into(),
                 params.startup,
+                None,
             )
             .await?;
         Ok(Reply::ModelPreview(ModelPreviewResult {
@@ -2725,6 +2753,7 @@ impl RpcService {
         model: Option<ModelSelection>,
         preferences: ModelPreferenceUpdate,
         startup: Option<crate::provider::StartupInput>,
+        scope: Option<&str>,
     ) -> Result<Option<crate::provider::StartupSelection>, RpcError> {
         if !self.index.selects_models() && !preferences.is_empty() {
             return Err(RpcError::invalid(
@@ -2762,6 +2791,7 @@ impl RpcService {
                     Path::new(&config.cwd),
                     preferences.values(),
                     startup,
+                    scope,
                     None,
                     &self.unloading,
                 )
@@ -2795,6 +2825,7 @@ impl RpcService {
                     explicit.or_else(|| profile.model.clone()),
                     Some(PathBuf::from(&config.cwd)),
                     preferences,
+                    scope,
                 )
                 .await?;
         } else if let Some(model) = model {
@@ -2818,6 +2849,7 @@ impl RpcService {
         explicit: Option<dim_agent_types::ModelId>,
         cwd: Option<PathBuf>,
         preferences: ModelPreferenceUpdate,
+        scope: Option<&str>,
     ) -> Result<dim_agent_types::ModelSelection, RpcError> {
         if self.config.product_home.is_some() {
             let provider = self
@@ -2829,6 +2861,7 @@ impl RpcService {
                     explicit,
                     cwd.as_deref(),
                     preferences,
+                    scope,
                     &self.unloading,
                 )
                 .await

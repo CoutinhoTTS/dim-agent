@@ -72,6 +72,8 @@ oldest registration time in Unix milliseconds (`oldestAt`, absent when empty).
 A registration enters the count when its `step/tool-call` is published. Each call takes one response, independent of its number of questions.
 Answering, declining or releasing its claim removes it from this read immediately.
 
+The `questions.pendingByBranch()` operation returns the same values keyed by branch ID for branches with published waiters. When a call becomes visible or stops waiting, Questions invalidates its Session on the process bus so that control clients can read the current owners. See [watching attention](../appserver/session-catalog.md#341-watching-attention-and-locating-branches).
+
 ```mermaid
 stateDiagram-v2
   [*] --> claimed: Loop calls claim, before step/tool-call is appended

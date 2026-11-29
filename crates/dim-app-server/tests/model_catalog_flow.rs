@@ -338,6 +338,227 @@ fn a_service_tier_declaration_keeps_the_set_it_states() {
     );
 }
 
+/// A listing that writes `modalities: []` states nothing about what the model
+/// reads; the empty array is the undeclared value, so the set the identified
+/// row declares applies instead of being overwritten by it. A descriptor that
+/// states no modalities of its own falls back to its `vision` declaration, and
+/// an explicit non-empty array stays authoritative (#1980).
+#[test]
+fn an_empty_modalities_array_is_the_undeclared_value() {
+    let declaring = catalog(json!([vendor(
+        "acme",
+        json!([with_vision(
+            row("acme-vision", "Acme Vision", 400_000, 128_000),
+            &["text", "image", "audio"],
+        )]),
+    )]));
+    let provider = ProviderProjection {
+        provider_id: "acme".into(),
+        source: Some(ModelSource::Custom),
+        ..Default::default()
+    };
+    let read = |catalog: &BundledCatalog, descriptor: serde_json::Value| {
+        catalog
+            .project(&provider, &descriptor)
+            .unwrap()
+            .capabilities
+            .modalities
+    };
+    for descriptor in [
+        json!({ "id": "acme-vision", "modalities": [] }),
+        json!({ "id": "acme-vision", "vision": true, "modalities": [] }),
+        json!({ "id": "acme-vision", "vision": true, "capabilities": { "modalities": [] } }),
+        json!({ "id": "acme-vision", "vision": true }),
+    ] {
+        assert_eq!(
+            read(&declaring, descriptor.clone()),
+            ["text", "image", "audio"],
+            "{descriptor}"
+        );
+    }
+    let declared = declaring
+        .project(
+            &provider,
+            &json!({ "id": "acme-vision", "vision": true, "modalities": ["text"] }),
+        )
+        .unwrap();
+    assert_eq!(declared.capabilities.modalities, ["text"]);
+    assert!(declared.capabilities.vision);
+
+    // No row declares the model, so `vision` is the only statement left.
+    let undeclared = catalog(json!([]));
+    for descriptor in [
+        json!({ "id": "zz-vision", "vision": true, "modalities": [] }),
+        json!({ "id": "zz-vision", "vision": true }),
+        json!({ "id": "zz-vision", "vision": true, "capabilities": { "modalities": [] } }),
+    ] {
+        assert_eq!(
+            read(&undeclared, descriptor.clone()),
+            ["text", "image"],
+            "{descriptor}"
+        );
+    }
+    for descriptor in [
+        json!({ "id": "zz-text", "vision": false, "modalities": [] }),
+        json!({ "id": "zz-text", "vision": false }),
+    ] {
+        assert_eq!(
+            read(&undeclared, descriptor.clone()),
+            ["text"],
+            "{descriptor}"
+        );
+    }
+}
+
+/// A declaration nested under `capabilities` is the statement when the
+/// top-level array states nothing, and a nested `vision` flag decides the
+/// fallback: an empty array hides neither (#1980).
+#[test]
+fn a_nested_declaration_survives_an_empty_top_level_modalities_array() {
+    let declaring = catalog(json!([vendor(
+        "acme",
+        json!([with_vision(
+            row("acme-vision", "Acme Vision", 400_000, 128_000),
+            &["text", "image", "audio"],
+        )]),
+    )]));
+    let provider = ProviderProjection {
+        provider_id: "acme".into(),
+        source: Some(ModelSource::Custom),
+        ..Default::default()
+    };
+    let nested = declaring
+        .project(
+            &provider,
+            &json!({
+                "id": "acme-vision", "modalities": [],
+                "capabilities": {"modalities": ["text"]}
+            }),
+        )
+        .unwrap();
+    assert_eq!(
+        nested.capabilities.modalities,
+        ["text"],
+        "the nested array is the declaration the row may not overwrite"
+    );
+    let undeclared = catalog(json!([]));
+    let vision = undeclared
+        .project(
+            &provider,
+            &json!({"id": "zz-vision", "capabilities": {"vision": true}}),
+        )
+        .unwrap();
+    assert!(vision.capabilities.vision);
+    assert_eq!(vision.capabilities.modalities, ["text", "image"]);
+}
+
+/// A descriptor that states `vision: false` denies image input, so an empty or
+/// absent `modalities` array may not take the identified row's set: the model
+/// reads as text-only, while a non-empty array it states itself stays (#1980).
+#[test]
+fn an_explicit_vision_false_keeps_the_row_from_lending_modalities() {
+    let catalog = catalog(json!([vendor(
+        "acme",
+        json!([with_vision(
+            row("acme-vision", "Acme Vision", 400_000, 128_000),
+            &["text", "image", "audio"],
+        )]),
+    )]));
+    let provider = ProviderProjection {
+        provider_id: "acme".into(),
+        source: Some(ModelSource::Custom),
+        ..Default::default()
+    };
+    for descriptor in [
+        json!({ "id": "acme-vision", "vision": false, "modalities": [] }),
+        json!({ "id": "acme-vision", "vision": false }),
+        json!({ "id": "acme-vision", "vision": false, "capabilities": { "modalities": [] } }),
+    ] {
+        let entry = catalog.project(&provider, &descriptor).unwrap();
+        assert_eq!(entry.capabilities.modalities, ["text"], "{descriptor}");
+        assert!(!entry.capabilities.vision, "{descriptor}");
+    }
+    let declared = catalog
+        .project(
+            &provider,
+            &json!({ "id": "acme-vision", "vision": false, "modalities": ["text", "image"] }),
+        )
+        .unwrap();
+    assert_eq!(declared.capabilities.modalities, ["text", "image"]);
+}
+
+/// A descriptor that leaves the top-level `vision` null states no boolean
+/// there, so the nested `capabilities.vision` is the effective flag for the
+/// published capability and for the modalities rule alike: a nested `false`
+/// keeps the row from lending image input, a nested `true` takes the fallback
+/// on an unmatched row, and a non-empty array still stays (#1980).
+#[test]
+fn a_null_top_level_vision_takes_the_nested_boolean() {
+    let declaring = catalog(json!([vendor(
+        "acme",
+        json!([with_vision(
+            row("acme-vision", "Acme Vision", 400_000, 128_000),
+            &["text", "image", "audio"],
+        )]),
+    )]));
+    let provider = ProviderProjection {
+        provider_id: "acme".into(),
+        source: Some(ModelSource::Custom),
+        ..Default::default()
+    };
+    for descriptor in [
+        json!({ "id": "acme-vision", "vision": null, "capabilities": {"vision": false} }),
+        json!({ "id": "acme-vision", "vision": null,
+            "capabilities": {"vision": false, "modalities": []} }),
+    ] {
+        let entry = declaring.project(&provider, &descriptor).unwrap();
+        assert!(!entry.capabilities.vision, "{descriptor}");
+        assert_eq!(entry.capabilities.modalities, ["text"], "{descriptor}");
+    }
+    let declared = declaring
+        .project(
+            &provider,
+            &json!({"id": "acme-vision", "vision": null,
+                "capabilities": {"vision": false, "modalities": ["text", "image"]}}),
+        )
+        .unwrap();
+    assert_eq!(declared.capabilities.modalities, ["text", "image"]);
+    let undeclared = catalog(json!([]));
+    let vision = undeclared
+        .project(
+            &provider,
+            &json!({"id": "zz-null-vision", "vision": null,
+                "capabilities": {"vision": true}}),
+        )
+        .unwrap();
+    assert!(vision.capabilities.vision);
+    assert_eq!(vision.capabilities.modalities, ["text", "image"]);
+}
+
+/// The shipped `deepseek-v4.1-flash` row declares image input, and the live
+/// descriptor that reported the empty array is the account catalog's own
+/// listing: the model the catalog snapshot serves keeps the row's set (#1980).
+#[test]
+fn a_live_empty_modalities_array_keeps_the_shipped_deepseek_declaration() {
+    let catalog = BundledCatalog::load().unwrap();
+    let provider = ProviderProjection {
+        provider_id: "dimcode-api-oauth".into(),
+        ..Default::default()
+    };
+    let model = catalog
+        .project(
+            &provider,
+            &json!({ "id": "deepseek-v4.1-flash", "vision": true, "modalities": [] }),
+        )
+        .unwrap();
+    assert!(model.capabilities.vision);
+    assert_eq!(model.capabilities.modalities, ["text", "image"]);
+    assert!(
+        model.capabilities.missing_limits().is_empty(),
+        "the row the id identifies declares its limits, so the set is the row's"
+    );
+}
+
 #[test]
 fn visible_edits_preserve_hidden_fields_and_update_legacy_media_readers() {
     let catalog = BundledCatalog::load().unwrap();
