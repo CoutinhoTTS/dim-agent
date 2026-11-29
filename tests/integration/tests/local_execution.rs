@@ -27,7 +27,7 @@ use dim_agent_runtime::testing::MinimalHost;
 use dim_agent_runtime::testing::{branch_events, timeline_events};
 use dim_agent_runtime::*;
 use dim_agent_types::*;
-use process_support::{alive, gone, pid_in};
+use process_support::{alive, pid_in};
 use rutis::host::diagnostics::RuntimeDiagnostics;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, ErrorKind, InstanceId, Key, TypeKey};
 use rutis::{Ctx, Plugin};
@@ -549,15 +549,6 @@ fn task_of(result: &ToolResult) -> String {
     last_task(text(result)).expect("running content names the task")
 }
 
-fn kill(pid: &str) {
-    assert!(
-        std::process::Command::new("kill")
-            .arg(pid)
-            .status()
-            .unwrap()
-            .success()
-    );
-}
 fn tool_results(events: &[Arc<AgentEvent>]) -> usize {
     count(events, "step/tool-result")
 }
@@ -760,6 +751,8 @@ fn exit_drains_output_even_when_offload_is_slow() {
                 "printf start > started-{attempt}; while [ ! -f go-{attempt} ]; do sleep 0.01; done; awk 'BEGIN {{ for (i=0; i<40000; i++) printf \"x\" }}'; printf done > done-{attempt}"
             )}))]).await;
             tokio::time::timeout(Duration::from_secs(5), async {
+                // A foreground exec publishes no start event; its child's marker
+                // is the only evidence the command is running (#2216).
                 while !harness.cwd.join(format!("started-{attempt}")).exists() {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
@@ -1135,7 +1128,7 @@ async fn timeout_and_cancellation_release_the_whole_tree_before_the_result() {
         }]),
         "the tool stopped the command and observed no exit"
     );
-    assert!(gone(&pid).await);
+    assert!(!alive(&pid));
 
     session.idle("main").await.unwrap();
     let pid_file = harness.cwd.join("cancel.pid");
@@ -1146,7 +1139,7 @@ async fn timeout_and_cancellation_release_the_whole_tree_before_the_result() {
     let pid = pid_in(&pid_file).await;
     session.stop("main", "user stop".into()).await.unwrap();
     let events = until(&session, "cancel", |events| tool_results(events) == 2).await;
-    assert!(!alive(&pid) || gone(&pid).await);
+    assert!(!alive(&pid));
     assert!(text(&results(&events)[1]).contains("Command cancelled."));
     assert_eq!(
         results(&events)[1].effects,
@@ -1521,7 +1514,7 @@ async fn the_model_stops_its_detached_exec_and_keeps_an_already_ended_result() {
     let terminal: ExecEndedData = serde_json::from_str(text(stopped)).unwrap();
     assert_eq!(terminal.task_id, task);
     assert_eq!(terminal.status, ExecStatus::Cancelled);
-    assert!(gone(&pid).await);
+    assert!(!alive(&pid));
     assert_eq!(ended(&events).len(), 1);
     session.idle("main").await.unwrap();
     harness
@@ -1599,7 +1592,7 @@ async fn stop_and_completion_settle_once_in_dispatch_order() {
     assert_eq!(first, second);
     assert_eq!(first.status, ExecStatus::Cancelled);
     assert!(text(&first.result).contains("Command cancelled by user."));
-    assert!(gone(&pid).await);
+    assert!(!alive(&pid));
     assert!(matches!(
         background.stop("exec-unknown".into()).await,
         Err(workspace_tools::background::TaskError::Unknown)
@@ -1738,7 +1731,7 @@ async fn closing_a_branch_cancels_only_its_tasks_without_a_wake() {
         .close()
         .await
         .unwrap();
-    assert!(gone(&pid).await);
+    assert!(!alive(&pid));
     let child_events = timeline_events(&timeline, TimelineQueryScope::Branch, ..)
         .await
         .unwrap();
@@ -1749,7 +1742,7 @@ async fn closing_a_branch_cancels_only_its_tasks_without_a_wake() {
     assert!(alive(&main));
     assert!(ended(&local_events(&session).await).is_empty());
     session.close().await.unwrap();
-    assert!(gone(&main).await);
+    assert!(!alive(&main));
     let ends = ended(
         &timeline_events(
             &harness.seen.timeline("main"),
@@ -1825,20 +1818,19 @@ async fn unload_once_released(session: &Session) {
 async fn idle_unload_waits_for_tasks_and_a_restart_wakes_for_every_unreported_end() {
     let harness = Harness::new(platform(&[]).await, Hook::None).await;
     let session = harness.session().await;
-    let pid_file = harness.cwd.join("unload.pid");
+    let go = harness.cwd.join("unload.go");
     harness
         .run(
             &session,
             &[(
                 "exec",
                 json!({
-            "command": format!("/bin/bash -c 'sleep 100 & echo $! > {}; wait'", pid_file.display()),
+                    "command": format!("while [ ! -f {} ]; do sleep 0.01; done", go.display()),
                     "runInBackground": true, "timeoutMs": -1,
                 }),
             )],
         )
         .await;
-    let pid = pid_in(&pid_file).await;
     session.idle("main").await.unwrap();
     let events = local_events(&session).await;
     let task = events
@@ -1858,8 +1850,7 @@ async fn idle_unload_waits_for_tasks_and_a_restart_wakes_for_every_unreported_en
         ""
     );
     assert!(!session.unload_if_idle().await.unwrap());
-    assert!(alive(&pid));
-    kill(&pid);
+    std::fs::write(&go, "").unwrap();
     let events = until(&session, "woken turn", |events| {
         count(events, "turn/end") == 2
     })
@@ -2101,12 +2092,10 @@ async fn output_page_advances_by_served_bytes_past_a_partial_character() {
 async fn running_tasks_hold_the_session_until_the_last_one_ends() {
     let harness = Harness::new(platform(&[]).await, Hook::None).await;
     let session = harness.session().await;
-    let (stopped_file, failing_file) = (
-        harness.cwd.join("stopped.pid"),
-        harness.cwd.join("failing.pid"),
-    );
+    let stopped_file = harness.cwd.join("stopped.pid");
+    let failing_go = harness.cwd.join("failing.go");
     let failing = json!({
-        "command": format!("sh -c 'sleep 100 & echo $! > {}; wait $!'", failing_file.display()),
+        "command": format!("while [ ! -f {} ]; do sleep 0.01; done; exit 3", failing_go.display()),
         "runInBackground": true,
         "timeoutMs": -1
     });
@@ -2118,8 +2107,6 @@ async fn running_tasks_hold_the_session_until_the_last_one_ends() {
         .await;
     let events = until(&session, "start", |events| count(events, "turn/end") == 1).await;
     let stopped = task_of(&results(&events)[0]);
-    pid_in(&stopped_file).await;
-    let failing = pid_in(&failing_file).await;
     session.idle("main").await.unwrap();
     assert!(!session.unload_if_idle().await.unwrap());
     let background = session.service::<BackgroundExec>("main").unwrap();
@@ -2129,7 +2116,7 @@ async fn running_tasks_hold_the_session_until_the_last_one_ends() {
     );
     session.idle("main").await.unwrap();
     assert!(!session.unload_if_idle().await.unwrap());
-    kill(&failing);
+    std::fs::write(&failing_go, "").unwrap();
     let events = until(&session, "woken turn", |events| {
         count(events, "turn/end") == 2
     })
@@ -2166,13 +2153,13 @@ async fn a_reload_or_a_closing_session_refuses_a_start_and_leaves_no_hold() {
     held.arrived().await;
     let late = pid_in(&late_file).await;
     harness.seen.restart_background("main").await.unwrap();
-    assert!(gone(&running).await);
+    assert!(!alive(&running));
     drop(held);
     let events = until(&session, "refused start", |events| {
         count(events, "turn/end") == 2
     })
     .await;
-    assert!(gone(&late).await);
+    assert!(!alive(&late));
     assert_eq!(count(&events, "exec/started"), 1);
     let ends = ended(&events);
     assert_eq!(ends.len(), 1);
@@ -2190,7 +2177,7 @@ async fn a_reload_or_a_closing_session_refuses_a_start_and_leaves_no_hold() {
     let closing = session.close();
     drop(held);
     closing.await.unwrap();
-    assert!(gone(&pid).await);
+    assert!(!alive(&pid));
     let events = timeline_events(
         &harness.seen.timeline("main"),
         TimelineQueryScope::Branch,
@@ -2278,7 +2265,6 @@ async fn a_new_generation_can_start_its_first_background_task_after_an_old_close
     })
     .await;
     assert_eq!(count(&events, "exec/started"), 1);
-    pid_in(&pid_file).await;
     let task = task_of(&results(&events)[0]);
     assert_eq!(
         restored
