@@ -354,6 +354,8 @@ export type SubmitResult = { event: AgentEvent; warnings?: SubmitWarning[] }
 export type InterruptResult = { sequence: number }
 
 export type Notification =
+  | ({ method: "session.attention.changed" } & SessionAttentionChanged)
+  | { method: "session.attention.reset" }
   | { method: "ui.extensions.changed"; revision: number }
   | { method: "session.event" | "session.display"; sessionId: string; branchId: string; event: SessionEvent }
   | ({ method: "session.state" } & StateNotice)

@@ -38,7 +38,7 @@ export interface Approval {
    * order: what the `approval` face's `pending` reads.
    */
   pending(): Promise<ApprovalRequestData[]>
-  /** Counts unanswered requests on this branch, with the oldest request's creation time. */
+  /** Counts published, unanswered requests on this branch, with their oldest creation time. */
   pendingSummary(): Promise<PendingRequestSummary>
   /**
    * Answers request `request_id` with `decision`: what the `approval`

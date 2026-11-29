@@ -1248,7 +1248,10 @@ impl Connection {
                     Err(error) => Err(RpcError::from(error)),
                 }
             }
-            Call::AttentionList(params) => rpc.index.attention_page(params, self.protocol_version()).map(Reply::Attention),
+            Call::AttentionList(params) => rpc
+                .index
+                .attention_page(params, self.protocol_version())
+                .map(Reply::Attention),
             Call::AttentionWatch => {
                 self.watch_attention(rpc);
                 Ok(Reply::empty())

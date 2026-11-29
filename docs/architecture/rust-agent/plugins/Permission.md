@@ -339,9 +339,9 @@ approval.decide(requestId: string, decision: "allow" | "deny") -> {}
 ```
 
 `pending` lists the committed requests no answer or cancellation ended, in
-request order, as their `approval/request` payloads. `pendingSummary` counts those
-requests and gives the earliest request creation time in Unix milliseconds while
-any remain. When the set changes, Approval signals its Session ID for the
+request order, as their `approval/request` payloads. `pendingSummary` counts requests once their
+batch is published and gives the earliest creation time among those still
+awaiting a decision, in Unix milliseconds. When the set changes, Approval signals its Session ID for the
 [control connection attention watch](../../../design/appserver/session-catalog.md#341-watching-attention-and-locating-branches). `decide` is
 [`Approval::respond`](../../../../crates/dim-agent-capabilities/src/approval.rs):
 it commits `approval/respond` and answers once the branch dispatched it, so an

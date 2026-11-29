@@ -864,6 +864,18 @@ export function readMemberApproval(value: unknown): MemberApprovalDetail {
 export function readNotification(method: string, value: unknown): Notification | undefined {
   const params = obj(value ?? {}, method)
   switch (method) {
+    case "session.attention.changed": {
+      const lastAttentionAt = optNum(params, "lastAttentionAt", method)
+      return {
+        method,
+        sessionId: str(params, "sessionId", method),
+        pendingApprovalCount: num(params, "pendingApprovalCount", method),
+        pendingQuestionCount: num(params, "pendingQuestionCount", method),
+        ...(lastAttentionAt === undefined ? {} : { lastAttentionAt }),
+      }
+    }
+    case "session.attention.reset":
+      return { method }
     case "ui.extensions.changed":
       return { method, revision: num(params, "revision", method) }
     case "session.event":

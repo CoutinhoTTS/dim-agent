@@ -61,6 +61,8 @@ impl From<CreateSessionError> for RpcError {
 /// `SessionConfig`, whose serde form is camelCase.
 const INITIAL_TITLE: &str = "initialTitle";
 
+const ATTENTION_CHANGE_CAPACITY: usize = 128;
+
 /// The process default profile carries the process Session defaults.
 fn process_default(defaults: &SessionConfig) -> AgentProfile {
     AgentProfile {
@@ -541,7 +543,7 @@ impl Plugin for AgentDirectoryPlugin {
         "AgentDirectory"
     }
     async fn apply(&self, ctx: &Ctx, (): Self::Deps) -> rutis::Result {
-        let (attention_changes, _) = tokio::sync::broadcast::channel(128);
+        let (attention_changes, _) = tokio::sync::broadcast::channel(ATTENTION_CHANGE_CAPACITY);
         let changes = attention_changes.clone();
         ctx.on::<dim_agent_capabilities::session_broadcast::AttentionChanged>(move |event, _| {
             let _ = changes.send(event.session_id.clone());

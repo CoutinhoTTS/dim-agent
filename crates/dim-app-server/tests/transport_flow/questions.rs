@@ -143,13 +143,19 @@ async fn an_unattached_client_discovers_and_clears_question_attention() {
     drop(worker);
 
     let mut observer = Client::new_version(&server, false, 4).await;
-    assert!(
-        observer
-            .features
-            .as_array()
-            .unwrap()
-            .contains(&json!("session.summaries.attention"))
-    );
+    for feature in [
+        "session.summaries.attention",
+        "session.attention.watch",
+        "session.attention.list",
+    ] {
+        assert!(
+            observer
+                .features
+                .as_array()
+                .unwrap()
+                .contains(&json!(feature))
+        );
+    }
     assert_ok(&observer.rpc("session.attention.watch", json!({})).await);
     let summaries = observer.rpc("session.summaries", json!({})).await;
     let page = observer.rpc("session.catalog", json!({"limit":1})).await;

@@ -798,6 +798,102 @@ async fn v2_clients_receive_no_approval_resolved_on_both_transports() {
     }
 }
 
+#[tokio::test]
+async fn attention_lists_and_announces_only_published_approval_requests() {
+    let directory = super::deletion::Store::new();
+    let db = dim_app_server::storage::SqliteStorage::open(directory.database()).unwrap();
+    let store = dim_app_server::storage::SqliteTimelineStore::new(db.clone());
+    let (server, session, mut worker, _) =
+        setup_store(false, Arc::new(Probe::default()), 3, store.clone()).await;
+    let mut observer = Client::new_version(&server, false, 3).await;
+    assert_ok(&observer.rpc("session.attention.watch", json!({})).await);
+    let submit = json!({"sessionId":session.id(),"branchId":"main","text":"tool:confirm {}"});
+    let mut held = dim_app_server::storage::timeline_testing::hold_publication(
+        session.id(),
+        "main",
+        "approval/request",
+    );
+    assert_ok(&worker.rpc("session.submit", submit.clone()).await);
+    tokio::time::timeout(Duration::from_secs(5), held.arrived())
+        .await
+        .unwrap();
+    assert_eq!(
+        observer.rpc("session.attention.list", json!({})).await["result"]["branches"],
+        json!([])
+    );
+    assert!(
+        observer
+            .notices
+            .iter()
+            .all(|notice| notice["method"] != "session.attention.changed")
+    );
+
+    held.release();
+    let notice = observer.notice("session.attention.changed").await;
+    assert_eq!(notice["params"]["pendingApprovalCount"], 1);
+    let rows = observer.rpc("session.attention.list", json!({})).await;
+    assert_eq!(
+        rows["result"]["branches"],
+        json!([{
+            "sessionId":session.id(), "branchId":"main", "pendingApprovalCount":1,
+            "pendingQuestionCount":0, "lastAttentionAt":notice["params"]["lastAttentionAt"]
+        }])
+    );
+    let request = worker.notice("approval.request").await;
+    assert_ok(
+        &worker
+            .rpc(
+                "approval.respond",
+                json!({
+                    "sessionId":session.id(), "branchId":"main",
+                    "requestId":request["params"]["requestId"], "decision":"allow"
+                }),
+            )
+            .await,
+    );
+    assert_eq!(
+        observer.notice("session.attention.changed").await["params"],
+        json!({
+            "sessionId":session.id(),"pendingApprovalCount":0,"pendingQuestionCount":0
+        })
+    );
+    assert_eq!(
+        observer.rpc("session.attention.list", json!({})).await["result"]["branches"],
+        json!([])
+    );
+    session.idle("main").await.unwrap();
+
+    directory.connection().execute_batch(
+        "CREATE TRIGGER refuse_approval BEFORE INSERT ON timeline_events
+         WHEN NEW.kind = 'approval/request' BEGIN SELECT RAISE(ABORT, 'approval write failed'); END"
+    ).unwrap();
+    assert_ok(&worker.rpc("session.submit", submit).await);
+    tokio::time::timeout(Duration::from_secs(5), session.closing())
+        .await
+        .unwrap();
+    assert!(
+        session
+            .failure()
+            .unwrap()
+            .to_string()
+            .contains("approval write failed")
+    );
+    assert_eq!(
+        observer.rpc("session.attention.list", json!({})).await["result"]["branches"],
+        json!([])
+    );
+    assert!(
+        observer
+            .notices
+            .iter()
+            .all(|notice| notice["method"] != "session.attention.changed")
+    );
+    server.shutdown();
+    let _ = server.join().await;
+    store.close().await.unwrap();
+    db.close().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn automatic_admission_waits_for_its_terminal_to_be_stored() {
     for (deny_during_publication, close_store) in [(false, false), (true, false), (false, true)] {

@@ -50,6 +50,7 @@ pub enum ApprovalRespondError {
 }
 
 struct Pending {
+    sequence: u64,
     started_at: u64,
     request: ApprovalRequestData,
     cancel: CancellationToken,
@@ -88,11 +89,16 @@ impl Approval {
             .map(|item| item.request.clone())
             .collect()
     }
-    /// Counts unanswered requests on this branch, with the oldest request's creation time.
+    /// Counts published, unanswered requests on this branch, with their oldest creation time.
     pub fn pending_summary(&self) -> PendingRequestSummary {
         let inner = self.inner.lock().unwrap();
+        let published = self.timeline.sequence();
         PendingRequestSummary::from_start_times(
-            inner.pending.iter().map(|request| request.started_at),
+            inner
+                .pending
+                .iter()
+                .filter(|request| request.sequence <= published)
+                .map(|request| request.started_at),
         )
     }
     /// Answers request `request_id` with `decision`: what the `approval`
@@ -162,6 +168,7 @@ impl Approval {
                     return Err(AgentError::Closed("Approval".into()));
                 }
                 inner.pending.push(Pending {
+                    sequence: event.sequence,
                     started_at: event.create_at,
                     request: data.clone(),
                     cancel: registered,
@@ -176,7 +183,6 @@ impl Approval {
             Err(error) => {
                 if let Some(id) = registered_id {
                     take(&mut self.inner.lock().unwrap(), &id);
-                    self.attention.changed();
                 }
                 return Err(match error {
                     AgentError::Closed(_) | AgentError::Cancelled(_) => {
@@ -189,7 +195,20 @@ impl Approval {
         let EventKind::ApprovalRequest(data) = &event.kind else {
             unreachable!("before transforms keep the event key");
         };
-        self.attention.changed();
+        let response = async {
+            let mut publication = self.timeline.watch();
+            let arrived = publication.wait_for(|&(head, closed)| head >= event.sequence || closed);
+            tokio::select! {
+                answer = &mut received => return answer,
+                published = arrived => {
+                    if published.is_ok_and(|head| head.0 >= event.sequence) {
+                        self.attention.changed();
+                    }
+                }
+            }
+            received.await
+        };
+        tokio::pin!(response);
         let approval_id = &data.approval_id;
         let mut pending = PendingDrop {
             approval: self,
@@ -200,13 +219,9 @@ impl Approval {
         let decision = loop {
             tokio::select! {
                 biased;
-                decision = &mut received => break decision,
+                decision = &mut response => break decision,
                 _ = cancel.cancelled() => {
-                    let taken = take(&mut self.inner.lock().unwrap(), approval_id);
-                    if taken.is_some() {
-                        self.attention.changed();
-                        self.cancelled(approval_id, CANCELLED);
-                    }
+                    self.cancel_pending(approval_id);
                     return Err(HostError::Cancelled(CANCELLED.into()));
                 }
                 decision = async {
@@ -510,6 +525,15 @@ impl Approval {
             self.cancelled(&data.approval_id, CANCELLED);
         }
     }
+    fn cancel_pending(&self, approval_id: &str) {
+        let pending = take(&mut self.inner.lock().unwrap(), approval_id);
+        if let Some(request) = pending {
+            if request.sequence <= self.timeline.sequence() {
+                self.attention.changed();
+            }
+            self.cancelled(approval_id, CANCELLED);
+        }
+    }
     /// Ends a request. Call without the lock: Timeline registration callbacks
     /// take it under the commit lock. A closed branch no longer records it.
     fn cancelled(&self, approval_id: &str, reason: &str) {
@@ -530,7 +554,8 @@ impl Approval {
             inner.responses.clear();
             std::mem::take(&mut inner.pending)
         };
-        if !pending.is_empty() {
+        let published = self.timeline.sequence();
+        if pending.iter().any(|request| request.sequence <= published) {
             self.attention.changed();
         }
         for item in pending {
@@ -553,13 +578,8 @@ impl PendingDrop<'_> {
 }
 impl Drop for PendingDrop<'_> {
     fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-        let taken = take(&mut self.approval.inner.lock().unwrap(), &self.approval_id);
-        if taken.is_some() {
-            self.approval.attention.changed();
-            self.approval.cancelled(&self.approval_id, CANCELLED);
+        if self.armed {
+            self.approval.cancel_pending(&self.approval_id);
         }
     }
 }
