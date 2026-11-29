@@ -25,25 +25,18 @@ const DECODABLE: &str = "json_valid(s.config) \
      AND json_type(s.config, '$.model.providerId') = 'text' \
      AND json_type(s.config, '$.model.modelId') = 'text'";
 
-/// The counted membership a workspace cursor was taken under: the store's
-/// creation/delete epoch and the process's closed and host sets. A change in
-/// any of them can move a workspace's latest activity down, so a continuation
-/// taken across one cannot keep the no-repeat promise and asks the client to
-/// restart.
-fn catalog_fingerprint(epoch: u64, hosts: &[String], closed: &[String]) -> u64 {
+/// The ordering a workspace cursor was taken under: every listed workspace's
+/// `(latestUpdatedAt, cwd)` in order. If activity, a default-branch move, a
+/// close or a delete changes it between pages, a returned workspace can fall
+/// behind the boundary; the continuation then asks the client to restart.
+fn ordering_digest(workspaces: &[WorkspaceSummary]) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(epoch.to_le_bytes());
-    for values in [hosts, closed] {
-        let mut values = values.to_vec();
-        values.sort();
-        for value in &values {
-            hasher.update(value.as_bytes());
-            hasher.update([0]);
-        }
-        hasher.update([1]);
+    for workspace in workspaces {
+        hasher.update(workspace.latest_updated_at.to_le_bytes());
+        hasher.update(workspace.cwd.as_bytes());
+        hasher.update([0]);
     }
-    let digest = hasher.finalize();
-    u64::from_le_bytes(digest[..8].try_into().expect("digest prefix"))
+    format!("{:x}", hasher.finalize())
 }
 
 pub(super) fn create(connection: &Connection, session: &str) -> Result<()> {
@@ -507,24 +500,18 @@ impl SessionStore {
             "{:x}",
             Sha256::digest(serde_json::to_vec(&(&request.cwds,)).map_err(error)?)
         );
-        let fingerprint = catalog_fingerprint(self.catalog_epoch(), &hosts, &closed);
         let cursor = request
             .cursor
             .as_ref()
             .map(|cursor| {
                 let invalid = || AgentError::InvalidInput("invalid workspace cursor".into());
                 let bytes = URL_SAFE_NO_PAD.decode(cursor).map_err(|_| invalid())?;
-                let (time, cwd, filters, stored): (u64, String, String, u64) =
+                let (time, cwd, filters, ordering): (u64, String, String, String) =
                     serde_json::from_slice(&bytes).map_err(|_| invalid())?;
                 if filters != digest || time > i64::MAX as u64 {
                     return Err(invalid());
                 }
-                if stored != fingerprint {
-                    return Err(AgentError::InvalidInput(
-                        "workspace cursor is stale; restart from the first page".into(),
-                    ));
-                }
-                Ok((time, cwd))
+                Ok((time, cwd, ordering))
             })
             .transpose()?;
         let limit = request.limit.unwrap_or(50);
@@ -555,25 +542,11 @@ impl SessionStore {
                     values.len()
                 ));
             }
-            sql.push_str(" GROUP BY c.cwd) ");
-            if let Some((time, cwd)) = cursor {
-                values.push((time as i64).into());
-                let time = values.len();
-                values.push(cwd.into());
-                let cwd = values.len();
-                sql.push_str(&format!(
-                    "WHERE latest_updated_at<?{time} OR (latest_updated_at=?{time} AND cwd>?{cwd}) "
-                ));
-            }
-            sql.push_str(" ORDER BY latest_updated_at DESC, cwd");
-            values.push(((limit + 1) as i64).into());
-            sql.push_str(&format!(" LIMIT ?{}", values.len()));
+            sql.push_str(" GROUP BY c.cwd) ORDER BY latest_updated_at DESC, cwd");
             let mut statement = connection.prepare_cached(&sql).map_err(error)?;
             let mut rows = statement.query(rusqlite::params_from_iter(values)).map_err(error)?;
             let mut workspaces = Vec::new();
-            let mut fetched = 0usize;
             while let Some(row) = rows.next().map_err(error)? {
-                fetched += 1;
                 workspaces.push(WorkspaceSummary {
                     cwd: row.get(0).map_err(error)?,
                     session_count: read_sequence(row, 1).map_err(error)?,
@@ -582,23 +555,41 @@ impl SessionStore {
                     latest_updated_at: read_sequence(row, 4).map_err(error)?,
                 });
             }
-            let next_cursor = if fetched > limit {
-                workspaces.truncate(limit);
-                match workspaces.last() {
-                    Some(last) => Some(URL_SAFE_NO_PAD.encode(
-                        serde_json::to_vec(&(
-                            last.latest_updated_at,
-                            &last.cwd,
-                            &digest,
-                            fingerprint,
-                        ))
-                        .map_err(error)?,
-                    )),
-                    None => None,
-                }
+            let ordering = ordering_digest(&workspaces);
+            if let Some((_, _, stored)) = &cursor
+                && *stored != ordering
+            {
+                return Err(AgentError::InvalidInput(
+                    "workspace cursor is stale; restart from the first page".into(),
+                ));
+            }
+            let start = match &cursor {
+                Some((time, cwd, _)) => workspaces
+                    .iter()
+                    .position(|workspace| {
+                        workspace.latest_updated_at < *time
+                            || (workspace.latest_updated_at == *time && workspace.cwd > *cwd)
+                    })
+                    .unwrap_or(workspaces.len()),
+                None => 0,
+            };
+            let end = (start + limit).min(workspaces.len());
+            let next_cursor = if workspaces.len() > end {
+                let last = &workspaces[end - 1];
+                Some(URL_SAFE_NO_PAD.encode(
+                    serde_json::to_vec(&(
+                        last.latest_updated_at,
+                        &last.cwd,
+                        &digest,
+                        ordering,
+                    ))
+                    .map_err(error)?,
+                ))
             } else {
                 None
             };
+            workspaces.truncate(end);
+            workspaces.drain(..start);
             Ok(WorkspaceSummariesResult {
                 workspaces,
                 next_cursor,

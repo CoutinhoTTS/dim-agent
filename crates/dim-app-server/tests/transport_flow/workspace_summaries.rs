@@ -444,9 +444,9 @@ async fn workspace_summaries_invalidate_a_cursor_when_a_close_and_a_rise_cancel(
 }
 
 /// #2245: workspaces order by latest activity with the workspace path
-/// breaking a tie, and a cursor continues that one order across pages; a
-/// workspace whose activity moves between pages moves to the first page and
-/// is not repeated or skipped among the others.
+/// breaking a tie; when an activity change moves a workspace between pages,
+/// the continuation asks the client to restart and a fresh read starts from
+/// the new first page.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn workspace_summaries_page_in_activity_order_with_a_path_tie_break() {
     let store = seeded_store(&[
@@ -463,7 +463,7 @@ async fn workspace_summaries_page_in_activity_order_with_a_path_tie_break() {
         .rpc("session.workspace.summaries", json!({"limit":2}))
         .await;
     assert_ok(&first);
-    let mut listed: Vec<String> = workspaces(&first)
+    let listed: Vec<String> = workspaces(&first)
         .into_iter()
         .map(|row| row["cwd"].as_str().unwrap().to_owned())
         .collect();
@@ -478,31 +478,80 @@ async fn workspace_summaries_page_in_activity_order_with_a_path_tie_break() {
         )
         .unwrap();
 
-    let mut next = Some(cursor);
-    while let Some(cursor) = next {
-        let page = client
-            .rpc(
-                "session.workspace.summaries",
-                json!({"limit":2,"cursor":cursor}),
-            )
-            .await;
-        assert_ok(&page);
-        listed.extend(
-            workspaces(&page)
-                .into_iter()
-                .map(|row| row["cwd"].as_str().unwrap().to_owned()),
-        );
-        next = page["result"]["nextCursor"].as_str().map(str::to_owned);
-    }
+    let stale = client
+        .rpc(
+            "session.workspace.summaries",
+            json!({"limit":2,"cursor":cursor}),
+        )
+        .await;
+    assert_eq!(stale["error"]["code"], -32602, "{stale}");
+    assert_eq!(stale["error"]["data"]["appError"], "invalid_params");
+    assert!(
+        stale["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("restart from the first page"),
+        "a changed ordering asks the client to restart: {stale}"
+    );
+    let refreshed = client
+        .rpc("session.workspace.summaries", json!({"limit":2}))
+        .await;
+    assert_ok(&refreshed);
+    let listed: Vec<String> = workspaces(&refreshed)
+        .into_iter()
+        .map(|row| row["cwd"].as_str().unwrap().to_owned())
+        .collect();
     assert_eq!(
         listed,
-        [
-            "/workspace/five",
-            "/workspace/a-tie",
-            "/workspace/b-tie",
-            "/workspace/three"
-        ],
-        "every remaining workspace once, in the cursor's order"
+        ["/workspace/two", "/workspace/five"],
+        "the fresh read starts from the new first page: {refreshed}"
+    );
+    drop(client);
+    drop(agent);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+/// #2330: switching a returned workspace's default line to an older one
+/// lowers its latest activity without changing membership. The continuation
+/// sees the changed ordering and asks the client to restart instead of
+/// returning the workspace again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn workspace_summaries_invalidate_a_cursor_when_a_workspace_activity_falls() {
+    let store = seeded_store(&[
+        ("/workspace/a", "client", 1_000, 5_000),
+        ("/workspace/b", "client", 1_000, 4_000),
+    ])
+    .await;
+    let (server, agent) = launch_with_agent(Arc::new(MockTools), store.config()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let first = client
+        .rpc("session.workspace.summaries", json!({"limit":1}))
+        .await;
+    assert_ok(&first);
+    assert_eq!(workspaces(&first)[0]["cwd"], "/workspace/a");
+    let cursor = first["result"]["nextCursor"].as_str().unwrap().to_owned();
+    let connection = store.connection();
+    connection
+        .execute(
+            "UPDATE session_catalog SET updated_at_ms=500 WHERE cwd='/workspace/a'",
+            [],
+        )
+        .unwrap();
+    let stale = client
+        .rpc(
+            "session.workspace.summaries",
+            json!({"limit":1,"cursor":cursor}),
+        )
+        .await;
+    assert_eq!(stale["error"]["code"], -32602, "{stale}");
+    assert_eq!(stale["error"]["data"]["appError"], "invalid_params");
+    assert!(
+        stale["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("restart from the first page"),
+        "a lowered activity restarts instead of repeating the workspace: {stale}"
     );
     let refreshed = client
         .rpc("session.workspace.summaries", json!({"limit":1}))
@@ -510,8 +559,8 @@ async fn workspace_summaries_page_in_activity_order_with_a_path_tie_break() {
     assert_ok(&refreshed);
     assert_eq!(
         workspaces(&refreshed)[0]["cwd"],
-        "/workspace/two",
-        "the moved workspace is first on a fresh read"
+        "/workspace/b",
+        "the fresh read reflects the new order: {refreshed}"
     );
     drop(client);
     drop(agent);

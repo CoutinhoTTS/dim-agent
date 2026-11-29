@@ -35,7 +35,6 @@ use std::{
     ops::RangeInclusive,
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Component, Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
     sync::{Arc, Mutex, Weak, mpsc},
     thread,
     time::{Duration, Instant},
@@ -1446,9 +1445,6 @@ pub struct SessionStore {
     /// path meets this registration instead of deleting a worktree that is
     /// still being created.
     creating: Arc<Mutex<HashSet<PathBuf>>>,
-    /// Bumped by every creation, fork and delete, so a workspace cursor can
-    /// tell whether the counted membership it was taken under still holds.
-    catalog_epoch: Arc<AtomicU64>,
 }
 
 /// A path a removal registered as being deleted. The removal's own task owns
@@ -1547,14 +1543,7 @@ impl SessionStore {
             ownership: Arc::new(tokio::sync::Mutex::new(())),
             deleting: Arc::new(Mutex::new(HashSet::new())),
             creating: Arc::new(Mutex::new(HashSet::new())),
-            catalog_epoch: Arc::new(AtomicU64::new(0)),
         }
-    }
-    /// The store's catalog membership epoch (session catalog §3.7): it changes
-    /// whenever a Session row is created, forked or deleted, the writes that
-    /// can move a workspace's latest activity down.
-    pub(crate) fn catalog_epoch(&self) -> u64 {
-        self.catalog_epoch.load(Ordering::Relaxed)
     }
     pub fn timeline_store(&self) -> Arc<TimelineStoreBinding> {
         self.binding.clone()
@@ -1818,7 +1807,6 @@ impl SessionStore {
         dim_agent_runtime::check_session_id(id)?;
         let _ownership = self.ownership.lock().await;
         let stored = self.has_records(id).await?;
-        self.catalog_epoch.fetch_add(1, Ordering::Relaxed);
         if stored {
             self.files.remove_output(id).await?;
         }
@@ -1869,11 +1857,7 @@ impl SessionStore {
         if let Some(cwd) = config_cwd(config) {
             self.reject_deletion(&cwd).await?;
         }
-        let forked = self.timeline.fork_session(source, fork, at, config).await;
-        if forked.is_ok() {
-            self.catalog_epoch.fetch_add(1, Ordering::Relaxed);
-        }
-        forked
+        self.timeline.fork_session(source, fork, at, config).await
     }
     /// The source record's configuration text, for a caller that copies it
     /// into another record: parsing and re-serializing would change bytes.
@@ -1928,7 +1912,7 @@ impl SessionStore {
                 },
             )
             .transpose()?;
-        let created = write_with_output_root(&self.timeline.db, move |connection, output_root| {
+        write_with_output_root(&self.timeline.db, move |connection, output_root| {
             if create_session(
                 connection,
                 output_root,
@@ -1965,11 +1949,7 @@ impl SessionStore {
             }
             Ok(false)
         })
-        .await;
-        if created.is_ok() {
-            self.catalog_epoch.fetch_add(1, Ordering::Relaxed);
-        }
-        created
+        .await
     }
     /// Atomically records a Git-verified directory and its Session association.
     /// Paths must be canonical absolute UTF-8 paths and `subtree` must be inside

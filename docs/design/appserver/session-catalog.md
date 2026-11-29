@@ -236,7 +236,7 @@ connection, so cancellation cannot interrupt a later write. RPC ownership lasts 
 | Discovery | `hello.features` lists it only while a native store is open, beside `session.catalog` and under the same condition; a client that does not see it keeps walking the catalog. The method is its own capability: there is no separate flag |
 | `cwds` | Exact workspace paths, applied before the page boundary, with the shape and the canonical set `cwd` has for the catalog (§3.1): a string selects one workspace; a non-empty array of strings selects any of them, deduplicated and held in path order. An empty array, or an element that is not a string, is refused `invalid_params`. Without it a page lists workspaces from the whole catalog |
 | `limit` | 1 to 200, default 50. A larger one is rejected, not clamped, as `history`'s `limit` is |
-| `cursor` | Opaque. It encodes the last returned workspace's `(latestUpdatedAt, cwd)`, a digest of the request's `cwds`, and a fingerprint of the counted membership it was taken under: the store's creation/delete epoch, the process's closed set and its hosts. It pages by keyset, and a client echoes it back unchanged. `cwds` enters the digest as its canonical set. It is not a workspace path and not a Session id |
+| `cursor` | Opaque. It encodes the last returned workspace's `(latestUpdatedAt, cwd)`, a digest of the request's `cwds`, and a digest of the ordering it was taken under: every listed workspace's `(latestUpdatedAt, cwd)` in order. It pages by keyset, and a client echoes it back unchanged. `cwds` enters the digest as its canonical set. It is not a workspace path and not a Session id |
 | Order | `latestUpdatedAt` descending, then `cwd` ascending |
 | Counted Sessions | The origins `client`, `unknown`, `acp` and `automation`, and no other: `internal` Sessions belong to another Session and are not counted. A Session this daemon closed is not counted either, because the default catalog read omits it (§3.3); this method has no `includeClosed`, and a client that needs closed rows reads `session.catalog {includeClosed: true}`. The row must also be one the catalog can decode: its stored config names a model provider and model id as text, the fields a `SessionSummary` requires. A row whose config is not JSON or lacks either field is skipped by the catalog and not counted here, so it moves no count, time or position |
 | `sessionCount` | The counted Sessions whose workspace is exactly `cwd` |
@@ -246,15 +246,14 @@ connection, so cancellation cannot interrupt a later write. RPC ownership lasts 
 | Reply | `WorkspaceSummary` entries, one per workspace with at least one counted Session, and `nextCursor`, absent on the last page. No Session id, title, preview or other content beyond these fields |
 
 A `cursor` that does not decode, or whose digest does not match the request's `cwds`, is rejected as `invalid_params`
-rather than treated as the first page. A continuation also compares the counted membership fingerprint: when a Session
-was created, forked or deleted, closed, or a host left between pages, a workspace's `latestUpdatedAt` can fall behind
-the boundary and be returned twice. The read refuses such a cursor as `invalid_params` with a message telling the
-client to restart from the first page, so the earlier page is never repeated. Ties at the boundary continue in
-ascending path order. New activity alone does not change the fingerprint: a workspace that rises ahead of the boundary
-does not invalidate the cursor, and it appears on a fresh read, as a Session that moves to the first page does in the
-catalog. A cursor taken under a set of workspaces continues under the same set in any order, and under no other set or
-single workspace; a cursor taken under a single workspace is accepted under that workspace written as a one-element
-list.
+rather than treated as the first page. A continuation also compares the ordering digest: when any listed workspace's
+`latestUpdatedAt` changes — new activity, a default-branch switch to an older line, a close, a delete or a host
+leaving — a workspace can fall behind the boundary and be returned twice. The read refuses such a cursor as
+`invalid_params` with a message telling the client to restart from the first page, so the earlier page is never
+repeated. The digest is computed from the same read as the page, so a concurrent commit cannot slip between the check
+and the page. Ties alone do not change it and continue in ascending path order. A cursor taken under a set of
+workspaces continues under the same set in any order, and under no other set or single workspace; a cursor taken under
+a single workspace is accepted under that workspace written as a one-element list.
 
 The read never loads or restores a Session, as the catalog read does not (§3.4): it groups the projection's rows and
 the stored creation and origin records. A read with `cwds` is bounded by those workspaces: `session_catalog_by_workspace`
@@ -459,8 +458,8 @@ page boundary. The CLI's `/resume` owns its scopes and the key that cycles them
   including when another workspace's rising activity would cancel the close's effect on any count.
 - Four workspaces with one activity time page in ascending path order and the cursor continues to the fourth, without
   a restart.
-- A workspace whose activity rises ahead of the page boundary between pages does not invalidate the cursor; the
-  remaining pages finish under the original boundary and the moved workspace appears on a fresh read.
+- A workspace whose latest activity changes between pages — new activity or a default-branch switch to an older line —
+  invalidates the cursor, which is refused with a message telling the client to restart from the first page.
 - A stored Session whose config lacks the model provider or model id the catalog decodes is absent from the catalog
   and does not change a count, `createdAt`, `latestUpdatedAt` or the workspace order, including a workspace that only
   holds such rows.
