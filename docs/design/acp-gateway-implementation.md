@@ -416,7 +416,7 @@ cancel 到达 submit reply 之前时保留 cancel 标志，等拿到 input id �
 
 Agent 在 initialize response 的 `agentCapabilities._meta.lody` 按项声明；Client 在 request 的 `clientCapabilities._meta.lody` 声明。每项独立 version 1，没有“全套 Lody v1”开关。Core 的 Client 类型只有 `subagentEvents` 和 `elicitation`；不能捏造 client usage/rateLimits capability，也不能等待第一次 `_lody/*` 调用才启用已协商的通知。仅 subagentEvents 必须双方都声明；其他项按各自合同执行，不因看到任意 Lody metadata 而全部开启。
 
-Core README 在 capability catalog 中提到 sessionScope，但固定版本的 `LodyExtensionCapabilities` 未列该字段；实际 DTO 是 `LodySessionMeta.sessionScope`。首版按明确 metadata DTO 处理，不自创 `sessionScope:{version:1}` capability。对这个上游文档/类型差异不作兼容字段猜测。
+Core README 在 capability catalog 中提到 sessionConfig，但固定版本的 `LodyExtensionCapabilities` 未列该字段；实际 DTO 是 `LodySessionMeta.sessionConfig`。首版按明确 metadata DTO 处理，不自创 `sessionConfig:{version:1}` capability。对这个上游文档/类型差异不作兼容字段猜测。
 
 首版计划接入 `sessionHistory` version 2（有界单页）、`compaction`、条件提供的 `forkAtTurn`、后台 exec 的 `tasks:{version:1,background:true}`，以及双向协商的最小 `subagentEvents` 状态流。新会话的 startup config 走创建参数，恢复和分叉的等价选项走原生配置检查。完整 task/subagent 控制、计量和 Goal 不由这些声明隐含获得。
 
@@ -605,8 +605,8 @@ acpx --agent "$ACP_TEST_COMMAND" --cwd "$ACP_TEST_ROOT/workspace" \
 
 | 场景 | Rust Alpha | 旧 TypeScript CLI |
 | --- | --- | --- |
-| 新建、加载、恢复、分叉携带 `sessionScope` | `new` 采用 `model` / `mode`；带非空选项的 `load` / `resume` / `fork` 在建立前拒绝 | 建立方法未消费该 metadata；创建走默认选择，恢复走原生 Session 配置 |
-| 起步时选择 `effort` | Session options 已发布 `effort`，标准 setter 可采用；startup 校验拒绝该键 | 使用会话配置选项入口；`sessionScope` 没有对应采用路径 |
+| 新建、加载、恢复、分叉携带 `sessionConfig` | `new` 采用 `model` / `mode`；带非空选项的 `load` / `resume` / `fork` 在建立前拒绝 | 建立方法未消费该 metadata；创建走默认选择，恢复走原生 Session 配置 |
+| 起步时选择 `effort` | Session options 已发布 `effort`，标准 setter 可采用；startup 校验拒绝该键 | 使用会话配置选项入口；`sessionConfig` 没有对应采用路径 |
 | Steering、Goal、usage、rate limits、subagent 查询及控制 | 当前 Lody 面缺这五项；`/goal` 和 `/usage` 是标准 ACP 命令。`subagentEvents` 已有双方协商后的快照 | 五项均有 handler 或投影；steer 绑定活跃 run，subagent 接口依赖旧 child-session API |
 | Provider 设置向导 | `providers/list`、`providers/set`、`providers/disable` 均无 handler | 同样无 handler；Lody 内置 Agent 的行为不能从这套旧 CLI 推断 |
 | 历史与标题 | `sessionHistory` v2 有界读取，标准标题通知；已有 compaction、后台 exec task、条件式 `forkAtTurn` | `sessionHistory` v1 全量 replay，声明 `sessionTitle`，用带来源的标准标题通知 |
@@ -615,7 +615,7 @@ Core [v0.3.0](https://github.com/LodyAI/acp-extension-core/releases/tag/v0.3.0) 
 
 ### 13.2 会话建立
 
-四个方法在同一 ACP 边界解析 Core v1 `sessionScope`。字段必须属于对应操作可接受的 `model`、`mode`、`effort`。`modelId` 优先于 `configOptionValues.model`，目标从 Gateway 的公开 Model 选项解析。未知键继续返回 `-32602` / `unsupported_control` 和具体 `data.field`；错误类型、空标识和不受支持的版本按参数错误返回。回复中的配置取原生最终状态。
+四个方法在同一 ACP 边界解析 Core v1 `sessionConfig`。字段必须属于对应操作可接受的 `model`、`mode`、`effort`。`modelId` 优先于 `configOptionValues.model`，目标从 Gateway 的公开 Model 选项解析。未知键继续返回 `-32602` / `unsupported_control` 和具体 `data.field`；错误类型、空标识和不受支持的版本按参数错误返回。回复中的配置取原生最终状态。
 
 | 方法 | 配置语义 |
 | --- | --- |
@@ -627,7 +627,7 @@ Core [v0.3.0](https://github.com/LodyAI/acp-extension-core/releases/tag/v0.3.0) 
 
 ```text
 Lody [Open / Resume / Fork]
-  -> sessionScope (optional) -> validate -> native establishment
+  -> sessionConfig (optional) -> validate -> native establishment
                                  invalid -> field-specific error
                                             established -> actual options
 ```
