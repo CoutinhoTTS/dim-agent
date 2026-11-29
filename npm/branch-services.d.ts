@@ -233,9 +233,16 @@ export type RemoveOutputDirectoryRequest = {
  * non-UTF-8 environment belongs to the in-process binding.
  */
 export type SpawnWithStdinRequest = {
-  command: string
+  /** A shell command. Empty when `program` names the command instead. */
+  command?: string
+  /** A program started without a shell; exclusive with `command`. */
+  program?: string | null
+  /** The program's arguments, used only with `program`. */
+  args?: string[]
   cwd: string
   env: Record<string, string | null>
+  /** Environment names whose values are removed before `env` applies. */
+  removeEnvPrefixes?: string[]
   stdin?: string | null
   timeoutMs: number | bigint
   limits: OutputLimits
@@ -295,15 +302,42 @@ export type HostInfo = {
   execShell: ShellStatus
 }
 
+/** Whether a started command is confined by the Process isolation switch. */
+export type SpawnConfine =
+  | /** Follow the host's execution settings. */ "settings"
+  | /** Run without the sandbox; for a command the user typed themselves. */ "none"
+
+/** Whether a started command's stdin is connected to a pipe. */
+export type SpawnStdin =
+  | /** Standard input is closed. */ "null"
+  | /** Standard input is a pipe the caller writes with `write`. */ "pipe"
+
+/** Where a started command's stderr goes. */
+export type SpawnStderr =
+  | /** Merged into the task's captured output, as `exec` reports it. */ "merge"
+  | /** Written as raw bytes to this file; the task's output carries stdout only. */ { file: { path: string } }
+
 /** A request to start a command on this execution node. */
 export type SpawnRequest = {
   taskId: string
-  command: string
+  /** A shell command. Empty when `program` names the command instead. */
+  command?: string
+  /** A program started without a shell; exclusive with `command`. */
+  program?: string | null
+  /** The program's arguments, used only with `program`. */
+  args?: string[]
   cwd: string
   workspace: string
   roots: string[]
   outputDir: string
   timeoutMs?: number | bigint | null
+  confine?: SpawnConfine
+  stdin?: SpawnStdin
+  stderr?: SpawnStderr
+  /** Environment overrides; a `None` value removes the name. */
+  env?: Record<string, string | null>
+  /** Environment names whose values are removed before `env` applies. */
+  removeEnvPrefixes?: string[]
 }
 
 export type SpawnReply = {
@@ -404,6 +438,14 @@ export type OutputPageReply = {
   reset?: boolean | null
 }
 
+/** A request to read a task's output from `cursor`, waiting for new bytes. */
+export type ReadRequest = {
+  taskId: string
+  cursor?: number | bigint | null
+  waitMs?: number | bigint | null
+  limit?: number | bigint | null
+}
+
 export type OutputPathReply = {
   outputPath: string
 }
@@ -502,6 +544,12 @@ export interface HostPlatform {
    * @throws {HostPlatformErrorThrown}
    */
   output(request: OutputRequest): Promise<OutputPageReply>
+  /**
+   * Reads a task's output from `cursor`, waiting up to `waitMs` for new
+   * bytes or the task's end. A shorter wait returns the current page.
+   * @throws {HostPlatformErrorThrown}
+   */
+  read(request: ReadRequest, cancelled: () => void | Promise<void>): Promise<OutputPageReply>
   /**
    * Writes the captured output to the task's log file and returns its path.
    * @throws {HostPlatformErrorThrown}
@@ -1160,7 +1208,7 @@ export type OutputPage = {
   truncated: boolean
 }
 
-/** Why one paged read of a task's registered output file answered nothing. */
+/** Why one paged read of a task's output answered nothing. */
 export type OutputPageError =
   | /** Required task facts could not be read. */ { read: [] }
   | /** No matching task on this branch. */ "unknown"

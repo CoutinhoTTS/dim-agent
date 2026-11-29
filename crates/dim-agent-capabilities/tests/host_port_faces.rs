@@ -52,6 +52,25 @@ async fn wire<T: DeserializeOwned>(root: &Ctx, name: &str, method: &str) -> T {
     serde_json::from_value(reply).unwrap_or_else(|error| panic!("{name}.{method}: {error}"))
 }
 
+/// What a zero-argument operation of the face `name` answers.
+async fn wire_without_request<T: DeserializeOwned>(root: &Ctx, name: &str, method: &str) -> T {
+    let reply = match face(root, name)
+        .invoke(method, RpcValue::List(Vec::new()))
+        .unwrap_or_else(|error| panic!("{name}.{method}: {error}"))
+    {
+        RpcValue::Reference(reply) if reply.is_future() => reply
+            .wait_async()
+            .await
+            .unwrap_or_else(|error| panic!("{name}.{method}: {error}"))
+            .json()
+            .unwrap_or_else(|error| panic!("{name}.{method}: {error}")),
+        value => value
+            .json()
+            .unwrap_or_else(|error| panic!("{name}.{method}: {error}")),
+    };
+    serde_json::from_value(reply).unwrap_or_else(|error| panic!("{name}.{method}: {error}"))
+}
+
 #[tokio::test]
 async fn the_execution_switches_answer_the_same_through_the_binding_and_the_face() {
     let root = Ctx::root().unwrap();
@@ -100,7 +119,8 @@ async fn the_installed_runtimes_answer_the_same_through_the_binding_and_the_face
     dim_agent_capabilities::toolchain::provide(&root, &ToolchainSourceHost::fixed(installed))
         .unwrap();
     let binding = root.get::<ToolchainSourceHost>().unwrap();
-    let listed = wire::<ToolchainSourceReply>(&root, "toolchainSourceHost", "list").await;
+    let listed =
+        wire_without_request::<ToolchainSourceReply>(&root, "toolchainSourceHost", "list").await;
     assert_eq!(binding.list().unwrap(), listed);
     assert_eq!(
         listed,

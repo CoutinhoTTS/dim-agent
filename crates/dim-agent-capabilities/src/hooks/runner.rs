@@ -15,7 +15,7 @@ use crate::{
     },
     host::{HostError, HostFuture},
     host_platform::{
-        HostPlatform, HostPlatformError, Os, OutputLimits, SpawnWithStdinReply,
+        HostInfo, HostPlatform, HostPlatformError, Os, OutputLimits, SpawnWithStdinReply,
         SpawnWithStdinRequest, SpawnWithStdinStatus,
     },
     input_queue::{CheckSubmission, SubmitCheckReply, SubmitCheckRequest, SubmitChecks},
@@ -106,6 +106,7 @@ type PendingRun = Pin<Box<dyn Future<Output = (usize, HookResult)> + Send>>;
 pub struct HooksRuntime {
     sources: Arc<HookSourcesHost>,
     platform: Arc<HostPlatform>,
+    host: HostInfo,
     config: Arc<SessionConfig>,
     session_id: String,
     cancel: CancellationToken,
@@ -382,7 +383,7 @@ impl HooksRuntime {
         cancel: &CancellationToken,
         gate: Option<&CancellationToken>,
     ) -> HookResult {
-        let command = handler.command(self.platform.os == Os::Windows);
+        let command = handler.command(self.host.os == Os::Windows);
         let started = Instant::now();
         if gate.is_some_and(|gate| gate.is_cancelled()) {
             return unloaded_run(handler).result;
@@ -397,8 +398,11 @@ impl HooksRuntime {
         };
         let request = SpawnWithStdinRequest {
             command: command.into(),
+            program: None,
+            args: Vec::new(),
             cwd: self.config.cwd.clone(),
             env,
+            remove_env_prefixes: Vec::new(),
             stdin: Some(STANDARD.encode(stdin)),
             timeout_ms: handler.timeout.as_millis() as u64,
             limits: OutputLimits {
@@ -1021,6 +1025,10 @@ impl DynPlugin for HooksSessionPlugin {
         Box::pin(async move {
             let sources = ctx.require_at(&self.sources)?;
             let platform = ctx.require_at(&self.platform)?;
+            let host = platform
+                .info()
+                .await
+                .map_err(|error| rutis::Error::msg(error.to_string()))?;
             let config = Arc::new(
                 ctx.require_at(&self.config)?
                     .describe()
@@ -1034,6 +1042,7 @@ impl DynPlugin for HooksSessionPlugin {
             let runtime = Arc::new(HooksRuntime {
                 sources,
                 platform,
+                host,
                 config,
                 session_id: lifecycle.session_id(),
                 cancel: ctx.cancellation_token(),
@@ -2422,7 +2431,8 @@ mod tests {
                 Arc::new(DocumentSources {
                     document: exit_two_document(event.name()),
                 }),
-            );
+            )
+            .await;
             let snapshot = runtime.snapshot().await.expect("the sources");
             let matching = handlers(&snapshot, event, None, None);
             assert_eq!(matching.len(), 1, "{} matched no handler", event.name());
@@ -2465,7 +2475,8 @@ mod tests {
             Arc::new(DocumentSources {
                 document: prompt_document(&marker),
             }),
-        );
+        )
+        .await;
         let snapshot = runtime.snapshot().await.expect("the sources");
         let matching = handlers(&snapshot, HookEvent::UserPromptSubmit, None, None);
         assert_eq!(matching.len(), 1, "the prompt handler did not match");
@@ -2824,7 +2835,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn test_runtime(dir: &Path, sources: Arc<dyn ReadHookSources>) -> Arc<HooksRuntime> {
+    async fn test_runtime(dir: &Path, sources: Arc<dyn ReadHookSources>) -> Arc<HooksRuntime> {
         use crate::host_platform::{
             ExecShellRuntime, HostFacts, OutputEncoding, ShellEdition, ShellSource, ShellStatus,
             testing,
@@ -2840,9 +2851,11 @@ mod tests {
             .unwrap()
             .with_home(dir.join("home")),
         );
+        let host = platform.info().await.unwrap();
         Arc::new(HooksRuntime {
             sources: Arc::new(HookSourcesHost(sources)),
             platform: Arc::new(platform),
+            host,
             config: Arc::new(SessionConfig {
                 cwd: dir.to_string_lossy().into_owned(),
                 ..SessionConfig::default()
@@ -2867,7 +2880,8 @@ mod tests {
             Arc::new(DocumentSources {
                 document: permission_document(&marker),
             }),
-        );
+        )
+        .await;
         let cancel = runtime.cancel.child_token();
         cancel.cancel();
         assert!(
@@ -2904,7 +2918,8 @@ mod tests {
                 entered: Mutex::new(Some(entered)),
                 gate: gate.clone(),
             }),
-        );
+        )
+        .await;
         let cancel = runtime.cancel.child_token();
         let task = {
             let runtime = runtime.clone();

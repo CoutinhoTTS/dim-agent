@@ -1195,13 +1195,17 @@ impl DynPlugin for ShellSessionPlugin {
             );
             let branch_lifecycle = ctx.require_at(&self.branch_lifecycle)?;
             let owner = ctx.get::<SessionFiles>();
+            let home = host
+                .info()
+                .await
+                .map_err(|error| rutis::Error::msg(error.to_string()))?
+                .home;
             let mut session = ShellSession::new(
                 self.config.clone().unwrap_or_else(|| ShellSessionConfig {
                     cwd: PathBuf::from(&config.cwd),
                     member: config.collaboration_role
                         == dim_agent_runtime::CollaborationRole::Member,
-                    output_dir: host
-                        .home
+                    output_dir: Path::new(&home)
                         .join(".dim/exec")
                         .join(branch_lifecycle.session_id())
                         .join(branch_lifecycle.branch_id()),
@@ -1348,57 +1352,6 @@ fn shell_exit_note(signal: Option<&str>, exit_code: Option<i32>) -> String {
         (_, Some(code)) => format!("[shell exited: code {code}]"),
         _ => "[shell exited]".to_owned(),
     }
-}
-
-pub(crate) fn regularize_output(bytes: &[u8]) -> String {
-    let text = String::from_utf8_lossy(bytes);
-    let mut out = String::new();
-    let mut chars = text.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\x1b' {
-            match chars.peek().copied() {
-                Some('[') => {
-                    chars.next();
-                    for next in chars.by_ref() {
-                        if next.is_ascii_alphabetic() {
-                            break;
-                        }
-                    }
-                }
-                Some(']') => {
-                    chars.next();
-                    for next in chars.by_ref() {
-                        if next == '\x07' {
-                            break;
-                        }
-                    }
-                }
-                Some('(' | ')' | '*' | '+' | '-' | '.' | '/') => {
-                    chars.next();
-                    chars.next();
-                }
-                _ => {}
-            }
-        } else if ch == '\r' {
-            if chars.peek() == Some(&'\n') {
-                chars.next();
-                out.push('\n');
-            } else {
-                let mut segment = String::new();
-                while let Some(&next) = chars.peek() {
-                    if next == '\n' {
-                        break;
-                    }
-                    segment.push(next);
-                    chars.next();
-                }
-                out.push_str(&segment);
-            }
-        } else {
-            out.push(ch);
-        }
-    }
-    out
 }
 
 struct MarkerPair {

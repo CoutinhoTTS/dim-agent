@@ -1543,6 +1543,13 @@ async fn the_host_platform_service_starts_and_waits_for_a_command() {
             roots: Vec::new(),
             output_dir: path.clone(),
             timeout_ms: Some(10_000),
+            confine: SpawnConfine::Settings,
+            program: None,
+            args: Vec::new(),
+            stdin: SpawnStdin::Null,
+            stderr: SpawnStderr::Merge,
+            env: Default::default(),
+            remove_env_prefixes: Vec::new(),
         })
         .await
         .unwrap();
@@ -1750,8 +1757,11 @@ async fn the_host_platform_service_runs_a_command_with_stdin() {
         .spawn_with_stdin(
             SpawnWithStdinRequest {
                 command: "cat".into(),
+                program: None,
+                args: Vec::new(),
                 cwd: path_string(&dir),
                 env: Default::default(),
+                remove_env_prefixes: Vec::new(),
                 stdin: Some("aGk=".into()),
                 timeout_ms: 10000,
                 limits: OutputLimits {
@@ -1928,6 +1938,13 @@ async fn a_wait_timeout_leaves_the_command_running() {
                 roots: Vec::new(),
                 output_dir: path_string(&dir),
                 timeout_ms: None,
+                confine: SpawnConfine::Settings,
+                program: None,
+                args: Vec::new(),
+                stdin: SpawnStdin::Null,
+                stderr: SpawnStderr::Merge,
+                env: Default::default(),
+                remove_env_prefixes: Vec::new(),
             })
             .await
             .unwrap(),
@@ -2667,4 +2684,57 @@ async fn a_job_without_a_pid_stays_running_until_the_shell_sweep() {
         .await
         .unwrap();
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn a_program_with_piped_stdin_answers_read() {
+    let base = std::env::temp_dir().join(unique("dim-piped-stdin"));
+    std::fs::create_dir_all(&base).unwrap();
+    let platform = testing::current(ShellStatus::Unavailable {
+        code: "test",
+        reason: String::new(),
+    });
+    let task_id = "piped".to_owned();
+    platform
+        .spawn(SpawnRequest {
+            task_id: task_id.clone(),
+            command: String::new(),
+            program: Some("/bin/cat".into()),
+            args: Vec::new(),
+            cwd: path_string(&base),
+            workspace: path_string(&base),
+            roots: Vec::new(),
+            output_dir: path_string(&base),
+            timeout_ms: None,
+            confine: SpawnConfine::None,
+            stdin: SpawnStdin::Pipe,
+            stderr: SpawnStderr::Merge,
+            env: Default::default(),
+            remove_env_prefixes: Vec::new(),
+        })
+        .await
+        .unwrap();
+    platform
+        .write(ShellWrite {
+            task_id: task_id.clone(),
+            data: base64::engine::general_purpose::STANDARD.encode(b"hi\n"),
+            command: None,
+            job: None,
+        })
+        .await
+        .unwrap();
+    let page = platform
+        .read(
+            ReadRequest {
+                task_id,
+                cursor: Some(0),
+                wait_ms: Some(1_000),
+                limit: Some(1_024),
+            },
+            never_cancelled(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(page.text, "hi\n");
+    std::fs::remove_dir_all(base).unwrap();
 }

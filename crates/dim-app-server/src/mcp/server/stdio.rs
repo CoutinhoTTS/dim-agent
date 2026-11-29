@@ -1,7 +1,11 @@
 //! Server-owned stdio only; client-local processes require a separate bridge.
 use super::{DIAGNOSTIC_BYTES, McpServerError, Result};
-use dim_agent_capabilities::host_platform::HostPlatform;
-use futures_util::{SinkExt, StreamExt};
+use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
+use bytes::BytesMut;
+use dim_agent_capabilities::host_platform::{
+    HostPlatform, ReadRequest, ShellWrite, SpawnConfine, SpawnRequest, SpawnStderr, SpawnStdin,
+    TaskRequest, WaitRequest, WaitStatus,
+};
 use rmcp::{
     RoleClient,
     service::{RxJsonRpcMessage, TxJsonRpcMessage},
@@ -9,18 +13,12 @@ use rmcp::{
 };
 use std::{
     collections::{BTreeMap, VecDeque},
-    ffi::{OsStr, OsString},
-    process::Stdio,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex as StdMutex},
-    time::Duration,
 };
-use tokio::{
-    io::{AsyncReadExt, BufReader},
-    process::{Child, ChildStdin, ChildStdout, Command},
-    sync::Mutex,
-};
+use tokio::sync::Mutex;
 use tokio_util::{
-    codec::{FramedRead, FramedWrite},
+    codec::{Decoder, Encoder},
     sync::CancellationToken,
 };
 
@@ -63,36 +61,17 @@ impl StderrTail {
     }
 }
 
-/// Drains stderr for the life of the pipe. It ends when the process closes
-/// stderr or exits, so it never keeps the process alive by itself.
-async fn drain_stderr(
-    stderr: tokio::process::ChildStderr,
-    tail: Arc<Mutex<StderrTail>>,
-    drained: tokio::sync::oneshot::Sender<()>,
-) {
-    let mut reader = BufReader::new(stderr);
-    let mut chunk = [0u8; 1024];
-    let mut partial = Vec::new();
-    loop {
-        match reader.read(&mut chunk).await {
-            Ok(0) | Err(_) => break,
-            Ok(read) => {
-                partial.extend_from_slice(&chunk[..read]);
-                while let Some(end) = partial.iter().position(|byte| *byte == b'\n') {
-                    let line: Vec<u8> = partial.drain(..=end).collect();
-                    tail.lock().await.push(&line[..line.len() - 1]);
-                }
-                if partial.len() > DIAGNOSTIC_BYTES {
-                    let cut = partial.len() - DIAGNOSTIC_BYTES;
-                    partial.drain(..cut);
-                }
-            }
-        }
+/// Reads the tail the server wrote to its stderr file, bounded to the same
+/// diagnostic budget.
+async fn read_stderr(path: &Path, tail: &Mutex<StderrTail>) {
+    let Ok(bytes) = tokio::fs::read(path).await else {
+        return;
+    };
+    let start = bytes.len().saturating_sub(DIAGNOSTIC_BYTES * 4);
+    let mut tail = tail.lock().await;
+    for line in bytes[start..].split(|byte| *byte == b'\n') {
+        tail.push(line);
     }
-    if !partial.is_empty() {
-        tail.lock().await.push(&partial);
-    }
-    let _ = drained.send(());
 }
 
 #[derive(Clone)]
@@ -131,167 +110,254 @@ impl Config {
         })
     }
 
-    /// The child's `PATH`: the entry's own `PATH` if it sets one, otherwise the
-    /// daemon's, with the downloaded runtimes' bin directories appended after
-    /// it. `None` when there is nothing to append, so the child keeps the
-    /// `PATH` it would have had. On Unix the program lookup reads the child's
-    /// `PATH`. On Windows Rust resolves the program itself before
-    /// `CreateProcessW`: with a `PATH` set on the command, a bare name is
-    /// searched in the child's `PATH`, then the application's directory, the
-    /// system and Windows directories, and the parent's `PATH`, with `.exe`
-    /// appended when the name has no extension. A `.cmd` shim such as
-    /// `npx.cmd` is found only by its full name.
-    fn child_path(&self, platform: Option<&HostPlatform>) -> Option<OsString> {
-        let platform = platform?;
-        let base = self
-            .env
-            .iter()
-            .find(|(key, _)| same_env_key(OsStr::new(key), "PATH"))
-            .map(|(_, value)| OsString::from(value))
-            .or_else(|| {
-                platform
-                    .env
-                    .iter()
-                    .rev()
-                    .find(|(key, _)| same_env_key(key, "PATH"))
-                    .map(|(_, value)| value.clone())
-            })
-            .unwrap_or_default();
-        platform.child_path_process(&[], &base)
-    }
-
-    pub fn spawn(
+    /// Starts the entry on the host platform: stdout is the task's captured
+    /// output, stdin is its pipe, and stderr goes to a file this transport
+    /// reads for diagnostics.
+    pub async fn spawn(
         &self,
         failure: Arc<StdMutex<Option<String>>>,
-        platform: Option<&HostPlatform>,
+        platform: Option<Arc<HostPlatform>>,
     ) -> Result<StdioTransport> {
-        let mut command = Command::new(&self.command);
-        command
-            .args(&self.args)
-            .envs(&self.env)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        if let Some(path) = self.child_path(platform) {
-            command.env("PATH", path);
-        }
-        if let Some(cwd) = &self.cwd {
-            command.current_dir(cwd);
-        }
-        let mut child = command
-            .spawn()
+        let platform = platform.ok_or(McpServerError::Configuration(
+            "HostPlatform is not available for MCP stdio",
+        ))?;
+        let work_dir = std::env::temp_dir().join(format!("dim-mcp-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&work_dir)
+            .await
             .map_err(|error| McpServerError::StartFailed(error.to_string()))?;
-        let read = FramedRead::new(
-            child.stdout.take().expect("piped stdout"),
-            JsonRpcMessageCodec::new_with_max_length(4 * 1024 * 1024),
-        );
-        let write = FramedWrite::new(
-            child.stdin.take().expect("piped stdin"),
-            JsonRpcMessageCodec::new(),
-        );
-        let tail = Arc::new(Mutex::new(StderrTail::default()));
-        let stderr = child.stderr.take().expect("piped stderr");
-        let drained = tail.clone();
-        let (done, drained_done) = tokio::sync::oneshot::channel();
-        tokio::spawn(drain_stderr(stderr, drained, done));
+        let cwd = match &self.cwd {
+            Some(cwd) => cwd.clone(),
+            None => std::env::current_dir()
+                .map_err(|error| McpServerError::StartFailed(error.to_string()))?
+                .to_string_lossy()
+                .into_owned(),
+        };
+        let stderr_path = work_dir.join("stderr.log");
+        let task_id = format!("mcp-{}", uuid::Uuid::new_v4());
+        let request = SpawnRequest {
+            task_id: task_id.clone(),
+            command: String::new(),
+            program: Some(self.command.clone()),
+            args: self.args.clone(),
+            cwd: cwd.clone(),
+            workspace: cwd,
+            roots: Vec::new(),
+            output_dir: work_dir.to_string_lossy().into_owned(),
+            timeout_ms: None,
+            confine: SpawnConfine::None,
+            stdin: SpawnStdin::Pipe,
+            stderr: SpawnStderr::File {
+                path: stderr_path.to_string_lossy().into_owned(),
+            },
+            env: self
+                .env
+                .iter()
+                .map(|(key, value)| (key.clone(), Some(value.clone())))
+                .collect(),
+            remove_env_prefixes: Vec::new(),
+        };
+        platform
+            .spawn(request)
+            .await
+            .map_err(|error| McpServerError::StartFailed(error.to_string()))?;
         Ok(StdioTransport {
-            child,
-            read,
-            write: Arc::new(Mutex::new(Some(write))),
+            platform,
+            task_id,
+            cursor: 0,
+            buffer: BytesMut::new(),
+            decoder: JsonRpcMessageCodec::new_with_max_length(4 * 1024 * 1024),
             stopping: CancellationToken::new(),
             failure,
-            tail,
-            drained: Some(drained_done),
+            tail: Arc::new(Mutex::new(StderrTail::default())),
+            stderr_path,
+            work_dir,
         })
     }
 }
 
-/// Whether an environment name is `name`; Windows environment names compare
-/// case insensitively.
-fn same_env_key(key: &OsStr, name: &str) -> bool {
-    if cfg!(windows) {
-        key.to_string_lossy().eq_ignore_ascii_case(name)
-    } else {
-        key == OsStr::new(name)
-    }
-}
-
-type Writer = FramedWrite<ChildStdin, JsonRpcMessageCodec<TxJsonRpcMessage<RoleClient>>>;
 pub(super) struct StdioTransport {
-    child: Child,
-    read: FramedRead<ChildStdout, JsonRpcMessageCodec<RxJsonRpcMessage<RoleClient>>>,
-    write: Arc<Mutex<Option<Writer>>>,
+    platform: Arc<HostPlatform>,
+    task_id: String,
+    cursor: u64,
+    buffer: BytesMut,
+    decoder: JsonRpcMessageCodec<RxJsonRpcMessage<RoleClient>>,
     stopping: CancellationToken,
     failure: Arc<StdMutex<Option<String>>>,
     tail: Arc<Mutex<StderrTail>>,
-    drained: Option<tokio::sync::oneshot::Receiver<()>>,
+    stderr_path: PathBuf,
+    work_dir: PathBuf,
 }
+
+fn cancelled_fn(token: &CancellationToken) -> dim_agent_capabilities::host::CancelledFn {
+    let token = token.clone();
+    Arc::new(move || {
+        let token = token.clone();
+        Box::pin(async move {
+            token.cancelled().await;
+            Ok(())
+        })
+    })
+}
+
+fn never_cancelled() -> dim_agent_capabilities::host::CancelledFn {
+    let token = CancellationToken::new();
+    Arc::new(move || {
+        let token = token.clone();
+        Box::pin(async move {
+            token.cancelled().await;
+            Ok(())
+        })
+    })
+}
+
+impl StdioTransport {
+    fn wait_request(&self) -> WaitRequest {
+        WaitRequest {
+            task_id: self.task_id.clone(),
+            timeout_ms: Some(0),
+        }
+    }
+
+    /// Records why the server's output closed and answers no more messages.
+    async fn closed(&mut self) -> Option<RxJsonRpcMessage<RoleClient>> {
+        let status = match self
+            .platform
+            .wait(self.wait_request(), never_cancelled())
+            .await
+        {
+            Ok(reply) => match reply.status {
+                WaitStatus::Running => {
+                    "MCP server output closed while it is still running".to_owned()
+                }
+                WaitStatus::Exited => format!(
+                    "MCP server exited (exit status: {})",
+                    reply
+                        .exit_code
+                        .map_or_else(|| "unavailable".to_owned(), |code| code.to_string())
+                ),
+                WaitStatus::Signaled => format!(
+                    "MCP server exited ({})",
+                    reply.signal.as_deref().unwrap_or("a signal")
+                ),
+                WaitStatus::TimedOut => "MCP server timed out".to_owned(),
+                WaitStatus::Cancelled => "MCP server was cancelled".to_owned(),
+                WaitStatus::Failed => "MCP server failed".to_owned(),
+            },
+            Err(error) => format!("MCP server status unavailable: {error}"),
+        };
+        read_stderr(&self.stderr_path, &self.tail).await;
+        let tail = self.tail.lock().await.render();
+        let message = if tail.is_empty() {
+            status
+        } else {
+            let budget = DIAGNOSTIC_BYTES.saturating_sub(status.len() + 1);
+            let start = tail.ceil_char_boundary(tail.len().saturating_sub(budget));
+            format!("{status}\n{}", &tail[start..])
+        };
+        *self.failure.lock().unwrap() = Some(message);
+        None
+    }
+}
+
 impl Transport<RoleClient> for StdioTransport {
     type Error = McpServerError;
     fn send(
         &mut self,
         item: TxJsonRpcMessage<RoleClient>,
     ) -> impl Future<Output = Result<()>> + Send + 'static {
-        let write = self.write.clone();
+        let platform = self.platform.clone();
+        let task_id = self.task_id.clone();
         let stopping = self.stopping.clone();
         async move {
             tokio::select! {
                 biased;
                 _ = stopping.cancelled() => Err(McpServerError::Closed),
                 result = async {
-                    let mut write = write.lock().await;
-                    write
-                        .as_mut()
-                        .ok_or(McpServerError::Closed)?
-                        .send(item)
+                    let mut bytes = BytesMut::new();
+                    JsonRpcMessageCodec::<TxJsonRpcMessage<RoleClient>>::new()
+                        .encode(item, &mut bytes)
+                        .map_err(|_| McpServerError::RequestFailed)?;
+                    platform
+                        .write(ShellWrite {
+                            task_id,
+                            data: BASE64.encode(&bytes),
+                            command: None,
+                            job: None,
+                        })
                         .await
                         .map_err(|_| McpServerError::RequestFailed)
                 } => result,
             }
         }
     }
+
     async fn receive(&mut self) -> Option<RxJsonRpcMessage<RoleClient>> {
-        match self.read.next().await {
-            Some(Ok(message)) => Some(message),
-            Some(Err(_)) | None => {
-                let status =
-                    match tokio::time::timeout(Duration::from_millis(500), self.child.wait()).await
-                    {
-                        Ok(Ok(status)) => format!("MCP server exited ({status})"),
-                        Ok(Err(_)) => "MCP server exited; status unavailable".into(),
-                        Err(_) => "MCP server output closed while it is still running".into(),
-                    };
-                if let Some(drained) = self.drained.as_mut() {
-                    let _ = tokio::time::timeout(Duration::from_millis(500), drained).await;
-                    self.drained = None;
-                }
-                let tail = self.tail.lock().await.render();
-                let message = if tail.is_empty() {
-                    status
-                } else {
-                    let budget = DIAGNOSTIC_BYTES.saturating_sub(status.len() + 1);
-                    let start = tail.ceil_char_boundary(tail.len().saturating_sub(budget));
-                    format!("{status}\n{}", &tail[start..])
-                };
-                *self.failure.lock().unwrap() = Some(message);
-                None
+        loop {
+            match self.decoder.decode(&mut self.buffer) {
+                Ok(Some(message)) => return Some(message),
+                Ok(None) => {}
+                Err(_) => return self.closed().await,
+            }
+            if self.stopping.is_cancelled() {
+                return self.closed().await;
+            }
+            let page = match self
+                .platform
+                .read(
+                    ReadRequest {
+                        task_id: self.task_id.clone(),
+                        cursor: Some(self.cursor),
+                        wait_ms: Some(500),
+                        limit: Some(64 * 1024),
+                    },
+                    cancelled_fn(&self.stopping),
+                )
+                .await
+            {
+                Ok(page) => page,
+                Err(_) => return self.closed().await,
+            };
+            if page.bytes > 0 {
+                self.cursor += page.bytes;
+                self.buffer.extend_from_slice(page.text.as_bytes());
+                continue;
+            }
+            let running = self
+                .platform
+                .wait(self.wait_request(), never_cancelled())
+                .await
+                .is_ok_and(|reply| reply.status == WaitStatus::Running);
+            if !running {
+                return self.closed().await;
             }
         }
     }
+
     async fn close(&mut self) -> Result<()> {
         self.stopping.cancel();
-        self.write.lock().await.take();
-        match tokio::time::timeout(Duration::from_secs(3), self.child.wait()).await {
-            Ok(result) => {
-                result.map_err(|_| McpServerError::Cleanup)?;
-            }
-            Err(_) => self
-                .child
-                .kill()
-                .await
-                .map_err(|_| McpServerError::Cleanup)?,
-        }
+        let _ = self
+            .platform
+            .kill(TaskRequest {
+                task_id: self.task_id.clone(),
+            })
+            .await;
+        let _ = tokio::fs::remove_dir_all(&self.work_dir).await;
         Ok(())
+    }
+}
+
+impl Drop for StdioTransport {
+    fn drop(&mut self) {
+        if self.stopping.is_cancelled() {
+            return;
+        }
+        self.stopping.cancel();
+        let platform = self.platform.clone();
+        let task_id = self.task_id.clone();
+        let work_dir = self.work_dir.clone();
+        tokio::spawn(async move {
+            let _ = platform.kill(TaskRequest { task_id }).await;
+            let _ = tokio::fs::remove_dir_all(work_dir).await;
+        });
     }
 }

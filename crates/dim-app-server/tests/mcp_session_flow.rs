@@ -6,9 +6,7 @@ use axum::{
     response::{IntoResponse, Response, Sse, sse::Event},
     routing::post,
 };
-use dim_agent_capabilities::host_platform::HostPlatform;
-#[cfg(unix)]
-use dim_agent_capabilities::host_platform::{HostFacts, ShellStatus, testing};
+use dim_agent_capabilities::host_platform::{HostFacts, HostPlatform, ShellStatus, testing};
 #[cfg(unix)]
 use dim_agent_capabilities::toolchain::{InstalledToolchain, ToolchainSourceHost};
 use dim_agent_capabilities::{
@@ -552,24 +550,37 @@ impl Env {
     }
     /// A Session whose user entry runs the stdio reconnect fixture.
     async fn with_stdio(configure: impl FnOnce(&mut AgentBuilder, &Arc<Remote>)) -> Self {
-        Self::with_config(configure, |_, home| {
-            json!({"mcpServers":{"docs":{
-                "command":"node",
-                "args":[PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mcp-reconnect.cjs"), "fail-restart"],
-                "cwd":home,
-                "env":{
-                    "MCP_STATE_FILE":home.join("starts"),
-                    "MCP_PID_FILE":home.join("pids")
-                }
-            }}})
-        })
+        let platform = testing::current(ShellStatus::Unavailable {
+            code: "test",
+            reason: "stdio does not need a shell".into(),
+        });
+        Self::with_config_protected(
+            configure,
+            |_, home| {
+                json!({"mcpServers":{"docs":{
+                    "command":"node",
+                    "args":[PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mcp-reconnect.cjs"), "fail-restart"],
+                    "cwd":home,
+                    "env":{
+                        "MCP_STATE_FILE":home.join("starts"),
+                        "MCP_PID_FILE":home.join("pids")
+                    }
+                }}})
+            },
+            BTreeSet::new(),
+            Some(platform),
+        )
         .await
     }
     async fn with_config(
         configure: impl FnOnce(&mut AgentBuilder, &Arc<Remote>),
         configuration: impl FnOnce(&str, &Path) -> Value,
     ) -> Self {
-        Self::with_config_protected(configure, configuration, BTreeSet::new(), None).await
+        let platform = testing::current(ShellStatus::Unavailable {
+            code: "test",
+            reason: "MCP stdio does not need a shell".into(),
+        });
+        Self::with_config_protected(configure, configuration, BTreeSet::new(), Some(platform)).await
     }
 
     /// A Session whose stdio entry names a program only the installed

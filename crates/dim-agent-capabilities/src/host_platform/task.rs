@@ -9,8 +9,8 @@ use std::{
 
 use tokio::sync::watch;
 
+use super::output::{OutputPage, PAGE_CHAR_TRAILING_BYTES, decode_page};
 use super::{TaskFailure, WaitReply, WaitStatus, shell};
-use crate::workspace_tools::background::{OutputPage, PAGE_CHAR_TRAILING_BYTES, decode_page};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TaskStatus {
@@ -60,7 +60,7 @@ pub(crate) enum TaskState {
 }
 
 pub(crate) enum TaskKind {
-    Command(Arc<crate::workspace_tools::exec::CommandTask>),
+    Command(Arc<super::command::CommandTask>),
     ShellCommand(Arc<shell::ShellCommand>),
     Job(Arc<shell::ShellJob>),
     Shell(Arc<shell::ShellTask>),
