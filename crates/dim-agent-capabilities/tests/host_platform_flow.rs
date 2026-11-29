@@ -1135,14 +1135,14 @@ async fn a_confined_helper_returns_when_an_escaped_descendant_holds_its_pipes() 
     let killed = unsafe { libc::kill(pid, libc::SIGKILL) };
     assert_eq!(killed, 0, "the escaped process {pid} could not be killed");
     let released = std::fs::File::open(&pid_file).unwrap();
-    tokio::time::timeout(
-        Duration::from_secs(5),
-        tokio::task::spawn_blocking(move || released.lock()),
-    )
-    .await
-    .unwrap_or_else(|_| panic!("the escaped process {pid} kept its file lock"))
-    .unwrap()
-    .expect("the escapee must release its file lock when it dies");
+    let (locked, received) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = locked.send(released.lock());
+    });
+    received
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap_or_else(|_| panic!("the escaped process {pid} kept its file lock"))
+        .expect("the escapee must release its file lock when it dies");
     std::fs::remove_dir_all(&base).unwrap();
 }
 
