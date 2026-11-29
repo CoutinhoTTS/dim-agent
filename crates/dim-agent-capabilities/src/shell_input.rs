@@ -13,8 +13,8 @@ use crate::{
     context_block::{element, raw, text},
     host_platform::{
         EXEC_SHELL_CONFIG_INVALID, EXEC_SHELL_UNAVAILABLE, HostPlatform, HostPlatformError,
-        OutputRequest, SpawnConfine, SpawnRequest, SpawnStderr, SpawnStdin, TaskRequest, WaitReply,
-        WaitRequest, WaitStatus,
+        OutputRequest, SpawnConfine, SpawnRequest, SpawnStdin, StderrSink, StdoutSink, TaskRequest,
+        WaitReply, WaitRequest, WaitStatus,
     },
     methods::{
         Interruption, MethodCall, MethodDecl, Progress, RpcError, SessionMethods, params, reply,
@@ -385,7 +385,8 @@ impl ShellInput {
             timeout_ms: None,
             confine: SpawnConfine::None,
             stdin: SpawnStdin::Null,
-            stderr: SpawnStderr::Merge,
+            stdout: StdoutSink::Capture,
+            stderr: StderrSink::Merge,
             env: Default::default(),
             remove_env_prefixes: Vec::new(),
         };

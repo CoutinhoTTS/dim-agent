@@ -670,15 +670,26 @@ pub enum SpawnStdin {
     Pipe,
 }
 
+/// Whether a started command's stdout is captured or consumed as a byte stream.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StdoutSink {
+    /// Captured into the task's output and read with `read`/`output`/`tail`.
+    #[default]
+    Capture,
+    /// A byte stream consumed by `readOutput`; the task captures no stdout.
+    Pipe,
+}
+
 /// Where a started command's stderr goes.
 #[derive(Clone, Debug, Default, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum SpawnStderr {
+pub enum StderrSink {
     /// Merged into the task's captured output, as `exec` reports it.
     #[default]
     Merge,
-    /// Written as raw bytes to this file; the task's output carries stdout only.
-    File { path: String },
+    /// The last `bytes` of stderr are kept in memory for `stderrTail`.
+    Tail { bytes: usize },
 }
 
 /// A request to start a command on this execution node.
@@ -705,7 +716,9 @@ pub struct SpawnRequest {
     #[serde(default)]
     pub stdin: SpawnStdin,
     #[serde(default)]
-    pub stderr: SpawnStderr,
+    pub stdout: StdoutSink,
+    #[serde(default)]
+    pub stderr: StderrSink,
     /// Environment overrides; a `None` value removes the name.
     #[serde(default)]
     pub env: BTreeMap<String, Option<String>>,
@@ -727,11 +740,50 @@ pub struct ReadRequest {
     pub limit: Option<u64>,
 }
 
+/// A request to consume a task's piped stdout.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReadOutputRequest {
+    pub task_id: String,
+    #[serde(default)]
+    pub wait_ms: Option<u64>,
+    #[serde(default)]
+    pub limit: Option<u64>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadOutputReply {
+    /// The consumed bytes, base64.
+    pub data: String,
+    /// Stdout closed and this reply drained the last bytes.
+    pub eof: bool,
+}
+
+/// A request for a task's retained stderr tail.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct StderrTailRequest {
+    pub task_id: String,
+    #[serde(default)]
+    pub limit: Option<u64>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StderrTailReply {
+    /// The retained tail bytes, base64.
+    pub data: String,
+    /// Bytes before the returned tail were dropped.
+    pub truncated: bool,
+}
+
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SpawnReply {
     pub task_id: String,
-    pub output_path: String,
+    /// The capture path for `stdout: Capture`; absent for `stdout: Pipe`.
+    pub output_path: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -1313,7 +1365,8 @@ impl HostPlatform {
                 .collect();
             append_toolchain_path(&mut spec.env, &toolchain, self.os == Os::Windows);
         }
-        let output_path = output_dir.join(format!("{}.log", request.task_id));
+        let output_path = matches!(request.stdout, StdoutSink::Capture)
+            .then(|| output_dir.join(format!("{}.log", request.task_id)));
         self.start_command(command::StartCommand {
             task_id: &request.task_id,
             spec,
@@ -1322,13 +1375,14 @@ impl HostPlatform {
             timeout: request.timeout_ms,
             confine: request.confine,
             stdin: request.stdin,
+            stdout: request.stdout,
             stderr: request.stderr,
         })
         .await
         .map_err(Self::process_error)?;
         Ok(SpawnReply {
             task_id: request.task_id,
-            output_path: output_path.to_string_lossy().into_owned(),
+            output_path: output_path.map(|path| path.to_string_lossy().into_owned()),
         })
     }
 
@@ -1611,7 +1665,7 @@ impl HostPlatform {
             .map_err(Self::process_error)?;
         Ok(SpawnReply {
             task_id: request.task_id,
-            output_path: shell.output_path().to_string_lossy().into_owned(),
+            output_path: Some(shell.output_path().to_string_lossy().into_owned()),
         })
     }
 
@@ -2000,6 +2054,54 @@ impl HostPlatform {
                 }
             }
         }
+    }
+
+    /// Consumes a task's piped stdout. Only a task started with
+    /// `stdout: "pipe"` has a readable stream.
+    pub async fn read_output(
+        &self,
+        request: ReadOutputRequest,
+        cancelled: crate::host::CancelledFn,
+    ) -> Result<ReadOutputReply, HostPlatformError> {
+        let limit = request.limit.unwrap_or(64 * 1024);
+        if limit == 0 || limit > 4 * 1024 * 1024 {
+            return Err(HostPlatformError::Invalid(
+                "readOutput limit must be between 1 and 4 MiB".into(),
+            ));
+        }
+        let command = self.command_task(&request.task_id)?;
+        let pipe = command.pipe().ok_or_else(|| {
+            HostPlatformError::OutputUnavailable("task stdout is captured, not piped".into())
+        })?;
+        let (data, eof) = pipe
+            .read(limit as usize, request.wait_ms.unwrap_or(0), &cancelled)
+            .await?;
+        Ok(ReadOutputReply {
+            data: STANDARD.encode(data),
+            eof,
+        })
+    }
+
+    /// Answers the stderr tail a task kept with `stderr: { tail: { bytes } }`.
+    pub async fn stderr_tail(
+        &self,
+        request: StderrTailRequest,
+    ) -> Result<StderrTailReply, HostPlatformError> {
+        let limit = request.limit.unwrap_or(64 * 1024);
+        if limit == 0 || limit > 1024 * 1024 {
+            return Err(HostPlatformError::Invalid(
+                "stderrTail limit must be between 1 and 1 MiB".into(),
+            ));
+        }
+        let command = self.command_task(&request.task_id)?;
+        let tail = command.stderr_tail().ok_or_else(|| {
+            HostPlatformError::OutputUnavailable("task stderr is merged into its output".into())
+        })?;
+        let (data, truncated) = tail.read(limit as usize).await;
+        Ok(StderrTailReply {
+            data: STANDARD.encode(data),
+            truncated,
+        })
     }
 
     /// Writes the captured output to the task's log file and returns its path.

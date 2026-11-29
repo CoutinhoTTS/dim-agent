@@ -5,11 +5,12 @@ use super::output::{
     head_bytes, pump, truncate_preview,
 };
 use super::{
-    HostPlatform, Isolation, OutputRecord, ProcessSpec, ProcessSpecError, ProcessTree,
-    SpawnConfine, SpawnStderr, SpawnStdin, TaskFailure, TaskKind, TaskRecord, TaskStatus, Terminal,
-    signal_name,
+    HostPlatform, HostPlatformError, Isolation, OutputRecord, ProcessSpec, ProcessSpecError,
+    ProcessTree, SpawnConfine, SpawnStdin, StderrSink, StdoutSink, TaskFailure, TaskKind,
+    TaskRecord, TaskStatus, Terminal, signal_name,
 };
 use std::{
+    collections::VecDeque,
     io,
     path::{Path, PathBuf},
     sync::{
@@ -160,7 +161,8 @@ pub(super) struct StartCommand<'a> {
     pub timeout: Option<u64>,
     pub confine: SpawnConfine,
     pub stdin: SpawnStdin,
-    pub stderr: SpawnStderr,
+    pub stdout: StdoutSink,
+    pub stderr: StderrSink,
 }
 
 impl HostPlatform {
@@ -176,49 +178,47 @@ impl HostPlatform {
             timeout,
             confine,
             stdin,
+            stdout,
             stderr,
         } = request;
-        if tokio::fs::create_dir_all(output_dir).await.is_err() {
+        if matches!(stdout, StdoutSink::Pipe) && matches!(stderr, StderrSink::Merge) {
             return Err(ProcessSpecError {
                 code: "invalid_request",
-                reason: "output directory is not usable".into(),
+                reason: "a piped stdout needs its stderr kept separately".into(),
             });
         }
-        if std::fs::symlink_metadata(output_dir.join(format!("{task_id}.log"))).is_ok() {
+        if let StderrSink::Tail { bytes } = stderr
+            && (bytes == 0 || bytes > MAX_STDERR_TAIL)
+        {
             return Err(ProcessSpecError {
-                code: "task_exists",
-                reason: "Execution task already exists".into(),
+                code: "invalid_request",
+                reason: format!("stderr tail bytes must be between 1 and {MAX_STDERR_TAIL}"),
             });
+        }
+        if matches!(stdout, StdoutSink::Capture) {
+            if tokio::fs::create_dir_all(output_dir).await.is_err() {
+                return Err(ProcessSpecError {
+                    code: "invalid_request",
+                    reason: "output directory is not usable".into(),
+                });
+            }
+            if std::fs::symlink_metadata(output_dir.join(format!("{task_id}.log"))).is_ok() {
+                return Err(ProcessSpecError {
+                    code: "task_exists",
+                    reason: "Execution task already exists".into(),
+                });
+            }
         }
         let (spec, temporary, isolation) = match confine {
             SpawnConfine::Settings => self.prepare_isolated_process(spec, roots, None).await?,
             SpawnConfine::None => (spec, None, None),
         };
-        let stderr_file = match &stderr {
-            SpawnStderr::Merge => None,
-            SpawnStderr::File { path } => {
-                let mut options = tokio::fs::OpenOptions::new();
-                options.write(true).create(true).truncate(true);
-                #[cfg(unix)]
-                options.mode(0o600);
-                let file = options.open(path).await.map_err(|error| ProcessSpecError {
-                    code: "invalid_request",
-                    reason: format!("stderr file is not writable: {error}"),
-                })?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-                        .await
-                        .map_err(|error| ProcessSpecError {
-                            code: "invalid_request",
-                            reason: format!("stderr file is not private: {error}"),
-                        })?;
-                }
-                Some(file)
-            }
-        };
         let path = output_dir.join(format!("{task_id}.log"));
+        let pipe = matches!(stdout, StdoutSink::Pipe).then(PipeBuffer::new);
+        let stderr_tail = match stderr {
+            StderrSink::Tail { bytes } => Some(StderrTailRing::new(bytes)),
+            StderrSink::Merge => None,
+        };
         let output = Arc::new(Output {
             capture: Mutex::new(Capture {
                 path: path.clone(),
@@ -241,6 +241,8 @@ impl HostPlatform {
             isolation,
             kill: CancellationToken::new(),
             stdin: Mutex::new(None),
+            pipe: pipe.clone(),
+            stderr_tail: stderr_tail.clone(),
         });
         let record = TaskRecord::new(task_id.to_owned(), TaskKind::Command(task.clone()));
         {
@@ -290,16 +292,26 @@ impl HostPlatform {
         let stop_pumps = CancellationToken::new();
         let stdout = tree.stdout();
         let stderr_pipe = tree.stderr();
-        let stdout_output = output.clone();
-        let stdout_stop = stop_pumps.clone();
-        let mut pumps = vec![tokio::spawn(async move {
-            pump(stdout, stdout_output.clone(), stdout_stop).await;
-            stdout_output.stdout_closed.store(true, Ordering::SeqCst);
-        })];
-        match stderr_file {
-            Some(file) => pumps.push(tokio::spawn(pump_file(
+        let mut pumps = Vec::new();
+        match &pipe {
+            Some(pipe) => pumps.push(tokio::spawn(pump_pipe(
+                stdout,
+                pipe.clone(),
+                stop_pumps.clone(),
+            ))),
+            None => {
+                let stdout_output = output.clone();
+                let stdout_stop = stop_pumps.clone();
+                pumps.push(tokio::spawn(async move {
+                    pump(stdout, stdout_output.clone(), stdout_stop).await;
+                    stdout_output.stdout_closed.store(true, Ordering::SeqCst);
+                }));
+            }
+        }
+        match stderr_tail {
+            Some(tail) => pumps.push(tokio::spawn(pump_tail(
                 stderr_pipe,
-                file,
+                tail,
                 stop_pumps.clone(),
             ))),
             None => pumps.push(tokio::spawn(pump(
@@ -313,6 +325,7 @@ impl HostPlatform {
             stop_pumps,
             pumps,
             output: output.clone(),
+            pipe,
         };
         let worker = task.clone();
         let supervised = record.clone();
@@ -334,14 +347,24 @@ impl HostPlatform {
     }
 
     pub(super) async fn retain_output_by_id(&self, task_id: &str) -> Result<String, CaptureError> {
-        self.command_task(task_id)?
-            .output
+        let task = self.command_task(task_id)?;
+        if task.pipe.is_some() {
+            return Err(CaptureError::Unavailable(
+                "task stdout is a pipe, not a capture".into(),
+            ));
+        }
+        task.output
             .ensure_file()
             .await
             .map_err(CaptureError::Unavailable)
     }
     pub(super) async fn tail_by_id(&self, task_id: &str) -> Result<OutputTail, CaptureError> {
         let task = self.command_task(task_id)?;
+        if task.pipe.is_some() {
+            return Err(CaptureError::Unavailable(
+                "task stdout is a pipe, not a capture".into(),
+            ));
+        }
         let output = &task.output;
         let capture = output.capture.lock().await;
         Ok(OutputTail {
@@ -422,6 +445,23 @@ pub(crate) struct CommandTask {
     pub(crate) isolation: Option<Isolation>,
     pub(crate) kill: CancellationToken,
     stdin: Mutex<Option<ChildStdin>>,
+    pipe: Option<Arc<PipeBuffer>>,
+    stderr_tail: Option<Arc<StderrTailRing>>,
+}
+
+impl CommandTask {
+    pub(crate) fn pipe(&self) -> Option<Arc<PipeBuffer>> {
+        self.pipe.clone()
+    }
+
+    pub(crate) fn stderr_tail(&self) -> Option<Arc<StderrTailRing>> {
+        self.stderr_tail.clone()
+    }
+
+    /// The capture path; absent for a piped stdout.
+    pub(crate) fn output_path(&self) -> Option<&Path> {
+        self.pipe.is_none().then_some(self.path.as_path())
+    }
 }
 
 struct RunningCommand {
@@ -429,6 +469,7 @@ struct RunningCommand {
     output: Arc<Output>,
     pumps: Vec<JoinHandle<()>>,
     stop_pumps: CancellationToken,
+    pipe: Option<Arc<PipeBuffer>>,
 }
 
 impl RunningCommand {
@@ -483,6 +524,9 @@ impl RunningCommand {
                 self.stop_pumps.cancel();
                 drained.await;
             }
+        }
+        if let Some(pipe) = &self.pipe {
+            pipe.finish().await;
         }
         let mut capture = self.output.capture.lock().await;
         if let Some(file) = capture.file.as_mut()
@@ -557,7 +601,9 @@ fn command_terminal(
         }
     };
     let output = OutputRecord {
-        path: task.path.to_string_lossy().into_owned(),
+        path: task
+            .output_path()
+            .map_or_else(String::new, |path| path.to_string_lossy().into_owned()),
         bytes: output.output_bytes,
         truncated: output.truncated,
         text: output.output_path.is_none().then(|| output.inline.clone()),
@@ -605,6 +651,9 @@ impl CommandTask {
     }
 
     pub(crate) async fn output_record(&self) -> OutputRecord {
+        if self.pipe.is_some() {
+            return OutputRecord::default();
+        }
         let capture = self.output.capture.lock().await;
         let preview = truncate_preview(&capture.preview);
         OutputRecord {
@@ -624,6 +673,9 @@ impl CommandTask {
     ) -> Result<super::output::OutputPage, super::output::OutputPageError> {
         use super::output::{OutputPageError, PAGE_CHAR_TRAILING_BYTES, decode_page};
         use tokio::io::AsyncSeekExt;
+        if self.pipe.is_some() {
+            return Err(OutputPageError::Unavailable);
+        }
         let capture = self.output.capture.lock().await;
         let truncated = capture.truncated;
         let total_bytes = capture.output_bytes;
@@ -656,26 +708,191 @@ impl CommandTask {
     }
 }
 
-/// Copies raw stderr bytes into its file until the pipe closes or draining ends.
-async fn pump_file<R: AsyncReadExt + Unpin>(
+/// The bounded byte stream behind `stdout: pipe`: producers wait for room, the
+/// consumer drains bytes, and EOF means the pipe closed and every byte was read.
+pub(crate) struct PipeBuffer {
+    state: Mutex<PipeState>,
+    readable: Notify,
+    writable: Notify,
+}
+
+struct PipeState {
+    bytes: VecDeque<u8>,
+    eof: bool,
+}
+
+const PIPE_BUFFER_BYTES: usize = 1024 * 1024;
+
+impl PipeBuffer {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(PipeState {
+                bytes: VecDeque::new(),
+                eof: false,
+            }),
+            readable: Notify::new(),
+            writable: Notify::new(),
+        })
+    }
+
+    /// Appends bytes, waiting while the buffer is full. `false` means the
+    /// consumer is shutting the stream down.
+    async fn push(&self, data: &[u8], stop: &CancellationToken) -> bool {
+        let mut offset = 0;
+        while offset < data.len() {
+            if stop.is_cancelled() {
+                return false;
+            }
+            let mut state = self.state.lock().await;
+            let room = PIPE_BUFFER_BYTES.saturating_sub(state.bytes.len());
+            if room == 0 {
+                drop(state);
+                tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => return false,
+                    _ = self.writable.notified() => {}
+                }
+                continue;
+            }
+            let take = room.min(data.len() - offset);
+            state.bytes.extend(&data[offset..offset + take]);
+            offset += take;
+            drop(state);
+            self.readable.notify_one();
+        }
+        true
+    }
+
+    async fn finish(&self) {
+        self.state.lock().await.eof = true;
+        self.readable.notify_one();
+    }
+
+    pub(crate) async fn read(
+        &self,
+        limit: usize,
+        wait_ms: u64,
+        cancelled: &crate::host::CancelledFn,
+    ) -> Result<(Vec<u8>, bool), HostPlatformError> {
+        let deadline = std::time::Instant::now() + Duration::from_millis(wait_ms);
+        loop {
+            {
+                let mut state = self.state.lock().await;
+                if !state.bytes.is_empty() {
+                    let take = state.bytes.len().min(limit);
+                    let bytes: Vec<u8> = state.bytes.drain(..take).collect();
+                    let eof = state.eof && state.bytes.is_empty();
+                    drop(state);
+                    self.writable.notify_waiters();
+                    return Ok((bytes, eof));
+                }
+                if state.eof {
+                    return Ok((Vec::new(), true));
+                }
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return Ok((Vec::new(), false));
+            }
+            tokio::select! {
+                biased;
+                _ = cancelled() => return Err(HostPlatformError::Cancelled),
+                _ = self.readable.notified() => {}
+                _ = tokio::time::sleep(remaining) => return Ok((Vec::new(), false)),
+            }
+        }
+    }
+}
+
+/// The bounded in-memory stderr tail behind `stderr: { tail: { bytes } }`.
+pub(crate) struct StderrTailRing {
+    state: Mutex<StderrTailState>,
+    bytes: usize,
+}
+
+struct StderrTailState {
+    data: VecDeque<u8>,
+    truncated: bool,
+}
+
+const MAX_STDERR_TAIL: usize = 1024 * 1024;
+
+impl StderrTailRing {
+    fn new(bytes: usize) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(StderrTailState {
+                data: VecDeque::with_capacity(bytes),
+                truncated: false,
+            }),
+            bytes,
+        })
+    }
+
+    async fn push(&self, data: &[u8]) {
+        let mut state = self.state.lock().await;
+        if data.len() >= self.bytes {
+            state.data.clear();
+            state.data.extend(&data[data.len() - self.bytes..]);
+            state.truncated = true;
+            return;
+        }
+        let overflow = (state.data.len() + data.len()).saturating_sub(self.bytes);
+        if overflow > 0 {
+            state.truncated = true;
+            for _ in 0..overflow.min(state.data.len()) {
+                state.data.pop_front();
+            }
+        }
+        state.data.extend(data);
+    }
+
+    pub(crate) async fn read(&self, limit: usize) -> (Vec<u8>, bool) {
+        let state = self.state.lock().await;
+        let start = state.data.len().saturating_sub(limit);
+        (
+            state.data.iter().skip(start).copied().collect(),
+            state.truncated || start > 0,
+        )
+    }
+}
+
+async fn pump_pipe<R: AsyncReadExt + Unpin>(
     mut pipe: R,
-    mut file: tokio::fs::File,
+    buffer: Arc<PipeBuffer>,
     stop: CancellationToken,
 ) {
-    let mut buffer = [0u8; 8192];
+    let mut chunk = [0u8; 8192];
     loop {
         let read = tokio::select! {
-            read = pipe.read(&mut buffer) => read,
+            read = pipe.read(&mut chunk) => read,
             _ = stop.cancelled() => break,
         };
         match read {
             Ok(0) | Err(_) => break,
             Ok(count) => {
-                if file.write_all(&buffer[..count]).await.is_err() {
+                if !buffer.push(&chunk[..count], &stop).await {
                     break;
                 }
             }
         }
     }
-    let _ = file.flush().await;
+    buffer.finish().await;
+}
+
+async fn pump_tail<R: AsyncReadExt + Unpin>(
+    mut pipe: R,
+    tail: Arc<StderrTailRing>,
+    stop: CancellationToken,
+) {
+    let mut chunk = [0u8; 8192];
+    loop {
+        let read = tokio::select! {
+            read = pipe.read(&mut chunk) => read,
+            _ = stop.cancelled() => break,
+        };
+        match read {
+            Ok(0) | Err(_) => break,
+            Ok(count) => tail.push(&chunk[..count]).await,
+        }
+    }
 }

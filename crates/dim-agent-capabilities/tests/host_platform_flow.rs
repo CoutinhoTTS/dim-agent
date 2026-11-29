@@ -1555,7 +1555,8 @@ async fn the_host_platform_service_starts_and_waits_for_a_command() {
             program: None,
             args: Vec::new(),
             stdin: SpawnStdin::Null,
-            stderr: SpawnStderr::Merge,
+            stdout: StdoutSink::Capture,
+            stderr: StderrSink::Merge,
             env: Default::default(),
             remove_env_prefixes: Vec::new(),
         })
@@ -1950,7 +1951,8 @@ async fn a_wait_timeout_leaves_the_command_running() {
                 program: None,
                 args: Vec::new(),
                 stdin: SpawnStdin::Null,
-                stderr: SpawnStderr::Merge,
+                stdout: StdoutSink::Capture,
+                stderr: StderrSink::Merge,
                 env: Default::default(),
                 remove_env_prefixes: Vec::new(),
             })
@@ -2716,7 +2718,8 @@ async fn a_program_with_piped_stdin_answers_read() {
             timeout_ms: None,
             confine: SpawnConfine::None,
             stdin: SpawnStdin::Pipe,
-            stderr: SpawnStderr::Merge,
+            stdout: StdoutSink::Capture,
+            stderr: StderrSink::Merge,
             env: Default::default(),
             remove_env_prefixes: Vec::new(),
         })
@@ -2748,14 +2751,13 @@ async fn a_program_with_piped_stdin_answers_read() {
 }
 
 #[tokio::test]
-async fn stderr_file_keeps_the_task_output_to_stdout() {
-    let base = std::env::temp_dir().join(unique("dim-stderr-file"));
+async fn stderr_tail_keeps_the_task_output_to_stdout() {
+    let base = std::env::temp_dir().join(unique("dim-stderr-tail"));
     std::fs::create_dir_all(&base).unwrap();
     let platform = testing::current(ShellStatus::Unavailable {
         code: "test",
         reason: String::new(),
     });
-    let stderr = base.join("stderr.log");
     let task_id = "split".to_owned();
     platform
         .spawn(SpawnRequest {
@@ -2770,9 +2772,8 @@ async fn stderr_file_keeps_the_task_output_to_stdout() {
             timeout_ms: None,
             confine: SpawnConfine::None,
             stdin: SpawnStdin::Null,
-            stderr: SpawnStderr::File {
-                path: stderr.to_string_lossy().into_owned(),
-            },
+            stdout: StdoutSink::Capture,
+            stderr: StderrSink::Tail { bytes: 1024 },
             env: Default::default(),
             remove_env_prefixes: Vec::new(),
         })
@@ -2791,13 +2792,20 @@ async fn stderr_file_keeps_the_task_output_to_stdout() {
     assert_eq!(reply.status, WaitStatus::Exited);
     assert_eq!(reply.exit_code, Some(0));
     assert_eq!(reply.text.as_deref(), Some("out"));
-    assert_eq!(std::fs::read_to_string(&stderr).unwrap(), "err");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(&stderr).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600, "diagnostic storage is private");
-    }
+    let tail = platform
+        .stderr_tail(StderrTailRequest {
+            task_id: task_id.clone(),
+            limit: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        base64::engine::general_purpose::STANDARD
+            .decode(tail.data)
+            .unwrap(),
+        b"err"
+    );
+    assert!(!tail.truncated);
     platform.settle(TaskRequest { task_id }).await.unwrap();
     std::fs::remove_dir_all(base).unwrap();
 }
@@ -2824,7 +2832,8 @@ async fn closing_a_piped_stdin_ends_the_command() {
             timeout_ms: None,
             confine: SpawnConfine::None,
             stdin: SpawnStdin::Pipe,
-            stderr: SpawnStderr::Merge,
+            stdout: StdoutSink::Capture,
+            stderr: StderrSink::Merge,
             env: Default::default(),
             remove_env_prefixes: Vec::new(),
         })
@@ -2897,7 +2906,8 @@ async fn env_prefix_removal_drops_every_matching_name() {
             timeout_ms: None,
             confine: SpawnConfine::None,
             stdin: SpawnStdin::Null,
-            stderr: SpawnStderr::Merge,
+            stdout: StdoutSink::Capture,
+            stderr: StderrSink::Merge,
             env: Default::default(),
             remove_env_prefixes: vec!["GIT_".into()],
         })
@@ -2949,7 +2959,8 @@ async fn confine_none_starts_without_the_sandbox() {
             timeout_ms: None,
             confine: SpawnConfine::None,
             stdin: SpawnStdin::Null,
-            stderr: SpawnStderr::Merge,
+            stdout: StdoutSink::Capture,
+            stderr: StderrSink::Merge,
             env: Default::default(),
             remove_env_prefixes: Vec::new(),
         })
@@ -2978,7 +2989,6 @@ async fn an_escaped_descendant_holding_stderr_does_not_block_the_terminal() {
         code: "test",
         reason: String::new(),
     });
-    let stderr = base.join("stderr.log");
     let task_id = "escaped".to_owned();
     platform
         .spawn(SpawnRequest {
@@ -2993,9 +3003,8 @@ async fn an_escaped_descendant_holding_stderr_does_not_block_the_terminal() {
             timeout_ms: None,
             confine: SpawnConfine::None,
             stdin: SpawnStdin::Null,
-            stderr: SpawnStderr::File {
-                path: stderr.to_string_lossy().into_owned(),
-            },
+            stdout: StdoutSink::Capture,
+            stderr: StderrSink::Tail { bytes: 1024 },
             env: Default::default(),
             remove_env_prefixes: Vec::new(),
         })
@@ -3062,7 +3071,8 @@ async fn an_explicit_path_keeps_the_managed_runtime_fallback() {
             timeout_ms: None,
             confine: SpawnConfine::None,
             stdin: SpawnStdin::Null,
-            stderr: SpawnStderr::Merge,
+            stdout: StdoutSink::Capture,
+            stderr: StderrSink::Merge,
             env: [(
                 "PATH".to_owned(),
                 Some(shadow.to_string_lossy().into_owned()),
@@ -3092,5 +3102,399 @@ async fn an_explicit_path_keeps_the_managed_runtime_fallback() {
         "the managed runtime remains a fallback: {text}"
     );
     platform.settle(TaskRequest { task_id }).await.unwrap();
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+async fn read_pipe(platform: &HostPlatform, task_id: &str) -> Vec<u8> {
+    let mut output = Vec::new();
+    loop {
+        let reply = platform
+            .read_output(
+                ReadOutputRequest {
+                    task_id: task_id.to_owned(),
+                    wait_ms: Some(1_000),
+                    limit: Some(64 * 1024),
+                },
+                never_cancelled(),
+            )
+            .await
+            .unwrap();
+        output.extend(
+            base64::engine::general_purpose::STANDARD
+                .decode(reply.data)
+                .unwrap(),
+        );
+        if reply.eof {
+            return output;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_piped_stdout_keeps_reading_past_the_capture_budget() {
+    let base = std::env::temp_dir().join(unique("dim-pipe-long"));
+    std::fs::create_dir_all(&base).unwrap();
+    let platform = testing::current(ShellStatus::Unavailable {
+        code: "test",
+        reason: String::new(),
+    });
+    let task_id = "long-pipe".to_owned();
+    let reply = platform
+        .spawn(SpawnRequest {
+            task_id: task_id.clone(),
+            command: String::new(),
+            program: Some("/bin/sh".into()),
+            args: vec![
+                "-c".into(),
+                "dd if=/dev/zero bs=1048576 count=65 2>/dev/null; printf END".into(),
+            ],
+            cwd: path_string(&base),
+            workspace: path_string(&base),
+            roots: Vec::new(),
+            output_dir: path_string(&base),
+            timeout_ms: None,
+            confine: SpawnConfine::None,
+            stdin: SpawnStdin::Null,
+            stdout: StdoutSink::Pipe,
+            stderr: StderrSink::Tail { bytes: 1024 },
+            env: Default::default(),
+            remove_env_prefixes: Vec::new(),
+        })
+        .await
+        .unwrap();
+    assert!(reply.output_path.is_none(), "a pipe has no capture path");
+    let output = read_pipe(&platform, &task_id).await;
+    assert_eq!(output.len(), 65 * 1024 * 1024 + 3);
+    assert!(output.ends_with(b"END"));
+    platform.settle(TaskRequest { task_id }).await.unwrap();
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+#[tokio::test]
+async fn a_piped_stdout_preserves_unicode_and_reports_eof() {
+    let base = std::env::temp_dir().join(unique("dim-pipe-unicode"));
+    std::fs::create_dir_all(&base).unwrap();
+    let platform = testing::current(ShellStatus::Unavailable {
+        code: "test",
+        reason: String::new(),
+    });
+    let task_id = "unicode".to_owned();
+    platform
+        .spawn(SpawnRequest {
+            task_id: task_id.clone(),
+            command: String::new(),
+            program: Some("/bin/sh".into()),
+            args: vec!["-c".into(), "printf 'héllo 世界￺'".into()],
+            cwd: path_string(&base),
+            workspace: path_string(&base),
+            roots: Vec::new(),
+            output_dir: path_string(&base),
+            timeout_ms: None,
+            confine: SpawnConfine::None,
+            stdin: SpawnStdin::Null,
+            stdout: StdoutSink::Pipe,
+            stderr: StderrSink::Tail { bytes: 1024 },
+            env: Default::default(),
+            remove_env_prefixes: Vec::new(),
+        })
+        .await
+        .unwrap();
+    let output = read_pipe(&platform, &task_id).await;
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        "héllo 世界\u{fffa}",
+        "every Unicode scalar crosses unchanged"
+    );
+    let empty = platform
+        .read_output(
+            ReadOutputRequest {
+                task_id: task_id.clone(),
+                wait_ms: Some(0),
+                limit: Some(1024),
+            },
+            never_cancelled(),
+        )
+        .await
+        .unwrap();
+    assert!(empty.eof);
+    assert!(empty.data.is_empty());
+    platform.settle(TaskRequest { task_id }).await.unwrap();
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+#[tokio::test]
+async fn a_capture_and_a_pipe_reject_each_others_reads() {
+    let base = std::env::temp_dir().join(unique("dim-pipe-mismatch"));
+    std::fs::create_dir_all(&base).unwrap();
+    let platform = testing::current(ShellStatus::Unavailable {
+        code: "test",
+        reason: String::new(),
+    });
+    let capture = "captured".to_owned();
+    platform
+        .spawn(SpawnRequest {
+            task_id: capture.clone(),
+            command: String::new(),
+            program: Some("/bin/sh".into()),
+            args: vec!["-c".into(), "printf hi".into()],
+            cwd: path_string(&base),
+            workspace: path_string(&base),
+            roots: Vec::new(),
+            output_dir: path_string(&base),
+            timeout_ms: None,
+            confine: SpawnConfine::None,
+            stdin: SpawnStdin::Null,
+            stdout: StdoutSink::Capture,
+            stderr: StderrSink::Merge,
+            env: Default::default(),
+            remove_env_prefixes: Vec::new(),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        platform
+            .read_output(
+                ReadOutputRequest {
+                    task_id: capture.clone(),
+                    wait_ms: Some(0),
+                    limit: Some(8),
+                },
+                never_cancelled(),
+            )
+            .await,
+        Err(HostPlatformError::OutputUnavailable(_))
+    ));
+    assert!(matches!(
+        platform
+            .stderr_tail(StderrTailRequest {
+                task_id: capture.clone(),
+                limit: None,
+            })
+            .await,
+        Err(HostPlatformError::OutputUnavailable(_))
+    ));
+    platform
+        .wait(
+            WaitRequest {
+                task_id: capture.clone(),
+                timeout_ms: None,
+            },
+            never_cancelled(),
+        )
+        .await
+        .unwrap();
+    platform
+        .settle(TaskRequest { task_id: capture })
+        .await
+        .unwrap();
+
+    let piped = "piped".to_owned();
+    platform
+        .spawn(SpawnRequest {
+            task_id: piped.clone(),
+            command: String::new(),
+            program: Some("/bin/sh".into()),
+            args: vec!["-c".into(), "printf hi".into()],
+            cwd: path_string(&base),
+            workspace: path_string(&base),
+            roots: Vec::new(),
+            output_dir: path_string(&base),
+            timeout_ms: None,
+            confine: SpawnConfine::None,
+            stdin: SpawnStdin::Null,
+            stdout: StdoutSink::Pipe,
+            stderr: StderrSink::Tail { bytes: 1024 },
+            env: Default::default(),
+            remove_env_prefixes: Vec::new(),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        platform
+            .read(
+                ReadRequest {
+                    task_id: piped.clone(),
+                    cursor: Some(0),
+                    wait_ms: Some(0),
+                    limit: Some(8),
+                },
+                never_cancelled(),
+            )
+            .await,
+        Err(HostPlatformError::OutputUnavailable(_))
+    ));
+    assert!(matches!(
+        platform
+            .output(OutputRequest {
+                task_id: piped.clone(),
+                cursor: None,
+                limit: None,
+            })
+            .await,
+        Err(HostPlatformError::OutputUnavailable(_))
+    ));
+    assert!(matches!(
+        platform
+            .tail(TaskRequest {
+                task_id: piped.clone(),
+            })
+            .await,
+        Err(HostPlatformError::OutputUnavailable(_))
+    ));
+    assert!(matches!(
+        platform
+            .retain_output(TaskRequest {
+                task_id: piped.clone(),
+            })
+            .await,
+        Err(HostPlatformError::OutputUnavailable(_))
+    ));
+    platform
+        .wait(
+            WaitRequest {
+                task_id: piped.clone(),
+                timeout_ms: None,
+            },
+            never_cancelled(),
+        )
+        .await
+        .unwrap();
+    platform
+        .settle(TaskRequest { task_id: piped })
+        .await
+        .unwrap();
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+#[tokio::test]
+async fn a_stderr_tail_is_bounded_and_reports_truncation() {
+    let base = std::env::temp_dir().join(unique("dim-stderr-bounded"));
+    std::fs::create_dir_all(&base).unwrap();
+    let platform = testing::current(ShellStatus::Unavailable {
+        code: "test",
+        reason: String::new(),
+    });
+    let task_id = "bounded".to_owned();
+    platform
+        .spawn(SpawnRequest {
+            task_id: task_id.clone(),
+            command: String::new(),
+            program: Some("/bin/sh".into()),
+            args: vec![
+                "-c".into(),
+                "i=0; while [ $i -lt 5000 ]; do printf x >&2; i=$((i+1)); done; printf END >&2"
+                    .into(),
+            ],
+            cwd: path_string(&base),
+            workspace: path_string(&base),
+            roots: Vec::new(),
+            output_dir: path_string(&base),
+            timeout_ms: None,
+            confine: SpawnConfine::None,
+            stdin: SpawnStdin::Null,
+            stdout: StdoutSink::Capture,
+            stderr: StderrSink::Tail { bytes: 1024 },
+            env: Default::default(),
+            remove_env_prefixes: Vec::new(),
+        })
+        .await
+        .unwrap();
+    platform
+        .wait(
+            WaitRequest {
+                task_id: task_id.clone(),
+                timeout_ms: None,
+            },
+            never_cancelled(),
+        )
+        .await
+        .unwrap();
+    let tail = platform
+        .stderr_tail(StderrTailRequest {
+            task_id: task_id.clone(),
+            limit: Some(1024),
+        })
+        .await
+        .unwrap();
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(tail.data)
+        .unwrap();
+    assert_eq!(bytes.len(), 1024);
+    assert!(tail.truncated);
+    assert!(bytes.ends_with(b"END"));
+    let short = platform
+        .stderr_tail(StderrTailRequest {
+            task_id: task_id.clone(),
+            limit: Some(16),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        base64::engine::general_purpose::STANDARD
+            .decode(short.data)
+            .unwrap()
+            .len(),
+        16
+    );
+    assert!(short.truncated);
+    platform.settle(TaskRequest { task_id }).await.unwrap();
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+#[tokio::test]
+async fn a_bad_pipe_or_tail_shape_is_invalid() {
+    let base = std::env::temp_dir().join(unique("dim-pipe-invalid"));
+    std::fs::create_dir_all(&base).unwrap();
+    let platform = testing::current(ShellStatus::Unavailable {
+        code: "test",
+        reason: String::new(),
+    });
+    for stderr in [
+        StderrSink::Tail { bytes: 0 },
+        StderrSink::Tail {
+            bytes: 2 * 1024 * 1024,
+        },
+    ] {
+        let invalid = platform
+            .spawn(SpawnRequest {
+                task_id: "bad-tail".into(),
+                command: String::new(),
+                program: Some("/bin/true".into()),
+                args: Vec::new(),
+                cwd: path_string(&base),
+                workspace: path_string(&base),
+                roots: Vec::new(),
+                output_dir: path_string(&base),
+                timeout_ms: None,
+                confine: SpawnConfine::None,
+                stdin: SpawnStdin::Null,
+                stdout: StdoutSink::Capture,
+                stderr,
+                env: Default::default(),
+                remove_env_prefixes: Vec::new(),
+            })
+            .await;
+        assert!(matches!(invalid, Err(HostPlatformError::Invalid(_))));
+    }
+    let piped = platform
+        .spawn(SpawnRequest {
+            task_id: "merge-pipe".into(),
+            command: String::new(),
+            program: Some("/bin/true".into()),
+            args: Vec::new(),
+            cwd: path_string(&base),
+            workspace: path_string(&base),
+            roots: Vec::new(),
+            output_dir: path_string(&base),
+            timeout_ms: None,
+            confine: SpawnConfine::None,
+            stdin: SpawnStdin::Null,
+            stdout: StdoutSink::Pipe,
+            stderr: StderrSink::Merge,
+            env: Default::default(),
+            remove_env_prefixes: Vec::new(),
+        })
+        .await;
+    assert!(matches!(piped, Err(HostPlatformError::Invalid(_))));
     std::fs::remove_dir_all(base).unwrap();
 }

@@ -451,8 +451,12 @@ impl ShellSession {
             .await
             .map_err(|error| HostError::failed(error.to_string()))?;
         let task_id = reply.task_id.clone();
+        let output_path = reply
+            .output_path
+            .as_deref()
+            .ok_or_else(|| HostError::failed("the persistent shell has no output path"))?;
         if let Err(error) = self
-            .register_output(std::path::Path::new(&reply.output_path))
+            .register_output(std::path::Path::new(output_path))
             .await
         {
             let _ = self
@@ -477,7 +481,7 @@ impl ShellSession {
                     task_id: task_id.clone(),
                 })
                 .await;
-            let _ = std::fs::remove_file(&reply.output_path);
+            let _ = std::fs::remove_file(output_path);
             return Err(HostError::failed(error));
         }
         let dialect = match runtime.edition {

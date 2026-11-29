@@ -3,8 +3,8 @@ use super::{DIAGNOSTIC_BYTES, McpServerError, Result};
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use bytes::BytesMut;
 use dim_agent_capabilities::host_platform::{
-    HostPlatform, ReadRequest, ShellWrite, SpawnConfine, SpawnRequest, SpawnStderr, SpawnStdin,
-    TaskRequest, WaitRequest, WaitStatus,
+    HostPlatform, ReadOutputRequest, ShellWrite, SpawnConfine, SpawnRequest, SpawnStdin,
+    StderrSink, StderrTailRequest, StdoutSink, TaskRequest, WaitRequest, WaitStatus,
 };
 use rmcp::{
     RoleClient,
@@ -13,7 +13,6 @@ use rmcp::{
 };
 use std::{
     collections::{BTreeMap, VecDeque},
-    path::{Path, PathBuf},
     sync::{Arc, Mutex as StdMutex},
 };
 use tokio::sync::Mutex;
@@ -61,12 +60,8 @@ impl StderrTail {
     }
 }
 
-/// Reads the tail the server wrote to its stderr file, bounded to the same
-/// diagnostic budget.
-async fn read_stderr(path: &Path, tail: &Mutex<StderrTail>) {
-    let Ok(bytes) = tokio::fs::read(path).await else {
-        return;
-    };
+/// Reads the tail the owner kept, bounded to the same diagnostic budget.
+async fn read_stderr(bytes: &[u8], tail: &Mutex<StderrTail>) {
     let start = bytes.len().saturating_sub(DIAGNOSTIC_BYTES * 4);
     let mut tail = tail.lock().await;
     for line in bytes[start..].split(|byte| *byte == b'\n') {
@@ -110,8 +105,8 @@ impl Config {
         })
     }
 
-    /// Starts the entry on the host platform: stdout is the task's captured
-    /// output, stdin is its pipe, and stderr goes to a file this transport
+    /// Starts the entry on the host platform: stdout is a consumed byte
+    /// stream, stdin is its pipe, and stderr is a bounded tail this transport
     /// reads for diagnostics.
     pub async fn spawn(
         &self,
@@ -136,18 +131,6 @@ impl Config {
                 .map_err(|error| McpServerError::StartFailed(error.to_string()))?,
         };
         let cwd = cwd.to_string_lossy().into_owned();
-        let work_dir = std::env::temp_dir().join(format!("dim-mcp-{}", uuid::Uuid::new_v4()));
-        let mut builder = std::fs::DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        builder
-            .create(&work_dir)
-            .map_err(|error| McpServerError::StartFailed(error.to_string()))?;
-        let stderr_path = work_dir.join("stderr.log");
         let task_id = format!("mcp-{}", uuid::Uuid::new_v4());
         let request = SpawnRequest {
             task_id: task_id.clone(),
@@ -155,15 +138,14 @@ impl Config {
             program: Some(self.command.clone()),
             args: self.args.clone(),
             cwd: cwd.clone(),
-            workspace: cwd,
+            workspace: cwd.clone(),
             roots: Vec::new(),
-            output_dir: work_dir.to_string_lossy().into_owned(),
+            output_dir: cwd,
             timeout_ms: None,
             confine: SpawnConfine::None,
             stdin: SpawnStdin::Pipe,
-            stderr: SpawnStderr::File {
-                path: stderr_path.to_string_lossy().into_owned(),
-            },
+            stdout: StdoutSink::Pipe,
+            stderr: StderrSink::Tail { bytes: 64 * 1024 },
             env: self
                 .env
                 .iter()
@@ -171,21 +153,18 @@ impl Config {
                 .collect(),
             remove_env_prefixes: Vec::new(),
         };
-        if let Err(error) = platform.spawn(request).await {
-            let _ = tokio::fs::remove_dir_all(&work_dir).await;
-            return Err(McpServerError::StartFailed(error.to_string()));
-        }
+        platform
+            .spawn(request)
+            .await
+            .map_err(|error| McpServerError::StartFailed(error.to_string()))?;
         Ok(StdioTransport {
             platform,
             task_id,
-            cursor: 0,
             buffer: BytesMut::new(),
             decoder: JsonRpcMessageCodec::new_with_max_length(4 * 1024 * 1024),
             stopping: CancellationToken::new(),
             failure,
             tail: Arc::new(Mutex::new(StderrTail::default())),
-            stderr_path,
-            work_dir,
         })
     }
 }
@@ -193,14 +172,11 @@ impl Config {
 pub(super) struct StdioTransport {
     platform: Arc<HostPlatform>,
     task_id: String,
-    cursor: u64,
     buffer: BytesMut,
     decoder: JsonRpcMessageCodec<RxJsonRpcMessage<RoleClient>>,
     stopping: CancellationToken,
     failure: Arc<StdMutex<Option<String>>>,
     tail: Arc<Mutex<StderrTail>>,
-    stderr_path: PathBuf,
-    work_dir: PathBuf,
 }
 
 fn cancelled_fn(token: &CancellationToken) -> dim_agent_capabilities::host::CancelledFn {
@@ -229,7 +205,8 @@ impl StdioTransport {
     fn wait_request(&self) -> WaitRequest {
         WaitRequest {
             task_id: self.task_id.clone(),
-            timeout_ms: Some(0),
+            // stdout closes just before the process is reaped.
+            timeout_ms: Some(500),
         }
     }
 
@@ -260,7 +237,17 @@ impl StdioTransport {
             },
             Err(error) => format!("MCP server status unavailable: {error}"),
         };
-        read_stderr(&self.stderr_path, &self.tail).await;
+        if let Ok(tail) = self
+            .platform
+            .stderr_tail(StderrTailRequest {
+                task_id: self.task_id.clone(),
+                limit: None,
+            })
+            .await
+            && let Ok(bytes) = BASE64.decode(tail.data)
+        {
+            read_stderr(&bytes, &self.tail).await;
+        }
         let tail = self.tail.lock().await.render();
         let message = if tail.is_empty() {
             status
@@ -316,12 +303,11 @@ impl Transport<RoleClient> for StdioTransport {
             if self.stopping.is_cancelled() {
                 return self.closed().await;
             }
-            let page = match self
+            let reply = match self
                 .platform
-                .read(
-                    ReadRequest {
+                .read_output(
+                    ReadOutputRequest {
                         task_id: self.task_id.clone(),
-                        cursor: Some(self.cursor),
                         wait_ms: Some(500),
                         limit: Some(64 * 1024),
                     },
@@ -329,20 +315,15 @@ impl Transport<RoleClient> for StdioTransport {
                 )
                 .await
             {
-                Ok(page) => page,
+                Ok(reply) => reply,
                 Err(_) => return self.closed().await,
             };
-            if page.bytes > 0 {
-                self.cursor += page.bytes;
-                self.buffer.extend_from_slice(page.text.as_bytes());
+            let bytes = BASE64.decode(reply.data).unwrap_or_default();
+            if !bytes.is_empty() {
+                self.buffer.extend_from_slice(&bytes);
                 continue;
             }
-            let running = self
-                .platform
-                .wait(self.wait_request(), never_cancelled())
-                .await
-                .is_ok_and(|reply| reply.status == WaitStatus::Running);
-            if !running {
+            if reply.eof {
                 return self.closed().await;
             }
         }
@@ -392,7 +373,6 @@ impl Transport<RoleClient> for StdioTransport {
                 task_id: task_id.clone(),
             })
             .await;
-        let _ = tokio::fs::remove_dir_all(&self.work_dir).await;
         Ok(())
     }
 }
@@ -405,7 +385,6 @@ impl Drop for StdioTransport {
         self.stopping.cancel();
         let platform = self.platform.clone();
         let task_id = self.task_id.clone();
-        let work_dir = self.work_dir.clone();
         tokio::spawn(async move {
             let _ = platform
                 .close_stdin(TaskRequest {
@@ -436,7 +415,6 @@ impl Drop for StdioTransport {
                 )
                 .await;
             let _ = platform.settle(TaskRequest { task_id }).await;
-            let _ = tokio::fs::remove_dir_all(work_dir).await;
         });
     }
 }

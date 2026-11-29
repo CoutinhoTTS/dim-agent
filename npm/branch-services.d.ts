@@ -312,10 +312,15 @@ export type SpawnStdin =
   | /** Standard input is closed. */ "null"
   | /** Standard input is a pipe the caller writes with `write`. */ "pipe"
 
+/** Whether a started command's stdout is captured or consumed as a byte stream. */
+export type StdoutSink =
+  | /** Captured into the task's output and read with `read`/`output`/`tail`. */ "capture"
+  | /** A byte stream consumed by `readOutput`; the task captures no stdout. */ "pipe"
+
 /** Where a started command's stderr goes. */
-export type SpawnStderr =
+export type StderrSink =
   | /** Merged into the task's captured output, as `exec` reports it. */ "merge"
-  | /** Written as raw bytes to this file; the task's output carries stdout only. */ { file: { path: string } }
+  | /** The last `bytes` of stderr are kept in memory for `stderrTail`. */ { tail: { bytes: number | bigint } }
 
 /** A request to start a command on this execution node. */
 export type SpawnRequest = {
@@ -333,7 +338,8 @@ export type SpawnRequest = {
   timeoutMs?: number | bigint | null
   confine?: SpawnConfine
   stdin?: SpawnStdin
-  stderr?: SpawnStderr
+  stdout?: StdoutSink
+  stderr?: StderrSink
   /** Environment overrides; a `None` value removes the name. */
   env?: Record<string, string | null>
   /** Environment names whose values are removed before `env` applies. */
@@ -342,7 +348,8 @@ export type SpawnRequest = {
 
 export type SpawnReply = {
   taskId: string
-  outputPath: string
+  /** The capture path for `stdout: Capture`; absent for `stdout: Pipe`. */
+  outputPath?: string | null
 }
 
 export type WaitRequest = {
@@ -444,6 +451,33 @@ export type ReadRequest = {
   cursor?: number | bigint | null
   waitMs?: number | bigint | null
   limit?: number | bigint | null
+}
+
+/** A request to consume a task's piped stdout. */
+export type ReadOutputRequest = {
+  taskId: string
+  waitMs?: number | bigint | null
+  limit?: number | bigint | null
+}
+
+export type ReadOutputReply = {
+  /** The consumed bytes, base64. */
+  data: string
+  /** Stdout closed and this reply drained the last bytes. */
+  eof: boolean
+}
+
+/** A request for a task's retained stderr tail. */
+export type StderrTailRequest = {
+  taskId: string
+  limit?: number | bigint | null
+}
+
+export type StderrTailReply = {
+  /** The retained tail bytes, base64. */
+  data: string
+  /** Bytes before the returned tail were dropped. */
+  truncated: boolean
 }
 
 export type OutputPathReply = {
@@ -553,6 +587,17 @@ export interface HostPlatform {
    * @throws {HostPlatformErrorThrown}
    */
   read(request: ReadRequest, cancelled: () => void | Promise<void>): Promise<OutputPageReply>
+  /**
+   * Consumes a task's piped stdout. Only a task started with
+   * `stdout: "pipe"` has a readable stream.
+   * @throws {HostPlatformErrorThrown}
+   */
+  readOutput(request: ReadOutputRequest, cancelled: () => void | Promise<void>): Promise<ReadOutputReply>
+  /**
+   * Answers the stderr tail a task kept with `stderr: { tail: { bytes } }`.
+   * @throws {HostPlatformErrorThrown}
+   */
+  stderrTail(request: StderrTailRequest): Promise<StderrTailReply>
   /**
    * Writes the captured output to the task's log file and returns its path.
    * @throws {HostPlatformErrorThrown}

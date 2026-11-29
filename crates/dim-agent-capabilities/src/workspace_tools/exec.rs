@@ -11,8 +11,8 @@ use crate::{
     host::{HostError, ToolExecutionContext},
     host_platform::{
         HostInfo, HostPlatform, HostPlatformError, ISOLATION_SUMMARY, Os, ShellEdition, ShellKind,
-        ShellStatus, SpawnConfine, SpawnReply, SpawnRequest, SpawnStderr, SpawnStdin, TaskFailure,
-        TaskRequest, WaitReply, WaitRequest, WaitStatus,
+        ShellStatus, SpawnConfine, SpawnReply, SpawnRequest, SpawnStdin, StderrSink, StdoutSink,
+        TaskFailure, TaskRequest, WaitReply, WaitRequest, WaitStatus,
     },
     tool_registry::definition,
 };
@@ -1954,7 +1954,8 @@ pub(super) async fn execute(
             program: None,
             args: Vec::new(),
             stdin: SpawnStdin::Null,
-            stderr: SpawnStderr::Merge,
+            stdout: StdoutSink::Capture,
+            stderr: StderrSink::Merge,
             env: Default::default(),
             remove_env_prefixes: Vec::new(),
         })
@@ -1990,7 +1991,7 @@ async fn run_process(
 ) -> Result<(ToolResult, Option<CommandExit>), HostError> {
     let platform = &tools.platform;
     let host_task_id = spawn.task_id;
-    let output_path = spawn.output_path;
+    let output_path = spawn.output_path.expect("a captured stdout names its path");
     if background {
         return hand_off(
             platform,

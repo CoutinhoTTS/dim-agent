@@ -17,14 +17,15 @@ and tree-supervision primitives to local tools.
 
 `hostPlatform` is a process-scope data face. Its public methods are `info`, `execShell`,
 `persistentShell`, `sandboxBackend`, `execRoot`, the command task operations `spawn`, `wait`,
-`kill`, `settle`, `read`, `output`, `retainOutput`, `tail` and `closeStdin`, the persistent shell
+`kill`, `settle`, `read`, `output`, `retainOutput`, `tail`, `readOutput` and `stderrTail`, the persistent shell
 operations `shell`, `write` and `resize`, and `spawnWithStdin`, `spawnConfined`,
 `removeOutputDirectory` and `childPath`. `spawn_tree`, `spawn_with_stdin_process`, `spawn_pty`,
 `build_process_spec`, `child_path_process`, `prepare_isolated_process` and
 `installed_toolchains` are private execution mechanics: they carry process handles or build the
 commands the face starts.
 
-A task id is reserved by the owner before a command or background job starts. `spawn` and the job
+A task id is reserved by the owner before a command or background job starts. `spawn` answers a
+task id and, for `stdout: Capture`, its output path; a piped stdout has no path. `spawn` and the job
 part of `shell.write` answer `task_exists` for an id already in the table or an existing output
 log, and `invalid` for a missing output parent or an output path outside the shell directory. `wait` reports the terminal record and never removes it; a
 timeout stops the wait and answers `running`. `settle` releases only an ended task or an exited
@@ -38,7 +39,10 @@ given their path.
 
 `output` serves a text page. `read` serves the same page for a command task from `cursor` and
 waits up to `waitMs` for new bytes or the task's end; it answers `task_ended` once the task's
-stdout closed with no bytes left. Public reads are terminal records plus `output`, `read`, `tail`,
+stdout closed with no bytes left. `readOutput` is the other stdout mode: it consumes a task started
+with `stdout: Pipe` in order, waits up to `waitMs` when empty, and answers `eof` once stdout closed
+and every byte was consumed. A task with the other mode answers `output_unavailable`, as do
+`read`, `output`, `tail` and `retainOutput` for a piped task. Public reads are terminal records plus `output`, `read`, `tail`,
 `wait` and `retainOutput`; there is no public event cursor or shell state. The owner line queue is private to
 `ShellSession`. A shell command capture is read by its command id and records the bounded output,
 tail and task log. `wait`, `kill`, `output` and `tail` address shell command and job ids as well
@@ -196,11 +200,14 @@ environment, and `removeEnvPrefixes` removes every entry whose name starts with
 one of the prefixes before `env` applies.
 
 `spawn` closes the child's standard input unless `stdin: "pipe"` asks for a
-pipe, which `write` feeds and `closeStdin` closes. `stderr: "merge"` captures
-standard error into the task output, as `exec` reports it; `stderr: {"file":
-{"path": "..."}}` writes it as raw bytes to that file, so the task output
-carries standard output only. `confine` selects the execution settings'
-sandbox by default; `"none"` starts an unconfined process, as the operator's own
+pipe, which `write` feeds and `closeStdin` closes. `stdout: "capture"` (the
+default) records the task output; `stdout: "pipe"` captures nothing and exposes
+a bounded byte stream read by `readOutput` (1 MiB in memory, the pipe
+back-pressures the child while full). `stderr: "merge"` captures standard error
+into the task output, as `exec` reports it; `stderr: {"tail": {"bytes": N}}`
+keeps the last N bytes in memory, read with `stderrTail`, and a piped stdout
+requires this mode. `confine` selects the execution settings' sandbox by
+default; `"none"` starts an unconfined process, as the operator's own
 `shell.run` does.
 
 `spawn_with_stdin` starts the same tree and writes its `stdin` bytes from a task
