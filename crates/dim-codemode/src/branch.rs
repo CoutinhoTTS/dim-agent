@@ -39,7 +39,11 @@ impl DynPlugin for CodeModeBranchPlugin {
     }
 
     fn injects(&self) -> Vec<TypeKey> {
-        vec![self.runs.erase(), self.executor.erase()]
+        vec![
+            self.runs.erase(),
+            self.executor.erase(),
+            self.lifecycle.erase(),
+        ]
     }
 
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {

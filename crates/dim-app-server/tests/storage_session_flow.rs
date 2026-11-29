@@ -3,8 +3,8 @@ use dim_agent_runtime::Names;
 use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::testing::branch_events;
 use dim_agent_runtime::{
-    AgentBuilder, AgentConfig, AgentError, BranchOptions, Dispatcher, Feature, SessionConfig,
-    Timeline, TimelineContext, TimelineKey, TimelineStore, testing::MinimalHost,
+    AgentBuilder, AgentConfig, AgentError, BranchLifecycle, BranchOptions, Dispatcher, Feature,
+    SessionConfig, Timeline, TimelineKey, TimelineStore, testing::MinimalHost,
 };
 use dim_agent_types::*;
 use dim_app_server::storage::{SqliteStorage, SqliteTimelineStore};
@@ -20,7 +20,7 @@ use std::{
 struct CaptureTimeline {
     timelines: Arc<Mutex<BTreeMap<String, Timeline>>>,
     timeline: Key<Timeline>,
-    identity: Key<TimelineContext>,
+    identity: Key<BranchLifecycle>,
 }
 impl CaptureTimeline {
     fn new(
@@ -58,7 +58,7 @@ impl DynPlugin for CaptureTimeline {
 struct GenericCleanupFault {
     tree: Arc<Mutex<Option<Arc<TreeCommands>>>>,
     timeline: Key<Timeline>,
-    identity: Key<TimelineContext>,
+    identity: Key<BranchLifecycle>,
     dispatcher: Key<Dispatcher>,
     commands: Key<TreeCommands>,
 }

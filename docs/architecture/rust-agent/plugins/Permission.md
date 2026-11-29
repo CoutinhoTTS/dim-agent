@@ -323,7 +323,7 @@ re-evaluate every waiting call on that branch, without a new client response.
 | `B:StateCell<PermissionState>` | Observe the policy after Permission dispatches a change. |
 | `B:Dispatcher` | Recover abandoned requests, then receive approval responses. |
 | `B:Timeline` | Commit requests/cancellations. |
-| `B:TimelineIdentity` | Identify the Session whose live approval count changed. |
+| `B:BranchLifecycle` | Identify the Session whose live approval count changed. |
 
 ### Approval data face
 

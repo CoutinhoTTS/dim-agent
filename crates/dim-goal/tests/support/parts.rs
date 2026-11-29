@@ -20,10 +20,10 @@ use dim_agent_capabilities::{
 use dim_agent_runtime::LoopPhase;
 use dim_agent_runtime::testing::MinimalHost;
 use dim_agent_runtime::{
-    AgentBuilder, AgentConfig, AgentError, BoxFuture, BranchOptions, Dispatcher, Feature,
-    LoopSnapshot, LoopState, MemoryTimelineStore, Names, PublishCallback, Session, SessionConfig,
-    StoredBranch, StoredEvent, Timeline, TimelineContext, TimelineKey, TimelineQueryDirection,
-    TimelineStore, TimelineTrace,
+    AgentBuilder, AgentConfig, AgentError, BoxFuture, BranchLifecycle, BranchOptions, Dispatcher,
+    Feature, LoopSnapshot, LoopState, MemoryTimelineStore, Names, PublishCallback, Session,
+    SessionConfig, StoredBranch, StoredEvent, Timeline, TimelineContext, TimelineKey,
+    TimelineQueryDirection, TimelineStore, TimelineTrace,
 };
 use dim_agent_types::{
     AgentEvent, BranchSource, DeltaData, EventKind, InputBlock, InputMessageData, InputMode,
@@ -173,7 +173,7 @@ struct ProbeBranch {
     timeline: Key<Timeline>,
     commands: Key<TreeCommands>,
     dispatcher: Key<Dispatcher>,
-    identity: Key<TimelineContext>,
+    identity: Key<BranchLifecycle>,
 }
 impl ProbeBranch {
     fn new(names: &Names<'_>, probe: Arc<Probe>) -> rutis::Result<Self> {
@@ -311,7 +311,7 @@ impl LoopState for ControllableLoop {
 /// it, so a case that never sets a line's state keeps the idle stub.
 struct ControllableLoopStub {
     key: Key<dyn LoopState>,
-    identity: Key<TimelineContext>,
+    identity: Key<BranchLifecycle>,
     watch: tokio::sync::watch::Sender<LoopSnapshot>,
     probe: Arc<Probe>,
 }

@@ -608,7 +608,7 @@ fn ask_user_definition() -> ToolDefinition {
 /// The Questions Session part: `ask_user` registered with `toolRegistry` and
 /// `session.question` with `sessionMethods`.
 pub struct QuestionsPlugin {
-    identity: Key<dim_agent_runtime::SessionIdentity>,
+    identity: Key<dim_agent_runtime::SessionScope>,
     questions: Key<Questions>,
     config: Key<SessionScope>,
     tools: Key<ToolRegistry>,
@@ -655,7 +655,7 @@ impl DynPlugin for QuestionsPlugin {
             let methods = ctx.require_at(&self.methods)?;
             let tree = ctx.require_at(&self.tree)?;
             let questions = Arc::new(Questions {
-                attention: AttentionSource::new(ctx, &ctx.require_at(&self.identity)?.session_id),
+                attention: AttentionSource::new(ctx, &ctx.require_at(&self.identity)?.session_id()),
                 config,
                 waiters: Arc::new(Mutex::default()),
             });

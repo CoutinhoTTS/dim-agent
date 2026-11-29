@@ -16,8 +16,8 @@ use dim_agent_capabilities::{
 use dim_agent_runtime::SessionLines;
 pub use dim_agent_runtime::testing::branch_events;
 use dim_agent_runtime::{
-    Agent, AgentBuilder, AgentConfig, AgentError, BoxFuture, Feature, Names, Session, Timeline,
-    TimelineContext, testing::chain_events,
+    Agent, AgentBuilder, AgentConfig, AgentError, BoxFuture, BranchLifecycle, Feature, Names,
+    Session, Timeline, testing::chain_events,
 };
 use dim_agent_types::{BranchCreateData, EventKind, ModelRequest, SystemPrompt, SystemPromptPart};
 use dim_app_server::{RunningServer, ServerConfig, serve};
@@ -79,7 +79,7 @@ impl Probe {
 struct ProbePart {
     probe: Arc<Probe>,
     timeline: Key<Timeline>,
-    identity: Key<TimelineContext>,
+    identity: Key<BranchLifecycle>,
 }
 
 impl ProbePart {
