@@ -101,7 +101,7 @@ Preserve the owner's cancellation, ordering and lifecycle semantics when moving 
 | `worktreeAssociations` | `store.associateWorktree` | 形状见 §4.8。 |
 | `toolSourcesView` | `toolSourcesView.get/observe` | 同一 ToolRegistry owner 的独立只读观察面；贡献注册仍由 `toolRegistry` 负责，见 [工具贡献 §7.5](../architecture/rust-agent/tool-contributions.md#75-服务接口)。 |
 
-宿主读取端口的数据面（§4.10）包括 `executionSettingsHost`、`toolchainSourceHost`、`promptSuggestionSettingsHost`。模型选择与列表统一由 `providerService` 提供；调用方和配置见[进程操作](contracts/process-owner-operations.md)；其余读取端口沿用现名。
+宿主读取端口的数据面（§4.10）包括 `executionSettingsHost`、`execShellSettingsHost`、`toolchainSourceHost`、`promptSuggestionSettingsHost`。模型选择与列表统一由 `providerService` 提供；调用方和配置见[进程操作](contracts/process-owner-operations.md)；其余读取端口沿用现名。
 
 ### 3.3 所有者 API，已有数据兄弟
 
@@ -123,7 +123,7 @@ Proposed target operations: [Resource and repository operations](contracts/resou
 
 | 名字 | 现在的对象 | 目标操作 |
 | --- | --- | --- |
-| `hostPlatform` | `ProcessTree`、`PtyProcessTree`、临时目录 | 服务自身的方法就是公开操作：`info`、`execShell`、`persistentShell`、`sandboxBackend`、`execRoot`、`spawn`/`wait`/`kill`/`settle`/`output`/`retainOutput`/`tail`、`shell`/`write`/`resize`、`spawnWithStdin`/`spawnConfined`/`removeOutputDirectory`/`childPath`；`spawn_tree`/`spawn_with_stdin_process`/`spawn_pty`/`build_process_spec`/`child_path_process` 保持 `#[service(skip)]`。不建 `execHost`（[resource and store services](resource-faces.md) §3，#1295） |
+| `hostPlatform` | `ProcessTree`、`PtyProcessTree`、临时目录 | 服务自身的方法就是公开操作：`info`、`execShell`、`persistentShell`、`sandboxBackend`、`execRoot`、`spawn`/`wait`/`kill`/`settle`/`output`/`retainOutput`/`tail`/`readOutput`/`stderrTail`/`closeStdin`、`shell`/`write`/`resize`、`spawnWithStdin`/`spawnConfined`/`removeOutputDirectory`/`childPath`；`spawn_tree`/`spawn_with_stdin_process`/`spawn_pty`/`build_process_spec`/`child_path_process`/`prepare_isolated_process`/`installed_toolchains` 是私有的执行机制。不建 `execHost`（[resource and store services](resource-faces.md) §3，#1295） |
 | `fileStorage` | `FilePath`、根与代次 | 数据面 `fsHost`：工具部分 `resolve`/`read`/`write`/`edit`/`glob`/`grep`/`mentions`，存储部分 `stat`/`readBytes`/`openRead`/`readAt`/`closeRead`/`lock`/`unlock`/`backup`/`createDirectory`/`replace`/`list`/`remove`（§4，#1297）；`fileStorage` 是提供方和 binding |
 | `sqliteStorage` | 连接与事务 | Session 行走 `store`；原生 Agent、Provider 和 Settings 的记录操作直接调用 `sqliteStorage`，连接与事务由 SQLite 插件持有。`sqliteStorage.storageReport({})` 返回 SQLite 文件和 WAL 的容量指标（[存储契约](appserver/native-storage-format.md)） |
 | `timelineStore` | 连接与批次 | Session 作用域的 `timelineStore` 数据面（resource-faces §9 允许与仓储族分名）：`createSession`/`sessionConfig`/`releaseSession`/`rollbackSession`/`append`（同步受理）/`commits`、`closeCommits`（按分支序的完成通知）/`head`/`branches`/`readPage`/`readSegments`/`query`/`trace`/`batchEnd`/`batchEndAt`/`saveSnapshot`/`latestSnapshot`；`TimelineStore` trait 是 binding（#1298） |
@@ -357,7 +357,15 @@ eventSubscriptions.list {sessionId} -> reply
 ```text
 executionSettingsHost.read({}) -> {sandbox, network}
   -> error {code: failed, message}
-toolchainSourceHost.list({}) -> {toolchains: [{bin, root}]}          # sync
+execShellSettingsHost.read({}) -> {revision, executablePath, shells, configError}
+  -> error {code, message}
+execShellSettingsHost.update({expectedRevision, executablePath?}) -> same reply
+  -> error {code, message}
+hostPlatform.readOutput({taskId, waitMs?, limit?}) -> {data, eof}
+  -> error {code, message}
+hostPlatform.stderrTail({taskId, limit?}) -> {data, truncated}
+  -> error {code, message}
+toolchainSourceHost.list({}) -> {toolchains: [{bin, root}]}             # sync
   -> error {code: failed, message}
 promptSuggestionSettingsHost.read({}) -> {enabled, maxChars}
   -> error {code: failed, message}

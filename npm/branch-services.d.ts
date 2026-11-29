@@ -233,9 +233,16 @@ export type RemoveOutputDirectoryRequest = {
  * non-UTF-8 environment belongs to the in-process binding.
  */
 export type SpawnWithStdinRequest = {
-  command: string
+  /** A shell command. Empty when `program` names the command instead. */
+  command?: string
+  /** A program started without a shell; exclusive with `command`. */
+  program?: string | null
+  /** The program's arguments, used only with `program`. */
+  args?: string[]
   cwd: string
   env: Record<string, string | null>
+  /** Environment names whose values are removed before `env` applies. */
+  removeEnvPrefixes?: string[]
   stdin?: string | null
   timeoutMs: number | bigint
   limits: OutputLimits
@@ -295,20 +302,54 @@ export type HostInfo = {
   execShell: ShellStatus
 }
 
+/** Whether a started command is confined by the Process isolation switch. */
+export type SpawnConfine =
+  | /** Follow the host's execution settings. */ "settings"
+  | /** Run without the sandbox; for a command the user typed themselves. */ "none"
+
+/** Whether a started command's stdin is connected to a pipe. */
+export type SpawnStdin =
+  | /** Standard input is closed. */ "null"
+  | /** Standard input is a pipe the caller writes with `write`. */ "pipe"
+
+/** Whether a started command's stdout is captured or consumed as a byte stream. */
+export type StdoutSink =
+  | /** Captured into the task's output and read with `read`/`output`/`tail`. */ "capture"
+  | /** A byte stream consumed by `readOutput`; the task captures no stdout. */ "pipe"
+
+/** Where a started command's stderr goes. */
+export type StderrSink =
+  | /** Merged into the task's captured output, as `exec` reports it. */ "merge"
+  | /** The last `bytes` of stderr are kept in memory for `stderrTail`. */ { tail: { bytes: number | bigint } }
+
 /** A request to start a command on this execution node. */
 export type SpawnRequest = {
   taskId: string
-  command: string
+  /** A shell command. Empty when `program` names the command instead. */
+  command?: string
+  /** A program started without a shell; exclusive with `command`. */
+  program?: string | null
+  /** The program's arguments, used only with `program`. */
+  args?: string[]
   cwd: string
   workspace: string
   roots: string[]
   outputDir: string
   timeoutMs?: number | bigint | null
+  confine?: SpawnConfine
+  stdin?: SpawnStdin
+  stdout?: StdoutSink
+  stderr?: StderrSink
+  /** Environment overrides; a `None` value removes the name. */
+  env?: Record<string, string | null>
+  /** Environment names whose values are removed before `env` applies. */
+  removeEnvPrefixes?: string[]
 }
 
 export type SpawnReply = {
   taskId: string
-  outputPath: string
+  /** The capture path for `stdout: Capture`; absent for `stdout: Pipe`. */
+  outputPath?: string | null
 }
 
 export type WaitRequest = {
@@ -337,7 +378,8 @@ export type WaitReply = {
   exitCode?: number | null
   signal?: string | null
   durationMs: number | bigint
-  outputPath: string
+  /** The capture path; absent for a piped stdout. */
+  outputPath?: string | null
   outputBytes: number | bigint
   outputTruncated: boolean
   preview: string
@@ -404,6 +446,33 @@ export type OutputPageReply = {
   reset?: boolean | null
 }
 
+/** A request to consume a task's piped stdout. */
+export type ReadOutputRequest = {
+  taskId: string
+  waitMs?: number | bigint | null
+  limit?: number | bigint | null
+}
+
+export type ReadOutputReply = {
+  /** The consumed bytes, base64. */
+  data: string
+  /** Stdout closed and this reply drained the last bytes. */
+  eof: boolean
+}
+
+/** A request for a task's retained stderr tail. */
+export type StderrTailRequest = {
+  taskId: string
+  limit?: number | bigint | null
+}
+
+export type StderrTailReply = {
+  /** The retained tail bytes, base64. */
+  data: string
+  /** Bytes before the returned tail were dropped. */
+  truncated: boolean
+}
+
 export type OutputPathReply = {
   outputPath: string
 }
@@ -417,9 +486,6 @@ export type OutputTail = {
 /** Process facts and the source of the exec shell preference. */
 export interface HostPlatform {
   /**
-   * [`Self::spawn`] with `stdin` written to the child's standard input,
-   * which then closes. A child that exits before reading it does not fail
-   * the start.
    * Runs one confined helper and returns its bounded result.
    * @throws {HostPlatformErrorThrown}
    */
@@ -463,7 +529,7 @@ export interface HostPlatform {
    * Requires the plugin-built owner.
    * @throws {HostPlatformErrorThrown}
    */
-  spawn(request: SpawnRequest): Promise<SpawnReply>
+  spawn(request: SpawnRequest, cancelled: () => void | Promise<void>): Promise<SpawnReply>
   /**
    * Waits for a task's terminal record. `timeoutMs` stops the wait and
    * answers `running`; it never kills the task. `cancelled` ends only the
@@ -471,6 +537,12 @@ export interface HostPlatform {
    * @throws {HostPlatformErrorThrown}
    */
   wait(request: WaitRequest, cancelled: () => void | Promise<void>): Promise<WaitReply>
+  /**
+   * Closes a started command's stdin pipe, if it has one, so a server that
+   * reads until EOF can exit on its own.
+   * @throws {HostPlatformErrorThrown}
+   */
+  closeStdin(request: TaskRequest): Promise<void>
   /**
    * Kills a task's process tree.
    * @throws {HostPlatformErrorThrown}
@@ -503,6 +575,17 @@ export interface HostPlatform {
    */
   output(request: OutputRequest): Promise<OutputPageReply>
   /**
+   * Consumes a task's piped stdout. Only a task started with
+   * `stdout: "pipe"` has a readable stream.
+   * @throws {HostPlatformErrorThrown}
+   */
+  readOutput(request: ReadOutputRequest, cancelled: () => void | Promise<void>): Promise<ReadOutputReply>
+  /**
+   * Answers the stderr tail a task kept with `stderr: { tail: { bytes } }`.
+   * @throws {HostPlatformErrorThrown}
+   */
+  stderrTail(request: StderrTailRequest): Promise<StderrTailReply>
+  /**
    * Writes the captured output to the task's log file and returns its path.
    * @throws {HostPlatformErrorThrown}
    */
@@ -517,6 +600,59 @@ export interface HostPlatform {
    * Other shells fall back per the platform rules.
    */
   persistentShell(): Promise<ShellStatus>
+}
+
+/** The request of an operation that takes none: the documented `{}`. */
+export type Empty = {
+}
+
+export type ShellChoice = {
+  executablePath: string
+  name: string
+}
+
+export type ExecShellSettings = {
+  revision: string
+  executablePath?: string | null
+  shells: ShellChoice[]
+  configError?: string | null
+}
+
+export type ExecShellSettingsError =
+  | { code: "invalid"; message: string }
+  | { code: "conflict" }
+  | { code: "unavailable" }
+  | { code: "storage"; message: string }
+
+/**
+ * What `execShellSettingsHost.update` selects. An absent `executablePath`
+ * restores automatic detection.
+ */
+export type UpdateExecShellSettings = {
+  expectedRevision: string
+  executablePath?: string | null
+}
+
+/**
+ * The `execShellSettingsHost` face: `read` and `update` are its operations,
+ * served under the name for any language and called directly by a Rust reader
+ * through the binding that holds it. It owns the persisted shell preference
+ * and no process.
+ */
+export interface ExecShellSettingsHost {
+  /**
+   * Reads the persisted preference and detected choices without changing
+   * running shells.
+   * @throws {ExecShellSettingsErrorThrown}
+   */
+  read(request: Empty, cancelled: () => void | Promise<void>): Promise<ExecShellSettings>
+  /**
+   * Atomically selects an available shell, or automatic detection when the
+   * path is absent. New invocations read this preference; existing processes
+   * keep their shell.
+   * @throws {ExecShellSettingsErrorThrown}
+   */
+  update(request: UpdateExecShellSettings, cancelled: () => void | Promise<void>): Promise<ExecShellSettings>
 }
 
 export type ImageSourceType = "base64" | "url" | "file"
@@ -1070,6 +1206,41 @@ export interface BranchLine {
   resolved(): Promise<[LineRole, string | null] | null>
 }
 
+/**
+ * One installed runtime in the `list` reply. The two directories are UTF-8
+ * paths, as every path that crosses is
+ * ([service faces §1](../../../docs/design/service-faces.md#1-规则)).
+ */
+export type ToolchainView = {
+  bin: string
+  root: string
+}
+
+/**
+ * The `list` reply of `toolchainSourceHost`: the installed runtimes, in the
+ * fixed order node, python, then uv. An entry whose directory is not a UTF-8
+ * path cannot cross: it is left out, so the others still reach a child.
+ */
+export type ToolchainSourceReply = {
+  toolchains: ToolchainView[]
+}
+
+/** What `toolchainSourceHost` fails with: `{code, message}`. */
+export type ToolchainSourceError = { code: "failed"; message: string }
+
+/**
+ * The `toolchainSourceHost` face: `list` is the one operation, served under
+ * the name for any language and called directly by a Rust reader through the
+ * binding that holds it.
+ */
+export interface ToolchainSourceHost {
+  /**
+   * The installed runtimes, in order.
+   * @throws {ToolchainSourceErrorThrown}
+   */
+  list(request: Empty): Promise<ToolchainSourceReply>
+}
+
 export type WaitResult =
   | { reason: "notification"; taskIds: string[]; waitedMs: number | bigint }
   | { reason: "user_steer"; waitedMs: number | bigint }
@@ -1097,7 +1268,7 @@ export type TaskError =
   | /** Required task facts could not be read. */ { read: [] }
   | /** No matching task or live output on this branch. */ "unknown"
   | /** This instance was unloaded. */ "closed"
-  | /** The stop is pending: the owner has not confirmed the task's release, so the task is still running and its terminal will follow. */ "running"
+  | /** The stop is pending: the owner has not confirmed the task's release, so the task is still running; a later stop reads its result. */ "running"
 
 /**
  * One page of a task's registered output file, as
@@ -1125,7 +1296,7 @@ export type OutputPage = {
   truncated: boolean
 }
 
-/** Why one paged read of a task's registered output file answered nothing. */
+/** Why one paged read of a task's output answered nothing. */
 export type OutputPageError =
   | /** Required task facts could not be read. */ { read: [] }
   | /** No matching task on this branch. */ "unknown"
@@ -1604,7 +1775,7 @@ export type SessionsError =
   | { code: "publication_unknown"; message: string }
   | { code: "failed"; message: string }
 
-export type Empty = {
+export type Empty2 = {
 }
 
 /** Read-only policy access through the stable Agents directory. */
@@ -1618,7 +1789,7 @@ export interface SessionPermissions {
    * Reads the current host bound without creating or choosing a Session.
    * @throws {SessionsErrorThrown}
    */
-  permissionDefaults(request: Empty): Promise<import('./plugin.js').PermissionPolicy>
+  permissionDefaults(request: Empty2): Promise<import('./plugin.js').PermissionPolicy>
 }
 
 /**
@@ -1903,6 +2074,9 @@ export type ApprovalRespondErrorThrown = RustError<"ApprovalRespondError", "Unkn
 /** What a method returning `Err(Error)` throws. */
 export type ErrorThrown = RustError<"Error", string, undefined>
 
+/** What a method returning `Err(ExecShellSettingsError)` throws. */
+export type ExecShellSettingsErrorThrown = RustError<"ExecShellSettingsError", "invalid" | "conflict" | "unavailable" | "storage", ExecShellSettingsError>
+
 /** What a method returning `Err(HostError)` throws. */
 export type HostErrorThrown = RustError<"HostError", "Failed" | "Cancelled", undefined>
 
@@ -1939,6 +2113,9 @@ export type SessionsErrorThrown = RustError<"SessionsError", "rejected" | "no_se
 /** What a method returning `Err(TaskError)` throws. */
 export type TaskErrorThrown = RustError<"TaskError", "read" | "unknown" | "closed" | "running", TaskError>
 
+/** What a method returning `Err(ToolchainSourceError)` throws. */
+export type ToolchainSourceErrorThrown = RustError<"ToolchainSourceError", "failed", ToolchainSourceError>
+
 /** What a method returning `Err(WaitCallError)` throws. */
 export type WaitCallErrorThrown = RustError<"WaitCallError", "AlreadyWaiting" | "Reloading", undefined>
 
@@ -1959,6 +2136,7 @@ export interface Services {
   credentialVariablesHost: CredentialVariablesHost
   toolHost: ToolHost
   hostPlatform: HostPlatform
+  execShellSettingsHost: ExecShellSettingsHost
   inputQueue: InputQueue
   reservedMethods: ReservedMethods
   permission: Permission
@@ -1967,6 +2145,7 @@ export interface Services {
   skillsConfig: SkillsConfig
   treeCommands: TreeCommands
   branchLine: BranchLine
+  toolchainSourceHost: ToolchainSourceHost
   wait: Wait
   backgroundExec: BackgroundExec
   questions: Questions
