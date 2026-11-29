@@ -1109,8 +1109,7 @@ impl Worker {
             #[serde(default)]
             auto_compact_window_elevation: Option<crate::wire::AutoCompactWindowElevation>,
         }
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        let preview: Preview = tokio::time::timeout_at(deadline, async {
+        let preview: Preview = tokio::time::timeout(Duration::from_secs(5), async {
             let mut params = session_create_from_options(&mut self.client, &self.options).await?;
             let object = params.as_object_mut().expect("creation parameters");
             object.remove("permissionPolicy");
