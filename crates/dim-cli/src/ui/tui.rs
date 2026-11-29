@@ -2062,6 +2062,8 @@ impl App {
     /// back when command entry ends ([`Self::handle`]).
     fn open_palette(&mut self) {
         self.palette_return = None;
+        self.pending_menu_return = None;
+        self.palette_stash = None;
         if let Some(draft) = self.composer.take_draft() {
             self.palette_stash = Some(draft);
         }
@@ -2595,9 +2597,6 @@ impl App {
 
     /// [`Self::tick`] at `now`, so a test crosses a poll without waiting.
     fn tick_at(&mut self, now: Instant) -> bool {
-        if self.pending_menu_return.is_some() && self.draft_started_during_update() {
-            self.abandon_pending_menu_return();
-        }
         self.sync_sessions();
         self.sync_task_details();
         let mut changed = false;
@@ -2704,6 +2703,7 @@ impl App {
                 Ok(Err(reason)) => self.set_notice(reason),
                 Err(()) => self.set_notice(t("The image could not be read")),
             }
+            self.settle_pending_attachment();
             changed = true;
         }
         if self.running() && self.prompt.is_none() {
@@ -3675,21 +3675,24 @@ impl App {
                 }
                 match checked {
                     Ok(Some(offer)) => {
-                        if self.draft_started_during_update() {
-                            self.abandon_pending_menu_return();
+                        if self.pending_menu_return.is_some() {
+                            if self.draft_started_during_update() {
+                                self.abandon_pending_menu_return();
+                            } else if !self.attachment_read_pending() {
+                                self.palette_return = self.pending_menu_return.take();
+                            }
                         }
                         self.upgrade = Some(UpgradeDialog::new(offer));
-                        if let Some(menu) = self.pending_menu_return.take() {
-                            self.palette_return = Some(menu);
-                        }
                         self.reopen_upgrade();
                     }
                     Ok(None) => {
-                        if self.draft_started_during_update() {
-                            self.abandon_pending_menu_return();
-                        } else {
-                            self.pending_menu_return = None;
-                            self.restore_stashed_draft();
+                        if self.pending_menu_return.is_some() {
+                            if self.draft_started_during_update() {
+                                self.abandon_pending_menu_return();
+                            } else if !self.attachment_read_pending() {
+                                self.pending_menu_return = None;
+                                self.restore_stashed_draft();
+                            }
                         }
                         self.reports.push(Block::Status {
                             text: tf(
@@ -3700,11 +3703,13 @@ impl App {
                         });
                     }
                     Err(reason) => {
-                        if self.draft_started_during_update() {
-                            self.abandon_pending_menu_return();
-                        } else {
-                            self.pending_menu_return = None;
-                            self.restore_stashed_draft();
+                        if self.pending_menu_return.is_some() {
+                            if self.draft_started_during_update() {
+                                self.abandon_pending_menu_return();
+                            } else if !self.attachment_read_pending() {
+                                self.pending_menu_return = None;
+                                self.restore_stashed_draft();
+                            }
                         }
                         self.reports.push(Block::Status {
                             text: reason,
@@ -3907,7 +3912,26 @@ impl App {
     }
 
     fn draft_started_during_update(&self) -> bool {
-        !self.composer.is_empty() || self.clipboard.is_some() || self.image_read.is_some()
+        !self.composer.is_empty()
+    }
+
+    fn attachment_read_pending(&self) -> bool {
+        self.clipboard.is_some() || self.image_read.is_some()
+    }
+
+    /// Resolves an update return once a clipboard or image read has settled:
+    /// inserted content supersedes the old draft, and a failed or empty read
+    /// gives that draft back.
+    fn settle_pending_attachment(&mut self) {
+        if self.pending_menu_return.is_none() {
+            return;
+        }
+        if !self.composer.is_empty() {
+            self.abandon_pending_menu_return();
+        } else if !self.attachment_read_pending() {
+            self.pending_menu_return = None;
+            self.restore_stashed_draft();
+        }
     }
 
     fn handle_input(&mut self, event: InputEvent) -> Outcome {
@@ -4646,6 +4670,7 @@ impl App {
                 self.set_notice(tf("Clipboard: {reason}", &[("reason", &error.to_string())]))
             }
         }
+        self.settle_pending_attachment();
     }
 
     /// Asks the running shell command to end, once.
@@ -22178,7 +22203,61 @@ mod tests {
     #[test]
     fn a_clipboard_attachment_during_an_update_check_is_kept() {
         for fullscreen in [false, true] {
-            for delete in [false, true] {
+            for offer_first in [false, true] {
+                for delete in [false, true] {
+                    if offer_first && delete {
+                        continue;
+                    }
+                    let (mut app, sent, _home) = session_with_queue(false, &[]);
+                    app.fullscreen = fullscreen;
+                    typed(&mut app, "old");
+                    let ctrl_o =
+                        crate::ui::terminal::KeyEvent::new(KeyCode::Char('o'), Modifiers::CTRL);
+                    app.handle(InputEvent::Key(ctrl_o));
+                    typed(&mut app, "upd");
+                    press(&mut app, KeyCode::Enter);
+                    assert!(matches!(sent.borrow().last(), Some(Command::CheckUpdate)));
+
+                    let (send, receive) = std::sync::mpsc::channel();
+                    app.clipboard = Some(ClipboardRead::Native(receive));
+                    if offer_first {
+                        app.apply(Update::UpgradeChecked(Ok(Some(update_offer()))));
+                        assert!(matches!(app.prompt, Some(Prompt::Upgrade(_))));
+                    }
+                    send.send(Ok(crate::clipboard::Source::Text("attached".into())))
+                        .unwrap();
+                    app.tick();
+                    assert_eq!(app.composer.text(), "attached");
+                    if delete {
+                        for _ in 0.."attached".len() {
+                            press(&mut app, KeyCode::Backspace);
+                        }
+                        assert!(app.composer.is_empty());
+                    }
+
+                    if !offer_first {
+                        app.apply(Update::UpgradeChecked(Ok(Some(update_offer()))));
+                        assert!(matches!(app.prompt, Some(Prompt::Upgrade(_))));
+                    }
+                    press(&mut app, KeyCode::Esc);
+                    assert!(app.prompt.is_none());
+                    assert!(!app.composer.palette_open());
+                    assert_eq!(
+                        app.composer.text(),
+                        if delete { "" } else { "attached" },
+                        "the clipboard attachment survives; a deleted one does not reveal the old draft"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A failed clipboard read during an update check leaves the old Ctrl+O
+    /// draft recoverable; a successful read still supersedes it.
+    #[test]
+    fn a_failed_clipboard_read_during_an_update_check_keeps_the_old_draft() {
+        for fullscreen in [false, true] {
+            for offer in [false, true] {
                 let (mut app, sent, _home) = session_with_queue(false, &[]);
                 app.fullscreen = fullscreen;
                 typed(&mut app, "old");
@@ -22191,28 +22270,55 @@ mod tests {
 
                 let (send, receive) = std::sync::mpsc::channel();
                 app.clipboard = Some(ClipboardRead::Native(receive));
-                send.send(Ok(crate::clipboard::Source::Text("attached".into())))
-                    .unwrap();
-                app.tick();
-                assert_eq!(app.composer.text(), "attached");
-                if delete {
-                    for _ in 0.."attached".len() {
-                        press(&mut app, KeyCode::Backspace);
-                    }
-                    assert!(app.composer.is_empty());
+                if offer {
+                    app.apply(Update::UpgradeChecked(Ok(Some(update_offer()))));
+                    assert!(matches!(app.prompt, Some(Prompt::Upgrade(_))));
+                } else {
+                    app.apply(Update::UpgradeChecked(Ok(None)));
                 }
-
-                app.apply(Update::UpgradeChecked(Ok(Some(update_offer()))));
-                assert!(matches!(app.prompt, Some(Prompt::Upgrade(_))));
-                press(&mut app, KeyCode::Esc);
+                send.send(Err("no clipboard".into())).unwrap();
+                app.tick();
+                if offer {
+                    press(&mut app, KeyCode::Esc);
+                }
                 assert!(app.prompt.is_none());
                 assert!(!app.composer.palette_open());
                 assert_eq!(
                     app.composer.text(),
-                    if delete { "" } else { "attached" },
-                    "the clipboard attachment survives; a deleted one does not reveal the old draft"
+                    "old",
+                    "a failed read leaves the replaced draft recoverable"
                 );
             }
+        }
+    }
+
+    /// A new Ctrl+O menu opened while an old check runs keeps its draft when
+    /// that older result arrives.
+    #[test]
+    fn an_old_update_result_does_not_clear_a_new_command_menu() {
+        for fullscreen in [false, true] {
+            let (mut app, sent, _home) = session_with_queue(false, &[]);
+            app.fullscreen = fullscreen;
+            typed(&mut app, "old");
+            let ctrl_o = crate::ui::terminal::KeyEvent::new(KeyCode::Char('o'), Modifiers::CTRL);
+            app.handle(InputEvent::Key(ctrl_o));
+            typed(&mut app, "upd");
+            press(&mut app, KeyCode::Enter);
+            assert!(matches!(sent.borrow().last(), Some(Command::CheckUpdate)));
+
+            typed(&mut app, "new");
+            app.handle(InputEvent::Key(ctrl_o));
+            assert!(app.composer.palette_open());
+            app.apply(Update::UpgradeChecked(Ok(None)));
+            assert!(app.composer.palette_open(), "the new menu stays open");
+
+            press(&mut app, KeyCode::Esc);
+            assert!(!app.composer.palette_open());
+            assert_eq!(
+                app.composer.text(),
+                "new",
+                "the old result does not replace the new menu's draft"
+            );
         }
     }
 
