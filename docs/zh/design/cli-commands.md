@@ -669,6 +669,51 @@ Compaction window: compaction window must be "auto", a positive percentage of at
 Enter save the saved preference · Esc cancel
 ```
 
+## Settings 文档
+
+声明式 Settings 文档装着操作者的服务器共享配置：进程隔离开关、压缩窗口、prompt 与
+prompt-suggestion 覆盖、提供方偏好以及 workflow、goal、model-log、web 与 session-title
+文档（#2235）。每份文档都存放在守护进程 settings 存储的用户范围，对守护进程的每个客户端
+生效；本界面不管理任何文件。`<home>/config.json` 里客户端本机的用户偏好——终端模式、语言、
+更新通道——不在其中：它们只管本机的客户端，没有 schema、revision 或存储，所以仍走各自的
+`/settings` 行与 `dimcode default-terminal-mode` 命令。这些文档也不是管理领域：命令只说
+settings 服务的 `settings.sources`、`settings.read` 与 `settings.update`——服务正是为这种
+发现与按 revision 写入而声明的接口，每份文档的校验仍属其所有者。
+
+`dimcode settings` 是这些文档的行命令界面：
+
+- `dimcode settings` 或 `dimcode settings list` 列出守护进程经 `settings.sources` 声明的
+  每个源，每源一行 `SOURCE STATE`，顺序与回复一致；STATE 在存储文档与源 schema 生成的默认
+  文档分歧时为 `custom`，否则为 `at defaults`。
+- `dimcode settings get SOURCE` 按服务器报告的原样打印存储文档，schema 默认值已经填入。
+- `dimcode settings edit SOURCE` 在 `$VISUAL` 或 `$EDITOR`（回退到 `vi` 或 `notepad`）中以
+  pretty-print 形式打开文档，写入编辑器留下的内容。
+- `dimcode settings set SOURCE PATH` 从 `PATH` 写入文档，`-` 表示标准输入。
+- `dimcode settings reset SOURCE` 写回源的 schema 生成的默认文档。
+
+写入永远是整份文档的比较并交换：命令在 `settings.update` 紧邻之前读取文档与其 revision，并把
+该 revision 作为 `expectedRevision` 传入，所以并发修改是命令报告的冲突，绝不静默覆盖。一切校验
+都在服务端：命令照原样发送文档，写入被拒时报告的是服务端的拒绝。与存储内容相同的文档什么都不写，
+回答 `No change.`；比较时把输入缺失的成员按 schema 默认值填充——与服务端自己的填充同一条规则
+——所以只省略默认值的文档写回去不算改动。文档已是默认值的 reset 回答
+`<source>: already at defaults`，什么都不写。
+
+`edit` 要求标准输入与输出都是终端；不满足时在读取任何东西之前拒绝，脚本应当用 `set`。用户已键入
+的内容在拒绝后存续：编辑的草稿，或 `set` 标准输入的草稿，留在错误指名的文件里；文件输入则无需
+副本。写入成功的草稿会被删除。
+
+首次导入的死文件：native 用户范围导入只读取一次 `<home>/<source>.json`，之后再也不同步该文件
+（[settings 服务](appserver/settings-service.md)），所以导入之后文件说的东西存储里都有了。
+`settings.sources` 不暴露注册的文件名，所以读取文档的命令在三个事实同时成立时向标准错误写警告：
+客户端连的是本地守护进程而不是 sharing 端点、读到的 revision 是 native 的（`native:user/...`）、
+惯例文件名 `<home>/<source>.json`——每个内置源注册的都是这个名——的文件存在。缺任何一条，文件
+要么还活着，要么不是本机的，命令保持安静。
+
+不 serving `settings.sources`、`settings.read` 与 `settings.update` 的守护进程在任何输入被读取或
+编辑器打开之前拒绝每个 settings 命令：`This daemon does not provide settings management`。守护进程
+没有声明的源是 `unknown settings source: SOURCE`——对写入而言在读取文档之前，因为写入需要源的
+schema。
+
 ## 管理界面
 
 一个管理领域就是一个所有者的一组管理方法。App Server 经各自的所有者提供每个领域，不向客户端提供跨领域的通用通路（[Settings 服务](appserver/settings-service.md#11-不做什么)）：Skills 是 `skills.*`，Hooks 是 `hooks.*`，MCP 是 `mcp.*`，Scheduler 是 `schedule.*`，Workflow 定义是 `workflow.*`，命令规则是 `permission.rules` 与 `permission.set_rules`，插件是 PluginManager 的方法，单个提供方的模型是 `provider.*`。它们的入口形态各不相同，并保持不变；本节只把客户端一侧做成同一个结构，使一个领域接入一次，而不是每个界面各接一次。
