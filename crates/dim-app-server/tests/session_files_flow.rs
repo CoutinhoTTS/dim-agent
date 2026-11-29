@@ -750,8 +750,7 @@ async fn native_upgrade_externalizes_retained_images_and_preserves_shared_owners
     }
     connection
         .execute_batch(
-            "DROP INDEX session_catalog_by_workspace;
-             DROP TABLE provider_name_keys; DROP TABLE provider_names; DROP TABLE provider_model_state;
+            "DROP TABLE provider_name_keys; DROP TABLE provider_names; DROP TABLE provider_model_state;
              DROP TABLE provider_bases; DROP TABLE provider_sources;
              DROP TABLE provider_models;
 

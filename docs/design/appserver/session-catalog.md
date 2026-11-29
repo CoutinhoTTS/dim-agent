@@ -251,7 +251,7 @@ workspace is accepted under that workspace written as a one-element list.
 The read never loads or restores a Session, as the catalog read does not (§3.4): it groups the projection's rows and
 the stored creation and origin records. A read with `cwds` is bounded by those workspaces: `session_catalog_by_workspace`
 indexes `(cwd, updated_at_ms DESC, session_id)`, so it visits the counted Sessions of the requested workspaces and no
-other ([native storage format](native-storage-format.md#2245-v54工作区聚合索引)). A read without `cwds` walks the projection
+other ([native storage format](native-storage-format.md#索引与实际查询)). A read without `cwds` walks the projection
 once to group it, then pages the sorted workspace list. Either way the reply carries one row per workspace, not one per
 Session, so a project list's cost no longer grows with the number of Sessions it groups.
 
@@ -285,7 +285,7 @@ Timeline: the catalog is display data for a picker, which
 | `hello.features` (App Server) | The method list a client discovers the catalog through: the catalog is listed under the conditions that list `session.summaries`, plus the native-store condition `session.fork` also requires |
 | Agents' catalog read | The agent filtering, and the protocol-version bound: a Session is listed when its recorded version does not exceed the connection's, as `session.summaries` applies it |
 | Agents' index and the connection hub | The live `running` and `attachedClients` of the listed Sessions, read from the process's state without a lease, as `session.summaries` reads them; the process-local closed set the aggregate leaves out of its counts (§3.7) |
-| SessionStore workspace index | `session_catalog_by_workspace` over `(cwd, updated_at_ms DESC, session_id)`, written and maintained with the projection's table ([native storage format](native-storage-format.md#2245-v54工作区聚合索引)); it bounds a requested-workspace aggregate to those workspaces |
+| SessionStore workspace index | `session_catalog_by_workspace` over `(cwd, updated_at_ms DESC, session_id)`, a derived index the store recreates at every open ([native storage format](native-storage-format.md#索引与实际查询)); it bounds a requested-workspace aggregate to those workspaces |
 | [Approval](../../architecture/rust-agent/plugins/Permission.md#approval-data-face) and [Questions](../plugins/Questions.md#2-data-and-state) | Agents reads each live owner's pending summary through the loaded Session to count requests and select the oldest start. |
 
 ## 6. Clients
@@ -355,8 +355,8 @@ page boundary. The CLI's `/resume` owns its scopes and the key that cycles them
 - [Native storage format](native-storage-format.md#557-v30-格式决定): the `agent_sessions.origin` column and its upgrade
   step, beside the catalog table, its two indexes, the same-transaction write from creation on, delete and fork
   maintenance, and the upgrade's backfill and its one-time cost.
-- [Native storage format](native-storage-format.md#2245-v54工作区聚合索引): the `(cwd, updated_at_ms DESC, session_id)`
-  index the workspace aggregate reads, and the step that adds it to an existing store.
+- [Native storage format](native-storage-format.md#索引与实际查询): the `(cwd, updated_at_ms DESC, session_id)`
+  index the workspace aggregate reads, created at open as a derived index rather than a format step.
 - [Session deletion and fork](session-deletion-and-fork.md#32-sequence): its delete and fork row lists name
   `session_catalog` beside the other rows they remove and write.
 - [Documentation index](../../INDEX.md) lists this page.
