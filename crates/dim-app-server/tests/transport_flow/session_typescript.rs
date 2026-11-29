@@ -306,7 +306,7 @@ fn observers(lifecycle_file: &std::path::Path) -> SessionTypeScriptConfig {
 /// sampling assertion does not depend on scheduler timing.
 struct DrainLoadingBroadcast {
     dispatcher: rutis::host::Key<dim_agent_runtime::Dispatcher>,
-    identity: rutis::host::Key<dim_agent_runtime::TimelineIdentity>,
+    identity: rutis::host::Key<dim_agent_runtime::BranchLifecycle>,
     lifecycle: rutis::host::Key<dim_agent_runtime::SessionLifecycle>,
 }
 impl DrainLoadingBroadcast {
@@ -339,7 +339,7 @@ impl rutis::host::DynPlugin for DrainLoadingBroadcast {
             let lifecycle = ctx.require_at(&self.lifecycle)?;
             let emitter = ctx.clone();
             let channel =
-                dim_agent_capabilities::session_broadcast::session_channel(&identity.session_id);
+                dim_agent_capabilities::session_broadcast::session_channel(&identity.session_id());
             let drained = Arc::new(tokio::sync::Notify::new());
             let fence = drained.clone();
             ctx.listen::<dim_agent_capabilities::session_broadcast::SessionBroadcast>()
@@ -351,7 +351,7 @@ impl rutis::host::DynPlugin for DrainLoadingBroadcast {
                     }
                     async { Ok(None) }
                 })?;
-            let session_id = identity.session_id.clone();
+            let session_id = identity.session_id().clone();
             dispatcher.subscribe_all(ctx, self.name(), move |_| {
                 let emitter = emitter.clone();
                 let session_id = session_id.clone();

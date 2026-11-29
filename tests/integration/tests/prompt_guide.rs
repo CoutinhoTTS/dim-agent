@@ -1818,7 +1818,7 @@ struct BranchGuideProbeOwner {
     views: Arc<Mutex<Vec<(String, FiberView)>>>,
     tables: Arc<Mutex<Vec<Arc<GuideEntries>>>>,
     key: Key<GuideEntries>,
-    identity: Key<TimelineIdentity>,
+    identity: Key<BranchLifecycle>,
 }
 impl BranchGuideProbeOwner {
     fn new(
@@ -1852,7 +1852,7 @@ impl DynPlugin for BranchGuideProbeOwner {
             let identity = ctx.require_at(&self.identity)?;
             let table = ctx.require_at(&self.key)?;
             self.tables.lock().unwrap().push(table.clone());
-            let branch = identity.branch_id.clone();
+            let branch = identity.branch_id().clone();
             let view = mount_active(
                 ctx,
                 BranchGuideProbe {
