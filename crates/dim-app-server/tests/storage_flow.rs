@@ -7882,7 +7882,8 @@ async fn a_fork_copies_main_through_the_cut_with_its_content_and_snapshots() {
             .iter()
             .map(|branch| (branch.info.id.as_str(), branch.sequence))
             .collect::<Vec<_>>(),
-        [("child", 0), ("main", 5)]
+        [("child", 0), ("main", 5)],
+        "every copied line keeps its directory"
     );
     assert_eq!(
         store
