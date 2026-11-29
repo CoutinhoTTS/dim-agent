@@ -17,10 +17,12 @@ and tree-supervision primitives to local tools.
 
 `hostPlatform` is a process-scope data face. Its public methods are `info`, `execShell`,
 `persistentShell`, `sandboxBackend`, `execRoot`, the command task operations `spawn`, `wait`,
-`kill`, `settle`, `output`, `retainOutput` and `tail`, the persistent shell operations `shell`,
-`write` and `resize`, and `spawnWithStdin`, `spawnConfined`, `removeOutputDirectory` and
-`childPath`. `spawn_tree`, `spawn_with_stdin_process`, `spawn_pty`, `build_process_spec` and
-`child_path_process` remain `#[service(skip)]`: they carry process handles and cannot cross.
+`kill`, `settle`, `read`, `output`, `retainOutput`, `tail` and `closeStdin`, the persistent shell
+operations `shell`, `write` and `resize`, and `spawnWithStdin`, `spawnConfined`,
+`removeOutputDirectory` and `childPath`. `spawn_tree`, `spawn_with_stdin_process`, `spawn_pty`,
+`build_process_spec`, `child_path_process`, `prepare_isolated_process` and
+`installed_toolchains` are private execution mechanics: they carry process handles or build the
+commands the face starts.
 
 A task id is reserved by the owner before a command or background job starts. `spawn` and the job
 part of `shell.write` answer `task_exists` for an id already in the table or an existing output
@@ -34,8 +36,10 @@ given their path.
 `removeOutputDirectory` accepts only a persistent-shell output directory below the canonical
 `execRoot` and refuses traversal and symlink components.
 
-`output` serves a text page. Public reads are terminal records plus `output`, `tail`, `wait` and
-`retainOutput`; there is no public event cursor or shell state. The owner line queue is private to
+`output` serves a text page. `read` serves the same page for a command task from `cursor` and
+waits up to `waitMs` for new bytes or the task's end; it answers `task_ended` once the task's
+stdout closed with no bytes left. Public reads are terminal records plus `output`, `read`, `tail`,
+`wait` and `retainOutput`; there is no public event cursor or shell state. The owner line queue is private to
 `ShellSession`. A shell command capture is read by its command id and records the bounded output,
 tail and task log. `wait`, `kill`, `output` and `tail` address shell command and job ids as well
 as exec tasks. A shell command ends from its marker; shell exit sweeps its command and job
@@ -182,17 +186,27 @@ the marker.
 
 ## Command construction
 
-`HostPlatform::build_process_spec(command, cwd).await` reads the current shell
-itself and returns `(ProcessSpec, ExecShellRuntime)`. The returned runtime is the
-same selection used to build the process, so callers can apply shell-specific
-policies without another read. `cwd` is an already resolved working directory.
-The builder preserves shell flags, forced environment overrides and runtime PATH
-prefixes, including Git Bash mapping. It does not start the user's command.
+`spawn` builds the command internally: `command` is a shell line, or `program`
+with `args` starts that program without a shell. `cwd` is an already resolved
+working directory. The builder preserves shell flags, forced environment
+overrides and runtime PATH prefixes, including Git Bash mapping. It does not
+start the user's command. `env` overrides or removes entries of the captured
+environment, and `removeEnvPrefixes` removes every entry whose name starts with
+one of the prefixes before `env` applies.
 
-`spawn` closes the child's standard input. `spawn_with_stdin(spec, bytes)`
-starts the same tree and writes `bytes` to that input from a task of the
-caller's runtime, then closes it; a child that exits without reading the bytes
-does not fail the start. Hooks is its consumer.
+`spawn` closes the child's standard input unless `stdin: "pipe"` asks for a
+pipe, which `write` feeds and `closeStdin` closes. `stderr: "merge"` captures
+standard error into the task output, as `exec` reports it; `stderr: {"file":
+{"path": "..."}}` writes it as raw bytes to that file, so the task output
+carries standard output only. `confine` selects the execution settings'
+sandbox by default; `"none"` starts an unconfined process, as the operator's own
+`shell.run` does.
+
+`spawn_with_stdin` starts the same tree and writes its `stdin` bytes from a task
+of the caller's runtime, then closes it; a child that exits without reading the
+bytes does not fail the start. Its request also accepts `program` with `args`
+instead of a shell line, and the same environment removals. Hooks is its
+consumer.
 
 Refusals are `ProcessSpecError { code, reason }` data: malformed/unreadable
 preferences (`EXEC_SHELL_CONFIG_INVALID`), unavailable shells

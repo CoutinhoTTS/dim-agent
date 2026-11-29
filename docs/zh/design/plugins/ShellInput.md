@@ -515,19 +515,27 @@ ShellInput 用 Rust 实现，为 dim-agent-capabilities 的 `shell_input` 模块
 | 命名空间 `shell` | 在 `Keyed<SessionMethods>` 依赖（`dim_agent_capabilities::methods`）上调用 `methods.register(ctx, "shell", declarations, handler)`，在 `apply` 中于 ShellInput 自己的 effect 之后调用，因此它的卸载 effect 先运行。`declarations` 为 `MethodDecl { progress: true, ..MethodDecl::new("shell.run", true, Interruption::Report) }`、`MethodDecl::new("shell.stop", true, Interruption::Report)` 和 `MethodDecl::new("shell.list", false, Interruption::Report)` |
 | 处理函数 | 一个 `Handler`，以方法名、参数、调用的 `CancellationToken`（A.4 两种取消）和它的 `Progress` 调用，返回 `Result<Value, RpcError>` 的 future。自己的错误用 `RpcError::app(-32000, "shell_busy", ..)` 等，`invalid_params` 用 `RpcError::invalid`；运行时门面的错误用 `?` 转换（`From<AgentError> for RpcError`） |
 | 进度 | 处理函数的 `Progress` 参数：`progress.send(json!({"text": text}))`，有略去的字节时加上 `"skipped"`。运行任务持有它的克隆；回复之后的发送被丢弃 |
-| 命令构造 | `HostPlatform::build_process_spec(command, cwd).await` 返回 `(ProcessSpec, ExecShellRuntime)` 或 `ProcessSpecError { code, reason }`；内部读取当前 shell。处理函数用 `select!` 让它与调用的取消令牌竞争 |
+| 命令构造 | `HostPlatform::spawn(SpawnRequest)` 从 `command` 与 `cwd` 构造命令、自行读取当前 shell，返回 `SpawnReply { taskId, outputPath }` 或 `HostPlatformError`（`shell_unavailable`、`spawn_failed`）。准备阶段与调用的取消令牌竞争 |
 | 进程 | `HostPlatform::spawn(ProcessSpec)` 返回带 `stdout`、`stderr`、`wait` 和 `terminate` 的 `ProcessTree` |
 | 运行任务 | ShellInput 自己的 `TaskTracker`，与 `SessionMethods` 跟踪的调用分开；每个任务持有自己的 `ProcessTree`，观察 `ctx.cancelled()` 和 `SessionLifecycle::closing()`；`ctx.effect` 登记等待该跟踪器的卸载清理函数。`spawn` 之前在登记表的锁内读取调用的取消令牌、本代的取消令牌和 Session 阶段，卸载清理函数在同一把锁内关闭跟踪器。`SessionLifecycle::take_hold()` 返回的 `SessionHold` 也在那里取得，保存在运行的登记项中，任务在运行的最后一个事实之后清除该登记项 |
 | 记录的输入（A.3） | `TreeCommands::get(branch_id)?.input(..)` |
 | 进程日志 | `tracing` span `shell.run`，带 `session_id`、`branch_id` 与 `run_id`，运行结束时记录 `outcome` |
 
 ```rust
-// shell.run before the spawn: the build ends when the call's token fires.
-let (spec, _) = tokio::select! {
+// shell.run 在 spawn 之前：准备在调用的令牌触发时结束。
+tokio::select! {
     biased;
     _ = token.cancelled() => return Err(RpcError::interrupted()),
-    built = platform.build_process_spec(&command, &cwd) => built.map_err(unavailable)?,
-};
+    _ = prepare => {}
+}
+// 注册表条目写入之后：由 host 启动任务。
+let reply = platform.spawn(SpawnRequest {
+    task_id, command, cwd, workspace: cwd.clone(), roots: Vec::new(),
+    output_dir, timeout_ms: None, confine: SpawnConfine::None,
+    stdin: SpawnStdin::Null, stderr: SpawnStderr::Merge,
+    env: Default::default(), remove_env_prefixes: Vec::new(),
+    program: None, args: Vec::new(),
+}).await.map_err(spawn_failed)?;
 // Once the run task has started in ShellInput's tracker: the call waits for
 // the run's reply and stops waiting when its token fires.
 tokio::select! {
