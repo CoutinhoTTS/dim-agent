@@ -441,14 +441,19 @@ impl Job {
 
 impl Schedule {
     /// The canonical display text reported beside the structured schedule
-    /// (A.1): fixed English, derived, never stored.
+    /// (A.1): fixed English, derived, never stored. A cron expression's
+    /// whitespace-separated fields are joined with single spaces, so the
+    /// documented one-line text cannot inherit a control character from the
+    /// stored expression.
     fn canonical_text(&self) -> String {
         match self {
-            Self::Cron(CronSchedule {
-                cron,
-                tz: Some(zone),
-            }) => format!("cron {cron} in {zone}"),
-            Self::Cron(CronSchedule { cron, tz: None }) => format!("cron {cron}"),
+            Self::Cron(CronSchedule { cron, tz }) => {
+                let fields = cron.split_whitespace().collect::<Vec<_>>().join(" ");
+                match tz {
+                    Some(zone) => format!("cron {fields} in {zone}"),
+                    None => format!("cron {fields}"),
+                }
+            }
             Self::Every(EverySchedule { every_minutes: 1 }) => "every 1 minute".to_owned(),
             Self::Every(EverySchedule { every_minutes }) => {
                 format!("every {every_minutes} minutes")

@@ -214,8 +214,9 @@ async fn jobs_are_saved_with_revisions_toggled_and_deleted_through_the_namespace
 }
 
 /// The canonical display text beside the structured schedule for every form
-/// (A.1): the text is derived, and a save or an update never changes the
-/// structured value into something else.
+/// (A.1): the text is derived and one line, a cron expression's fields are
+/// joined with single spaces, and a save or an update never changes the
+/// structured value.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn every_schedule_form_reports_its_canonical_text_beside_the_schedule() {
     let home = home();
@@ -231,6 +232,21 @@ async fn every_schedule_form_reports_its_canonical_text_beside_the_schedule() {
         (
             json!({"cron": "0 9 * * 1-5"}),
             json!({"cron": "0 9 * * 1-5"}),
+            "cron 0 9 * * 1-5",
+        ),
+        (
+            json!({"cron": "0 9 * * 1-5\n", "tz": "Asia/Shanghai"}),
+            json!({"cron": "0 9 * * 1-5\n", "tz": "Asia/Shanghai"}),
+            "cron 0 9 * * 1-5 in Asia/Shanghai",
+        ),
+        (
+            json!({"cron": "0 9 * *\n1-5"}),
+            json!({"cron": "0 9 * *\n1-5"}),
+            "cron 0 9 * * 1-5",
+        ),
+        (
+            json!({"cron": "0 9 * *\r1-5"}),
+            json!({"cron": "0 9 * *\r1-5"}),
             "cron 0 9 * * 1-5",
         ),
         (
