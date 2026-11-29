@@ -1245,7 +1245,12 @@ async fn an_empty_relay_modalities_array_is_the_undeclared_value() {
             "contextWindow":64000,"maxOutputTokens":8000}},
         {"id":"zzzz-relay-nested-vision","dim":{"id":"zzzz-relay-nested-vision",
             "endpoint_type":"openai","capabilities":{"vision":true},
-            "contextWindow":64000,"maxOutputTokens":8000}}
+            "contextWindow":64000,"maxOutputTokens":8000}},
+        {"id":"deepseek-flash","dim":{"id":"deepseek-flash","endpoint_type":"openai",
+            "vision":false,"modalities":[],"contextWindow":1000000,"maxOutputTokens":1000000}},
+        {"id":"google/gemini-2.5-flash","dim":{"id":"google/gemini-2.5-flash",
+            "endpoint_type":"openai","vision":false,
+            "contextWindow":1048576,"maxOutputTokens":65536}}
     ]}));
     let home = home();
     let Process { root, providers } = process(&home).await;
@@ -1277,6 +1282,10 @@ async fn an_empty_relay_modalities_array_is_the_undeclared_value() {
     // nested `vision` flag (#1980).
     assert_eq!(modalities("zzzz-relay-nested"), ["text", "image"]);
     assert_eq!(modalities("zzzz-relay-nested-vision"), ["text", "image"]);
+    // An explicit `vision: false` denies image input, so neither an empty nor
+    // an absent array takes the row's set (#1980).
+    assert_eq!(modalities("deepseek-flash"), ["text"]);
+    assert_eq!(modalities("google/gemini-2.5-flash"), ["text"]);
     root.shutdown().await.unwrap();
     std::fs::remove_dir_all(home).unwrap();
 }

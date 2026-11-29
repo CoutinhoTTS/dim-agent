@@ -604,7 +604,7 @@ impl BundledCatalog {
             entry.capabilities.modalities = effective_modalities(
                 declared_modalities(input),
                 &found.capabilities.modalities,
-                Some(entry.capabilities.vision),
+                declared_vision(input),
             );
             let metadata = entry.metadata.get_or_insert_default();
             metadata.metadata_source = Some(pid.clone());
@@ -1075,7 +1075,7 @@ fn descriptor_entry(
     if let Some(v) = input.get("vision").and_then(Value::as_bool) {
         caps.vision = v;
     }
-    caps.modalities = effective_modalities(declared_modalities(input), &[], Some(caps.vision));
+    caps.modalities = effective_modalities(declared_modalities(input), &[], declared_vision(input));
     if let Some(r) = &reasoning {
         caps.reasoning = r.supported;
     }
@@ -1331,11 +1331,27 @@ pub fn declared_modalities(input: &Map<String, Value>) -> Option<Vec<String>> {
     .find(|modalities| !modalities.is_empty())
 }
 
+/// The `vision` flag a model descriptor states, from its own top level or the
+/// nested `capabilities` object, or `None` when it states none. This is the
+/// descriptor's statement, not the flag it inherits from the row it identifies:
+/// an explicit denial keeps the row from lending it image input (#1980).
+pub fn declared_vision(input: &Map<String, Value>) -> Option<bool> {
+    input
+        .get("vision")
+        .or_else(|| {
+            input
+                .get("capabilities")
+                .and_then(|capabilities| capabilities.get("vision"))
+        })
+        .and_then(Value::as_bool)
+}
+
 /// The input modalities an entry ends up declaring (#1980). A descriptor's
-/// non-empty array is its own statement and stays. Otherwise the identified
-/// row's set applies, and only a model no row declares takes the set its
-/// `vision` flag implies: `["text", "image"]` when it accepts images and
-/// `["text"]` otherwise.
+/// non-empty array is its own statement and stays. A descriptor that states
+/// `vision: false` denies image input, so the identified row may not lend it
+/// one and the set is `["text"]`. Otherwise the row's set applies, and only a
+/// model no row declares takes the set its `vision` flag implies:
+/// `["text", "image"]` when it accepts images and `["text"]` otherwise.
 pub fn effective_modalities(
     declared: Option<Vec<String>>,
     bundled: &[String],
@@ -1343,6 +1359,9 @@ pub fn effective_modalities(
 ) -> Vec<String> {
     if let Some(declared) = declared {
         return declared;
+    }
+    if vision == Some(false) {
+        return vec!["text".into()];
     }
     if !bundled.is_empty() {
         return bundled.to_vec();

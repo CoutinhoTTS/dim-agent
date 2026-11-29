@@ -330,6 +330,41 @@ fn a_nested_declaration_survives_an_empty_top_level_modalities_array() {
     assert_eq!(vision.capabilities.modalities, ["text", "image"]);
 }
 
+/// A descriptor that states `vision: false` denies image input, so an empty or
+/// absent `modalities` array may not take the identified row's set: the model
+/// reads as text-only, while a non-empty array it states itself stays (#1980).
+#[test]
+fn an_explicit_vision_false_keeps_the_row_from_lending_modalities() {
+    let catalog = catalog(json!([vendor(
+        "acme",
+        json!([with_vision(
+            row("acme-vision", "Acme Vision", 400_000, 128_000),
+            &["text", "image", "audio"],
+        )]),
+    )]));
+    let provider = ProviderProjection {
+        provider_id: "acme".into(),
+        source: Some(ModelSource::Custom),
+        ..Default::default()
+    };
+    for descriptor in [
+        json!({ "id": "acme-vision", "vision": false, "modalities": [] }),
+        json!({ "id": "acme-vision", "vision": false }),
+        json!({ "id": "acme-vision", "vision": false, "capabilities": { "modalities": [] } }),
+    ] {
+        let entry = catalog.project(&provider, &descriptor).unwrap();
+        assert_eq!(entry.capabilities.modalities, ["text"], "{descriptor}");
+        assert!(!entry.capabilities.vision, "{descriptor}");
+    }
+    let declared = catalog
+        .project(
+            &provider,
+            &json!({ "id": "acme-vision", "vision": false, "modalities": ["text", "image"] }),
+        )
+        .unwrap();
+    assert_eq!(declared.capabilities.modalities, ["text", "image"]);
+}
+
 /// The shipped `deepseek-v4.1-flash` row declares image input, and the live
 /// descriptor that reported the empty array is the account catalog's own
 /// listing: the model the catalog snapshot serves keeps the row's set (#1980).
