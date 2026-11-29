@@ -2420,3 +2420,21 @@ async fn node_object_faces_use_session_and_branch_owners_across_the_bridge() {
     assert_eq!(ended["result"], stopped["result"]);
     shell.shutdown().await;
 }
+
+#[tokio::test]
+async fn a_missing_working_directory_is_reported_as_cwd_not_found() {
+    let missing = std::env::temp_dir().join(format!("dim-missing-cwd-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&missing).unwrap();
+    let mut shell = Shell::launch_with(json!({"cwd": missing})).await;
+    std::fs::remove_dir_all(&missing).unwrap();
+    let reply = shell.run("missing", "true", "private").await;
+    assert_eq!(app_error(&reply), "shell_unavailable", "{reply}");
+    assert!(
+        reply["error"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("cwd_not_found: "),
+        "{reply}"
+    );
+    shell.shutdown().await;
+}
