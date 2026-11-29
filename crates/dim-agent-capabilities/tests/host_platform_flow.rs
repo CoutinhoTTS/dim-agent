@@ -4,7 +4,14 @@ use dim_agent_capabilities::execution_settings::{ExecutionSettings, ExecutionSet
 use dim_agent_capabilities::host_platform::*;
 use dim_agent_capabilities::toolchain::{InstalledToolchain, ToolchainSourceHost};
 use rutis::host::CtxHost;
-use std::{ffi::OsString, io::Read, os::unix::ffi::OsStrExt, path::PathBuf, time::Duration};
+use std::{
+    ffi::OsString,
+    io::Read,
+    os::fd::{AsRawFd, FromRawFd},
+    os::unix::ffi::OsStrExt,
+    path::PathBuf,
+    time::Duration,
+};
 use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 
@@ -22,10 +29,13 @@ fn alive(pid: i32) -> bool {
 
 /// A FIFO every confined script opens and every descendant inherits: its pid
 /// line proves the grandchild was forked, and EOF proves the last writer ended.
+/// The read end is nonblocking and every read is bounded, so a writer that
+/// never opens or never closes fails the test without an outer timeout.
+const FIXTURE_BOUND: Duration = Duration::from_secs(5);
 struct Health {
     fifo: PathBuf,
-    pid: tokio::sync::oneshot::Receiver<i32>,
-    ended: tokio::task::JoinHandle<()>,
+    pid: tokio::sync::oneshot::Receiver<Result<i32, String>>,
+    ended: tokio::sync::oneshot::Receiver<Result<(), String>>,
 }
 impl Health {
     fn start(directory: &std::path::Path) -> Self {
@@ -41,17 +51,29 @@ impl Health {
             std::io::Error::last_os_error()
         );
         let (pid, received) = tokio::sync::oneshot::channel();
+        let (done, ended) = tokio::sync::oneshot::channel();
         let reading = fifo.clone();
-        let ended = tokio::task::spawn_blocking(move || {
-            let mut file = std::fs::File::open(&reading).expect("the script opens the channel");
-            let mut line = Vec::new();
-            let mut byte = [0u8; 1];
-            while file.read(&mut byte).unwrap() == 1 && byte[0] != b'\n' {
-                line.push(byte[0]);
+        tokio::task::spawn_blocking(move || {
+            let (mut reader, keep) = match open_channel(&reading) {
+                Ok(channel) => channel,
+                Err(error) => {
+                    let _ = pid.send(Err(error.clone()));
+                    let _ = done.send(Err(error));
+                    return;
+                }
+            };
+            match read_pid(&mut reader, &reading) {
+                Ok(child) => {
+                    drop(keep);
+                    let _ = pid.send(Ok(child));
+                    let _ = done.send(read_eof(&mut reader, &reading));
+                }
+                Err(error) => {
+                    drop(keep);
+                    let _ = pid.send(Err(error.clone()));
+                    let _ = done.send(Err(error));
+                }
             }
-            let _ = pid.send(String::from_utf8(line).unwrap().trim().parse().unwrap());
-            let mut rest = Vec::new();
-            file.read_to_end(&mut rest).unwrap();
         });
         Self {
             fifo,
@@ -64,25 +86,114 @@ impl Health {
     }
     /// The grandchild's pid, once the script wrote it.
     async fn spawned(&mut self) -> i32 {
-        tokio::time::timeout(Duration::from_secs(5), &mut self.pid)
+        (&mut self.pid)
             .await
-            .unwrap_or_else(|_| panic!("the script never opened {}", self.fifo.display()))
-            .unwrap()
+            .expect("the health reader ended")
+            .unwrap_or_else(|error| panic!("{error}"))
     }
     /// EOF: every writer of the channel ended.
     async fn ended(self) {
-        let Self { fifo, ended, .. } = self;
-        let started = std::time::Instant::now();
-        tokio::time::timeout(Duration::from_secs(5), ended)
+        self.ended
             .await
-            .unwrap_or_else(|_| {
-                panic!(
-                    "a process still held {} after {:?}",
-                    fifo.display(),
-                    started.elapsed()
-                )
-            })
-            .unwrap();
+            .expect("the health reader ended")
+            .unwrap_or_else(|error| panic!("{error}"))
+    }
+}
+
+/// Opens the FIFO's nonblocking read end and a writer that keeps it open until
+/// the pid line arrives, so a writerless FIFO cannot look like an early EOF.
+fn open_channel(path: &std::path::Path) -> Result<(std::fs::File, std::fs::File), String> {
+    let reader = open_fifo(path, libc::O_RDONLY | libc::O_NONBLOCK)?;
+    let keep = open_fifo(path, libc::O_WRONLY | libc::O_NONBLOCK)?;
+    Ok((reader, keep))
+}
+
+fn open_fifo(path: &std::path::Path, flags: libc::c_int) -> Result<std::fs::File, String> {
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    // SAFETY: open reads only the path and returns a fresh descriptor.
+    let fd = unsafe { libc::open(name.as_ptr(), flags | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return Err(format!(
+            "open {}: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    // SAFETY: fd is a fresh descriptor owned by this file.
+    Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+}
+
+/// Whether the descriptor is readable before `deadline`.
+fn readable(file: &std::fs::File, deadline: std::time::Instant) -> bool {
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        let mut poll = libc::pollfd {
+            fd: file.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: poll only reads the descriptor set.
+        let ready =
+            unsafe { libc::poll(&mut poll, 1, remaining.as_millis().max(1) as libc::c_int) };
+        if ready > 0 {
+            return true;
+        }
+        if ready < 0 {
+            let error = std::io::Error::last_os_error();
+            assert_eq!(
+                error.kind(),
+                std::io::ErrorKind::Interrupted,
+                "poll the health channel: {error}"
+            );
+        }
+    }
+}
+
+fn read_pid(file: &mut std::fs::File, path: &std::path::Path) -> Result<i32, String> {
+    let deadline = std::time::Instant::now() + FIXTURE_BOUND;
+    let mut line = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        if !readable(file, deadline) {
+            return Err(format!(
+                "{} held no pid line within {FIXTURE_BOUND:?}",
+                path.display()
+            ));
+        }
+        match file.read(&mut byte) {
+            Ok(0) => return Err(format!("{} closed before the pid line", path.display())),
+            Ok(_) if byte[0] == b'\n' => break,
+            Ok(_) => line.push(byte[0]),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(error) => return Err(format!("read {}: {error}", path.display())),
+        }
+    }
+    String::from_utf8(line)
+        .map_err(|error| format!("{} held a non-UTF-8 pid: {error}", path.display()))?
+        .trim()
+        .parse()
+        .map_err(|error| format!("{} held no pid: {error}", path.display()))
+}
+
+fn read_eof(file: &mut std::fs::File, path: &std::path::Path) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + FIXTURE_BOUND;
+    let mut buffer = [0u8; 4096];
+    loop {
+        if !readable(file, deadline) {
+            return Err(format!(
+                "a process still held {} after {FIXTURE_BOUND:?}",
+                path.display()
+            ));
+        }
+        match file.read(&mut buffer) {
+            Ok(0) => return Ok(()),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(error) => return Err(format!("read {}: {error}", path.display())),
+        }
     }
 }
 
