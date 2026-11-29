@@ -368,45 +368,35 @@ async fn a_child_ask_user_waits_and_returns_the_answer() {
     })
     .await
     .expect("the child ask_user batch is committed");
-    // The published batch precedes the Questions waiter's registration, so the
-    // pending lookup is retried until this request and call are answerable.
+    // The published batch is the history evidence, not readiness: the Questions
+    // waiter registers after the fact, so the answer is retried while the call
+    // is not pending yet, under a bounded deadline.
+    let answer = json!({
+        "sessionId": session.id(),
+        "branchId": "main",
+        "requestId": request_id,
+        "callId": call_id,
+        "answers": [{"questionId": "q", "selected": ["A"]}],
+    });
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
-        let pending = session
-            .session_service::<SessionMethods>()
-            .unwrap()
-            .provider("session.question.pending")
-            .unwrap()
-            .accept(
-                "session.question.pending".into(),
-                json!({"sessionId": session.id(), "branchId": "main"}),
-                None,
-                CancellationToken::new(),
-                |_| {},
-            )
-            .unwrap();
-        let pending = pending.reply.await.unwrap().unwrap();
-        if pending["batches"].to_string().contains(&call_id) {
-            break;
+        match respond(&session, answer.clone()).await {
+            Ok(_) => break,
+            Err(error)
+                if error
+                    .data
+                    .as_ref()
+                    .is_some_and(|data| data.app_error == "question_not_pending") =>
+            {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "the child ask_user batch becomes answerable: {error:?}"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(error) => panic!("the answer is accepted: {error:?}"),
         }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "the child ask_user batch becomes answerable: {pending}"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    respond(
-        &session,
-        json!({
-            "sessionId": session.id(),
-            "branchId": "main",
-            "requestId": request_id,
-            "callId": call_id,
-            "answers": [{"questionId": "q", "selected": ["A"]}],
-        }),
-    )
-    .await
-    .unwrap();
     let result = result(&session, "c1").await;
     let value: serde_json::Value = serde_json::from_str(text(&result)).unwrap();
     assert_eq!(
