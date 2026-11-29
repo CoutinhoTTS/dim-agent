@@ -469,26 +469,37 @@ async fn local_events(session: &Session) -> Vec<Arc<AgentEvent>> {
     branch_events(session, "main", ..).await.unwrap()
 }
 
+/// Waits until `done` holds over the facts `main` published, waking on the
+/// branch's next publication instead of polling. The subscription is taken
+/// before the first read, so a publication between the read and the await is
+/// not lost.
 async fn until(
     session: &Session,
     what: &str,
     done: impl Fn(&[Arc<AgentEvent>]) -> bool,
 ) -> Vec<Arc<AgentEvent>> {
+    let mut published = session
+        .publication("main")
+        .expect("main is a published line")
+        .watch();
     tokio::time::timeout(FLOW_GUARD, async {
-        for _ in 0..1500 {
+        loop {
             let events = local_events(session).await;
             if done(&events) {
                 return events;
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            if published.changed().await.is_err() {
+                panic!("the branch closed while waiting for {what}: {events:#?}");
+            }
         }
-        panic!(
-            "timed out waiting for {what}: {:#?}",
-            local_events(session).await
-        );
     })
     .await
-    .unwrap_or_else(|_| panic!("timed out waiting for {what}: the timeline query did not answer"))
+    .unwrap_or_else(|_| {
+        panic!(
+            "timed out waiting for {what}: no publication at sequence {} for {FLOW_GUARD:?}",
+            published.borrow().0
+        )
+    })
 }
 
 fn results(events: &[Arc<AgentEvent>]) -> Vec<ToolResult> {
@@ -776,11 +787,10 @@ fn exit_drains_output_even_when_offload_is_slow() {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
             }).await;
-            tokio::time::sleep(Duration::from_millis(250)).await;
+            produced.expect("all output must reach the pipe before releasing offload");
             *released.0.lock().unwrap() = true;
             released.1.notify_one();
             occupied.await.unwrap();
-            produced.expect("all output must reach the pipe before releasing offload");
             tokio::time::timeout(FLOW_GUARD, session.idle("main")).await.unwrap().unwrap();
             let results = results(&local_events(&session).await);
             let result = results.last().unwrap();
@@ -2472,6 +2482,10 @@ async fn wait_ends_on_the_matching_completion_not_on_the_input_that_started_the_
 async fn wait_ends_on_a_steer_or_a_stop_and_refuses_a_second_wait() {
     let harness = Harness::new(platform(&[]).await, Hook::None).await;
     let session = harness.session().await;
+    let mut waiter = session
+        .service::<wait::Wait>("main")
+        .unwrap()
+        .subscription();
     harness
         .run(&session, &[("wait", json!({"timeoutMs": 20000}))])
         .await;
@@ -2479,7 +2493,7 @@ async fn wait_ends_on_a_steer_or_a_stop_and_refuses_a_second_wait() {
         count(events, "step/tool-call") == 1
     })
     .await;
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    waiter.subscribed().await;
     session
         .submit("steer".into(), InputMode::Steer, "main")
         .await
@@ -2488,6 +2502,10 @@ async fn wait_ends_on_a_steer_or_a_stop_and_refuses_a_second_wait() {
     assert_eq!(wait_texts(&events)[0], "wait ended: steer");
     session.idle("main").await.unwrap();
 
+    let mut waiter = session
+        .service::<wait::Wait>("main")
+        .unwrap()
+        .subscription();
     harness
         .run(
             &session,
@@ -2501,7 +2519,7 @@ async fn wait_ends_on_a_steer_or_a_stop_and_refuses_a_second_wait() {
         count(events, "step/tool-call") == 2
     })
     .await;
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    waiter.subscribed().await;
     session.stop("main", "user stop".into()).await.unwrap();
     let events = until(&session, "stop", |events| wait_texts(events).len() == 3).await;
     let mut texts = wait_texts(&events)[1..].to_vec();
@@ -2683,6 +2701,8 @@ async fn wait_reports_a_task_whose_notice_the_model_already_read() {
 async fn wait_reload_settles_the_tool_call_without_a_user_stop() {
     let harness = Harness::new(platform(&[]).await, Hook::None).await;
     let session = harness.session().await;
+    let old = session.service::<wait::Wait>("main").unwrap();
+    let mut waiter = old.subscription();
     harness
         .run(&session, &[("wait", json!({"timeoutMs": 60000}))])
         .await;
@@ -2690,8 +2710,7 @@ async fn wait_reload_settles_the_tool_call_without_a_user_stop() {
         count(events, "step/tool-call") == 1
     })
     .await;
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    let old = session.service::<wait::Wait>("main").unwrap();
+    waiter.subscribed().await;
     assert_eq!(
         old.wait(None, 0, Arc::new(|| Box::pin(std::future::pending())))
             .await,
