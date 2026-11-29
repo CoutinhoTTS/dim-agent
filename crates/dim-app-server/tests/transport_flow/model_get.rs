@@ -1076,6 +1076,94 @@ async fn a_reloading_active_line_keeps_its_error() {
     server.join().await.unwrap();
 }
 
+/// A rebuild cancelled because its line is closing is not a build failure:
+/// the close supersedes the remount, so the shutdown must join without an
+/// error. The reload's remount is held before it restores, so the change
+/// committed in the window is the one its restore replays into a recovery
+/// write; the close is then held past its Closing phase, so the publish wait
+/// of that write is already racing the closing line when the close moves on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rebuild_cancelled_by_shutdown_is_not_an_error() {
+    let tools = ToolReload::default();
+    let probe = Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new()));
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(Arc::new(
+        dim_agent_runtime::MemoryTimelineStore::default(),
+    )));
+    defaults::install(&mut builder);
+    defaults::mock_model_hosts(&mut builder);
+    tools.install(&mut builder, Arc::new(MockTools));
+    timeline_probe(probe.clone())(&mut builder);
+    let server = serve(
+        builder,
+        ServerConfig {
+            unix_path: Some(std::path::PathBuf::from("/tmp").join(format!(
+                "dim-model-get-rebuild-{}/server.sock",
+                uuid::Uuid::new_v4()
+            ))),
+            websocket_address: None,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let mut client = Client::new_version(&server, false, 3).await;
+    let created = client.rpc("session.create", create()).await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    session.idle("main").await.unwrap();
+    adopt(&session, "main", "alpha").await;
+
+    let gate = tools.hold_next();
+    let restart = tokio::spawn({
+        let tools = tools.clone();
+        async move { tools.restart().await }
+    });
+    let mut reloading = None;
+    for _ in 0..64 {
+        let reply = read(&mut client, &id, "main", None).await;
+        if let Some(error) = reply.get("error") {
+            reloading = Some(error.clone());
+            break;
+        }
+    }
+    let reloading = reloading.expect("a read observed the reload");
+    assert_eq!(
+        reloading["data"]["appError"], "service_reloading",
+        "{reloading}"
+    );
+    let mut held = dim_agent_capabilities::prompt::testing::hold_rebuild(&id, "main");
+    gate.notify_one();
+    restart.await.unwrap();
+    held.arrived().await;
+
+    // The remount is parked before its restore: this change is the one the
+    // restore replays, so the mount takes the recovery-write path.
+    let timeline = probe
+        .lock()
+        .unwrap()
+        .get("main")
+        .cloned()
+        .expect("the line's Timeline");
+    pending_prompt_change(&timeline, "main");
+
+    let mut held_close = dim_agent_runtime::testing::hold_close(&id, "main");
+    let closing = tokio::spawn({
+        let session = session.clone();
+        async move { session.close().await }
+    });
+    held_close.arrived().await;
+    held.release();
+    held_close.release();
+    let closed = closing.await.unwrap();
+
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+    assert!(closed.is_ok(), "{closed:?}");
+}
+
 /// `session.history` over the main line, paged through.
 async fn history_events(client: &mut Client, session: &str) -> Vec<Value> {
     let mut events = Vec::new();

@@ -974,6 +974,9 @@ impl DynPlugin for PromptPlugin {
                 },
             )?;
             let projected_through = timeline.sequence();
+            #[cfg(feature = "testing")]
+            testing::rebuild_stopped(&service.identity.session_id, &service.identity.branch_id)
+                .await;
             let projection = recovery::Projection::restore(&service, projected_through).await?;
             state.set(projection.snapshot.clone());
             *service.projection.lock().unwrap() = projection;
