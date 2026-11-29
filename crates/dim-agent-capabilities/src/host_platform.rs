@@ -33,6 +33,8 @@ mod exec_shell_settings;
 mod isolation;
 pub(crate) mod output;
 mod task;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
 
 pub(crate) use task::{OutputRecord, TaskKind, TaskRecord, TaskStatus, Terminal};
 
