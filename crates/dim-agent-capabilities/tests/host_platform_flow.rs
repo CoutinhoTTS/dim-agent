@@ -157,17 +157,18 @@ fn read_pid(file: &mut std::fs::File, path: &std::path::Path) -> Result<i32, Str
     let mut line = Vec::new();
     let mut byte = [0u8; 1];
     loop {
-        if !readable(file, deadline) {
-            return Err(format!(
-                "{} held no pid line within {FIXTURE_BOUND:?}",
-                path.display()
-            ));
-        }
         match file.read(&mut byte) {
             Ok(0) => return Err(format!("{} closed before the pid line", path.display())),
             Ok(_) if byte[0] == b'\n' => break,
             Ok(_) => line.push(byte[0]),
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                if !readable(file, deadline) {
+                    return Err(format!(
+                        "{} held no pid line within {FIXTURE_BOUND:?}",
+                        path.display()
+                    ));
+                }
+            }
             Err(error) => return Err(format!("read {}: {error}", path.display())),
         }
     }
@@ -182,16 +183,17 @@ fn read_eof(file: &mut std::fs::File, path: &std::path::Path) -> Result<(), Stri
     let deadline = std::time::Instant::now() + FIXTURE_BOUND;
     let mut buffer = [0u8; 4096];
     loop {
-        if !readable(file, deadline) {
-            return Err(format!(
-                "a process still held {} after {FIXTURE_BOUND:?}",
-                path.display()
-            ));
-        }
         match file.read(&mut buffer) {
             Ok(0) => return Ok(()),
             Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                if !readable(file, deadline) {
+                    return Err(format!(
+                        "a process still held {} after {FIXTURE_BOUND:?}",
+                        path.display()
+                    ));
+                }
+            }
             Err(error) => return Err(format!("read {}: {error}", path.display())),
         }
     }
