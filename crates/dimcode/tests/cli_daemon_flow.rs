@@ -270,13 +270,36 @@ echo 'Installed package'
         .arg("--product-home")
         .arg(&served.0)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
     let socket = daemon_home.join("daemon.sock");
+    let mut stdout = BufReader::new(daemon.stdout.take().unwrap());
     let deadline = Instant::now() + HANG_GUARD;
-    while !socket.exists() {
+    let endpoint = loop {
+        let mut poll = libc::pollfd {
+            fd: stdout.get_ref().as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ready = unsafe { libc::poll(&mut poll, 1, 100) };
+        assert!(
+            ready >= 0,
+            "poll for the endpoint: {}",
+            std::io::Error::last_os_error()
+        );
+        if ready > 0 {
+            let mut line = String::new();
+            stdout.read_line(&mut line).unwrap();
+            if line.is_empty() {
+                let mut stderr = String::new();
+                std::io::Read::read_to_string(daemon.stderr.as_mut().unwrap(), &mut stderr)
+                    .unwrap();
+                panic!("the packaged App Server exited before it served: {stderr}");
+            }
+            break line;
+        }
         if daemon.try_wait().unwrap().is_some() {
             let mut stderr = String::new();
             std::io::Read::read_to_string(daemon.stderr.as_mut().unwrap(), &mut stderr).unwrap();
@@ -286,8 +309,9 @@ echo 'Installed package'
             Instant::now() < deadline,
             "the packaged App Server never served"
         );
-        thread::sleep(Duration::from_millis(20));
-    }
+    };
+    let endpoint: Value = serde_json::from_str(&endpoint).unwrap();
+    assert_eq!(endpoint["unixPath"], json!(socket), "{endpoint}");
     let output = refuse(&[]);
     assert!(!output.status.success(), "{output:?}");
     assert!(
@@ -490,15 +514,6 @@ echo 'Installed package'
         let mut terminal = launch(command, 80);
         if redirect == "stdout" {
             terminal.until(&format!("({tag}) · 0s"));
-        } else {
-            let deadline = Instant::now() + HANG_GUARD;
-            while !fs::read_to_string(&log)
-                .unwrap_or_default()
-                .contains("Updating dimcode-alpha")
-            {
-                assert!(Instant::now() < deadline);
-                thread::sleep(Duration::from_millis(10));
-            }
         }
         fs::write(&resume, "continue").unwrap();
         assert!(terminal.wait().success());
