@@ -2122,9 +2122,21 @@ async fn input_and_withdraw_reply_publication_unknown_when_the_store_fails_the_w
         "main",
         "input/message",
     );
-    let written = sessions
-        .line(&at, "input", json!([input_message(&lost)]))
-        .await;
+    // A reply that waited for publication would wait on this held writer, and
+    // the hold is only released below: the reply gets its own deadline so a
+    // regression reports there and releases the writer instead of hanging.
+    let written = match tokio::time::timeout(
+        GUARD,
+        sessions.line(&at, "input", json!([input_message(&lost)])),
+    )
+    .await
+    {
+        Ok(reply) => reply,
+        Err(_) => {
+            held_publication.release();
+            panic!("the input reply does not arrive while its publication is held");
+        }
+    };
     assert_eq!(written["ok"], json!(true), "{written}");
     let sequence = written["value"]["event"]["sequence"].as_u64().unwrap();
     guarded("the failed publication is held", held_publication.arrived()).await;
