@@ -2881,13 +2881,16 @@ async fn cancelling_covers_before_start_a_run_and_a_terminal_task() {
         gate: Some(gate.clone()),
         ..Default::default()
     });
+    // The worker can enter the adapter wait before the submit reply arrives,
+    // so the baseline is read before the submit; the cancel must reach the same
+    // task either way.
+    let waits = fixture.waits();
     let task = submit_task(
         &mut client,
         json!({"category": "image", "operation": "generate", "params": {"prompt": "r"}}),
     )
     .await;
     let task_id = task["task_id"].as_str().unwrap().to_owned();
-    let waits = fixture.waits();
     until(
         &fixture.activity(),
         "the adapter to be asked to wait",
@@ -4061,6 +4064,7 @@ async fn a_direct_realtime_session_passes_its_connection_through_and_expires() {
     });
     let opened = open_realtime(&mut client, "voice", json!({})).await;
     let id = opened["connectionId"].as_str().unwrap().to_owned();
+    let (channel, ..) = fixture.realtime_open();
     assert_eq!(opened["transport"], "direct");
     let connection = &opened["connection"];
     assert_eq!(connection["kind"], "webrtc");
@@ -4080,6 +4084,11 @@ async fn a_direct_realtime_session_passes_its_connection_through_and_expires() {
     assert_eq!(frames[0].1.kind, dim_modality::RealtimeFrameKind::Control);
     let ended = notice(&mut client, "modality.realtime.ended").await;
     assert_eq!(ended["params"]["reason"], "expired");
+    assert_eq!(
+        fixture.realtime_closes(),
+        [channel],
+        "the adapter was asked to close that channel before the end notice"
+    );
     server.shutdown();
     server.join().await.unwrap();
     std::fs::remove_dir_all(home).unwrap();
