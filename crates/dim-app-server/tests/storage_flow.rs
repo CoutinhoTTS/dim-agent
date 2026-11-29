@@ -6008,9 +6008,12 @@ async fn concurrent_and_cancelled_close_waits_for_the_same_durable_round() {
     assert!(!completed);
     drop(cancelled);
     let mut close = Box::pin(store.close());
-    let completed =
-        std::future::poll_fn(|cx| Poll::Ready(close.as_mut().poll(cx).is_ready())).await;
-    assert!(!completed);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(10), close.as_mut())
+            .await
+            .is_err(),
+        "close answered while the durable round was held"
+    );
     store.release_session("session").await.unwrap();
     transaction.commit().unwrap();
     close.await.unwrap();
