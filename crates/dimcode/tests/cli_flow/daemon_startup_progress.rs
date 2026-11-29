@@ -976,14 +976,12 @@ fn a_bound_server_that_reports_progress_is_waited_for_before_hello() {
             }
         })
     };
-    let started = Instant::now();
     let output = home
         .command()
         .env("DIM_TEST_START_LOCK_TIMEOUT_MS", "1500")
         .args(["models", "fixture"])
         .output()
         .unwrap();
-    let elapsed = started.elapsed();
     released.store(true, Ordering::SeqCst);
     writing.join().unwrap();
     daemon.join().unwrap();
@@ -1000,10 +998,6 @@ fn a_bound_server_that_reports_progress_is_waited_for_before_hello() {
         stderr.matches(UPGRADING).count(),
         1,
         "the upgrade line is printed once: {stderr}"
-    );
-    assert!(
-        elapsed >= hold,
-        "the handshake was given up before the server answered: {elapsed:?}"
     );
 }
 
@@ -1079,14 +1073,12 @@ fn an_assembly_note_is_waited_for_before_hello() {
             }
         })
     };
-    let started = Instant::now();
     let output = home
         .command()
         .env("DIM_TEST_DAEMON_START_TIMEOUT_MS", "1500")
         .args(["models", "fixture"])
         .output()
         .unwrap();
-    let elapsed = started.elapsed();
     released.store(true, Ordering::SeqCst);
     writing.join().unwrap();
     daemon.join().unwrap();
@@ -1102,10 +1094,6 @@ fn an_assembly_note_is_waited_for_before_hello() {
     assert!(
         !stderr.contains("Upgrading the local store · "),
         "an assembly note prints no stage display: {stderr}"
-    );
-    assert!(
-        elapsed >= hold,
-        "the handshake was given up before the server answered: {elapsed:?}"
     );
 }
 

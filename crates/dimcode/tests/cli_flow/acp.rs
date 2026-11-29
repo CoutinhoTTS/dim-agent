@@ -3586,7 +3586,10 @@ fn acp_stdio_lody_config_round_trips_with_the_product_daemon() {
         let deadline = Instant::now() + PATIENCE;
         let mut request = loop {
             match endpoint.accept() {
-                Ok((stream, _)) => break BufReader::new(stream),
+                Ok((stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    break BufReader::new(stream);
+                }
                 Err(error)
                     if error.kind() == std::io::ErrorKind::WouldBlock
                         && Instant::now() < deadline =>
@@ -3622,7 +3625,8 @@ fn acp_stdio_lody_config_round_trips_with_the_product_daemon() {
         "session/prompt",
         json!({"sessionId":source,"prompt":[{"type":"text","text":"check startup effort"}]}),
     );
-    assert_eq!(peer.response(3)["result"]["stopReason"], "end_turn");
+    let reply = peer.response(3);
+    assert_eq!(reply["result"]["stopReason"], "end_turn", "{reply}");
     let request = model.join().unwrap();
     assert_eq!(request["reasoning_effort"], "high", "{request}");
     let anchor = peer
