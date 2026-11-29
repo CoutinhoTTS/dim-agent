@@ -22252,6 +22252,37 @@ mod tests {
         }
     }
 
+    /// A deleted clipboard attachment does not reveal the old draft when the
+    /// explicit check reports that DimCode is already up to date.
+    #[test]
+    fn a_deleted_clipboard_attachment_does_not_reveal_the_old_draft() {
+        for fullscreen in [false, true] {
+            let (mut app, sent, _home) = session_with_queue(false, &[]);
+            app.fullscreen = fullscreen;
+            typed(&mut app, "old");
+            let ctrl_o = crate::ui::terminal::KeyEvent::new(KeyCode::Char('o'), Modifiers::CTRL);
+            app.handle(InputEvent::Key(ctrl_o));
+            typed(&mut app, "upd");
+            press(&mut app, KeyCode::Enter);
+            assert!(matches!(sent.borrow().last(), Some(Command::CheckUpdate)));
+
+            let (send, receive) = std::sync::mpsc::channel();
+            app.clipboard = Some(ClipboardRead::Native(receive));
+            send.send(Ok(crate::clipboard::Source::Text("attached".into())))
+                .unwrap();
+            app.tick();
+            app.apply(Update::UpgradeChecked(Ok(None)));
+            for _ in 0.."attached".len() {
+                press(&mut app, KeyCode::Backspace);
+            }
+            assert!(app.composer.is_empty());
+            assert!(
+                !app.composer.palette_open(),
+                "the old draft does not come back after the attachment is deleted"
+            );
+        }
+    }
+
     /// A failed clipboard read during an update check leaves the old Ctrl+O
     /// draft recoverable; a successful read still supersedes it.
     #[test]
