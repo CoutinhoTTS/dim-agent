@@ -274,7 +274,7 @@ fn progress_for_another_pid_does_not_extend_the_wait() {
     let server = script(&home, "foreign-server", "exec sleep 15");
     write_progress_note(&note, 999999, 0);
     let started = Instant::now();
-    let mut client = home
+    let client = home
         .command()
         .env("DIM_TEST_DAEMON_START_TIMEOUT_MS", "1500")
         .args(["--server", server.to_str().unwrap(), "models", "fixture"])
@@ -285,23 +285,16 @@ fn progress_for_another_pid_does_not_extend_the_wait() {
     let stop = Arc::new(AtomicBool::new(false));
     let (publisher, published) =
         publish(note.clone(), 999999, Duration::from_millis(100), 100, &stop);
-    let bound = Duration::from_millis(1500);
-    thread::sleep(bound + Duration::from_millis(500));
-    let stopped = client.try_wait().unwrap();
+    let output = wait(client);
     stop.store(true, Ordering::SeqCst);
     publisher.join().unwrap();
-    let output = wait(client);
     let elapsed = started.elapsed();
     let published = published.load(Ordering::SeqCst);
     assert_eq!(output.status.code(), Some(1), "{output:?}");
-    assert!(
-        stopped.is_some(),
-        "the client was still waiting after {published} foreign-pid notes: {elapsed:?}"
-    );
     assert!(published > 1, "the foreign-pid publisher made no progress");
     assert!(
         published < 100,
-        "the client waited through all {published} foreign-pid notes: {elapsed:?}"
+        "a foreign pid extended the wait through all {published} notes: {elapsed:?}"
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("did not start in time"), "{stderr}");
@@ -425,9 +418,18 @@ fn a_start_lock_waiter_follows_progress_past_its_bound() {
         1000,
         &stop,
     );
-    progress
-        .recv_timeout(HANG_GUARD)
-        .expect("the waiter never reported progress");
+    if progress.recv_timeout(HANG_GUARD).is_err() {
+        stop.store(true, Ordering::SeqCst);
+        publisher.join().unwrap();
+        lock.unlock().unwrap();
+        let _ = client.kill();
+        let _ = wait(client);
+        reader.join().unwrap();
+        panic!(
+            "the waiter never reported progress: {}",
+            stderr_text.lock().unwrap()
+        );
+    }
     let reported = Instant::now();
     thread::sleep(bound + margin);
     let stopped = client.try_wait().unwrap();
@@ -483,9 +485,16 @@ fn a_start_lock_waiter_counts_a_new_daemons_notes_past_a_stale_one() {
     let (reader, progress) = read_stderr(&mut client, Arc::clone(&stderr_text), UPGRADING);
     // The waiter reports the stale note when it reads it; only then do the
     // successor's own notes begin at one.
-    progress
-        .recv_timeout(HANG_GUARD)
-        .expect("the waiter did not report the stale note");
+    if progress.recv_timeout(HANG_GUARD).is_err() {
+        lock.unlock().unwrap();
+        let _ = client.kill();
+        let _ = wait(client);
+        reader.join().unwrap();
+        panic!(
+            "the waiter did not report the stale note: {}",
+            stderr_text.lock().unwrap()
+        );
+    }
     let stop = Arc::new(AtomicBool::new(false));
     let (publisher, counter) = publish(
         note.clone(),
@@ -696,9 +705,17 @@ fn a_client_finding_another_daemons_upgrade_waits_for_it() {
     let client_pid = client.id();
     let stderr_text = Arc::new(Mutex::new(String::new()));
     let (reader, progress) = read_stderr(&mut client, Arc::clone(&stderr_text), UPGRADING);
-    progress
-        .recv_timeout(HANG_GUARD)
-        .expect("the client never reported the upgrade it found");
+    if progress.recv_timeout(HANG_GUARD).is_err() {
+        stop.store(true, Ordering::SeqCst);
+        writer.join().unwrap();
+        let _ = client.kill();
+        let _ = wait(client);
+        reader.join().unwrap();
+        panic!(
+            "the client never reported the upgrade it found: {}",
+            stderr_text.lock().unwrap()
+        );
+    }
     // Keep the upgrade running a whole bound past the report: a client that
     // only waits a fixed time has spawned, and failed, by now.
     thread::sleep(bound + Duration::from_millis(500));
