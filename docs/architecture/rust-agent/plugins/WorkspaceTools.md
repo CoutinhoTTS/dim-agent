@@ -140,11 +140,11 @@ re-reading before retry.
 
 ### Shared command construction and output
 
-Exec uses [`HostPlatform::build_process_spec(command, cwd).await`](HostPlatform.md#command-construction).
+Exec starts commands with [`HostPlatform::spawn`](HostPlatform.md#command-construction).
 HostPlatform owns the shell read, argv, environment and runtime PATH construction;
-exec uses the returned shell for its own policies. Refusals carry named `code`
-and `reason` fields. `cwd` is the resolved working directory, and missing-directory
-errors retain the builder's resolved path without rewriting its message.
+exec reads the shell with `execShell` for its own policies. Refusals carry named
+`code` and `reason` fields. `cwd` is the resolved working directory, and
+missing-directory errors retain the resolved path without rewriting its message.
 
 On macOS/Linux the exec declaration adds HostPlatform's static boundary line
 after its environment line, so it stays stable for the Session. Exec keeps the
