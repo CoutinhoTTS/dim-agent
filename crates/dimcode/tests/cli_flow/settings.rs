@@ -136,6 +136,66 @@ fn set_stdin(home: &Home, source: &str, input: &[u8]) -> Output {
     child.wait_with_output().unwrap()
 }
 
+/// Runs `settings set SOURCE -` on `input` piped through a writer process,
+/// returning the output and whether the writer ever finished: it writes the
+/// completion mark only when the reader drains the pipe, and `input` is far
+/// larger than a pipe holds. A refusal that reads nothing blocks the writer
+/// mid-write, the child's exit kills it, and the mark never appears — so the
+/// mark distinguishes a preflight refusal from input that is actually fed
+/// to the command. `Home` cleans the input and mark up with the rest of the
+/// temporary home.
+fn fed_stdin(home: &Home, source: &str, input: &[u8]) -> (Output, bool) {
+    let content = home.0.join("pipe-input");
+    fs::write(&content, input).unwrap();
+    let mark = home.0.join("pipe-input.done");
+    let filler = editor(
+        home,
+        "filler.sh",
+        "dd if=\"$2\" 2>/dev/null && echo done > \"$1\"",
+    );
+    let mut writer = Command::new(&filler)
+        .arg(&mark)
+        .arg(&content)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdin = Stdio::from(writer.stdout.take().unwrap());
+    let child = command(home)
+        .args(["settings", "set", source, "-"])
+        .stdin(stdin)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    writer.wait().unwrap();
+    (output, mark.exists())
+}
+
+/// The file an error keeps the input in, or none when the error names no
+/// draft: `kept` reads what `Your text is kept in PATH.` leaves on stderr.
+fn kept_path(stderr: &str) -> Option<PathBuf> {
+    stderr
+        .split("Your text is kept in ")
+        .nth(1)
+        .map(|kept| PathBuf::from(kept.trim_end_matches(['.', '\n'])))
+}
+
+/// The home's top level holds no draft `<source>` would redirect outside
+/// `<home>/edit`: a name with `..` or a separator must not move the private
+/// draft next to the home's own files.
+fn escape_drafts(home: &Home, name: &str) -> Vec<PathBuf> {
+    fs::read_dir(&home.0)
+        .unwrap()
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|file| file.starts_with(&format!("{name}-")))
+        })
+        .collect()
+}
+
 /// `--help` states the boundary the command family promises (#2235 §3.7):
 /// `dimcode settings` manages server-shared configuration, while
 /// `<home>/config.json` holds dimcode-TUI visual preferences only. The help
@@ -515,6 +575,193 @@ fn settings_set_reports_the_conflict_and_keeps_stdins_text() {
         fs::read_to_string(&path).unwrap(),
         r#"{"default":"80%"}"#,
         "the stdin draft survives the refusal"
+    );
+}
+
+/// A source whose name is not `[a-z0-9_-]` is not a name the store can hold,
+/// so the command refuses it locally before asking the daemon anything. The
+/// refusal reads no input: the writer never finishes its pipe filling, and
+/// nothing outside `<home>/edit` is created — neither a draft inside it nor
+/// the file `../escape` would redirect next to the home (#2235).
+#[test]
+fn settings_set_refuses_a_malformed_source_without_reading_stdin() {
+    let input = vec![b'x'; 1 << 20];
+    for source in ["../escape", "a/b", "/tmp/x", "Upper"] {
+        let home = Home::new();
+        let daemon = home.daemon(|wire| {
+            hello(wire);
+            drains_without_settings(wire);
+        });
+        let (output, piped) = fed_stdin(&home, source, &input);
+        daemon.join().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{source}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            stderr.contains(&format!("invalid settings source: {source}")),
+            "{source}: {stderr}"
+        );
+        assert!(!stderr.contains("Your text is kept in"), "{stderr}");
+        assert!(!piped, "{source}: the refusal reads no input");
+        assert!(no_drafts(&home), "{source}: no draft is created");
+        assert!(
+            escape_drafts(&home, "escape").is_empty(),
+            "{source}: nothing is written outside the home's edit directory"
+        );
+    }
+}
+
+/// An undeclared source passes the local character check but fails the
+/// declaration lookup: the same preflight refusal, so again no input is read
+/// and no draft exists anywhere (#2235).
+#[test]
+fn settings_set_refuses_an_undeclared_source_without_reading_stdin() {
+    let home = Home::new();
+    let input = vec![b'x'; 1 << 20];
+    let daemon = home.daemon(|wire| {
+        hello(wire);
+        sources(wire, json!([compaction_listing()]));
+        let mut line = String::new();
+        while wire.0.read_line(&mut line).is_ok_and(|read| read > 0) {
+            assert!(
+                !line.contains("\"settings.read\"") && !line.contains("\"settings.update\""),
+                "an undeclared source is neither read nor written: {line}"
+            );
+            line.clear();
+        }
+    });
+    let (output, piped) = fed_stdin(&home, "no-such", &input);
+    daemon.join().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains("unknown settings source: no-such"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("Your text is kept in"), "{stderr}");
+    assert!(!piped, "the refusal reads no input");
+    assert!(no_drafts(&home), "no draft is created");
+}
+
+/// The private edit directory cannot always be created or written — here it
+/// is a plain file, which even root cannot open as a directory. The failure
+/// surfaces with the path it struck, and because the draft is opened before
+/// any input is read, a creation failure reads none of it (#2235).
+#[test]
+fn settings_set_reports_an_unusable_draft_directory_without_reading_stdin() {
+    let home = Home::new();
+    fs::write(home.0.join("edit"), "in the way").unwrap();
+    let input = vec![b'x'; 1 << 20];
+    let daemon = home.daemon(|wire| {
+        hello(wire);
+        sources(wire, json!([compaction_listing()]));
+        drains_without_saving(wire);
+    });
+    let (output, piped) = fed_stdin(&home, "compaction", &input);
+    daemon.join().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains(&home.0.join("edit").display().to_string()),
+        "{stderr}"
+    );
+    assert!(
+        kept_path(&stderr).is_none(),
+        "no draft exists for the error to name: {stderr}"
+    );
+    assert!(!piped, "the failure reads no input");
+}
+
+/// Input that is not UTF-8 cannot name a settings document, but the user
+/// still typed it: the raw bytes are in the draft the error names, exactly
+/// as piped (#2235).
+#[test]
+fn settings_set_keeps_stdin_bytes_that_are_not_utf8() {
+    let home = Home::new();
+    let input = b"\xff\xfe{\n";
+    let daemon = home.daemon(|wire| {
+        hello(wire);
+        sources(wire, json!([compaction_listing()]));
+        drains_without_saving(wire);
+    });
+    let output = set_stdin(&home, "compaction", input);
+    daemon.join().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let path = kept_path(&stderr).unwrap_or_else(|| panic!("{stderr}"));
+    assert!(
+        path.starts_with(home.0.join("edit")),
+        "the draft stays private: {}",
+        path.display()
+    );
+    assert_eq!(
+        fs::read(&path).unwrap(),
+        input,
+        "the draft is the input byte for byte"
+    );
+}
+
+/// Valid UTF-8 that is not JSON is refused the same way: the error names
+/// the draft, whose bytes are the input exactly (#2235).
+#[test]
+fn settings_set_keeps_stdin_bytes_that_are_not_json() {
+    let home = Home::new();
+    let input = b"{broken json\n";
+    let daemon = home.daemon(|wire| {
+        hello(wire);
+        sources(wire, json!([compaction_listing()]));
+        drains_without_saving(wire);
+    });
+    let output = set_stdin(&home, "compaction", input);
+    daemon.join().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let path = kept_path(&stderr).unwrap_or_else(|| panic!("{stderr}"));
+    assert!(
+        path.starts_with(home.0.join("edit")),
+        "the draft stays private: {}",
+        path.display()
+    );
+    assert_eq!(
+        fs::read(&path).unwrap(),
+        input,
+        "the draft is the input byte for byte"
+    );
+}
+
+/// `settings.read` fails after the input is consumed: the refusal reports
+/// the daemon's error and names the draft, which keeps the input byte for
+/// byte, as the conflict refusal does (#2235).
+#[test]
+fn settings_set_keeps_stdin_when_the_document_cannot_be_read() {
+    let home = Home::new();
+    let input = br#"{"default":"80%"}"#;
+    let daemon = home.daemon(|wire| {
+        hello(wire);
+        sources(wire, json!([compaction_listing()]));
+        let request = wire.read("settings.read");
+        wire.send(json!({
+            "jsonrpc": "2.0",
+            "id": request["id"],
+            "error": {
+                "code": -32603,
+                "message": "the settings store cannot be read"
+            }
+        }));
+        drains(wire);
+    });
+    let output = set_stdin(&home, "compaction", input);
+    daemon.join().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("the settings store cannot be read"),
+        "{stderr}"
+    );
+    let path = kept_path(&stderr).unwrap_or_else(|| panic!("{stderr}"));
+    assert_eq!(
+        fs::read(&path).unwrap(),
+        input,
+        "the draft is the input byte for byte"
     );
 }
 
