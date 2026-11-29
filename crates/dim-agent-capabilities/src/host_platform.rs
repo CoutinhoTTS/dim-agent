@@ -258,6 +258,10 @@ pub struct HostFacts {
     /// and file-access facts read this one list.
     pub platform_roots: Vec<PathBuf>,
     pub shell: ShellStatus,
+    /// The switches a started process reads; absent when the platform has none.
+    pub execution: Option<ExecutionSettingsHost>,
+    /// The installed runtimes a started process finds at the end of its PATH.
+    pub toolchain: Option<ToolchainSourceHost>,
 }
 
 impl HostFacts {
@@ -283,6 +287,8 @@ impl HostFacts {
             env,
             platform_roots: platform_roots(),
             shell,
+            execution: None,
+            toolchain: None,
         })
     }
 }
@@ -777,8 +783,8 @@ impl HostPlatform {
             command_shutdown: CancellationToken::new(),
             command_workers: tokio_util::task::TaskTracker::new(),
             stopping: Arc::default(),
-            execution: None,
-            toolchain: None,
+            execution: facts.execution.map(Arc::new),
+            toolchain: facts.toolchain.map(Arc::new),
         })
     }
     /// Uses `host` for the execution switches at each process preparation. The

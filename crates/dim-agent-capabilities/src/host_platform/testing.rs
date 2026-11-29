@@ -20,6 +20,8 @@ impl Default for HostFacts {
                 code: "no_shell",
                 reason: "no shell in this fixture".into(),
             },
+            execution: None,
+            toolchain: None,
         }
     }
 }
