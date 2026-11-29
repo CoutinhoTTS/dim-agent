@@ -2063,7 +2063,6 @@ impl App {
     fn open_palette(&mut self) {
         self.palette_return = None;
         self.pending_menu_return = None;
-        self.palette_stash = None;
         if let Some(draft) = self.composer.take_draft() {
             self.palette_stash = Some(draft);
         }
@@ -3872,7 +3871,12 @@ impl App {
         let escape = matches!(&event, InputEvent::Key(key) if key.code == KeyCode::Esc);
         let outcome = self.handle_input(event);
         self.restore_question();
-        if self.pending_menu_return.is_some() && self.draft_started_during_update() {
+        if self.pending_menu_return.is_some()
+            && self.composer.palette_open()
+            && self.composer.text() == "/"
+        {
+            self.pending_menu_return = None;
+        } else if self.pending_menu_return.is_some() && self.draft_started_during_update() {
             self.abandon_pending_menu_return();
         }
         if self.palette_return.is_some() {
@@ -22350,6 +22354,52 @@ mod tests {
                 "new",
                 "the old result does not replace the new menu's draft"
             );
+        }
+    }
+
+    /// Reopening an empty command bar during an update check keeps the draft
+    /// and token the first bar replaced.
+    #[test]
+    fn an_empty_command_bar_during_an_update_check_keeps_the_old_draft() {
+        for fullscreen in [false, true] {
+            for gesture in ["ctrl_o", "slash"] {
+                for offer in [false, true] {
+                    let (mut app, sent, _home) = session_with_queue(false, &[]);
+                    app.fullscreen = fullscreen;
+                    app.composer.prepend_skill("/skill:review");
+                    typed(&mut app, "keep");
+                    let draft = app.composer.text().to_owned();
+                    let ctrl_o =
+                        crate::ui::terminal::KeyEvent::new(KeyCode::Char('o'), Modifiers::CTRL);
+                    app.handle(InputEvent::Key(ctrl_o));
+                    typed(&mut app, "upd");
+                    press(&mut app, KeyCode::Enter);
+                    assert!(matches!(sent.borrow().last(), Some(Command::CheckUpdate)));
+
+                    if gesture == "ctrl_o" {
+                        app.handle(InputEvent::Key(ctrl_o));
+                    } else {
+                        typed(&mut app, "/");
+                    }
+                    assert!(app.composer.palette_open());
+                    press(&mut app, KeyCode::Esc);
+                    assert!(!app.composer.palette_open());
+                    assert_eq!(app.composer.text(), draft, "the saved draft returns");
+
+                    if offer {
+                        app.apply(Update::UpgradeChecked(Ok(Some(update_offer()))));
+                        assert!(matches!(app.prompt, Some(Prompt::Upgrade(_))));
+                        press(&mut app, KeyCode::Esc);
+                    } else {
+                        app.apply(Update::UpgradeChecked(Ok(None)));
+                    }
+                    assert_eq!(
+                        app.composer.text(),
+                        draft,
+                        "the later result does not clear the restored draft"
+                    );
+                }
+            }
         }
     }
 
