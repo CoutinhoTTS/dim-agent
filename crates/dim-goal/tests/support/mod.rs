@@ -557,8 +557,19 @@ pub async fn wait_facts(
     branch: &str,
     ready: impl Fn(&[Arc<dim_agent_types::AgentEvent>]) -> bool,
 ) -> Vec<Arc<dim_agent_types::AgentEvent>> {
+    wait_facts_within(session, branch, Duration::from_secs(15), ready).await
+}
+
+/// [`wait_facts`] under a caller's own bound, for a step whose waits already
+/// allowed longer than the fixture default.
+pub async fn wait_facts_within(
+    session: &Session,
+    branch: &str,
+    within: Duration,
+    ready: impl Fn(&[Arc<dim_agent_types::AgentEvent>]) -> bool,
+) -> Vec<Arc<dim_agent_types::AgentEvent>> {
     let mut last = String::from("no facts read yet");
-    let waited = tokio::time::timeout(Duration::from_secs(15), async {
+    let waited = tokio::time::timeout(within, async {
         loop {
             let mut published = session.publication(branch).ok().map(|p| p.watch());
             match branch_facts(session, branch).await {
@@ -588,7 +599,9 @@ pub async fn wait_facts(
         }
     })
     .await;
-    waited.unwrap_or_else(|_| panic!("the facts of {branch} never satisfied the wait: {last}"))
+    waited.unwrap_or_else(|_| {
+        panic!("the facts of {branch} never satisfied the wait within {within:?}: {last}")
+    })
 }
 
 /// Waits until a Goal write on `branch` contains `needle`; returns it.

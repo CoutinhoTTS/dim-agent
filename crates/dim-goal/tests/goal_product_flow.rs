@@ -1032,7 +1032,7 @@ async fn goal_on_a_line_behaves_as_on_main() {
         block.marker.contains(r#"kind="continuation""#)
             && after_of(&block.marker).is_some_and(|after| after > operator)
     }
-    let events = wait_facts(&session, &child, |events| {
+    let events = wait_facts_within(&session, &child, Duration::from_secs(20), |events| {
         events
             .iter()
             .filter_map(|event| block_of(event))
