@@ -53,13 +53,27 @@ func (i identity) token() string {
 
 type credential struct{ pin, secret []byte }
 
+// parseCredential reads a token typed by hand: the separators the settings
+// page inserts every four characters are optional, so the grouped form on
+// screen and the compact form on the wire both parse.
 func parseCredential(text string) (credential, error) {
-	parts := strings.Split(strings.ToUpper(strings.TrimSpace(text)), "-")
-	if len(parts) != 3 || parts[0] != "DIM1" {
+	compact := strings.Map(func(r rune) rune {
+		if r == '-' || r == ' ' || r == '_' {
+			return -1
+		}
+		return r
+	}, strings.ToUpper(strings.TrimSpace(text)))
+	const prefix = "DIM1"
+	pinChars, secretChars := encoding.EncodedLen(pinSize), encoding.EncodedLen(secretSize)
+	if !strings.HasPrefix(compact, prefix) {
 		return credential{}, errCredential
 	}
-	pin, e1 := encoding.DecodeString(parts[1])
-	secret, e2 := encoding.DecodeString(parts[2])
+	encoded := compact[len(prefix):]
+	if len(encoded) != pinChars+secretChars {
+		return credential{}, errCredential
+	}
+	pin, e1 := encoding.DecodeString(encoded[:pinChars])
+	secret, e2 := encoding.DecodeString(encoded[pinChars:])
 	if e1 != nil || e2 != nil || len(pin) != pinSize || len(secret) != secretSize {
 		return credential{}, errCredential
 	}

@@ -30,6 +30,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Allow connections to this computer" => "允许其他电脑连接本机",
         "Computer name" => "电脑名称",
         "Sharing token" => "共享 Token",
+        "Addresses" => "地址",
         "Reset sharing token" => "重置共享 Token",
         "Disconnect all shared terminals and issue a new token?" => {
             "断开所有已连接的远程终端并生成新 Token？"

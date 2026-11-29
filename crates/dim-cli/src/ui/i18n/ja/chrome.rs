@@ -29,6 +29,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Allow connections to this computer" => "このコンピューターへの接続を許可",
         "Computer name" => "コンピューター名",
         "Sharing token" => "共有トークン",
+        "Addresses" => "アドレス",
         "Reset sharing token" => "共有トークンをリセット",
         "Disconnect all shared terminals and issue a new token?" => {
             "すべてのリモート端末を切断し、新しいトークンを発行しますか？"

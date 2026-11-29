@@ -2,11 +2,13 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/tls"
 	"errors"
 	"net"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -190,5 +192,39 @@ func TestSupervisorRevokesALiveLinkAndWithdrawsTheListener(t *testing.T) {
 	}
 	if s.Enabled {
 		t.Fatal("disabled state must survive a restart")
+	}
+}
+
+func TestParseCredentialAcceptsTheGroupedTokenTheSettingsPageShows(t *testing.T) {
+	created, err := newIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	compact := created.token()
+	var grouped strings.Builder
+	for index, part := range strings.Split(compact, "-") {
+		if index > 0 {
+			grouped.WriteByte('-')
+		}
+		for start := 0; start < len(part); start += 4 {
+			if start > 0 {
+				grouped.WriteByte('-')
+			}
+			grouped.WriteString(part[start:min(start+4, len(part))])
+		}
+	}
+	expected, err := parseCredential(compact)
+	if err != nil {
+		t.Fatal(err)
+	}
+	actual, err := parseCredential(grouped.String())
+	if err != nil {
+		t.Fatalf("grouped token: %v", err)
+	}
+	if !bytes.Equal(expected.pin, actual.pin) || !bytes.Equal(expected.secret, actual.secret) {
+		t.Fatal("the grouped form must name the same credential")
+	}
+	if _, err := parseCredential(grouped.String() + "A"); err == nil {
+		t.Fatal("a token of the wrong length must be rejected")
 	}
 }

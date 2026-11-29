@@ -29,6 +29,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Allow connections to this computer" => "이 컴퓨터에 연결 허용",
         "Computer name" => "컴퓨터 이름",
         "Sharing token" => "공유 토큰",
+        "Addresses" => "주소",
         "Reset sharing token" => "공유 토큰 재설정",
         "Disconnect all shared terminals and issue a new token?" => {
             "모든 원격 터미널의 연결을 끊고 새 토큰을 발급할까요?"
