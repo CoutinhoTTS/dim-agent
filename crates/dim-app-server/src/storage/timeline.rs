@@ -4077,6 +4077,26 @@ fn copy_fork_rows(
         if reject_conflicting_id(tx, root, fork)? {
             return Ok(((), true));
         }
+        // A source that lost its root row has nothing to fork. Failing here,
+        // before this chunk commits, leaves no fork behind: a retained source is
+        // a storage error, and a deleted one is `Closed`.
+        let (stored, rooted): (bool, bool) = tx
+            .prepare(
+                "SELECT EXISTS(SELECT 1 FROM agent_sessions WHERE session_id=?1), \
+                 EXISTS(SELECT 1 FROM timeline_branches WHERE session_id=?1 AND branch_id=?2)",
+            )
+            .map_err(error)?
+            .query_row(params![source, ROOT_BRANCH_ID], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .map_err(error)?;
+        if !rooted {
+            return Err(if stored {
+                error("fork source has no root branch")
+            } else {
+                AgentError::Closed(source.to_owned())
+            });
+        }
         branches = tx
             .prepare("SELECT branch_id, info FROM timeline_branches WHERE session_id=?1")
             .map_err(error)?
