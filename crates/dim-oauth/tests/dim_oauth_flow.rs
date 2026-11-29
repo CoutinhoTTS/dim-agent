@@ -1239,7 +1239,13 @@ async fn an_empty_relay_modalities_array_is_the_undeclared_value() {
         {"id":"zzzz-relay-text","dim":{"id":"zzzz-relay-text","endpoint_type":"openai",
             "vision":false,"modalities":[],"contextWindow":64000,"maxOutputTokens":8000}},
         {"id":"zzzz-relay-declared","dim":{"id":"zzzz-relay-declared","endpoint_type":"openai",
-            "vision":true,"modalities":["text"],"contextWindow":64000,"maxOutputTokens":8000}}
+            "vision":true,"modalities":["text"],"contextWindow":64000,"maxOutputTokens":8000}},
+        {"id":"zzzz-relay-nested","dim":{"id":"zzzz-relay-nested","endpoint_type":"openai",
+            "modalities":[],"capabilities":{"modalities":["text","image"]},
+            "contextWindow":64000,"maxOutputTokens":8000}},
+        {"id":"zzzz-relay-nested-vision","dim":{"id":"zzzz-relay-nested-vision",
+            "endpoint_type":"openai","capabilities":{"vision":true},
+            "contextWindow":64000,"maxOutputTokens":8000}}
     ]}));
     let home = home();
     let Process { root, providers } = process(&home).await;
@@ -1267,6 +1273,10 @@ async fn an_empty_relay_modalities_array_is_the_undeclared_value() {
     assert_eq!(modalities("zzzz-relay-text"), ["text"]);
     // An explicit non-empty array stays authoritative.
     assert_eq!(modalities("zzzz-relay-declared"), ["text"]);
+    // An empty top-level array hides neither the nested declaration nor the
+    // nested `vision` flag (#1980).
+    assert_eq!(modalities("zzzz-relay-nested"), ["text", "image"]);
+    assert_eq!(modalities("zzzz-relay-nested-vision"), ["text", "image"]);
     root.shutdown().await.unwrap();
     std::fs::remove_dir_all(home).unwrap();
 }

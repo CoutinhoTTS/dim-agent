@@ -998,11 +998,16 @@ A model's input modalities are resolved by one rule, whichever source the
 descriptor comes from: a listing, a user's descriptor, or the managed account
 catalog's own listing. An empty `modalities` array states nothing, so the
 identified row's non-empty set applies and the array never narrows a declaration
-the row makes. A descriptor that states no modalities and identifies no row takes
-`["text", "image"]` when it states `vision: true` and `["text"]` otherwise. An
-explicit non-empty array is the descriptor's own statement and stays. The rule
-covers the nested `capabilities.modalities` array, and a listing's
-`modalities.input` array states no `vision` flag either when it is empty (#1980).
+the row makes. The first non-empty array is the declaration — the descriptor's
+own, then the nested `capabilities` one — so an empty top-level array never
+hides a nested one, and an explicit non-empty array stays. A descriptor that
+states no modalities and identifies no row takes `["text", "image"]` when its
+effective `vision` flag is true, its own or the nested `capabilities` one, and
+`["text"]` otherwise. A listing's `modalities.input` array states no `vision`
+flag either when it is empty (#1980). A stored entry that declares no modalities
+is resolved on every read by the same rule, so a record written before it keeps
+serving the set its identified row or its own `vision` flag gives, never the
+empty array.
 
 Format v24 stored what a client supplied without a mark, and its probe filled
 each missing field with the assumed pair (128000 context, 16384 output). The

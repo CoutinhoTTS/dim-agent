@@ -586,11 +586,6 @@ impl BundledCatalog {
             let strategy = found_lookup.strategy;
             let score = found_lookup.score;
             entry = merge_entry(entry, &found, &explicit);
-            entry.capabilities.modalities = effective_modalities(
-                declared_modalities(input),
-                &found.capabilities.modalities,
-                input.get("vision").and_then(Value::as_bool),
-            );
             let declared = input.get("capabilities").and_then(Value::as_object);
             macro_rules! inherit_capability {
                 ($json:literal, $field:ident) => {
@@ -606,6 +601,11 @@ impl BundledCatalog {
             inherit_capability!("structuredOutput", structured_output);
             inherit_capability!("vision", vision);
             inherit_capability!("audio", audio);
+            entry.capabilities.modalities = effective_modalities(
+                declared_modalities(input),
+                &found.capabilities.modalities,
+                Some(entry.capabilities.vision),
+            );
             let metadata = entry.metadata.get_or_insert_default();
             metadata.metadata_source = Some(pid.clone());
             metadata.matched_provider_id = Some(pid);
@@ -760,10 +760,14 @@ impl BundledCatalog {
     /// the identified row's.
     ///
     /// The entry's descriptor stays what its author wrote — its name,
-    /// modalities, reasoning, pricing and `metadataSource` — so this writes
-    /// only the facts identification owns. The identification is set on every
-    /// read, so a statement that no longer names anything leaves the entry
-    /// unnamed instead of keeping what an earlier read found.
+    /// reasoning, pricing and `metadataSource` — so this writes only the facts
+    /// identification owns. The one exception is a set the entry declares
+    /// nowhere: a record written before #1980 keeps the empty array the old
+    /// projection saved for a live descriptor, and the read resolves it from the
+    /// row or the entry's own `vision` flag, as a fresh projection does. The
+    /// identification is set on every read, so a statement that no longer names
+    /// anything leaves the entry unnamed instead of keeping what an earlier read
+    /// found.
     pub(crate) fn identify_entry(&self, provider: &ProviderProjection, entry: &mut ModelEntry) {
         let marked = entry
             .metadata
@@ -780,6 +784,7 @@ impl BundledCatalog {
         ];
         let filled = match identified {
             Ok(Some(found)) => {
+                resolve_stored_modalities(entry, &found.entry.capabilities.modalities);
                 let metadata = entry.metadata.get_or_insert_default();
                 metadata.matched_provider_id = Some(found.provider_id.clone());
                 metadata.matched_model_id = Some(found.entry.model_id.clone());
@@ -788,6 +793,7 @@ impl BundledCatalog {
                 Self::fill_from(&found, entry, needs)
             }
             _ => {
+                resolve_stored_modalities(entry, &[]);
                 let metadata = entry.metadata.get_or_insert_default();
                 metadata.matched_provider_id = None;
                 metadata.matched_model_id = None;
@@ -829,6 +835,7 @@ impl BundledCatalog {
                         .map(|m| m.capability_override_fields.clone())
                         .unwrap_or_default();
                     model = merge_entry(model, &found.entry, &explicit);
+                    resolve_stored_modalities(&mut model, &found.entry.capabilities.modalities);
                     let metadata = model.metadata.get_or_insert_default();
                     metadata.metadata_source = Some(provider_id.clone());
                     metadata.matched_provider_id = Some(provider_id.clone());
@@ -850,6 +857,7 @@ impl BundledCatalog {
                     {
                         model.capabilities.reasoning = supported;
                     }
+                    resolve_stored_modalities(&mut model, &[]);
                     model.metadata.get_or_insert_default().identification = identification;
                 }
                 self.apply_provider_rules(provider, &mut model);
@@ -1067,11 +1075,7 @@ fn descriptor_entry(
     if let Some(v) = input.get("vision").and_then(Value::as_bool) {
         caps.vision = v;
     }
-    caps.modalities = effective_modalities(
-        declared_modalities(input),
-        &[],
-        input.get("vision").and_then(Value::as_bool),
-    );
+    caps.modalities = effective_modalities(declared_modalities(input), &[], Some(caps.vision));
     if let Some(r) = &reasoning {
         caps.reasoning = r.supported;
     }
@@ -1310,20 +1314,21 @@ pub(crate) fn declared_limits(input: &Map<String, Value>) -> (Option<u64>, Optio
 /// The input modalities a model descriptor declares, or `None` when it
 /// declares none. A listing that writes `modalities: []` has not said the model
 /// reads nothing: the empty array is the undeclared value, so the identified
-/// row and the descriptor's `vision` flag decide instead (#1980). The
-/// descriptor's own array wins over the nested `capabilities` one.
+/// row and the descriptor's `vision` flag decide instead (#1980). The first
+/// non-empty array wins — the descriptor's own, then the nested `capabilities`
+/// one — so an empty top-level array never hides a nested declaration.
 pub fn declared_modalities(input: &Map<String, Value>) -> Option<Vec<String>> {
-    let declared = input
-        .get("modalities")
-        .and_then(Value::as_array)
-        .or_else(|| {
-            input
-                .get("capabilities")
-                .and_then(|capabilities| capabilities.get("modalities"))
-                .and_then(Value::as_array)
-        })?;
-    let modalities = strings(declared);
-    (!modalities.is_empty()).then_some(modalities)
+    [
+        input.get("modalities"),
+        input
+            .get("capabilities")
+            .and_then(|capabilities| capabilities.get("modalities")),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(Value::as_array)
+    .map(|declared| strings(declared))
+    .find(|modalities| !modalities.is_empty())
 }
 
 /// The input modalities an entry ends up declaring (#1980). A descriptor's
@@ -1346,6 +1351,18 @@ pub fn effective_modalities(
         vec!["text".into(), "image".into()]
     } else {
         vec!["text".into()]
+    }
+}
+
+/// A stored entry can declare no modalities: a record written before #1980
+/// keeps the empty array the old projection saved for a live descriptor, and no
+/// edit states an empty set on purpose. The read resolves it the way a fresh
+/// projection does — the identified row's non-empty set, else the entry's own
+/// `vision` flag (#1980).
+fn resolve_stored_modalities(entry: &mut ModelEntry, bundled: &[String]) {
+    if entry.capabilities.modalities.is_empty() {
+        entry.capabilities.modalities =
+            effective_modalities(None, bundled, Some(entry.capabilities.vision));
     }
 }
 

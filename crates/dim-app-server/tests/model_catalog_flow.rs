@@ -288,6 +288,48 @@ fn an_empty_modalities_array_is_the_undeclared_value() {
     }
 }
 
+/// A declaration nested under `capabilities` is the statement when the
+/// top-level array states nothing, and a nested `vision` flag decides the
+/// fallback: an empty array hides neither (#1980).
+#[test]
+fn a_nested_declaration_survives_an_empty_top_level_modalities_array() {
+    let declaring = catalog(json!([vendor(
+        "acme",
+        json!([with_vision(
+            row("acme-vision", "Acme Vision", 400_000, 128_000),
+            &["text", "image", "audio"],
+        )]),
+    )]));
+    let provider = ProviderProjection {
+        provider_id: "acme".into(),
+        source: Some(ModelSource::Custom),
+        ..Default::default()
+    };
+    let nested = declaring
+        .project(
+            &provider,
+            &json!({
+                "id": "acme-vision", "modalities": [],
+                "capabilities": {"modalities": ["text"]}
+            }),
+        )
+        .unwrap();
+    assert_eq!(
+        nested.capabilities.modalities,
+        ["text"],
+        "the nested array is the declaration the row may not overwrite"
+    );
+    let undeclared = catalog(json!([]));
+    let vision = undeclared
+        .project(
+            &provider,
+            &json!({"id": "zz-vision", "capabilities": {"vision": true}}),
+        )
+        .unwrap();
+    assert!(vision.capabilities.vision);
+    assert_eq!(vision.capabilities.modalities, ["text", "image"]);
+}
+
 /// The shipped `deepseek-v4.1-flash` row declares image input, and the live
 /// descriptor that reported the empty array is the account catalog's own
 /// listing: the model the catalog snapshot serves keeps the row's set (#1980).

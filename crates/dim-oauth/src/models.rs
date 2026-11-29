@@ -443,12 +443,15 @@ fn project(
     if let Some(Value::Bool(vision)) = input.get("vision") {
         caps.insert("vision".into(), json!(vision));
     }
+    // The effective flag: the descriptor's own, else the nested one, else the
+    // row's, so a nested `vision: true` decides the fallback too (#1980).
+    let vision = caps.get("vision").and_then(Value::as_bool);
     caps.insert(
         "modalities".into(),
         json!(effective_modalities(
             declared_modalities(input),
             &bundled_modalities,
-            input.get("vision").and_then(Value::as_bool),
+            vision,
         )),
     );
     if let Some(r) = &r {
