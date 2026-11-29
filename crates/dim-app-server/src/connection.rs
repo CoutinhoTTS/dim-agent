@@ -1841,6 +1841,7 @@ impl Connection {
                             Path::new(&session.config().cwd),
                             p.model_preferences.values(),
                             startup,
+                            Some(&self.id),
                             Some(&current),
                             &rpc.unloading,
                         )
@@ -1862,6 +1863,7 @@ impl Connection {
                                 }),
                                 Some(PathBuf::from(&session.config().cwd)),
                                 p.model_preferences.values().into(),
+                                Some(&self.id),
                             )
                             .await?
                         }
@@ -2129,6 +2131,7 @@ impl Connection {
                     params.model,
                     params.model_preferences.unwrap_or_default(),
                     params.startup,
+                    Some(&self.id),
                 )
                 .await?;
         }
@@ -2723,6 +2726,7 @@ impl RpcService {
                 params.model,
                 params.model_preferences.unwrap_or_default().into(),
                 params.startup,
+                None,
             )
             .await?;
         Ok(Reply::ModelPreview(ModelPreviewResult {
@@ -2747,6 +2751,7 @@ impl RpcService {
         model: Option<ModelSelection>,
         preferences: ModelPreferenceUpdate,
         startup: Option<crate::provider::StartupInput>,
+        scope: Option<&str>,
     ) -> Result<Option<crate::provider::StartupSelection>, RpcError> {
         if !self.index.selects_models() && !preferences.is_empty() {
             return Err(RpcError::invalid(
@@ -2784,6 +2789,7 @@ impl RpcService {
                     Path::new(&config.cwd),
                     preferences.values(),
                     startup,
+                    scope,
                     None,
                     &self.unloading,
                 )
@@ -2817,6 +2823,7 @@ impl RpcService {
                     explicit.or_else(|| profile.model.clone()),
                     Some(PathBuf::from(&config.cwd)),
                     preferences,
+                    scope,
                 )
                 .await?;
         } else if let Some(model) = model {
@@ -2840,6 +2847,7 @@ impl RpcService {
         explicit: Option<dim_agent_types::ModelId>,
         cwd: Option<PathBuf>,
         preferences: ModelPreferenceUpdate,
+        scope: Option<&str>,
     ) -> Result<dim_agent_types::ModelSelection, RpcError> {
         if self.config.product_home.is_some() {
             let provider = self
@@ -2851,6 +2859,7 @@ impl RpcService {
                     explicit,
                     cwd.as_deref(),
                     preferences,
+                    scope,
                     &self.unloading,
                 )
                 .await
