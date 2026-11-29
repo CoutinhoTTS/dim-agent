@@ -17152,7 +17152,8 @@ mod tests {
             VIEW_WINDOW,
         )
         .await;
-        let options = fixture.options(fixture.directory.join("out"));
+        let mut options = fixture.options(fixture.directory.join("out"));
+        options.judge = fixture.target();
         let report = fixture.evaluate(&options).await.unwrap();
         assert!(
             report.contains("candidate is inconclusive: no comparison is a regression"),
