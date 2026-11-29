@@ -50,7 +50,7 @@ Issue：[#556](https://github.com/arcships/dim/issues/556)，要求有界的 `/r
 
 很少命中的搜索扫描目录的行：过滤只读投影、存储的标题与存储的模型，不解码任何事件。注册这个函数需要 rusqlite 的 `functions` feature，而不是新的依赖。折叠在查询时进行，因此没有折叠值落盘，也没有折叠值需要与标题或模型保持同步。
 
-**托管 worktree 的行命名来源工作区。** 经 `session.create` 或 `sessions.launch` 的 `worktree` 成员创建的 Session 带 `sourceCwd`：该创建启动时的规范来源工作区，定义见 [托管 Worktree §4.1](../worktree-management.md#41-来源工作区sourcecwd)。这个值由 App Server 从该 Session 的 `session_worktrees` 关联推导一次：关联的 `subtree` 是它的工作区、`root` 在托管 worktree 根下；`worktree.list` 的行用同一定义给出同一值。整个页用这一页的 Session id 额外读一次存储，因此列目录仍以页为界，不解码事件、不启动 Git。没有这类关联的 Session，或存储的 repository 不是其工作树的 `.git` 目录时，不带 `sourceCwd`，客户端与今天一样回落到行的工作区。`session.summaries` 返回同样的行，因此也带同一个字段。
+**托管 worktree 的行命名来源工作区。** 经 `session.create` 或 `sessions.launch` 的 `worktree` 成员创建的 Session 带 `sourceCwd`：该创建启动时的规范来源工作区，定义见 [托管 Worktree §4.1](../worktree-management.md#41-来源工作区sourcecwd)。这个值是创建事务写进关联 `source_cwd` 列的记录，读取时只读它、不再推导：独立 Git 目录恰好命名为 `.git` 时推导会给出错误路径。整个页用这一页的 Session id 额外读一次存储，走“已记录来源”的局部索引，只访问这些创建关联而不是每个 Session 的其他关联，并遵守目录读取的取消。没有这类关联的 Session（不在托管 worktree 里创建、创建它的 Session 已删除，或关联写于记录源目录之前）不带 `sourceCwd`，客户端与今天一样回落到行的工作区。`session.summaries` 返回同样的行，因此也带同一个字段。这次补充是可选的：托管根不可用或读取失败时，普通行列目录照常返回，只是不带该字段。
 
 该字段是可选的回复字段，不需要 `hello.features` 条目：那里宣告的是旧 daemon 会拒绝的方法与请求成员；不读 `sourceCwd` 的客户端忽略它，读它的客户端在所有不提供它的 daemon 上看到字段缺席。
 
@@ -103,11 +103,11 @@ Issue：[#556](https://github.com/arcships/dim/issues/556)，要求有界的 `/r
 | `hello.features`（App Server） | 客户端发现目录所用的方法清单：目录在列出 `session.summaries` 的条件下列出，再加上 `session.fork` 同样要求的原生存储条件 |
 | Agents 的目录 | Agent 过滤，以及协议版本上界：Session 的记录版本不超过连接的版本时才会列出，与 `session.summaries` 相同 |
 | Agents 的索引与连接 hub | 列出 Session 的实时 `running` 与 `attachedClients`，从进程状态读取、不取租约，与 `session.summaries` 相同 |
-| [托管 Worktree](../worktree-management.md#41-来源工作区sourcecwd) | 托管 worktree 根，以及每个列出 Session 的创建关联（`session_worktrees` 与该 Session 工作区联结），`sourceCwd` 由此推导一次（§3.1）。在页读取之后按这一页的 Session id 读取；进程没有托管根时不需要 |
+| [托管 Worktree](../worktree-management.md#41-来源工作区sourcecwd) | 托管 worktree 根，以及每个列出 Session 记录的创建来源（`session_worktrees.source_cwd`，由创建事务写入）。在页读取之后按这一页的 Session id 读取，走“已记录来源”的局部索引；遵守取消，进程没有托管根或读取失败时不补充。 |
 | [Approval](../../../architecture/rust-agent/plugins/Permission.md#approval-data-face) 和 [Questions](../plugins/Questions.md#2-数据与状态) | Agents 从已加载 Session 的所有者读取待处理数量与最早开始时间。 |
 
-页读取本身不取租约、不使用其他插件服务。页读完后，Agents 用 ManagedWorktrees 部件推导 `sourceCwd`，并从每个
-已加载 Session 的实时状态读取待处理的批准与问题，作为回复数据填入行。
+页读取本身不取租约、不使用其他插件服务。页读完后，Agents 从 ManagedWorktrees 部件读取这一页 Session 记录的
+`sourceCwd`，并从每个已加载 Session 的实时状态读取待处理的批准与问题，作为回复数据填入行。
 
 ## 6. 客户端
 
@@ -182,6 +182,6 @@ Issue：[#556](https://github.com/arcships/dim/issues/556)，要求有界的 `/r
 - 预览保持按批次完整的窗口与最终性：紧接序号 256 之后、位于承载 256 的那个批次里的用户输入就是预览，实时与回填后都如此；第一条用户消息在起始于序号 256 之后的批次里的 Session 列出时没有预览；第一条用户消息只有图片的 Session 也列出为没有预览，之后的消息不会填它。
 - 没有原生存储的守护进程不列出 `session.catalog`，其 `session.summaries` 与今天一样从已装载的 Session 回答。
 - `main` 末尾是完整 `context/compaction` 的 Session 用存储的预览列出，不解码那个事件。
-- 在托管 worktree 里创建的 Session 列出时 `sourceCwd` 等于规范的来源工作区，`session.summaries` 与 `worktree.list` 报告同一个值；从仓库子目录创建的 worktree 报告该子目录，经符号链接启动的报告其真实路径。没有托管 worktree 关联的 Session 不带 `sourceCwd`。
+- 在托管 worktree 里创建的 Session 列出时 `sourceCwd` 等于规范的来源工作区，`session.summaries` 与 `worktree.list` 报告同一个值；从仓库子目录创建的 worktree 报告该子目录，经符号链接启动的报告其真实路径，Git 目录是命名为 `.git` 的独立目录时报告真实来源而不是 Git 目录的父目录。没有托管 worktree 关联的 Session 不带 `sourceCwd`，托管根不可用时普通行照常列出而不使读取失败。
 - Session 空闲已卸载时列出的存储字段与已装载时相同，读作未运行，且不启动模型、工具或 MCP 服务器。
 - `session.summaries` 对协议 v3 保持回复形态；内容扩展到记录版本不高于连接版本的每个 Session。

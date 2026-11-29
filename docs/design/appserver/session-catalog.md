@@ -97,13 +97,16 @@ already joins. They add no index: the cost and the reason are
 
 **A row of a managed worktree names its source workspace.** A Session created through `session.create`'s or
 `sessions.launch`'s `worktree` option carries `sourceCwd`: the canonical source workspace that creation started from,
-as [Managed worktrees §4.1](../worktree-management.md#41-来源工作区sourcecwd) defines it. The field is derived once,
-by the App Server, from the Session's `session_worktrees` association whose `subtree` is its workspace and whose
-`root` lies under the managed worktree root; `worktree.list` rows report the same value through the same definition.
-One extra store read answers the whole page with the page's Session ids, so the listing is still bounded by the page
-and decodes no event and runs no Git. A Session with no such association, or one whose stored repository is not its
-working tree's `.git` directory, has no `sourceCwd`; a client then falls back to the row's workspace, as it does for
-every Session today. `session.summaries` returns the same rows and so the same field.
+recorded by the creation transaction as [Managed worktrees §4.1](../worktree-management.md#41-来源工作区sourcecwd)
+defines it. The field is read, not derived: the association's `source_cwd` column holds the canonical source the
+creation resolved, so a repository with a separate Git directory named `.git` cannot produce a wrong path. One extra
+store read answers the whole page with the page's Session ids over the partial index of rows that recorded a source;
+it honors the catalog's cancellation, and it visits only those creation associations, not each Session's other
+associations. A Session with no such association — created outside a managed worktree, its creating Session deleted,
+or an association written before the source was recorded — has no `sourceCwd`; a client then falls back to the row's
+workspace, as it does for every Session today. `session.summaries` returns the same rows and so the same field. The
+enrichment is optional: an unavailable managed worktree root or a failed read leaves ordinary rows unenriched rather
+than failing the listing.
 
 The field is additive and needs no `hello.features` entry: a feature names a method or a request member an older
 daemon would refuse, while a client that does not read `sourceCwd` ignores it, and one that reads it sees an absent
@@ -252,11 +255,11 @@ Timeline: the catalog is display data for a picker, which
 | `hello.features` (App Server) | The method list a client discovers the catalog through: the catalog is listed under the conditions that list `session.summaries`, plus the native-store condition `session.fork` also requires |
 | Agents' catalog read | The agent filtering, and the protocol-version bound: a Session is listed when its recorded version does not exceed the connection's, as `session.summaries` applies it |
 | Agents' index and the connection hub | The live `running` and `attachedClients` of the listed Sessions, read from the process's state without a lease, as `session.summaries` reads them |
-| [Managed worktrees](../worktree-management.md#41-来源工作区sourcecwd) | The managed worktree root, and the creation association of each listed Session (`session_worktrees` joined with the Session's workspace), from which `sourceCwd` is derived once (§3.1). Read after the page, for the page's Session ids, and absent where the process has no managed root |
+| [Managed worktrees](../worktree-management.md#41-来源工作区sourcecwd) | The managed worktree root, and each listed Session's recorded creation source (`session_worktrees.source_cwd`, set by the creation transaction). Read after the page, for the page's Session ids, through the partial index over rows that recorded a source; cancellation is honored, and absent where the process has no managed root or the read fails. |
 | [Approval](../../architecture/rust-agent/plugins/Permission.md#approval-data-face) and [Questions](../plugins/Questions.md#2-data-and-state) | Agents reads each live owner's pending summary through the loaded Session to count requests and select the oldest start. |
 
-The page read takes no lease and no other plugin service. After it, Agents derives `sourceCwd` from the
-ManagedWorktrees part for the page's Session ids, and reads each loaded Session's pending approvals and questions
+The page read takes no lease and no other plugin service. After it, Agents reads the recorded `sourceCwd` of the
+page's Sessions from the ManagedWorktrees part, and reads each loaded Session's pending approvals and questions
 for the attention fields; both reach the row as reply data, not as another catalog query.
 
 ## 6. Clients
@@ -383,8 +386,10 @@ page boundary. The CLI's `/resume` owns its scopes and the key that cycles them
   event.
 - A Session created in a managed worktree lists with `sourceCwd` equal to the canonical source workspace, and
   `session.summaries` and `worktree.list` report the same value; a worktree of a repository subdirectory reports that
-  subdirectory, and one launched through a symlinked path reports its real path. A Session with no managed worktree
-  association has no `sourceCwd`.
+  subdirectory, one launched through a symlinked path reports its real path, and one created from a repository whose
+  Git directory is a separate `.git` directory reports the real source, not the Git directory's parent. A Session
+  with no managed worktree association has no `sourceCwd`, and an unavailable managed root leaves ordinary rows
+  listed rather than failing the read.
 - A listing taken while the Session is idle unloaded replies the same stored fields as while it is loaded, reads it
   as not running, and starts no model, tool or MCP server.
 - `session.summaries` keeps its reply shape for protocol v3; its contents widen to the Sessions of every recorded version at or below the connection's.
