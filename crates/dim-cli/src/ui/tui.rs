@@ -1497,6 +1497,8 @@ struct App {
     /// The command list a panel opened from the palette returns to: its
     /// query and selected row.
     palette_return: Option<(String, usize)>,
+    /// The command list an asynchronous update offers to return to.
+    pending_menu_return: Option<(String, usize)>,
     /// The workspace's git branch for the banner and composer.
     branch: Option<String>,
     git_head: Option<PathBuf>,
@@ -1954,6 +1956,7 @@ impl App {
             runs: Runs::default(),
             palette_stash: None,
             palette_return: None,
+            pending_menu_return: None,
             branch: None,
             git_head: None,
             git_checked: Instant::now(),
@@ -3670,19 +3673,30 @@ impl App {
                 match checked {
                     Ok(Some(offer)) => {
                         self.upgrade = Some(UpgradeDialog::new(offer));
+                        if let Some(menu) = self.pending_menu_return.take() {
+                            self.palette_return = Some(menu);
+                        }
                         self.reopen_upgrade();
                     }
-                    Ok(None) => self.reports.push(Block::Status {
-                        text: tf(
-                            "DimCode {version} is up to date.",
-                            &[("version", env!("CARGO_PKG_VERSION"))],
-                        ),
-                        tone: Tone::Muted,
-                    }),
-                    Err(reason) => self.reports.push(Block::Status {
-                        text: reason,
-                        tone: Tone::Warning,
-                    }),
+                    Ok(None) => {
+                        self.pending_menu_return = None;
+                        self.restore_stashed_draft();
+                        self.reports.push(Block::Status {
+                            text: tf(
+                                "DimCode {version} is up to date.",
+                                &[("version", env!("CARGO_PKG_VERSION"))],
+                            ),
+                            tone: Tone::Muted,
+                        });
+                    }
+                    Err(reason) => {
+                        self.pending_menu_return = None;
+                        self.restore_stashed_draft();
+                        self.reports.push(Block::Status {
+                            text: reason,
+                            tone: Tone::Warning,
+                        });
+                    }
                 }
             }
             Update::ApprovalPending {
@@ -3851,12 +3865,21 @@ impl App {
                 self.palette_return = None;
             }
         }
-        if self.composer.is_empty()
+        self.restore_stashed_draft();
+        outcome
+    }
+
+    /// Gives back the draft Ctrl+O replaced once command entry has ended.
+    fn restore_stashed_draft(&mut self) {
+        if self.prompt.is_none()
+            && !self.composer.palette_open()
+            && self.palette_return.is_none()
+            && self.pending_menu_return.is_none()
+            && self.composer.is_empty()
             && let Some(draft) = self.palette_stash.take()
         {
             self.composer.put_draft(draft);
         }
-        outcome
     }
 
     fn handle_input(&mut self, event: InputEvent) -> Outcome {
@@ -4240,6 +4263,8 @@ impl App {
                 let outcome = self.run_command(&name, &args);
                 if self.prompt.as_ref().is_some_and(Self::command_panel) {
                     self.palette_return = menu;
+                } else if name == "update" {
+                    self.pending_menu_return = menu;
                 }
                 return outcome;
             }
@@ -6273,6 +6298,7 @@ impl App {
     }
 
     fn run_command(&mut self, name: &str, args: &str) -> Outcome {
+        self.pending_menu_return = None;
         if let Some(command) = COMMANDS.iter().find(|c| c.name == name)
             && !command.available(self.context())
         {
@@ -22010,6 +22036,82 @@ mod tests {
             Some(&["option 0".to_owned()][..]),
             "the question came back with its selection"
         );
+    }
+
+    /// The draft Ctrl+O replaced—text and token—comes back only when the
+    /// command bar itself closes, not when a panel takes the screen.
+    #[test]
+    fn a_panel_round_trip_keeps_the_replaced_draft_and_its_token() {
+        for fullscreen in [false, true] {
+            let (mut app, _sent, _home) = session_with_queue(false, &[]);
+            app.fullscreen = fullscreen;
+            app.composer.prepend_skill("/skill:review");
+            typed(&mut app, "remote draft");
+            let draft = app.composer.text().to_owned();
+            assert_eq!(draft, "/skill:review remote draft");
+
+            let ctrl_o = crate::ui::terminal::KeyEvent::new(KeyCode::Char('o'), Modifiers::CTRL);
+            app.handle(InputEvent::Key(ctrl_o));
+            typed(&mut app, "models");
+            press(&mut app, KeyCode::Enter);
+            assert!(matches!(app.prompt, Some(Prompt::Models(_))));
+
+            press(&mut app, KeyCode::Esc);
+            assert_eq!(app.composer.text(), "/models");
+            press(&mut app, KeyCode::Esc);
+            assert_eq!(app.composer.text(), "/");
+            press(&mut app, KeyCode::Esc);
+            assert!(!app.composer.palette_open());
+            assert_eq!(
+                app.composer.text(),
+                draft,
+                "the last Esc restores the draft and its token"
+            );
+        }
+    }
+
+    /// `/update` answers asynchronously. Its dialog returns to the command
+    /// list it was run from; a background offer keeps dismissing as before.
+    #[test]
+    fn escape_from_an_async_update_returns_to_its_command_list() {
+        for fullscreen in [false, true] {
+            let (mut app, sent, _home) = session_with_queue(false, &[]);
+            app.fullscreen = fullscreen;
+            typed(&mut app, "keep");
+            let ctrl_o = crate::ui::terminal::KeyEvent::new(KeyCode::Char('o'), Modifiers::CTRL);
+            app.handle(InputEvent::Key(ctrl_o));
+            typed(&mut app, "upd");
+            press(&mut app, KeyCode::Enter);
+            assert!(matches!(sent.borrow().last(), Some(Command::CheckUpdate)));
+            assert!(app.prompt.is_none());
+
+            app.apply(Update::UpgradeChecked(Ok(Some(update_offer()))));
+            assert!(matches!(app.prompt, Some(Prompt::Upgrade(_))));
+            press(&mut app, KeyCode::Esc);
+            assert!(app.prompt.is_none());
+            assert!(app.composer.palette_open());
+            assert_eq!(app.composer.text(), "/upd");
+
+            press(&mut app, KeyCode::Esc);
+            assert_eq!(app.composer.text(), "/");
+            press(&mut app, KeyCode::Esc);
+            assert!(!app.composer.palette_open());
+            assert_eq!(
+                app.composer.text(),
+                "keep",
+                "the replaced draft comes back last"
+            );
+
+            app.handle(InputEvent::Key(ctrl_o));
+            typed(&mut app, "upd");
+            press(&mut app, KeyCode::Enter);
+            app.apply(Update::UpgradeChecked(Ok(None)));
+            assert_eq!(
+                app.composer.text(),
+                "keep",
+                "an up-to-date check gives the draft back without a dialog"
+            );
+        }
     }
 
     /// Esc clears the command filter before it closes the bar; only the

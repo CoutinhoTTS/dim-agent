@@ -205,10 +205,12 @@ outside the menu.
 the unfiltered list. On the root of a panel opened from the list it closes the
 panel and returns to the list, restoring that list's query and selected row
 without closing the bar. On a child page inside such a panel it returns to the
-panel's previous page with that page's query, selection and list position. Only
-`Esc` on the unfiltered list closes the bar and gives back the draft it
-replaced; `Esc` during a run interrupts, and an overlay the list did not open
-keeps its own `Esc` behavior. The Web composer follows the same levels
+panel's previous page with that page's query, selection and list position. A
+panel a command opens later, such as `/update`'s dialog, returns to the same
+list and row. Only `Esc` on the unfiltered list closes the bar and gives back
+the draft it replaced; `Esc` during a run interrupts, and an overlay the list
+did not open keeps its own `Esc` behavior. The Web composer follows the same
+levels
 ([Web workspace §4.2](web-workspace.md#42-model-discovery-and-slash-commands)).
 
 A Skill row reads `/skill:<name>` with its description. Only an enabled, unshadowed,

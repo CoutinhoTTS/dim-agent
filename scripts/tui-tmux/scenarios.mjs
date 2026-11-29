@@ -1484,6 +1484,38 @@ const scenarios = [
     },
   },
   {
+    name: 'command_panel_round_trip_restores_draft_and_paste',
+    area: 'commands',
+    title: 'A panel opened from / returns the draft, its paste token and the command list',
+    async run(tui) {
+      await tui.setup({respond: () => ({text: ANSWER})});
+      for (const args of [[], ['--fullscreen']]) {
+        const terminal = await tui.launch(args, {waitForComposer: true});
+        terminal.send('remote draft');
+        terminal.paste('one\ntwo\nthree\nfour');
+        await terminal.waitFor('[... 4 lines]');
+
+        terminal.key('C-o');
+        await terminal.waitFor(/Commands|Suggestions|Command Palette/, {describe: 'the command palette'});
+        terminal.send('settings');
+        terminal.key('Enter');
+        await terminal.waitFor('Default send mode');
+
+        terminal.key('Escape');
+        await terminal.waitFor('/settings', {describe: 'the command list returns at the panel root'});
+        terminal.key('Escape');
+        await terminal.waitFor('/', {describe: 'the filter is cleared'});
+        terminal.key('Escape');
+        await terminal.waitFor('remote draft', {describe: 'the replaced draft returns'});
+        await terminal.waitFor('[... 4 lines]', {describe: 'the paste token returns with the draft'});
+
+        terminal.key('C-c');
+        await terminal.waitForAbsent('remote draft');
+        await exitWith(terminal);
+      }
+    },
+  },
+  {
     name: 'palette_tab_completes_and_enter_runs_the_command',
     area: 'commands',
     title: 'Tab in the palette completes the command, never runs it, and Enter still runs it',

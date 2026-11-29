@@ -287,9 +287,10 @@ available commands; categories and canonical English command names follow the
 repository menu ordering convention. Arrow keys move selection and Enter
 executes. Escape steps back one level, as the native menu does
 ([CLI command menu](cli-commands.md#command-menu)): it clears a narrowed command
-filter, returns from a picker the menu opened (the model picker's search clears
-before the picker closes), and dismisses the menu only at its unfiltered root,
-without sending or deleting the draft. Mouse selection has the same behavior.
+filter, returns from a picker or panel the menu opened (the model picker's
+search clears before the picker closes), and dismisses the menu only at its
+unfiltered root, without sending or deleting the draft. Mouse selection has
+the same behavior.
 Command handling does not run during IME composition. Known commands are
 handled locally rather than submitted as model input.
 
