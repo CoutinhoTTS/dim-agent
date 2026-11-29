@@ -2071,9 +2071,6 @@ impl AgentIndex {
             },
         })?;
         let session = &used.session;
-        if session.is_closing() {
-            return Err(RouteError::SessionClosing(id));
-        }
         // The last admission check of a write before the target runs, with no
         // await in between: an index that stopped or a calling row that retired
         // while the Session was acquired writes nothing. Reads and waits are
