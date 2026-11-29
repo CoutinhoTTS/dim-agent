@@ -12,7 +12,8 @@ use dim_agent_capabilities::{
     history::HistoryRenderer,
     host::*,
     host_platform::{
-        ExecShellRuntime, HostPlatform, Os, OutputEncoding, ShellEdition, ShellSource, ShellStatus,
+        ExecShellRuntime, HostFacts, HostPlatform, Os, OutputEncoding, ShellEdition, ShellSource,
+        ShellStatus,
     },
     model_provider::ModelProviderPlugin,
     permission::{CommandRules, NoCommandRules},
@@ -107,20 +108,20 @@ pub fn skill_file(name: &str, description: &str, body: &str) -> String {
 }
 
 pub fn platform(home: &Path) -> HostPlatform {
-    let mut platform = HostPlatform::current(ShellStatus::Available(ExecShellRuntime {
+    let mut facts = HostFacts::from_process(ShellStatus::Available(ExecShellRuntime {
         executable_path: "/bin/zsh".into(),
         edition: ShellEdition::Zsh,
         source: ShellSource::Login,
         output_encoding: OutputEncoding::Utf8,
     }))
-    .unwrap()
-    .with_execution_settings(ExecutionSettingsHost::fixed(ExecutionSettings::default()));
-    platform.home = home.to_owned();
-    platform.os = Os::Linux;
-    platform.arch = "x64".into();
-    platform.timezone = Some("Asia/Shanghai".into());
-    platform.env.clear();
-    platform
+    .unwrap();
+    facts.home = home.to_owned();
+    facts.os = Os::Linux;
+    facts.arch = "x64".into();
+    facts.timezone = Some("Asia/Shanghai".into());
+    facts.env.clear();
+    facts.execution = Some(ExecutionSettingsHost::fixed(ExecutionSettings::default()));
+    HostPlatform::from_facts(facts).unwrap()
 }
 
 pub enum Step {
