@@ -26,6 +26,17 @@ use dim_agent_runtime::testing::chain_events;
 use dim_agent_runtime::*;
 use dim_agent_types::*;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
+
+/// Bounds a flow step that has no deadline of its own; a real hang still
+/// fails instead of holding the test binary.
+pub const FLOW_GUARD: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Waits for `fact` and fails the flow with `what` when it never holds.
+pub async fn settled<T>(what: &str, fact: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(FLOW_GUARD, fact)
+        .await
+        .unwrap_or_else(|_| panic!("the flow never observed that {what}"))
+}
 use std::{
     collections::VecDeque,
     path::{Path, PathBuf},

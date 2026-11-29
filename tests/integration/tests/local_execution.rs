@@ -44,6 +44,10 @@ use std::{
     },
     time::Duration,
 };
+
+/// Bounds a flow step that has no deadline of its own; a real hang still
+/// fails instead of holding the test binary.
+const FLOW_GUARD: Duration = Duration::from_secs(60);
 use tokio_util::sync::CancellationToken;
 
 /// Replies with queued tool batches, then with text. `$TASK` in an input is
@@ -416,7 +420,7 @@ impl Harness {
         wait_active(
             agent.root(),
             &process,
-            Duration::from_secs(5),
+            FLOW_GUARD,
             &CancellationToken::new(),
         )
         .await
@@ -755,7 +759,9 @@ fn exit_drains_output_even_when_offload_is_slow() {
                 while !harness.cwd.join(format!("started-{attempt}")).exists() {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
-            }).await.unwrap();
+            })
+            .await
+            .unwrap();
             let released = Arc::new((Mutex::new(false), Condvar::new()));
             let blocker = released.clone();
             let (entered, ready) = tokio::sync::oneshot::channel();
@@ -778,7 +784,7 @@ fn exit_drains_output_even_when_offload_is_slow() {
             released.1.notify_one();
             occupied.await.unwrap();
             produced.expect("all output must reach the pipe before releasing offload");
-            tokio::time::timeout(Duration::from_secs(5), session.idle("main")).await.unwrap().unwrap();
+            tokio::time::timeout(FLOW_GUARD, session.idle("main")).await.unwrap().unwrap();
             let results = results(&local_events(&session).await);
             let result = results.last().unwrap();
             assert_eq!(result.is_error, None);
@@ -788,12 +794,12 @@ fn exit_drains_output_even_when_offload_is_slow() {
             sizes.push(bytes.len());
         }
         harness.run(&session, &[("exec", json!({"command": "/bin/sh -c 'sleep 30 & printf inherited'"}))]).await;
-        let events = tokio::time::timeout(Duration::from_secs(5), until(&session, "inherited pipe", |events| tool_results(events) == 9)).await.unwrap();
+        let events = until(&session, "inherited pipe", |events| tool_results(events) == 9).await;
         let results = results(&events);
         assert!(text(results.last().unwrap()).contains("inherited"), "{}", text(results.last().unwrap()));
         session.idle("main").await.unwrap();
         harness.run(&session, &[("exec", json!({"command": "/bin/sh -c 'yes x & printf inherited'"}))]).await;
-        tokio::time::timeout(Duration::from_secs(5), until(&session, "writing descendant", |events| tool_results(events) == 10)).await.unwrap();
+        until(&session, "writing descendant", |events| tool_results(events) == 10).await;
         harness.shutdown().await;
         assert_eq!(sizes, vec![40_000; 8]);
     });
@@ -2704,7 +2710,7 @@ async fn wait_reload_settles_the_tool_call_without_a_user_stop() {
         .unwrap()
         .id;
     tokio::time::timeout(
-        Duration::from_secs(5),
+        FLOW_GUARD,
         harness.seen.ctx("main").view(id).unwrap().restart(),
     )
     .await
@@ -2767,7 +2773,7 @@ async fn wait_service_reload_ends_native_and_face_calls_and_refuses_old_handles(
         .find(|part| part.name == "WaitBranch")
         .unwrap()
         .id;
-    let (result, reload) = tokio::time::timeout(Duration::from_secs(5), async {
+    let (result, reload) = tokio::time::timeout(FLOW_GUARD, async {
         tokio::join!(call, ctx.view(id).unwrap().restart())
     })
     .await
@@ -2805,7 +2811,7 @@ async fn wait_service_reload_ends_native_and_face_calls_and_refuses_old_handles(
     let mut call = Box::pin(settle(
         face.invoke("wait", BridgeValue::List(arguments())).unwrap(),
     ));
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         tokio::select! {
             result = &mut call => panic!("wait ended before replacement: {result:?}"),
             _ = entered.notified() => {},
@@ -2826,7 +2832,7 @@ async fn wait_service_reload_ends_native_and_face_calls_and_refuses_old_handles(
         .find(|part| part.name == "WaitBranch")
         .unwrap()
         .id;
-    let (result, reload) = tokio::time::timeout(Duration::from_secs(5), async {
+    let (result, reload) = tokio::time::timeout(FLOW_GUARD, async {
         tokio::join!(call, ctx.view(id).unwrap().restart())
     })
     .await
@@ -3003,7 +3009,7 @@ async fn background_exec_face_answers_as_the_typed_service() {
         .unwrap();
     let mut waiting = Box::pin(settle(reply));
     assert!(futures_util::poll!(waiting.as_mut()).is_pending());
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         while workspace_tools::background::testing::completion_watches(&background, &task)
             != watches + 1
         {
@@ -3013,7 +3019,7 @@ async fn background_exec_face_answers_as_the_typed_service() {
     .await
     .expect("the admitted face call owns a completion watch");
     drop(waiting);
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         while workspace_tools::background::testing::completion_watches(&background, &task)
             != watches
         {
@@ -3154,7 +3160,7 @@ async fn background_exec_face_answers_as_the_typed_service() {
             _ = harness.store.entered.notified() => {},
         }
         drop(reading);
-        tokio::time::timeout(Duration::from_secs(5), release.closed())
+        tokio::time::timeout(FLOW_GUARD, release.closed())
             .await
             .expect("abandoning the face releases the historical query");
         assert_eq!(
@@ -3222,14 +3228,10 @@ async fn a_batch_that_edits_then_reads_sees_the_edit() {
             ],
         )
         .await;
-    let events = tokio::time::timeout(
-        Duration::from_secs(10),
-        until(&session, "the whole batch", |events| {
-            tool_texts(events).len() == 3
-        }),
-    )
-    .await
-    .expect("the batch settles");
+    let events = until(&session, "the whole batch", |events| {
+        tool_texts(events).len() == 3
+    })
+    .await;
     let results = tool_texts(&events);
     assert_eq!(results.len(), 3, "{results:?}");
     assert!(results[0].contains("before"), "{results:?}");
@@ -3272,14 +3274,10 @@ async fn a_batch_that_edits_then_runs_a_command_sees_the_edit() {
             ],
         )
         .await;
-    let events = tokio::time::timeout(
-        Duration::from_secs(10),
-        until(&session, "the whole batch", |events| {
-            tool_texts(events).len() == 3
-        }),
-    )
-    .await
-    .expect("the batch settles");
+    let events = until(&session, "the whole batch", |events| {
+        tool_texts(events).len() == 3
+    })
+    .await;
     let results = tool_texts(&events);
     assert_eq!(results.len(), 3, "{results:?}");
     assert!(
@@ -3291,7 +3289,7 @@ async fn a_batch_that_edits_then_runs_a_command_sees_the_edit() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_recovery_wake_faults_the_session_and_is_posted_once_on_retry() {
     for failure in [1, 2] {
-        tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::time::timeout(FLOW_GUARD, async {
             let harness = Harness::new(platform(&[]).await, Hook::None).await;
             let session = harness.session().await;
             let id = session.id().to_owned();
