@@ -747,29 +747,117 @@ async fn foreground_output_is_canonical_and_offloaded_like_ts() {
 #[test]
 fn exit_drains_output_even_when_offload_is_slow() {
     use std::sync::Condvar;
+    // Two blocking threads: one phase holds both (the offload stalls), the
+    // other holds one and leaves one to the offload so its progress is visible.
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
-        .max_blocking_threads(1)
+        .max_blocking_threads(2)
         .enable_all()
         .build()
         .unwrap();
+
+    fn capture_names(root: &std::path::Path) -> std::collections::BTreeSet<std::ffi::OsString> {
+        std::fs::read_dir(root)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.file_name())
+            .collect()
+    }
+
+    fn capture_size(
+        root: &std::path::Path,
+        before: &std::collections::BTreeSet<std::ffi::OsString>,
+    ) -> Option<u64> {
+        for entry in std::fs::read_dir(root).ok()?.flatten() {
+            if before.contains(&entry.file_name()) {
+                continue;
+            }
+            return entry.metadata().ok().map(|meta| meta.len());
+        }
+        None
+    }
+
     runtime.block_on(async {
         let harness = Harness::new(platform(&[]).await, Hook::None).await;
         let session = harness.session().await;
+        let output = harness.output_root.join(session.id());
         let mut sizes = Vec::new();
+
+        // Phase 1: both blocking threads are held, so the offload is fully
+        // stalled while the command runs and exits. The output must survive the
+        // release even though the pipe still held part of it at exit.
         for attempt in 0..8 {
-            // 40,000 bytes exceed the 30,000-character inline limit, so the
-            // pump offloads to a file and blocks on the occupied pool after the
-            // first 30,000. The rest stays in the pipe until the release; on
-            // macOS the smaller pipe makes `done` proof that the pump read
-            // while the pool was occupied, while Linux's larger pipe can hold
-            // the remainder, so the post-release size is the drain check there.
             harness.run(&session, &[("exec", json!({"command": format!(
                 "printf start > started-{attempt}; while [ ! -f go-{attempt} ]; do sleep 0.01; done; awk 'BEGIN {{ for (i=0; i<40000; i++) printf \"x\" }}'; printf done > done-{attempt}"
             )}))]).await;
             tokio::time::timeout(Duration::from_secs(5), async {
                 // A foreground exec publishes no start event; its child's marker
                 // is the only evidence the command is running (#2216).
+                while !harness.cwd.join(format!("started-{attempt}")).exists() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let released = Arc::new((Mutex::new(false), Condvar::new()));
+            let (entered, mut ready) = tokio::sync::mpsc::channel(2);
+            let mut occupied = Vec::new();
+            for _ in 0..2 {
+                let blocker = released.clone();
+                let entered = entered.clone();
+                occupied.push(tokio::task::spawn_blocking(move || {
+                    entered.blocking_send(()).unwrap();
+                    let (done, wait) = &*blocker;
+                    let _ = wait
+                        .wait_timeout_while(done.lock().unwrap(), Duration::from_secs(5), |done| {
+                            !*done
+                        })
+                        .unwrap();
+                }));
+            }
+            drop(entered);
+            ready.recv().await.unwrap();
+            ready.recv().await.unwrap();
+            std::fs::write(harness.cwd.join(format!("go-{attempt}")), "go").unwrap();
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while !harness.cwd.join(format!("done-{attempt}")).exists() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the command finishes while the offload is blocked");
+            *released.0.lock().unwrap() = true;
+            released.1.notify_all();
+            for task in occupied {
+                task.await.unwrap();
+            }
+            tokio::time::timeout(FLOW_GUARD, session.idle("main")).await.unwrap().unwrap();
+            let results = results(&local_events(&session).await);
+            let result = results.last().unwrap();
+            assert_eq!(result.is_error, None);
+            let path = result.structured_content.as_ref().unwrap()["outputPath"].as_str().unwrap();
+            let bytes = std::fs::read(path).unwrap();
+            assert!(bytes.iter().all(|byte| *byte == b'x'));
+            assert_eq!(
+                bytes.len(),
+                DRAIN_BYTES,
+                "the whole output survives the release"
+            );
+            sizes.push(bytes.len());
+        }
+        assert_eq!(sizes, vec![DRAIN_BYTES; 8]);
+
+        // Phase 2: one blocking thread is held, so the offload is slower but
+        // runs. Before the release the capture file itself must reach the whole
+        // payload: that is the read side having drained the pipe while a pool
+        // thread was occupied. The result then keeps every byte.
+        for attempt in 8..10 {
+            let before = capture_names(&output);
+            harness.run(&session, &[("exec", json!({"command": format!(
+                "printf start > started-{attempt}; while [ ! -f go-{attempt} ]; do sleep 0.01; done; awk 'BEGIN {{ for (i=0; i<40000; i++) printf \"x\" }}'; printf done > done-{attempt}"
+            )}))]).await;
+            tokio::time::timeout(Duration::from_secs(5), async {
                 while !harness.cwd.join(format!("started-{attempt}")).exists() {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
@@ -788,15 +876,23 @@ fn exit_drains_output_even_when_offload_is_slow() {
             });
             ready.await.unwrap();
             std::fs::write(harness.cwd.join(format!("go-{attempt}")), "go").unwrap();
-            let produced = tokio::time::timeout(Duration::from_secs(3), async {
-                while !harness.cwd.join(format!("done-{attempt}")).exists() {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
+            let observed = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    if let Some(size) = capture_size(&output, &before)
+                        && size == DRAIN_BYTES as u64
+                    {
+                        return size;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
                 }
-            }).await;
-            // On macOS the child can only write this much once the pump read
-            // part of it; on Linux the pipe holds the rest. Either way the
-            // output below must survive the release in full.
-            produced.expect("the command finishes while the offload is blocked");
+            })
+            .await
+            .expect("the capture file reaches the whole output while the pool is occupied");
+            assert_eq!(
+                observed,
+                DRAIN_BYTES as u64,
+                "the capture file grew before the release"
+            );
             *released.0.lock().unwrap() = true;
             released.1.notify_one();
             occupied.await.unwrap();
@@ -812,14 +908,14 @@ fn exit_drains_output_even_when_offload_is_slow() {
                 DRAIN_BYTES,
                 "the whole output survives the release"
             );
-            sizes.push(bytes.len());
         }
+
         harness.run(&session, &[("exec", json!({"command": "/bin/sh -c 'sleep 30 & printf inherited'"}))]).await;
         // The result must arrive well before the 30 s descendant exits, so
         // waiting for the pipe to close cannot pass this case.
         let events = tokio::time::timeout(
             Duration::from_secs(5),
-            until(&session, "inherited pipe", |events| tool_results(events) == 9),
+            until(&session, "inherited pipe", |events| tool_results(events) == 11),
         )
         .await
         .expect("the tool result must arrive while the descendant still holds the pipe");
@@ -827,9 +923,8 @@ fn exit_drains_output_even_when_offload_is_slow() {
         assert!(text(results.last().unwrap()).contains("inherited"), "{}", text(results.last().unwrap()));
         session.idle("main").await.unwrap();
         harness.run(&session, &[("exec", json!({"command": "/bin/sh -c 'yes x & printf inherited'"}))]).await;
-        until(&session, "writing descendant", |events| tool_results(events) == 10).await;
+        until(&session, "writing descendant", |events| tool_results(events) == 12).await;
         harness.shutdown().await;
-        assert_eq!(sizes, vec![DRAIN_BYTES; 8]);
     });
 }
 
