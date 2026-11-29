@@ -17,6 +17,7 @@ use dim_agent_runtime::{AgentError, Names, Session, TimelineQueryDirection, Time
 use dim_agent_types::{
     ContentBlock, DEFAULT_BRANCH_ID, InputMessageData, ROOT_BRANCH_ID, UserInput,
 };
+mod attention;
 mod mcp;
 mod subscription;
 mod tree;
@@ -138,6 +139,7 @@ pub(crate) struct Connection {
     /// is in flight and the window an attachment lives in is private.
     transitions: tokio::sync::Mutex<()>,
     next_attachment: AtomicU64,
+    attention_watch: OnceLock<()>,
 }
 struct Inflight {
     connection: Arc<Connection>,
@@ -315,6 +317,7 @@ impl Connection {
             attachments: Mutex::new(HashMap::new()),
             transitions: tokio::sync::Mutex::new(()),
             next_attachment: AtomicU64::new(1),
+            attention_watch: OnceLock::new(),
         });
         connection
             .hub
@@ -759,6 +762,8 @@ impl Connection {
                 Call::Hello(_)
                     | Call::Ping
                     | Call::Shutdown(_)
+                    | Call::AttentionList(_)
+                    | Call::AttentionWatch
                     | Call::ActiveSessions
                     | Call::Summaries(_)
                     | Call::Catalog(_)
@@ -779,6 +784,8 @@ impl Connection {
                     | Call::BranchGet(_)
                     | Call::ModelGet(_)
                     | Call::Keys(_)
+                    | Call::AttentionList(_)
+                    | Call::AttentionWatch
                     | Call::ActiveSessions
                     | Call::Summaries(_)
                     | Call::Catalog(_)
@@ -861,9 +868,7 @@ impl Connection {
                         "Model preview requires a protected local connection",
                     ));
                 }
-                if (p.startup.is_some() || p.account_diagnostic_ms.is_some())
-                    && self.entry != Entry::Local
-                {
+                if p.startup.is_some() && self.entry != Entry::Local {
                     return Err(RpcError::app(
                         -32000,
                         "local_transport_required",
@@ -1202,11 +1207,17 @@ impl Connection {
             Call::Create(params) => self.create(rpc, *params).await,
             Call::ModelPreview(params) => rpc.preview_model(params).await,
             Call::AccountExpiration => {
-                let subscription_url = tokio::select! {
-                    _ = self.closed.cancelled() => None,
-                    result = tokio::time::timeout(std::time::Duration::from_secs(5), rpc.expired_subscription()) => result.ok().flatten(),
+                let owner = rpc.ctx.get_at(&crate::managed_provider::owner_key());
+                let expiration = if let Some(owner) = owner {
+                    tokio::select! {
+                        biased;
+                        _ = self.closed.cancelled() => None,
+                        result = tokio::time::timeout(std::time::Duration::from_secs(5), owner.expired_subscription(&rpc.unloading)) => result.ok().flatten(),
+                    }
+                } else {
+                    None
                 };
-                Ok(Reply::AccountExpiration(AccountExpiration { subscription_url }))
+                Ok(Reply::AccountExpiration(AccountExpiration { expiration }))
             }
             Call::CatalogCancel(params) => {
                 if let Some(Some(cancel)) = self
@@ -1257,6 +1268,14 @@ impl Connection {
                     )),
                     Err(error) => Err(RpcError::from(error)),
                 }
+            }
+            Call::AttentionList(params) => rpc
+                .index
+                .attention_page(params, self.protocol_version())
+                .map(Reply::Attention),
+            Call::AttentionWatch => {
+                self.watch_attention(rpc);
+                Ok(Reply::empty())
             }
             Call::ActiveSessions => self.active_sessions(rpc).await,
             Call::Summaries(Summaries {
@@ -1351,6 +1370,8 @@ impl Connection {
                         session: record,
                         preview,
                         updated_at,
+                        // A daemon without a store has no association to read.
+                        source_cwd: None,
                     });
                 }
                 Ok(Reply::Summaries(summaries))
@@ -1843,6 +1864,7 @@ impl Connection {
                             Path::new(&session.config().cwd),
                             p.model_preferences.values(),
                             startup,
+                            Some(&self.id),
                             Some(&current),
                             &rpc.unloading,
                         )
@@ -1864,7 +1886,7 @@ impl Connection {
                                 }),
                                 Some(PathBuf::from(&session.config().cwd)),
                                 p.model_preferences.values().into(),
-                                None,
+                                Some(&self.id),
                             )
                             .await?
                         }
@@ -2132,7 +2154,7 @@ impl Connection {
                     params.model,
                     params.model_preferences.unwrap_or_default(),
                     params.startup,
-                    None,
+                    Some(&self.id),
                 )
                 .await?;
         }
@@ -2711,17 +2733,7 @@ pub(crate) struct RpcService {
 }
 
 impl RpcService {
-    async fn expired_subscription(&self) -> Option<String> {
-        self.ctx
-            .get_at(&crate::managed_provider::owner_key())?
-            .expired_subscription(&self.unloading)
-            .await
-    }
-
     async fn preview_model(&self, params: ModelPreview) -> Result<Reply, RpcError> {
-        let diagnostic_deadline = params.account_diagnostic_ms.filter(|&ms| ms > 0).map(|ms| {
-            tokio::time::Instant::now() + std::time::Duration::from_millis(ms.min(5_000))
-        });
         let cwd = session_cwd(&params.cwd).await?;
         let host = self
             .index
@@ -2737,7 +2749,7 @@ impl RpcService {
                 params.model,
                 params.model_preferences.unwrap_or_default().into(),
                 params.startup,
-                diagnostic_deadline,
+                None,
             )
             .await?;
         Ok(Reply::ModelPreview(ModelPreviewResult {
@@ -2762,7 +2774,7 @@ impl RpcService {
         model: Option<ModelSelection>,
         preferences: ModelPreferenceUpdate,
         startup: Option<crate::provider::StartupInput>,
-        diagnostic_deadline: Option<tokio::time::Instant>,
+        scope: Option<&str>,
     ) -> Result<Option<crate::provider::StartupSelection>, RpcError> {
         if !self.index.selects_models() && !preferences.is_empty() {
             return Err(RpcError::invalid(
@@ -2800,6 +2812,7 @@ impl RpcService {
                     Path::new(&config.cwd),
                     preferences.values(),
                     startup,
+                    scope,
                     None,
                     &self.unloading,
                 )
@@ -2833,7 +2846,7 @@ impl RpcService {
                     explicit.or_else(|| profile.model.clone()),
                     Some(PathBuf::from(&config.cwd)),
                     preferences,
-                    diagnostic_deadline,
+                    scope,
                 )
                 .await?;
         } else if let Some(model) = model {
@@ -2857,46 +2870,39 @@ impl RpcService {
         explicit: Option<dim_agent_types::ModelId>,
         cwd: Option<PathBuf>,
         preferences: ModelPreferenceUpdate,
-        diagnostic_deadline: Option<tokio::time::Instant>,
+        scope: Option<&str>,
     ) -> Result<dim_agent_types::ModelSelection, RpcError> {
         if self.config.product_home.is_some() {
             let provider = self
                 .ctx
                 .get::<crate::provider::ProviderService>()
                 .ok_or_else(RpcError::reloading)?;
-            let allow_diagnostic = explicit.is_none();
-            let result = provider
+            let default_preview = scope.is_none() && explicit.is_none();
+            return provider
                 .configuration_with_preference_update(
                     explicit,
                     cwd.as_deref(),
                     preferences,
+                    scope,
                     &self.unloading,
                 )
-                .await;
-            if allow_diagnostic
-                && matches!(
-                    result,
-                    Err(HostError::Failed {
-                        kind: HostErrorKind::NoAvailableModel,
-                        ..
-                    })
-                )
-                && let Some(deadline) = diagnostic_deadline
-                && deadline > tokio::time::Instant::now()
-                && let Ok(Some(url)) =
-                    tokio::time::timeout_at(deadline, self.expired_subscription()).await
-            {
-                let mut error = RpcError::app(
-                    -32000,
-                    "dim_subscription_expired",
-                    "Your Dim plan has expired; Dim-hosted models are unavailable",
-                );
-                if let Some(data) = &mut error.data {
-                    data.details.insert("subscriptionUrl".into(), url.into());
-                }
-                return Err(error);
-            }
-            return result.map_err(provider_error);
+                .await
+                .map_err(|error| {
+                    let exhausted = default_preview
+                        && matches!(
+                            error,
+                            HostError::Failed {
+                                kind: HostErrorKind::NoAvailableModel,
+                                ..
+                            }
+                        );
+                    let mut error = provider_error(error);
+                    if exhausted && let Some(data) = &mut error.data {
+                        data.details
+                            .insert("defaultCandidatesExhausted".into(), true.into());
+                    }
+                    error
+                });
         }
         if !preferences.is_empty() {
             return Err(provider_error(

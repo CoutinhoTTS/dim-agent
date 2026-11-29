@@ -43,6 +43,13 @@ pub struct AccountSnapshot {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub account: Option<AccountView>,
 }
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubscriptionExpiration {
+    pub credential_epoch: String,
+    pub generation: u64,
+    pub subscription_url: String,
+}
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AccountView {
@@ -283,7 +290,10 @@ pub trait ManagedProvider: Send + Sync + 'static {
     fn cancel_attempt(&self, attempt: ManagedLoginAttempt) -> ManagedFuture<()>;
     fn logout(&self, provider: &str) -> ManagedFuture<AccountSnapshot>;
     fn usage(&self, provider: &str) -> ManagedFuture<Usage>;
-    fn expired_subscription(&self, _cancel: CancellationToken) -> ManagedFuture<Option<String>> {
+    fn expired_subscription(
+        &self,
+        _cancel: CancellationToken,
+    ) -> ManagedFuture<Option<SubscriptionExpiration>> {
         Box::pin(async { Ok(None) })
     }
     fn referral(&self, _provider: &str) -> ManagedFuture<Referral> {
@@ -639,7 +649,10 @@ impl ManagedProviders {
     ) -> Result<Usage, ManagedProviderError> {
         Ok(self.provider(cancel)?.usage(id).await?)
     }
-    pub(crate) async fn expired_subscription(&self, cancel: &CancellationToken) -> Option<String> {
+    pub(crate) async fn expired_subscription(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Option<SubscriptionExpiration> {
         self.provider(cancel)
             .ok()?
             .expired_subscription(cancel.clone())

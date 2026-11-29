@@ -109,6 +109,20 @@ struct ManagementAccount {
 struct ManagementAccountState {
     account: Option<crate::model::session::Account>,
 }
+
+#[derive(Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct AccountGeneration {
+    credential_epoch: String,
+    generation: u64,
+}
+
+#[derive(Deserialize)]
+struct AccountStatus {
+    #[serde(flatten)]
+    generation: AccountGeneration,
+    account: Option<Account>,
+}
 /// `provider.update`'s answer to what it did with the record's models when
 /// the patch changed its connection.
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
@@ -345,7 +359,8 @@ struct Worker {
     output_request: Option<(u64, bool)>,
     repository_request: Option<(u64, uuid::Uuid)>,
     catalog_request: Option<(u64, String, bool, SessionsScope, bool)>,
-    account_expiration_request: Option<u64>,
+    account_expiration_request: Option<(u64, String)>,
+    expired_account: Option<AccountGeneration>,
     /// When the next snapshot goes out; set by the first unpublished change.
     publish_at: Option<tokio::time::Instant>,
     /// The `shell.run` in flight: its request id and run id.
@@ -962,6 +977,7 @@ impl Worker {
             repository_request: None,
             catalog_request: None,
             account_expiration_request: None,
+            expired_account: None,
             publish_at: None,
             shell: None,
             ui_id: None,
@@ -1048,19 +1064,21 @@ impl Worker {
         if self.client.offers("session.model.preview")
             && let Err(error) = self.preview_model().await
         {
-            if let Some(rpc) = error.downcast_ref::<client::RpcError>()
-                && app_error(rpc) == Some("dim_subscription_expired")
+            let notice = format!("Cannot preview startup model: {error}");
+            if self.client.offers("account.plan.expiration")
+                && error
+                    .downcast_ref::<client::RpcError>()
+                    .and_then(|rpc| rpc.data.as_ref())
+                    .and_then(|data| data["defaultCandidatesExhausted"].as_bool())
+                    == Some(true)
+                && let Ok(id) = self
+                    .client
+                    .send("account.plan.expiration", Value::Object(Default::default()))
+                    .await
             {
-                self.send(Update::DimSubscriptionExpired(
-                    rpc.data
-                        .as_ref()
-                        .and_then(|data| data["subscriptionUrl"].as_str())
-                        .map(str::to_owned),
-                ));
+                self.account_expiration_request = Some((id, notice));
             } else {
-                self.send(Update::Notice(format!(
-                    "Cannot preview startup model: {error}"
-                )));
+                self.send(Update::Notice(notice));
             }
         }
         self.read_skills().await;
@@ -1100,19 +1118,6 @@ impl Worker {
             object.remove("worktree");
             // Creation-only member: `session.model.preview` denies it.
             object.remove("toolMode");
-            if self
-                .client
-                .offers("session.model.preview.accountDiagnostic")
-            {
-                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-                let budget = remaining.saturating_sub(Duration::from_millis(150));
-                if !budget.is_zero() {
-                    object.insert(
-                        "accountDiagnosticMs".into(),
-                        (budget.as_millis() as u64).into(),
-                    );
-                }
-            }
             self.client.typed("session.model.preview", params).await
         })
         .await??;
@@ -1128,13 +1133,6 @@ impl Worker {
         self.notice_elevation(preview.auto_compact_window_elevation);
         self.preview = Some(configuration.clone());
         self.send(Update::Ready(configuration));
-        if self.client.offers("account.plan.expiration") {
-            self.account_expiration_request = self
-                .client
-                .send("account.plan.expiration", json!({}))
-                .await
-                .ok();
-        }
         Ok(())
     }
 
@@ -2757,9 +2755,6 @@ impl Worker {
                     .account(&provider_id)
                     .await
                     .map_err(|error| error.to_string());
-                if matches!(account, Ok(None)) {
-                    self.account_expiration_request = None;
-                }
                 self.send(Update::Login(account));
             }
             Command::ChatGptProfiles => self.chatgpt_profiles().await,
@@ -2788,11 +2783,12 @@ impl Worker {
             }
             Command::LoginUsage(provider_id) => {
                 let usage = self.account_usage(&provider_id).await;
-                if usage
-                    .as_ref()
-                    .is_ok_and(|usage| usage.plan_expired.is_some())
+                if provider_id == DIM_OAUTH_ID
+                    && usage
+                        .as_ref()
+                        .is_ok_and(|usage| usage.plan_expired == Some(false))
                 {
-                    self.account_expiration_request = None;
+                    self.clear_account_expiration();
                 }
                 self.send(Update::Usage(usage));
             }
@@ -2805,6 +2801,9 @@ impl Worker {
                         crate::login::target(&target.namespace, &target.provider_id),
                     )
                     .await;
+                if target.provider_id == DIM_OAUTH_ID && result.is_ok() {
+                    self.clear_account_expiration();
+                }
                 self.send(Update::Notice(match result {
                     Ok(reply)
                         if target.namespace == crate::login::CHATGPT_NAMESPACE
@@ -2824,9 +2823,6 @@ impl Worker {
                         .account(&target.provider_id)
                         .await
                         .map_err(|error| error.to_string());
-                    if matches!(account, Ok(None)) {
-                        self.account_expiration_request = None;
-                    }
                     self.send(Update::Login(account));
                 } else {
                     let providers = self.providers().await;
@@ -4988,17 +4984,6 @@ impl Worker {
         struct Provider {
             provider_id: String,
         }
-        #[derive(Deserialize)]
-        struct Snapshot {
-            account: Option<Identity>,
-        }
-        #[derive(Deserialize)]
-        struct Identity {
-            issuer: String,
-            subject: String,
-            email: Option<String>,
-            name: Option<String>,
-        }
         let providers: Vec<Provider> = match self.client.typed("account.providers", json!({})).await
         {
             Err(error)
@@ -5015,16 +5000,40 @@ impl Worker {
         {
             return Err(PLUGIN_MISSING.into());
         }
-        let snapshot: Snapshot = self
-            .client
-            .typed("account.status", json!({"providerId": provider_id}))
-            .await?;
+        let snapshot = self.account_status(provider_id).await?;
+        if provider_id == DIM_OAUTH_ID
+            && (snapshot.account.is_none()
+                || self
+                    .expired_account
+                    .as_ref()
+                    .is_some_and(|expired| *expired != snapshot.generation))
+        {
+            self.clear_account_expiration();
+        }
         Ok(snapshot.account.map(|account| Account {
             issuer: account.issuer,
             subject: crate::sanitize::safe(&account.subject),
             email: account.email.as_deref().map(crate::sanitize::safe),
             name: account.name.as_deref().map(crate::sanitize::safe),
         }))
+    }
+
+    async fn account_status(&mut self, provider_id: &str) -> crate::Result<AccountStatus> {
+        self.client
+            .typed(
+                "account.status",
+                crate::login::target(ACCOUNT_NAMESPACE, provider_id),
+            )
+            .await
+    }
+
+    fn clear_account_expiration(&mut self) {
+        if let Some((_, notice)) = self.account_expiration_request.take() {
+            self.send(Update::Notice(notice));
+        }
+        if self.expired_account.take().is_some() {
+            self.send(Update::DimSubscriptionExpired(None));
+        }
     }
 
     async fn chatgpt_profiles(&mut self) {
@@ -5308,6 +5317,9 @@ impl Worker {
     }
 
     async fn login_done(&mut self, login: Login) {
+        if login.provider_id == DIM_OAUTH_ID && login.namespace == ACCOUNT_NAMESPACE {
+            self.clear_account_expiration();
+        }
         if login.migrate_legacy {
             let providers = self.providers().await;
             self.send(Update::Providers(providers));
@@ -5372,19 +5384,41 @@ impl Worker {
             }
             return Ok(());
         }
-        if self.account_expiration_request == Some(id) {
+        if self
+            .account_expiration_request
+            .as_ref()
+            .is_some_and(|(request, _)| *request == id)
+        {
+            #[derive(Deserialize)]
+            struct Reply {
+                expiration: Option<Expiration>,
+            }
             #[derive(Deserialize)]
             #[serde(rename_all = "camelCase")]
             struct Expiration {
-                subscription_url: Option<String>,
+                #[serde(flatten)]
+                generation: AccountGeneration,
+                subscription_url: String,
             }
-            self.account_expiration_request = None;
+            let (_, notice) = self.account_expiration_request.take().unwrap();
             if let Ok(value) = result
-                && let Ok(Expiration {
-                    subscription_url: Some(url),
+                && let Ok(Reply {
+                    expiration: Some(expiration),
                 }) = serde_json::from_value(value)
+                && let Ok(Ok(current)) = tokio::time::timeout(
+                    Duration::from_millis(200),
+                    self.account_status(DIM_OAUTH_ID),
+                )
+                .await
+                && current.account.is_some()
+                && current.generation == expiration.generation
             {
-                self.send(Update::DimSubscriptionExpired(Some(url)));
+                self.expired_account = Some(expiration.generation);
+                self.send(Update::DimSubscriptionExpired(Some(
+                    expiration.subscription_url,
+                )));
+            } else {
+                self.send(Update::Notice(notice));
             }
             return Ok(());
         }

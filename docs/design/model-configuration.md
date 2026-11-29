@@ -79,24 +79,16 @@ returning. Credentials and connection details are not returned. A direct
 connection's preview identity is temporary, not an identity to reuse for creation.
 Errors use the ordinary model-resolution errors and leave creation available.
 
-An authenticated local Home may send `accountDiagnosticMs`, the remaining time
-budget, when `hello.features` includes `session.model.preview.accountDiagnostic`.
-Only a default preview that exhausts the model candidates without a directory
-failure is eligible. A selected model, an explicit launch target and a directory
-failure do not trigger the diagnostic. When the signed-in Dim account owner
-confirms expiration, the preview returns `appError: dim_subscription_expired`
-and the account owner's `subscriptionUrl`. Unknown account status, a spent
-budget and older peers keep the ordinary error. Creation and model updates do
-not perform this read.
-
-A successful local Home preview can also show confirmed Dim plan expiration,
-regardless of provider or explicit model selection. Home applies the preview
-first, then calls `account.plan.expiration` if advertised in `hello.features`.
-The method takes `{}`, is protected-local, and returns `{subscriptionUrl?}`
-within five seconds. The existing account owner supplies the URL only on confirmed
-expiration and applies the same shared usage read, cooldown and `Retry-After`.
-Signed-out accounts cause no upstream read. Unknown status and timeouts are
-silent on a successful preview. The unsuccessful-preview path is unchanged.
+When a product preview cleanly exhausts its default candidates, the ordinary
+`provider_failed` reply includes `data.defaultCandidatesExhausted: true`.
+Home can then send `account.plan.expiration` without waiting for it if the
+protected-local method appears in `hello.features`. The method takes `{}`,
+waits at most five seconds, and returns an optional `expiration` containing
+`subscriptionUrl`, `credentialEpoch`, and `generation` for confirmed expiry.
+The [account owner](../../crates/dim-oauth/docs/runtime-contract.md#account-billing-and-referrals)
+owns the decision and request budget. Successful default or fallback previews,
+explicit launches, directory failures, creation and model updates do not request
+the diagnostic. Signed-out accounts make no upstream usage request.
 
 The initial TUI Home displays this preview without adopting it as a model choice.
 Submission still resolves the original launch inputs against the current defaults;

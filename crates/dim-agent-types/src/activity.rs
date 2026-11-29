@@ -13,10 +13,17 @@ impl PendingRequestSummary {
     pub fn from_start_times(times: impl Iterator<Item = u64>) -> Self {
         let mut summary = Self::default();
         for time in times {
-            summary.count += 1;
-            summary.oldest_at = Some(summary.oldest_at.map_or(time, |oldest| oldest.min(time)));
+            summary.include(time);
         }
         summary
+    }
+
+    pub fn include(&mut self, started_at: u64) {
+        self.count += 1;
+        self.oldest_at = Some(
+            self.oldest_at
+                .map_or(started_at, |oldest| oldest.min(started_at)),
+        );
     }
 }
 

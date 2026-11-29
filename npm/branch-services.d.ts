@@ -38,7 +38,7 @@ export interface Approval {
    * order: what the `approval` face's `pending` reads.
    */
   pending(): Promise<ApprovalRequestData[]>
-  /** Counts unanswered requests on this branch, with the oldest request's creation time. */
+  /** Counts published, unanswered requests on this branch, with their oldest creation time. */
   pendingSummary(): Promise<PendingRequestSummary>
   /**
    * Answers request `request_id` with `decision`: what the `approval`
@@ -1185,6 +1185,8 @@ export interface BackgroundExec {
 export interface Questions {
   /** Counts answerable `ask_user` calls across the Session, with the oldest registration time. */
   pendingSummary(): Promise<PendingRequestSummary>
+  /** Counts published waiters by branch, omitting branches without a pending call. */
+  pendingByBranch(): Promise<Record<string, PendingRequestSummary>>
 }
 
 export type AgentConfig2 = {

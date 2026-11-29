@@ -932,7 +932,7 @@ async fn client_for(server: &RunningServer) -> Client {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn preview_confirms_expiration_without_repeating_the_usage_request() {
+async fn exhausted_preview_leaves_expiration_to_the_shared_account_read() {
     let fixture = oauth::start().await;
     let home = home();
     *fixture.service.models.lock().unwrap() = Some(json!({"data": []}));
@@ -964,8 +964,7 @@ async fn preview_confirms_expiration_without_repeating_the_usage_request() {
     let mut first = client_for(&server).await;
     let mut second = client_for(&server).await;
     let count = || fixture.service.calls("GET /api/me/usage");
-    let preview = json!({"cwd":home,"accountDiagnosticMs":5000});
-    assert!(first.offers("session.model.preview.accountDiagnostic"));
+    let preview = json!({"cwd":home});
     assert!(first.offers("account.plan.expiration"));
     let signed_out = first
         .rpc("session.model.preview", preview.clone())
@@ -982,6 +981,21 @@ async fn preview_confirms_expiration_without_repeating_the_usage_request() {
     assert_eq!(count(), 0);
     let provider = capture.get().unwrap();
     login(provider, &fixture.base).await;
+    let error = first
+        .rpc("session.model.preview", preview.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(dim_client::app_error(&error), Some("provider_failed"));
+    assert_eq!(
+        error
+            .downcast_ref::<dim_client::RpcError>()
+            .unwrap()
+            .data
+            .as_ref()
+            .unwrap()["defaultCandidatesExhausted"],
+        true
+    );
+    assert_eq!(count(), 0, "preview must not wait for or request usage");
     fixture
         .service
         .rejected
@@ -989,31 +1003,21 @@ async fn preview_confirms_expiration_without_repeating_the_usage_request() {
         .unwrap()
         .push("access-0".into());
     let (left, right) = tokio::join!(
-        first.rpc("session.model.preview", preview.clone()),
+        first.rpc("account.plan.expiration", json!({})),
         second.rpc("account.plan.expiration", json!({})),
     );
+    let confirmed = left.unwrap();
+    assert_eq!(right.unwrap(), confirmed);
     assert_eq!(
-        right.unwrap(),
-        json!({"subscriptionUrl": format!("{}/console/subscription", fixture.base)})
+        confirmed["expiration"]["subscriptionUrl"],
+        format!("{}/console/subscription", fixture.base)
     );
-    for reply in [
-        left,
-        first.rpc("session.model.preview", preview.clone()).await,
-    ] {
-        let error = reply.unwrap_err();
-        assert_eq!(
-            dim_client::app_error(&error),
-            Some("dim_subscription_expired")
-        );
-        assert_eq!(
-            error
-                .downcast_ref::<dim_client::RpcError>()
-                .unwrap()
-                .data
-                .as_ref()
-                .unwrap()["subscriptionUrl"],
-            format!("{}/console/subscription", fixture.base)
-        );
+    let account = first
+        .rpc("account.status", json!({"providerId":PROVIDER}))
+        .await
+        .unwrap();
+    for field in ["credentialEpoch", "generation"] {
+        assert_eq!(confirmed["expiration"][field], account[field]);
     }
     assert_eq!(count(), 2, "one shared usage read and one 401 replay");
     assert_eq!(fixture.service.calls("POST /oauth/token refresh_token"), 1);
@@ -1024,31 +1028,28 @@ async fn preview_confirms_expiration_without_repeating_the_usage_request() {
     assert_eq!(expired["planExpired"], true);
     assert_eq!(expired["plan"]["status"], "canceled");
 
-    *fixture.service.usage_response.lock().unwrap() = Some((
-        reqwest::StatusCode::OK,
-        json!({"data":{"subscription":{"current_term":{"end_at":"2099-01-01T00:00:00Z"},"last_term":{"status":"ended"}}}}),
-    ));
-    let usage = first
-        .rpc("account.usage", json!({"providerId":PROVIDER}))
-        .await
-        .unwrap();
-    assert_eq!(usage["planExpired"], false);
-    assert_eq!(
-        second
-            .rpc("account.plan.expiration", json!({}))
+    for current_term in [json!({}), json!({"end_at":"2099-01-01T00:00:00Z"})] {
+        *fixture.service.usage_response.lock().unwrap() = Some((
+            reqwest::StatusCode::OK,
+            json!({"data":{"subscription":{"current_term": current_term,"last_term":{"status":"ended"}}}}),
+        ));
+        let usage = first
+            .rpc("account.usage", json!({"providerId":PROVIDER}))
             .await
-            .unwrap(),
-        json!({})
-    );
-    let renewed = first
-        .rpc("session.model.preview", preview.clone())
-        .await
-        .unwrap_err();
-    assert_eq!(dim_client::app_error(&renewed), Some("provider_failed"));
+            .unwrap();
+        assert_eq!(usage["planExpired"], false);
+        assert_eq!(
+            second
+                .rpc("account.plan.expiration", json!({}))
+                .await
+                .unwrap(),
+            json!({})
+        );
+    }
     assert_eq!(
         count(),
-        4,
-        "the explicit refresh replaced the expired result"
+        5,
+        "explicit refreshes replaced the earlier confirmed expiry"
     );
 
     provider.logout(PROVIDER, &cancel()).await.unwrap();
@@ -1056,15 +1057,17 @@ async fn preview_confirms_expiration_without_repeating_the_usage_request() {
     *fixture.service.usage_response.lock().unwrap() =
         Some((reqwest::StatusCode::TOO_MANY_REQUESTS, json!({})));
     for _ in 0..2 {
-        let error = second
-            .rpc("session.model.preview", preview.clone())
-            .await
-            .unwrap_err();
-        assert_eq!(dim_client::app_error(&error), Some("provider_failed"));
+        assert_eq!(
+            second
+                .rpc("account.plan.expiration", json!({}))
+                .await
+                .unwrap(),
+            json!({})
+        );
     }
     assert_eq!(
         count(),
-        5,
+        6,
         "new login has its own budget and throttling is not retried"
     );
     drop((first, second));
@@ -1361,6 +1364,95 @@ async fn a_relay_model_without_declared_limits_is_published_as_undeclared() {
     let declared = model("zzzz-relay-declared");
     assert!(declared.entry.capabilities.missing_limits().is_empty());
     assert_eq!(declared.unavailable_reason, None);
+    root.shutdown().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+/// The relay's own descriptors, projected through the account catalog's
+/// boundary: an empty `modalities` array states nothing, so the bundled row's
+/// set applies and `vision` decides only for a model no row declares (#1980).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_empty_relay_modalities_array_is_the_undeclared_value() {
+    let fixture = oauth::start().await;
+    *fixture.service.models.lock().unwrap() = Some(json!({"data":[
+        {"id":"deepseek-v4.1-flash","dim":{"id":"deepseek-v4.1-flash","endpoint_type":"openai",
+            "vision":true,"modalities":[],"contextWindow":1048576,"maxOutputTokens":65536}},
+        {"id":"gemini-2.5-flash","dim":{"id":"gemini-2.5-flash","endpoint_type":"openai",
+            "vision":true,"modalities":[],"contextWindow":1048576,"maxOutputTokens":65536}},
+        {"id":"zzzz-relay-vision","dim":{"id":"zzzz-relay-vision","endpoint_type":"openai",
+            "vision":true,"modalities":[],"contextWindow":64000,"maxOutputTokens":8000}},
+        {"id":"zzzz-relay-text","dim":{"id":"zzzz-relay-text","endpoint_type":"openai",
+            "vision":false,"modalities":[],"contextWindow":64000,"maxOutputTokens":8000}},
+        {"id":"zzzz-relay-declared","dim":{"id":"zzzz-relay-declared","endpoint_type":"openai",
+            "vision":true,"modalities":["text"],"contextWindow":64000,"maxOutputTokens":8000}},
+        {"id":"zzzz-relay-nested","dim":{"id":"zzzz-relay-nested","endpoint_type":"openai",
+            "modalities":[],"capabilities":{"modalities":["text","image"]},
+            "contextWindow":64000,"maxOutputTokens":8000}},
+        {"id":"zzzz-relay-nested-vision","dim":{"id":"zzzz-relay-nested-vision",
+            "endpoint_type":"openai","capabilities":{"vision":true},
+            "contextWindow":64000,"maxOutputTokens":8000}},
+        {"id":"deepseek-flash","dim":{"id":"deepseek-flash","endpoint_type":"openai",
+            "vision":false,"modalities":[],"contextWindow":1000000,"maxOutputTokens":1000000}},
+        {"id":"google/gemini-2.5-flash","dim":{"id":"google/gemini-2.5-flash",
+            "endpoint_type":"openai","vision":false,
+            "contextWindow":1048576,"maxOutputTokens":65536}},
+        {"id":"zzzz-relay-null-nested","dim":{"id":"zzzz-relay-null-nested",
+            "endpoint_type":"openai","vision":null,"capabilities":{"vision":true},
+            "contextWindow":64000,"maxOutputTokens":8000}},
+        {"id":"google/gemini-2.5-pro","dim":{"id":"google/gemini-2.5-pro",
+            "endpoint_type":"openai","vision":null,"capabilities":{"vision":false},
+            "contextWindow":1048576,"maxOutputTokens":65536}}
+    ]}));
+    let home = home();
+    let Process { root, providers } = process(&home).await;
+    login(&providers, &fixture.base).await;
+    let catalog = providers.catalog(PROVIDER, &cancel()).await.unwrap();
+    let modalities = |id: &str| {
+        catalog
+            .models
+            .iter()
+            .find(|model| model.entry.model_id == id)
+            .unwrap()
+            .entry
+            .capabilities
+            .modalities
+            .clone()
+    };
+    let vision = |id: &str| {
+        catalog
+            .models
+            .iter()
+            .find(|model| model.entry.model_id == id)
+            .unwrap()
+            .entry
+            .capabilities
+            .vision
+    };
+    // The relay's empty array does not overwrite the shipped declaration.
+    assert_eq!(modalities("deepseek-v4.1-flash"), ["text", "image"]);
+    assert_eq!(
+        modalities("gemini-2.5-flash"),
+        ["text", "image", "audio", "video"]
+    );
+    // No row declares these, so `vision` is the statement that decides.
+    assert_eq!(modalities("zzzz-relay-vision"), ["text", "image"]);
+    assert_eq!(modalities("zzzz-relay-text"), ["text"]);
+    // An explicit non-empty array stays authoritative.
+    assert_eq!(modalities("zzzz-relay-declared"), ["text"]);
+    // An empty top-level array hides neither the nested declaration nor the
+    // nested `vision` flag (#1980).
+    assert_eq!(modalities("zzzz-relay-nested"), ["text", "image"]);
+    assert_eq!(modalities("zzzz-relay-nested-vision"), ["text", "image"]);
+    // An explicit `vision: false` denies image input, so neither an empty nor
+    // an absent array takes the row's set (#1980).
+    assert_eq!(modalities("deepseek-flash"), ["text"]);
+    assert_eq!(modalities("google/gemini-2.5-flash"), ["text"]);
+    // A null top-level flag leaves the nested boolean as the effective one for
+    // the published capability and the modalities alike (#1980).
+    assert!(vision("zzzz-relay-null-nested"));
+    assert_eq!(modalities("zzzz-relay-null-nested"), ["text", "image"]);
+    assert!(!vision("google/gemini-2.5-pro"));
+    assert_eq!(modalities("google/gemini-2.5-pro"), ["text"]);
     root.shutdown().await.unwrap();
     std::fs::remove_dir_all(home).unwrap();
 }

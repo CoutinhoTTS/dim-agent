@@ -397,14 +397,14 @@ whether a usable model is configured or not. `/connect`, `/login`, `/models`,
 settings and `/web` remain available without a Session. Home reads the
 [startup model preview](../model-configuration.md#model-preview-before-creation)
 for its model label. A five-second deadline covers parameter preparation,
-including saved model preferences, and the preview request. When the preview
-confirms that the signed-in Dim account's plan has expired, Home shows a
-localized explanation and the subscription link when supplied. Otherwise,
-failure or timeout shows `Cannot preview startup model: …`. After a successful
-preview, Home shows the model immediately and checks expiration without waiting
-to accept input. The confirmed notice remains above the Home composer without
-changing the selected model. Sign-out or an explicit usage read that no longer
-confirms expiration clears it.
+including saved model preferences, and the preview request. On clean exhaustion
+of default candidates, Home requests the account diagnostic without waiting to
+accept commands or input. Confirmed expiry for the current login generation
+shows a localized explanation and subscription link above the composer. Other
+failures, unconfirmed expiry and timeout show `Cannot preview startup model: …`.
+A successful preview shows the model without requesting the diagnostic. A
+sign-out, replacement login, observed account-generation change, or an explicit
+usage reply that no longer confirms expiry clears the Home notice.
 Only submitting the first message or shell command creates one, using the launch
 options unless the user selected a model at Home. Shell commands follow the
 [CLI shell contract](../cli-commands.md).
@@ -420,7 +420,7 @@ background setup process is introduced.
 
 ```text
 start -> Tui Home + model preview -> first message -> create / attach -> ui.open / ui.attach -> submit
-         | confirmed expired: plan notice + renew link
+         | clean exhaustion -> background account diagnostic -> confirmed: plan notice + renew link
          ` configure or exit: no Session
 resume -> attach -> ui.open / ui.attach
 ```

@@ -103,6 +103,8 @@ pub enum Call {
     AccountExpiration,
     Summaries(Summaries),
     ActiveSessions,
+    AttentionWatch,
+    AttentionList(AttentionList),
     Catalog(Catalog),
     CatalogCancel(CatalogCancel),
     Attach(Attach),
@@ -543,8 +545,6 @@ pub struct CreateWorktree {
 pub struct ModelPreview {
     pub cwd: String,
     #[serde(default, deserialize_with = "optional_non_null")]
-    pub account_diagnostic_ms: Option<u64>,
-    #[serde(default, deserialize_with = "optional_non_null")]
     pub model: Option<ModelSelection>,
     #[serde(default, deserialize_with = "optional_non_null")]
     pub model_preferences: Option<crate::provider::ModelPreferences>,
@@ -941,7 +941,7 @@ pub struct BranchCreate {
 /// Methods still decoded by the built-in protocol cannot be shadowed by
 /// runtime contributions. Session-looking names not listed here remain valid
 /// contributed names (for example `session.shell`).
-const BUILTIN_METHODS: [&str; 44] = [
+const BUILTIN_METHODS: [&str; 46] = [
     "hello",
     "daemon.ping",
     "daemon.shutdown",
@@ -961,6 +961,8 @@ const BUILTIN_METHODS: [&str; 44] = [
     "session.model.get",
     "session.summaries",
     "session.active",
+    "session.attention.watch",
+    "session.attention.list",
     "session.catalog",
     "session.catalog.cancel",
     "session.attach",
@@ -1046,6 +1048,11 @@ pub fn decode(bytes: &[u8]) -> Result<Request, (Option<RequestId>, RpcError)> {
             }
             "session.model.get" => Call::ModelGet(params(raw_params)?),
             "session.summaries" => Call::Summaries(params(raw_params)?),
+            "session.attention.list" => Call::AttentionList(params(raw_params)?),
+            "session.attention.watch" => {
+                let _: Empty = params(raw_params)?;
+                Call::AttentionWatch
+            }
             "session.active" => {
                 let _: Empty = params(raw_params)?;
                 Call::ActiveSessions
@@ -1324,7 +1331,7 @@ pub struct ModelPreviewResult {
 #[serde(rename_all = "camelCase")]
 pub struct AccountExpiration {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub subscription_url: Option<String>,
+    pub expiration: Option<crate::managed_provider::SubscriptionExpiration>,
 }
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1475,6 +1482,47 @@ pub struct SessionAttention {
     pub last_attention_at: Option<u64>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AttentionList {
+    #[serde(default, deserialize_with = "optional_non_null")]
+    pub limit: Option<usize>,
+    #[serde(default, deserialize_with = "optional_non_null")]
+    pub cursor: Option<AttentionCursor>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AttentionCursor {
+    pub session_id: String,
+    pub branch_id: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BranchAttention {
+    #[serde(flatten)]
+    pub key: AttentionCursor,
+    #[serde(flatten)]
+    pub attention: SessionAttention,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttentionPage {
+    pub branches: Vec<BranchAttention>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<AttentionCursor>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttentionNotice {
+    pub session_id: String,
+    #[serde(flatten)]
+    pub attention: SessionAttention,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionSummary {
@@ -1488,6 +1536,12 @@ pub struct SessionSummary {
     /// Whether this daemon closed the Session; its rows stay stored, and
     /// only a read that asked for closed Sessions lists it.
     pub closed: bool,
+    /// The canonical source workspace of the managed worktree this Session
+    /// was created in; absent when it was created outside one, or when the
+    /// stored repository does not name a working tree, as the association
+    /// records it. See [managed worktrees §4.1](../../../docs/design/worktree-management.md#41-来源工作区sourcecwd).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_cwd: Option<String>,
 }
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1547,6 +1601,7 @@ pub enum Reply {
     Summaries(Vec<SessionSummary>),
     ActiveSessions(Vec<ActiveSession>),
     Catalog(CatalogResult),
+    Attention(AttentionPage),
     Submit(SubmitResult),
     InputLookup(InputLookupResult),
     History(crate::tree_protocol::HistoryResult),
@@ -1657,6 +1712,8 @@ macro_rules! notifications {
     };
 }
 notifications! {
+    AttentionChanged(AttentionNotice) = "session.attention.changed",
+    AttentionReset(Empty) = "session.attention.reset",
     UiExtensionsChanged { revision: u64 } = "ui.extensions.changed",
     McpState(McpStateResult) = "session.mcp.state",
     UiShutdown(UiShutdownNotice) = "ui.shutdown",

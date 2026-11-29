@@ -48,11 +48,9 @@ fn data(envelope: &Body) -> Result<&Body, ManagedError> {
     })
 }
 
-pub(super) fn is_expired(usage: &Usage) -> bool {
+fn is_expired(usage: &Usage, has_current: bool) -> bool {
     let plan = usage.plan.as_ref();
     let current_end = plan.and_then(|plan| plan.expires_at.as_deref());
-    let has_current =
-        current_end.is_some() || plan.is_some_and(|plan| plan.current_term_start.is_some());
     if plan
         .and_then(|plan| plan.status.as_deref())
         .is_some_and(|status| status.eq_ignore_ascii_case("expired"))
@@ -184,6 +182,10 @@ pub(super) fn project_usage(envelope: &Body) -> Result<Usage, ManagedError> {
     usage.subscription_id =
         safe_integer(object(subscription.get("subscription")).get("id")).filter(|id| *id > 0);
     usage.resets = body.get("resets").map(project_resets).transpose()?;
+    let has_current = subscription
+        .get("current_term")
+        .is_some_and(|term| !term.is_null());
+    usage.plan_expired = Some(is_expired(&usage, has_current));
     Ok(usage)
 }
 

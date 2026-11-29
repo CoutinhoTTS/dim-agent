@@ -688,6 +688,8 @@ async fn run_connection(
                                             let mut methods = vec![
                                                 "session.summaries",
                                                 "session.summaries.attention",
+                                                "session.attention.list",
+                                                "session.attention.watch",
                                                 "session.active",
                                                 "daemon.shutdown.completed",
                                                 "daemon.shutdown.ifIdle",
@@ -757,8 +759,6 @@ async fn run_connection(
                                         }
                                         if local && hub.config().product_home.is_some() {
                                             features.push("account.plan.expiration");
-                                            features
-                                                .push("session.model.preview.accountDiagnostic");
                                             features.push("session.create.modelFromSession");
                                             features
                                                 .push("session.model.update.requireExpiredRoute");

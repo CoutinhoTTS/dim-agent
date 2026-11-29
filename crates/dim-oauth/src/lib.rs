@@ -17,8 +17,8 @@ use dim_agent_runtime::{Names, register_part};
 use dim_app_server::{
     managed_provider::{
         AccountSnapshot, CredentialLease, LeaseOwner, ManagedCatalog, ManagedError, ManagedFuture,
-        ManagedModel, ManagedProvider, ManagedProviderRow, ProviderDescriptor, WebSearchHit,
-        WebSearchRequest, WebSearchResponse,
+        ManagedModel, ManagedProvider, ManagedProviderRow, ProviderDescriptor,
+        SubscriptionExpiration, WebSearchHit, WebSearchRequest, WebSearchResponse,
         management::{
             ApplyReset, BrowserLogin, BrowserLoginBegin, DeviceLogin, LoginBegin, LoginState,
             ManagedBrowserLoginComplete, ManagedLoginAttempt, Referral, ResetApplied, ResetBatches,
@@ -928,7 +928,7 @@ impl Inner {
         self: Arc<Self>,
         automatic: bool,
         cancel: CancellationToken,
-    ) -> Result<Option<Usage>> {
+    ) -> Result<Option<(AccountSnapshot, Usage)>> {
         let account = self.store.read_status().await?;
         if account.account.is_none() {
             return if automatic {
@@ -973,7 +973,7 @@ impl Inner {
                     if let Some((until, usage)) = &state.cached
                         && now < *until
                     {
-                        return Ok(Some(usage.clone()));
+                        return Ok(Some((account, usage.clone())));
                     }
                     if now < state.automatic_after {
                         return Ok(None);
@@ -1029,7 +1029,7 @@ impl Inner {
             _ = cancel.cancelled() => Err(ManagedError::Cancelled),
             _ = self.stop.cancelled() => Err(ManagedError::ServiceReloading),
             result = result.wait_for(Option::is_some) => {
-                result.map_err(|_| ManagedError::ServiceReloading)?.as_ref().unwrap().clone().map(Some)
+                result.map_err(|_| ManagedError::ServiceReloading)?.as_ref().unwrap().clone().map(|usage| Some((account, usage)))
             }
         }
     }
@@ -1335,22 +1335,35 @@ impl ManagedProvider for DimOAuth {
         let provider = provider.to_owned();
         self.owned(|inner| async move {
             input(&provider)?;
-            let mut usage = inner
+            let (_, usage) = inner
                 .read_usage(false, CancellationToken::new())
                 .await?
                 .ok_or(ManagedError::TokenMissing)?;
-            usage.plan_expired = Some(usage::is_expired(&usage));
             Ok(usage)
         })
     }
-    fn expired_subscription(&self, cancel: CancellationToken) -> ManagedFuture<Option<String>> {
+    fn expired_subscription(
+        &self,
+        cancel: CancellationToken,
+    ) -> ManagedFuture<Option<SubscriptionExpiration>> {
         let inner = self.0.clone();
         Box::pin(async move {
-            Ok(inner
-                .read_usage(true, cancel)
-                .await?
-                .filter(usage::is_expired)
-                .and_then(|usage| usage.subscription_url))
+            let Some((account, usage)) = inner.clone().read_usage(true, cancel).await? else {
+                return Ok(None);
+            };
+            if usage.plan_expired != Some(true) {
+                return Ok(None);
+            }
+            if !same_account(&account, &inner.store.read_status().await?) {
+                return Err(ManagedError::AccountChanged);
+            }
+            Ok(usage
+                .subscription_url
+                .map(|subscription_url| SubscriptionExpiration {
+                    credential_epoch: account.credential_epoch,
+                    generation: account.generation,
+                    subscription_url,
+                }))
         })
     }
     fn referral(&self, provider: &str) -> ManagedFuture<Referral> {
