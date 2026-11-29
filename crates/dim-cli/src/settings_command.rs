@@ -270,7 +270,8 @@ fn kept(error: crate::Error, draft: &editor::Draft) -> crate::Error {
 /// point names the draft, and a refusal before any byte was staged — the
 /// preflight or the draft itself — leaves the input unread. A draft that
 /// never became the whole input is not the text the user piped, so a failure
-/// opening it or copying into it removes it instead of naming it.
+/// opening it or copying into it removes it instead of reporting it as the
+/// copy the error keeps.
 fn stdin_text(draft: &editor::Draft) -> Result<String> {
     let staged = (|| -> Result<()> {
         let mut file = std::fs::OpenOptions::new()

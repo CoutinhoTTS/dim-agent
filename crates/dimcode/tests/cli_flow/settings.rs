@@ -711,16 +711,18 @@ fn settings_set_drops_the_partial_draft_a_copy_failure_leaves() {
 }
 
 /// A preflight refusal ends before any input is read, so the command exits
-/// even while its standard input stays open: the writer below never writes
-/// and never closes, and end of file never arrives. `wait` fails the test
-/// unless the child settles (#2378).
+/// even while its standard input stays open: the holder never writes, and
+/// its piped standard input has a write end this process holds open until
+/// the writer is dropped after the command settles, so `read end` blocks
+/// and end of file never arrives. `wait` fails the test unless the child
+/// settles (#2378).
 #[test]
 fn settings_set_refuses_a_malformed_source_with_stdin_still_open() {
     let home = Home::new();
     let holder = editor(&home, "pipe-holder.sh", "read end");
     let mut writer = OwnedChild::spawn(
         Command::new(&holder)
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped()),
     );
     let stdin = Stdio::from(writer.0.as_mut().unwrap().stdout.take().unwrap());
