@@ -185,11 +185,13 @@ a product or configured profile opens native storage: `serve` refuses a product 
 execution is refused without `--home` or `--database`, so these two profiles always list with the projection. A host
 without a native store (`ServerConfig.database_path: None`) is equally supported, not a degenerate one: an embedded
 host of the App Server library may start with no store, and a mock daemon started without `--home` or `--database`
-runs the same configuration, where the tests exercise the storeless row reads. Nothing is persisted there: every
-Session such a host knows was created in the same process, `session.catalog`, `session.fork` and the
-`session.history` turn window are not advertised, and no idle unload pass runs, because a Session that could unload
-could never be restored — the runtime cannot restore an in-memory Session without a store
+runs the same configuration, where the tests exercise the storeless row reads. No native Session is persisted or
+restored there: every Session such a host knows was created in the same process, `session.catalog`, `session.fork`
+and the `session.history` turn window are not advertised, and no idle unload pass runs, because a Session that
+could unload could never be restored — the runtime cannot restore an in-memory Session without a store
 ([idle unload §1](idle-unload.md#1-summary), [session history window §5.3](session-history-window.md#53-where-the-reads-live)).
+The data files of plugins are no part of that persistence: an embedded host can still configure the plugin files
+root (`ServerConfig.plugin_files`), and a plugin then writes under the data directory it is given below the root.
 So the storeless read path above is first-class contract, not a fallback to be deleted.
 
 **The pieces of the storeless read.** Each row captures one cutoff snapshot for both of its reads: the preview reads
