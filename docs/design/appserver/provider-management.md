@@ -1009,6 +1009,23 @@ declare the limit itself. Probe, refresh and creation store only declared values
 and `models.reset` returns a model to its discovery result; when that result
 declares nothing, the model is undeclared again.
 
+A model's input modalities are resolved by one rule, whichever source the
+descriptor comes from: a listing, a user's descriptor, or the managed account
+catalog's own listing. An empty `modalities` array states nothing, so the array
+never narrows a declaration a source makes. The first non-empty array is the
+declaration — the descriptor's own, then the nested `capabilities` one — so an
+empty top-level array never hides a nested one, and an explicit non-empty array
+stays. A descriptor that states `vision: false`, itself or through the nested
+`capabilities` one, denies image input, so the identified row may not lend it one
+and, with no non-empty array of its own, the set is `["text"]`. Otherwise the
+row's non-empty set applies, and a descriptor that states neither takes the set
+its `vision` flag implies: `["text", "image"]` when its effective flag is true —
+its own boolean, else the nested `capabilities` one — and `["text"]` otherwise.
+A listing's `modalities.input` array states no `vision` flag either when it is
+empty (#1980). A stored entry that declares no modalities is resolved on every
+read by the same rule, so a record written before it keeps serving the set its
+identified row or its own `vision` flag gives, never the empty array.
+
 Format v24 stored what a client supplied without a mark, and its probe filled
 each missing field with the assumed pair (128000 context, 16384 output). The
 format upgrade and both legacy importers therefore decide each field of a user

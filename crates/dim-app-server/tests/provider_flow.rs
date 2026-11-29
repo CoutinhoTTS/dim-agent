@@ -1619,6 +1619,97 @@ async fn a_listings_reasoning_levels_become_the_models_efforts() {
     listing.close().await;
 }
 
+/// A listing that writes an empty `modalities.input` states nothing about the
+/// model's input, so the row the id identifies keeps its declaration instead
+/// of the empty array overwriting it (#1980).
+#[tokio::test]
+async fn an_empty_listing_modalities_input_keeps_the_identified_rows_declaration() {
+    let listing = ServedListing::refreshed(json!([
+        {"id":"gpt-5.5","modalities":{"input":[]}},
+        {"id":"zzzz-unlisted","modalities":{"input":[]}},
+        {"id":"zzzz-listed-text","modalities":{"input":["text"]}}
+    ]))
+    .await;
+    let model = |id: &str| {
+        listing
+            .catalog
+            .models
+            .iter()
+            .find(|model| model.id == id)
+            .unwrap()
+    };
+    assert!(model("gpt-5.5").capabilities.vision);
+    assert_eq!(model("gpt-5.5").capabilities.modalities, ["text", "image"]);
+    // No row declares this one, so it reads as the text-only model it is.
+    assert_eq!(model("zzzz-unlisted").capabilities.modalities, ["text"]);
+    assert!(!model("zzzz-unlisted").capabilities.vision);
+    // An explicit non-empty array stays authoritative.
+    assert_eq!(model("zzzz-listed-text").capabilities.modalities, ["text"]);
+    assert!(!model("zzzz-listed-text").capabilities.vision);
+    listing.close().await;
+}
+
+/// A stored catalog written before #1980 keeps the empty array the old
+/// projection saved for a live descriptor. Every read resolves it the way a
+/// fresh projection does — the identified row's set, else the stored `vision`
+/// flag — so a Provider that cannot refresh stops reporting a vision model with
+/// no input modality, which `chat_only_unavailable` refuses for conversation
+/// (#1980).
+#[tokio::test]
+async fn a_stored_empty_modalities_array_is_resolved_on_the_read() {
+    let listing = ServedListing::refreshed(json!([
+        {"id":"gemini-2.5-flash","modalities":{"input":["text"]}},
+        {"id":"zzzz-stored-vision","modalities":{"input":["text"]}},
+        {"id":"zzzz-stored-text","modalities":{"input":["text"]}}
+    ]))
+    .await;
+    {
+        let db = rusqlite::Connection::open(listing.home.join("native.sqlite")).unwrap();
+        let mut record: Value =
+            serde_json::from_str(&stored_record_json(&listing.home, LISTED)).unwrap();
+        for (id, vision) in [
+            ("gemini-2.5-flash", true),
+            ("zzzz-stored-vision", true),
+            ("zzzz-stored-text", false),
+        ] {
+            let row = record["models"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|model| model["modelId"] == id)
+                .unwrap_or_else(|| panic!("the listing wrote {id}"));
+            row["capabilities"]["modalities"] = json!([]);
+            row["capabilities"]["vision"] = json!(vision);
+        }
+        dim_app_server::provider::testing::replace_provider(
+            &db,
+            LISTED,
+            listing.catalog.version,
+            &record.to_string(),
+        )
+        .unwrap();
+    }
+    let reread = listing
+        .provider
+        .catalog_for(LISTED.into(), &listing.cancel)
+        .await
+        .unwrap()
+        .unwrap();
+    let model = |id: &str| reread.models.iter().find(|model| model.id == id).unwrap();
+    assert_eq!(
+        model("gemini-2.5-flash").capabilities.modalities,
+        ["text", "image", "audio", "video"],
+        "the identified row's set, not only the vision fallback"
+    );
+    assert_eq!(
+        model("zzzz-stored-vision").capabilities.modalities,
+        ["text", "image"]
+    );
+    assert_eq!(model("zzzz-stored-text").capabilities.modalities, ["text"]);
+    assert!(!model("zzzz-stored-text").capabilities.vision);
+    listing.close().await;
+}
+
 /// A listing's `supported_reasoning_levels` is the model's effort list the
 /// same way, from each item's `effort`.
 #[tokio::test]
