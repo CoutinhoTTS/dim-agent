@@ -111,7 +111,7 @@ branch ids, the `runId` and the outcome (`completed:<exit>`, `stopped`,
   recorded result enters the Timeline, while progress is reply data of one call.
 - §4 rules 6 and 7: the output reaches the model only through the consumed
   input; ShellInput uses only public services (`Branch::input` through
-  `TreeCommands`, `SessionConfig`, `SessionLifecycle`, `SessionIdentity`,
+  `TreeCommands`, `SessionScope`, `SessionLifecycle`,
   HostPlatform and `sessionMethods`).
 - ADR 002 D4–D5: no configuration of its own; the exec shell is HostPlatform's.
   The commands are the user's, not an agent's tool calls, so no Approval or

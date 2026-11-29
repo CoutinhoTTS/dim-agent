@@ -8,7 +8,7 @@ export function observer(namespace: string, declaration: Record<string, Record<s
   return definePlugin({
     name: `SessionObserverFixture(${namespace})`,
     provides: declaration,
-    inject: ['sessionScope', 'sessionScope', 'sessionLifecycle', 'sessionMethods'],
+    inject: ['sessionScope', 'sessionLifecycle', 'sessionMethods'],
     async apply(ctx, options: { lifecycleFile?: string }) {
       const generation = crypto.randomUUID()
       const records: any[] = []

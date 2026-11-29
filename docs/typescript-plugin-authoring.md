@@ -106,7 +106,7 @@ type and reads the reply as that operation's reply type.
 | Offer host management methods | `managementMethods`, process | A process row registers each namespace with `register`; protected-local v3 Rpc serves it ([management methods](#process-owners-and-management-methods)). |
 | Send notifications to the connection that called | `callChannel`, process | A method provider declares `notifications` and calls `notify` and `closed` ([Connection-bound notifications](#connection-bound-notifications)). |
 | Register Session and branch parts | `partRegistry`, process | `registerDefinition(scope, name, definition)` ([One row per plugin](#one-row-per-plugin)). |
-| Know this Session and its phases | `sessionScope`, `sessionScope`, `sessionLifecycle`, Session | `get()` returns `{sessionId, restored}` or the creation-time configuration; `activated()`, `closing()`, `hold()` and `release(id)` ([Session observation](#session-observation)). |
+| Know this Session and its phases | `sessionScope`, `sessionLifecycle`, Session | `describe()` returns `{sessionId, restored, config, agent}`; `activated()`, `closing()`, `hold()` and `release(id)` ([Session observation](#session-observation)). |
 | Observe this Session | the `session/{sessionId}` channel | Listen with `ctx.on` ([Session observation](#session-observation)). |
 | Consume branch events in order or act on branches | `dispatcher`, `branchLifecycle`, `timelineContext`, branch; `treeCommands`, Session | Use `Services` from the SDK. |
 | Write events of your own domain | `timeline`, branch | Implemented ([extension events](#extension-events)); subscribe and read them through `dispatcher` like any event. |
@@ -133,7 +133,7 @@ import type { BranchEvent, Services } from 'dimcode/plugin'
 // A Session part: one copy per Session. It closes over the row's config.
 const greeter = (greeting: string) => definePlugin({
   name: 'ExampleGreeter',
-  inject: ['sessionIdentity'],
+  inject: ['sessionScope'],
   async apply(ctx) {
     const { sessionId } = await ctx.use<Services['sessionScope']>('sessionScope').describe()
     console.warn(`${greeting} ${sessionId}`)
@@ -840,8 +840,7 @@ A Session part learns about its Session from three Session services, read by nam
 
 | Service | Contract |
 | --- | --- |
-| `sessionScope` | `get()` returns `{sessionId, restored}`; `restored` is true when the Session was loaded from storage rather than created. |
-| `sessionScope` | `get()` returns the creation-time configuration, the same snapshot a `ToolCall` carries as `config`. |
+| `sessionScope` | `describe()` returns `{sessionId, restored, config, agent}`: `restored` is true when the Session was loaded from storage rather than created, and `config` is the creation-time configuration, the same snapshot a `ToolCall` carries as `config`. |
 | `sessionLifecycle` | `activated()` resolves when the Session is published (`false` if it never is); `closing()` resolves when its close starts. `hold()` keeps an idle unload from ending accepted work: it returns the id of a hold the calling part owns, or `null` once the Session is closing or its release is decided. `release(id)` ends that hold and returns whether it was still held; the part's unload ends the holds it still has. `reportFault` reports a fault, `failure` reads it and `observeFault` subscribes. The calling row releases its subscription with `release(id)` or on unload. |
 
 A part needs no tool or client method to observe. This one listens to its Session's channel from
@@ -922,7 +921,7 @@ parts.
 | `dispatcher` | `consume(name, keys, rebuild, handler)` registers an ordered consumer on the calling part's context. It subscribes first and holds the matching facts, calls `rebuild` once — the part reads the facts it folds through `timeline.query` including its publishing facts and returns the cutoff that read took — then delivers the held facts above the cutoff and each later matching fact, in sequence order, and none twice. `listen(name, keys, handler)` registers a live consumer only, for a part that does not rebuild. A handler's throw/rejection follows the native branch failure path. `committed()` returns the committed cutoff; read facts and properties through `timeline.query`. `notify/sequence/changed` expose native dispatch progress and wakeups, not an ordered event subscription. |
 | `treeCommands` | Session directory `list/info`, validated `input` by branch id and `create`. These are the Rust data methods, not the process `sessions` request envelopes. |
 | `branchLifecycle` | Background work waits for `activated()` and releases its resources when `closing()` resolves. Never wait for activation inside a Dispatcher callback. `activated()` resolves after the branch is published, so it cannot delay or refuse the opening; pre-publication opening receipts are Rust-only. |
-| `timelineContext` | `get()` returns the original Session and branch ids. |
+| `timelineContext` | `identity()` returns the original Session and branch ids. |
 
 This part reconstructs its own input count, then follows live input. The native subscription
 belongs to the part, so no second event channel or manual unsubscription is needed.

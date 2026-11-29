@@ -203,7 +203,7 @@ struct ProbePlugin {
     probe: Arc<Probe>,
     timeline: Key<Timeline>,
     dispatcher: Key<Dispatcher>,
-    identity: Key<TimelineContext>,
+    identity: Key<BranchLifecycle>,
     commands: Key<TreeCommands>,
     registry: Key<ToolRegistry>,
 }
@@ -284,7 +284,7 @@ impl DynPlugin for ProbePlugin {
                     )));
                 }
                 let observer = probe.clone();
-                let branch = identity.branch_id().clone();
+                let branch = identity.branch_id();
                 timeline.before(
                     ctx,
                     "observe publication",
@@ -349,7 +349,7 @@ impl DynPlugin for ProbePlugin {
 struct CleanupWriter {
     probe: Arc<Probe>,
     timeline: Key<Timeline>,
-    identity: Key<TimelineContext>,
+    identity: Key<BranchLifecycle>,
 }
 impl CleanupWriter {
     fn new(names: &Names<'_>, probe: Arc<Probe>) -> rutis::Result<Self> {
@@ -1802,7 +1802,7 @@ struct SettleOnActivation {
     ends: Arc<Mutex<Vec<String>>>,
     tree: Key<TreeCommands>,
     session: Key<SessionLifecycle>,
-    identity: Key<TimelineContext>,
+    identity: Key<BranchLifecycle>,
 }
 impl SettleOnActivation {
     fn new(
@@ -8725,7 +8725,7 @@ struct CaptureTreeDispatch {
     ports: Arc<Mutex<Option<TreeDispatch>>>,
     tree: Key<dim_agent_capabilities::timeline_tree::TimelineTree>,
     dispatcher: Key<Dispatcher>,
-    identity: Key<TimelineContext>,
+    identity: Key<BranchLifecycle>,
 }
 impl CaptureTreeDispatch {
     fn new(names: &Names<'_>, ports: Arc<Mutex<Option<TreeDispatch>>>) -> rutis::Result<Self> {
@@ -8883,7 +8883,7 @@ struct Gate {
 struct GatePlugin {
     gate: Arc<Gate>,
     dispatcher: Key<Dispatcher>,
-    identity: Key<TimelineContext>,
+    identity: Key<BranchLifecycle>,
 }
 impl DynPlugin for GatePlugin {
     fn name(&self) -> &str {
@@ -8897,7 +8897,7 @@ impl DynPlugin for GatePlugin {
             let dispatcher = ctx.require_at(&self.dispatcher)?;
             let identity = ctx.require_at(&self.identity)?;
             let gate = self.gate.clone();
-            let branch = identity.branch_id().clone();
+            let branch = identity.branch_id();
             dispatcher.subscribe(ctx, "gate", &["branch/end"], move |_event| {
                 let gate = gate.clone();
                 let branch = branch.clone();
