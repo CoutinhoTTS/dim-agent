@@ -514,6 +514,12 @@ export interface HostPlatform {
    */
   wait(request: WaitRequest, cancelled: () => void | Promise<void>): Promise<WaitReply>
   /**
+   * Closes a started command's stdin pipe, if it has one, so a server that
+   * reads until EOF can exit on its own.
+   * @throws {HostPlatformErrorThrown}
+   */
+  closeStdin(request: TaskRequest): Promise<void>
+  /**
    * Kills a task's process tree.
    * @throws {HostPlatformErrorThrown}
    */

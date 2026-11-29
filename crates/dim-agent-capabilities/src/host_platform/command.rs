@@ -577,6 +577,10 @@ impl CommandTask {
             .map_err(|error| super::HostPlatformError::Io(error.to_string()))
     }
 
+    pub(crate) async fn close_stdin(&self) {
+        self.stdin.lock().await.take();
+    }
+
     pub(crate) fn changed(&self) -> &Notify {
         &self.output.changed
     }

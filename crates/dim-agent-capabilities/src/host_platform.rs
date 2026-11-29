@@ -1357,6 +1357,14 @@ impl HostPlatform {
         }
     }
 
+    /// Closes a started command's stdin pipe, if it has one, so a server that
+    /// reads until EOF can exit on its own.
+    pub async fn close_stdin(&self, request: TaskRequest) -> Result<(), HostPlatformError> {
+        let command = self.command_task(&request.task_id)?;
+        command.close_stdin().await;
+        Ok(())
+    }
+
     /// Kills a task's process tree.
     pub async fn kill(&self, request: TaskRequest) -> Result<(), HostPlatformError> {
         let task = self

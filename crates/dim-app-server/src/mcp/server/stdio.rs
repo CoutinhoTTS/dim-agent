@@ -335,12 +335,27 @@ impl Transport<RoleClient> for StdioTransport {
 
     async fn close(&mut self) -> Result<()> {
         self.stopping.cancel();
+        let task_id = self.task_id.clone();
         let _ = self
             .platform
-            .kill(TaskRequest {
-                task_id: self.task_id.clone(),
+            .close_stdin(TaskRequest {
+                task_id: task_id.clone(),
             })
             .await;
+        let exited = self
+            .platform
+            .wait(
+                WaitRequest {
+                    task_id: task_id.clone(),
+                    timeout_ms: Some(3_000),
+                },
+                never_cancelled(),
+            )
+            .await
+            .is_ok_and(|reply| reply.status != WaitStatus::Running);
+        if !exited {
+            let _ = self.platform.kill(TaskRequest { task_id }).await;
+        }
         let _ = tokio::fs::remove_dir_all(&self.work_dir).await;
         Ok(())
     }
@@ -356,6 +371,20 @@ impl Drop for StdioTransport {
         let task_id = self.task_id.clone();
         let work_dir = self.work_dir.clone();
         tokio::spawn(async move {
+            let _ = platform
+                .close_stdin(TaskRequest {
+                    task_id: task_id.clone(),
+                })
+                .await;
+            let _ = platform
+                .wait(
+                    WaitRequest {
+                        task_id: task_id.clone(),
+                        timeout_ms: Some(1_000),
+                    },
+                    never_cancelled(),
+                )
+                .await;
             let _ = platform.kill(TaskRequest { task_id }).await;
             let _ = tokio::fs::remove_dir_all(work_dir).await;
         });
