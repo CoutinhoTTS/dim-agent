@@ -23,8 +23,7 @@ use crate::{
     timeline_tree::TreeCommands,
 };
 use dim_agent_runtime::{
-    AgentBuilder, Names, SessionConfig, SessionHold, SessionIdentity, SessionLifecycle,
-    SessionPhase,
+    AgentBuilder, Names, SessionHold, SessionLifecycle, SessionPhase, SessionScope,
 };
 use dim_agent_types::{InputMessageData, InputMode};
 use rutis::Ctx;
@@ -136,7 +135,7 @@ struct ShellInput {
     cwd: PathBuf,
     tree: Arc<TreeCommands>,
     lifecycle: Arc<SessionLifecycle>,
-    identity: Arc<SessionIdentity>,
+    identity: Arc<SessionScope>,
     /// This generation's cancellation: with the Session's closing, it ends
     /// every run.
     generation: CancellationToken,
@@ -308,7 +307,7 @@ impl ShellInput {
     ) {
         let span = tracing::info_span!(
             "shell.run",
-            session_id = %self.identity.session_id,
+            session_id = %self.identity.session_id(),
             branch_id = %run.branch_id,
             run_id = %run.run_id,
             outcome = tracing::field::Empty,
@@ -549,10 +548,10 @@ const SHELL_INPUT_ENTRY: &str = r#"<dim-shell-input kind="command" status="compl
 /// Session plugin providing `sessionMethods` key `shell`.
 pub struct ShellInputPlugin {
     platform: Key<HostPlatform>,
-    config: Key<SessionConfig>,
+    config: Key<SessionScope>,
     tree: Key<TreeCommands>,
     lifecycle: Key<SessionLifecycle>,
-    identity: Key<SessionIdentity>,
+    identity: Key<SessionScope>,
     methods: Key<SessionMethods>,
     guide: Key<GuideEntries>,
 }
@@ -587,7 +586,14 @@ impl DynPlugin for ShellInputPlugin {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let platform = ctx.require_at(&self.platform)?;
-            let config = ctx.require_at(&self.config)?;
+            let config = Arc::new(
+                ctx.require_at(&self.config)?
+                    .describe()
+                    .map_err(|error| {
+                        rutis::Error::msg(format!("Session description unavailable: {error}"))
+                    })?
+                    .config,
+            );
             let tree = ctx.require_at(&self.tree)?;
             let lifecycle = ctx.require_at(&self.lifecycle)?;
             let identity = ctx.require_at(&self.identity)?;

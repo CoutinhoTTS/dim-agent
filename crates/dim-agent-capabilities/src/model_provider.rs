@@ -11,9 +11,9 @@ use crate::{
     steer::{REPLACED_BY_STEER, SteerMark},
 };
 use dim_agent_runtime::{
-    AgentError, CAPABILITY_RELOADING, Dispatcher, ModelProgress, Names, QueryComparison,
-    QueryFilter, QueryOperand, QueryOutput, QueryPage, QueryPick, QuerySelect, QuerySpec,
-    QueryValue, StateCell, Timeline, TimelineIdentity, TimelineQuery, TimelineQueryScope,
+    AgentError, BranchLifecycle, CAPABILITY_RELOADING, Dispatcher, ModelProgress, Names,
+    QueryComparison, QueryFilter, QueryOperand, QueryOutput, QueryPage, QueryPick, QuerySelect,
+    QuerySpec, QueryValue, StateCell, Timeline, TimelineQuery, TimelineQueryScope,
 };
 use dim_agent_types::*;
 use futures_util::FutureExt;
@@ -94,7 +94,7 @@ struct ModelProvider {
     resolver: Option<Arc<ProviderConnectionResolver>>,
     files: Option<Arc<SessionFiles>>,
     timeline: Arc<Timeline>,
-    identity: Arc<TimelineIdentity>,
+    lifecycle: Arc<BranchLifecycle>,
     progress: Arc<StateCell<ModelProgress>>,
 }
 impl ModelProvider {
@@ -134,8 +134,8 @@ impl ModelProvider {
                     Box::new(facts)
                 });
                 tracing::error!(
-                    session_id = %self.identity.session_id,
-                    branch_id = %self.identity.branch_id,
+                    session_id = %self.lifecycle.session_id(),
+                    branch_id = %self.lifecycle.branch_id(),
                     turn_id = %turn_id,
                     request_id = %request_id,
                     provider_id = %provider_id,
@@ -487,8 +487,8 @@ impl ModelProvider {
     ) -> dim_agent_runtime::Result<()> {
         let span = tracing::info_span!(
             "model.invoke",
-            session_id = %self.identity.session_id,
-            branch_id = %self.identity.branch_id,
+            session_id = %self.lifecycle.session_id(),
+            branch_id = %self.lifecycle.branch_id(),
             turn_id = %call.turn_id,
             request_id = %call.request_id,
             outcome = tracing::field::Empty,
@@ -631,7 +631,7 @@ pub struct ModelProviderPlugin {
     resolver: Option<Key<ProviderConnectionResolver>>,
     /// Optional process service, read at load without gating standalone hosts.
     files: Option<Key<SessionFiles>>,
-    identity: Key<TimelineIdentity>,
+    lifecycle: Key<BranchLifecycle>,
 }
 impl ModelProviderPlugin {
     /// Requests run on the local connection.
@@ -655,7 +655,7 @@ impl ModelProviderPlugin {
                 .registered::<SessionFiles>()
                 .then(|| names.key())
                 .transpose()?,
-            identity: names.key()?,
+            lifecycle: names.key()?,
         })
     }
 }
@@ -669,9 +669,9 @@ impl DynPlugin for ModelProviderPlugin {
             self.dispatcher.erase(),
             self.context.erase(),
             self.host.erase(),
+            self.lifecycle.erase(),
         ];
         keys.extend(self.resolver.as_ref().map(Key::erase));
-        keys.push(self.identity.erase());
         keys
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
@@ -685,7 +685,7 @@ impl DynPlugin for ModelProviderPlugin {
                 None => None,
             };
             let files = self.files.as_ref().and_then(|key| ctx.get_at(key));
-            let identity = ctx.require_at(&self.identity)?;
+            let lifecycle = ctx.require_at(&self.lifecycle)?;
             let service = Arc::new(ModelProvider {
                 state: Mutex::new(ModelState::default()),
                 tasks: TaskTracker::new(),
@@ -695,7 +695,7 @@ impl DynPlugin for ModelProviderPlugin {
                 resolver,
                 files,
                 timeline,
-                identity,
+                lifecycle,
                 progress: Arc::new(StateCell::new(ModelProgress::default())),
             });
             let owner = service.clone();

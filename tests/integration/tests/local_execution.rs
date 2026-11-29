@@ -237,7 +237,7 @@ struct Probe {
     hook: Hook,
     seen: Seen,
     timeline: Key<Timeline>,
-    identity: Key<TimelineIdentity>,
+    identity: Key<BranchLifecycle>,
     tree: Key<TreeCommands>,
 }
 impl Probe {
@@ -268,7 +268,7 @@ impl DynPlugin for Probe {
             let identity = ctx.require_at(&self.identity)?;
             let tree = ctx.require_at(&self.tree)?;
             self.seen.timelines.lock().unwrap().push((
-                identity.branch_id.clone(),
+                identity.branch_id().clone(),
                 timeline.clone(),
                 ctx.clone(),
             ));

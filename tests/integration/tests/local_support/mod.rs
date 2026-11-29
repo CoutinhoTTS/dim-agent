@@ -385,7 +385,7 @@ impl LifecycleProbe {
 struct LifecycleProbePlugin {
     probe: Arc<LifecycleProbe>,
     lifecycle: Key<SessionLifecycle>,
-    identity: Key<SessionIdentity>,
+    identity: Key<SessionScope>,
     tree: Key<TreeCommands>,
 }
 impl LifecycleProbePlugin {
@@ -415,7 +415,7 @@ impl DynPlugin for LifecycleProbePlugin {
             let identity = ctx.require_at(&self.identity)?;
             let tree = ctx.require_at(&self.tree)?;
             let probe = self.probe.clone();
-            let id = identity.session_id.clone();
+            let id = identity.session_id();
             probe
                 .lifecycles
                 .lock()
@@ -519,7 +519,7 @@ impl FaultKind {
 struct StartupFaultPlugin {
     fault: Arc<StartupFault>,
     lifecycle: Key<SessionLifecycle>,
-    identity: Key<SessionIdentity>,
+    identity: Key<SessionScope>,
 }
 impl StartupFaultPlugin {
     fn new(names: &Names<'_>, fault: Arc<StartupFault>) -> rutis::Result<Self> {
@@ -540,7 +540,7 @@ impl DynPlugin for StartupFaultPlugin {
     fn apply<'a>(&'a self, ctx: &'a rutis::Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let lifecycle = ctx.require_at(&self.lifecycle)?;
-            let id = ctx.require_at(&self.identity)?.session_id.clone();
+            let id = ctx.require_at(&self.identity)?.session_id();
             *self.fault.session.lock().unwrap() = Some(id);
             *self.fault.lifecycle.lock().unwrap() = Some(lifecycle.clone());
             if self.fault.after_publication {

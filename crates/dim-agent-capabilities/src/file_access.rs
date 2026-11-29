@@ -6,7 +6,7 @@ use crate::{
     workspace_tools::files::canonical_prefix,
 };
 use dim_agent_runtime::{
-    AgentBuilder, Feature, Names, SessionConfig, SessionIdentity, SessionLifecycle, SessionPhase,
+    AgentBuilder, Feature, Names, SessionConfig, SessionLifecycle, SessionPhase, SessionScope,
 };
 use dim_agent_types::{FileAccess, grant::GrantMode};
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
@@ -213,11 +213,11 @@ impl ReadFileAccessFacts for Facts {
 }
 
 struct FileAccessFactsPlugin {
-    config: Key<SessionConfig>,
+    config: Key<SessionScope>,
     platform: Key<HostPlatform>,
     files: Key<SessionFiles>,
     grants: Key<SessionGrantsHost>,
-    identity: Key<SessionIdentity>,
+    identity: Key<SessionScope>,
     lifecycle: Key<SessionLifecycle>,
     service: Key<FileAccessFacts>,
 }
@@ -250,13 +250,20 @@ impl DynPlugin for FileAccessFactsPlugin {
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
-            let config = ctx.require_at(&self.config)?;
+            let config = Arc::new(
+                ctx.require_at(&self.config)?
+                    .describe()
+                    .map_err(|error| {
+                        rutis::Error::msg(format!("Session description unavailable: {error}"))
+                    })?
+                    .config,
+            );
             let platform = ctx.require_at(&self.platform)?;
             let worktrees = Worktrees::new(
                 ctx.clone(),
                 platform.clone(),
                 ctx.require_at(&self.lifecycle)?,
-                ctx.require_at(&self.identity)?.session_id.clone(),
+                ctx.require_at(&self.identity)?.session_id().clone(),
                 PathBuf::from(&config.cwd),
             );
             let owner = worktrees.clone();

@@ -12,11 +12,11 @@ working directory, through the Session methods `shell.run`, `shell.stop` and
 | Service | Purpose |
 | --- | --- |
 | `P:HostPlatform` | Build each command as `exec` does (`build_process_spec`) and spawn its process tree. |
-| `S:SessionConfig` | The Session working directory. |
+| `S:SessionScope` | The Session's own scope: `describe()` gives its id, restoration, configuration and owning Agent.
 | `S:GuideEntries` | Register the shell-input marker's guide entry at Session scope, until this plugin unloads. |
 | `S:TreeCommands` | Check `branchId` at start; write a recorded run's input on that branch. |
 | `S:SessionLifecycle` | `closing()` ends a run without writing; `hold()` keeps the Session from an idle unload while a run is registered. |
-| `S:SessionIdentity` | Session id of the `shell.run` span, one per started run. |
+| `S:SessionScope` | The Session's own scope: `describe()` gives its id, restoration, configuration and owning Agent.
 | `S:SessionMethods` | Register the `shell` namespace from `apply`, until this generation unloads. |
 
 ## Methods
@@ -111,7 +111,7 @@ branch ids, the `runId` and the outcome (`completed:<exit>`, `stopped`,
   recorded result enters the Timeline, while progress is reply data of one call.
 - §4 rules 6 and 7: the output reaches the model only through the consumed
   input; ShellInput uses only public services (`Branch::input` through
-  `TreeCommands`, `SessionConfig`, `SessionLifecycle`, `SessionIdentity`,
+  `TreeCommands`, `SessionScope`, `SessionLifecycle`,
   HostPlatform and `sessionMethods`).
 - ADR 002 D4–D5: no configuration of its own; the exec shell is HostPlatform's.
   The commands are the user's, not an agent's tool calls, so no Approval or

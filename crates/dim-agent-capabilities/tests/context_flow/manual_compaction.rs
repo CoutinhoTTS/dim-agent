@@ -1093,7 +1093,7 @@ struct OpeningReads {
     armed: Arc<AtomicBool>,
     reads: Arc<std::sync::Mutex<Option<ContextReads>>>,
     timeline: Key<Timeline>,
-    identity: Key<TimelineIdentity>,
+    identity: Key<BranchLifecycle>,
 }
 impl OpeningReads {
     fn new(
@@ -1134,7 +1134,7 @@ impl DynPlugin for OpeningReads {
                 .await?;
                 return Ok(Effect::Done);
             }
-            if identity.branch_id != "main" {
+            if identity.branch_id() != "main" {
                 timeline_events(&timeline, TimelineQueryScope::Chain, ..=0).await?;
                 let (context, reads) = TASK_READS
                     .scope(Default::default(), async {

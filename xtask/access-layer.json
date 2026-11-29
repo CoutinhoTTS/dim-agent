@@ -473,17 +473,22 @@
     {
       "kind": "service-skip",
       "file": "crates/dim-agent-runtime/src/config.rs",
+      "item": "BranchLifecycle::branch_id"
+    },
+    {
+      "kind": "service-skip",
+      "file": "crates/dim-agent-runtime/src/config.rs",
       "item": "BranchLifecycle::phase"
     },
     {
       "kind": "service-skip",
       "file": "crates/dim-agent-runtime/src/config.rs",
-      "item": "BranchLifecycle::watch"
+      "item": "BranchLifecycle::session_id"
     },
     {
-      "kind": "rust-only-method",
+      "kind": "service-skip",
       "file": "crates/dim-agent-runtime/src/config.rs",
-      "item": "SessionConfig::exclude_codemode_below"
+      "item": "BranchLifecycle::watch"
     },
     {
       "kind": "rust-only-field",
@@ -761,5 +766,10 @@
       "item": "DimOAuth"
     }
   ],
-  "removed": []
+  "removed": [
+    "agentConfig",
+    "sessionConfig",
+    "sessionIdentity",
+    "timelineIdentity"
+  ]
 }

@@ -808,7 +808,7 @@ async fn session_initialization_timeout_and_missing_dependency_fail_the_creation
 /// A Session part that reads a branch name: its plugin registers it, and the
 /// Session that mounts it cannot build it.
 struct MisplacedPart {
-    identity: rutis::host::Key<dim_agent_runtime::TimelineIdentity>,
+    identity: rutis::host::Key<dim_agent_runtime::BranchLifecycle>,
 }
 impl MisplacedPart {
     fn new(names: &dim_agent_runtime::Names<'_>) -> rutis::Result<Self> {
