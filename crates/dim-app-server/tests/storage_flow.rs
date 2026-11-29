@@ -481,7 +481,16 @@ const V52_ADDITIONS: &[&str] = &[
     "CREATE TABLE provider_name_keys (provider_id TEXT NOT NULL, key TEXT NOT NULL, model_id TEXT NOT NULL, PRIMARY KEY(provider_id,key,model_id), FOREIGN KEY(provider_id,model_id) REFERENCES provider_names(provider_id,model_id) ON DELETE CASCADE)",
 ];
 
+const V54_ADDITIONS: &[&str] = &[
+    "CREATE INDEX session_catalog_by_workspace ON session_catalog(cwd, updated_at_ms DESC, session_id)",
+];
+
 fn drop_v51(connection: &Connection) {
+    // The live store is v54; every caller of this helper takes it below the
+    // workspace index that step adds.
+    connection
+        .execute_batch("DROP INDEX IF EXISTS session_catalog_by_workspace")
+        .unwrap();
     for table in [
         "provider_model_state",
         "provider_name_keys",
@@ -575,6 +584,7 @@ fn schema_of(version: u32) -> Vec<String> {
         .chain(V40_ADDITIONS.iter().filter(|_| version >= 40))
         .chain(V51_ADDITIONS.iter().filter(|_| version == 51))
         .chain(V52_ADDITIONS.iter().filter(|_| version >= 52))
+        .chain(V54_ADDITIONS.iter().filter(|_| version >= 54))
         .chain(["CREATE INDEX timeline_events_branch_interrupts ON timeline_events(session_id, branch_id, sequence) WHERE kind = 'stop/interrupt' AND json_extract(body, '$.record.event.data.scope') = 'branch'"].iter().filter(|_| version >= 47))
         .filter(|sql| version <= 24 || !sql.starts_with("CREATE INDEX timeline_events_by_end "))
         .map(|sql| sql.replace("(version = 13)", &format!("(version = {version})")))
@@ -690,7 +700,7 @@ fn schema(connection: &Connection) -> Vec<String> {
         .prepare(
             "SELECT sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' \
              AND name NOT IN ('timeline_history_anchors', 'timeline_events_by_kind', \
-                              'timeline_policy_turns', 'session_catalog_by_workspace')
+                              'timeline_policy_turns')
              AND name NOT IN (SELECT name FROM pragma_table_list WHERE type='shadow' AND name LIKE 'timeline_text_fts_%')",
         )
         .unwrap()
@@ -9073,23 +9083,6 @@ async fn the_derived_indexes_are_created_at_open_without_a_format_step() {
     assert!(indexed(&connection, "timeline_history_anchors"));
     assert!(indexed(&connection, "timeline_policy_turns"));
     assert!(indexed(&connection, "timeline_events_by_kind"));
-    assert!(indexed(&connection, "session_catalog_by_workspace"));
-    let plan: Vec<String> = connection
-        .prepare(
-            "EXPLAIN QUERY PLAN SELECT cwd, COUNT(*), MAX(updated_at_ms), MIN(created_at_ms) \
-             FROM session_catalog CROSS JOIN agent_sessions USING(session_id) \
-             WHERE origin != 'internal' AND cwd IN ('/workspace/a','/workspace/b') GROUP BY cwd",
-        )
-        .unwrap()
-        .query_map([], |row| row.get(3))
-        .unwrap()
-        .collect::<rusqlite::Result<_>>()
-        .unwrap();
-    assert!(
-        plan.iter()
-            .any(|step| step.contains("session_catalog_by_workspace")),
-        "a requested-workspace aggregate searches the derived index: {plan:?}"
-    );
     let columns: Vec<String> = connection
         .prepare("SELECT name FROM pragma_index_info('timeline_policy_turns')")
         .unwrap()
@@ -9120,10 +9113,7 @@ async fn the_derived_indexes_are_created_at_open_without_a_format_step() {
     );
     assert_eq!(marker(&connection), [i64::from(STORE_FORMAT)]);
     connection
-        .execute_batch(
-            "DROP INDEX timeline_history_anchors; DROP INDEX timeline_policy_turns; \
-             DROP INDEX session_catalog_by_workspace",
-        )
+        .execute_batch("DROP INDEX timeline_history_anchors; DROP INDEX timeline_policy_turns")
         .unwrap();
     drop(connection);
 
@@ -9146,10 +9136,6 @@ async fn the_derived_indexes_are_created_at_open_without_a_format_step() {
     assert!(
         indexed(&connection, "timeline_events_by_kind"),
         "a later open recreates the index"
-    );
-    assert!(
-        indexed(&connection, "session_catalog_by_workspace"),
-        "a later open recreates the workspace index"
     );
     assert_eq!(marker(&connection), [i64::from(STORE_FORMAT)]);
     drop(connection);
@@ -10208,9 +10194,10 @@ async fn the_catalog_preview_follows_the_root_after_the_default_branch_moves() {
     db.close().await.unwrap();
 }
 
-/// A `FORMAT` 52 store is migrated in place by the marker-only step, so this
-/// daemon opens it and rewrites only the marker; an older daemon refuses the
-/// store a newer one wrote, which is what the bump is for (design §15, §20.28).
+/// A `FORMAT` 52 store is migrated in place by the v52 marker step and the
+/// v53 index step, so this daemon opens it and rewrites no business row; an
+/// older daemon refuses the store a newer one wrote, which is what each bump
+/// is for (design §15, §20.28).
 #[tokio::test]
 async fn a_format_52_store_is_refused_by_this_daemon_and_migrated_in_place() {
     let database = Database::new();
@@ -10259,12 +10246,11 @@ async fn a_format_52_store_is_refused_by_this_daemon_and_migrated_in_place() {
     );
 }
 
-/// #2245: the workspace aggregate's index is derived, not a format step. A
-/// v53 store opens with no upgrade, keeps its marker, schema and catalog rows,
-/// and the index is created at open; a dropped index is recreated by the next
-/// open.
+/// #2245: a `FORMAT` 53 store gains the workspace aggregate's index in place:
+/// the marker and schema move to this format, the one catalog row keeps its
+/// values, and a requested-workspace read is planned as a workspace search.
 #[tokio::test]
-async fn a_format_53_store_opens_without_upgrade_and_gains_the_workspace_index() {
+async fn a_format_53_store_gains_the_workspace_index_in_place() {
     let database = Database::new();
     let connection = Connection::open(&database.0).unwrap();
     let mut statements = schema_of(53);
@@ -10287,34 +10273,49 @@ async fn a_format_53_store_opens_without_upgrade_and_gains_the_workspace_index()
     let catalog = rows(&connection, "session_catalog");
     drop(connection);
     let db = SqliteStorage::open(database.0.clone()).unwrap();
-    assert_eq!(
-        db.upgraded_from(),
-        None,
-        "the workspace index is not a format step"
-    );
+    assert_eq!(db.upgraded_from(), Some(53), "the index step ran");
     db.close().await.unwrap();
     let connection = Connection::open(&database.0).unwrap();
-    assert_eq!(marker(&connection), [53]);
-    assert_eq!(schema(&connection), schema_of(53));
+    assert_eq!(marker(&connection), [i64::from(STORE_FORMAT)]);
+    assert_eq!(schema(&connection), schema_of(STORE_FORMAT));
     assert_eq!(
         rows(&connection, "session_catalog"),
         catalog,
-        "opening the store rewrites no catalog row"
+        "the index step rewrites no catalog row"
     );
-    assert!(
-        indexed(&connection, "session_catalog_by_workspace"),
-        "the open creates the derived index"
-    );
-    connection
-        .execute_batch("DROP INDEX session_catalog_by_workspace")
+    let plan: Vec<String> = connection
+        .prepare(
+            "EXPLAIN QUERY PLAN \
+             SELECT cwd, session_count, non_acp_session_count, created_at, latest_updated_at FROM (\
+             SELECT c.cwd AS cwd, COUNT(*) AS session_count, \
+             SUM(CASE WHEN s.origin!='acp' THEN 1 ELSE 0 END) AS non_acp_session_count, \
+             MIN(s.created_at_ms) AS created_at, MAX(c.updated_at_ms) AS latest_updated_at \
+             FROM session_catalog c INDEXED BY session_catalog_by_workspace \
+             CROSS JOIN agent_sessions s ON s.session_id=c.session_id \
+             CROSS JOIN session_owners o ON o.session_id=c.session_id \
+             WHERE o.protocol_version<=3 \
+             AND o.agent_id IN (SELECT value FROM json_each('[\"agent\"]')) \
+             AND s.origin!='internal' \
+             AND c.session_id NOT IN (SELECT value FROM json_each('[]')) \
+             AND (json_valid(s.config) AND json_type(s.config,'$.model.providerId')='text' \
+                  AND json_type(s.config,'$.model.modelId')='text') \
+             AND c.cwd IN (SELECT value FROM json_each('[\"/workspace/kept\",\"/workspace/missing\"]')) \
+             GROUP BY c.cwd) ORDER BY latest_updated_at DESC, cwd LIMIT 51",
+        )
+        .unwrap()
+        .query_map([], |row| row.get(3))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
         .unwrap();
-    drop(connection);
-    let db = SqliteStorage::open(database.0.clone()).unwrap();
-    assert_eq!(db.upgraded_from(), None);
-    db.close().await.unwrap();
-    let connection = Connection::open(&database.0).unwrap();
     assert!(
-        indexed(&connection, "session_catalog_by_workspace"),
-        "a later open recreates the derived index"
+        plan.iter().any(|step| step.contains("SEARCH")
+            && step.contains("session_catalog_by_workspace")
+            && step.contains("(cwd=?)")),
+        "a requested-workspace read searches the new index by workspace: {plan:?}"
+    );
+    assert!(
+        !plan.iter().any(|step| step.trim_start().starts_with("SCAN")
+            && step.contains("session_catalog_by_workspace")),
+        "the read reaches the catalog by workspace search, not a scan: {plan:?}"
     );
 }

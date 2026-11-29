@@ -19,7 +19,7 @@ use std::{
 use tokio_util::sync::CancellationToken;
 
 /// The native store format this daemon creates and opens.
-pub const FORMAT: u32 = 53;
+pub const FORMAT: u32 = 54;
 /// The oldest schema the startup transaction upgrades: the first step of
 /// `UPGRADES`, which is ordered oldest first.
 const MIN_FORMAT: u32 = UPGRADES[0].0;
@@ -95,7 +95,7 @@ const PROVIDER_V51: &[(&str, &str)] = &[
 pub(super) const SCHEMA: &[(&str, &str)] = &[
     (
         "agent_store_format",
-        "CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 53))",
+        "CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 54))",
     ),
     (
         "settings_documents",
@@ -297,6 +297,10 @@ pub(super) const SCHEMA: &[(&str, &str)] = &[
         "session_catalog_with_preview",
         "CREATE INDEX session_catalog_with_preview ON session_catalog(updated_at_ms DESC, session_id) WHERE preview IS NOT NULL",
     ),
+    (
+        "session_catalog_by_workspace",
+        "CREATE INDEX session_catalog_by_workspace ON session_catalog(cwd, updated_at_ms DESC, session_id)",
+    ),
 ];
 /// The text of a table before v27 adds a column to it; `schema_of` uses it
 /// to recognize a store older than v27.
@@ -354,7 +358,7 @@ const V45_COLUMNS: &str = "ALTER TABLE worktree_directories ADD COLUMN last_used
 /// The one-way upgrade steps, oldest first: the format a step starts from
 /// and the `SCHEMA` entries it adds, which are created in `SCHEMA` order,
 /// tables before their indexes. An upgrade also replaces the marker table.
-const UPGRADES: [(u32, &[&str]); 39] = [
+const UPGRADES: [(u32, &[&str]); 40] = [
     (
         13,
         &[
@@ -513,6 +517,9 @@ const UPGRADES: [(u32, &[&str]); 39] = [
     // marker only. Startup decodes no stored event, so without this a v52
     // daemon would accept the store and fail on the first row of either.
     (52, &[]),
+    // #2245: the workspace aggregate reads one workspace's catalog rows at a
+    // time; the index only, no row is rewritten.
+    (53, &["session_catalog_by_workspace"]),
 ];
 
 fn format_table(version: u32) -> String {
@@ -628,9 +635,8 @@ fn same_schema(actual: &[(String, String)], mut expected: Vec<(&str, String)>) -
 }
 /// The read indexes the daemon creates at open: the latest-turn window's
 /// ([session-history-window §5.1](../../../../docs/design/appserver/session-history-window.md#51-the-derived-index)),
-/// the policy window's turn starts, the event query's by kind, which carries
-/// the event id so a kind read needs no table body for it (ADR 019 D4), and the
-/// workspace aggregate's activity order per workspace (#2245). They
+/// the policy window's turn starts, and the event query's by kind, which carries
+/// the event id so a kind read needs no table body for it (ADR 019 D4). They
 /// carry no data and no decode rule, so they are not part of the format: `schema`
 /// and the format gate ignore them, and every open recreates them.
 const DERIVED_INDEXES: &[(&str, &str)] = &[
@@ -645,10 +651,6 @@ const DERIVED_INDEXES: &[(&str, &str)] = &[
     (
         "timeline_policy_turns",
         "CREATE INDEX IF NOT EXISTS timeline_policy_turns ON timeline_events(session_id, branch_id, kind, sequence, event_id) WHERE kind = 'turn/start'",
-    ),
-    (
-        "session_catalog_by_workspace",
-        "CREATE INDEX IF NOT EXISTS session_catalog_by_workspace ON session_catalog(cwd, updated_at_ms DESC, session_id)",
     ),
 ];
 /// The schema objects of `connection`'s database that belong to the format,

@@ -57,6 +57,15 @@ async fn seeded_store(sessions: &[(&'static str, &'static str, u64, u64)]) -> St
     store
 }
 
+/// Creates a Session in `cwd` and returns its id.
+async fn create_in(client: &mut Client, cwd: &str) -> String {
+    let mut params = create(json!(["wait"]));
+    params["cwd"] = json!(cwd);
+    let created = client.rpc("session.create", params).await;
+    assert_ok(&created);
+    created["result"]["sessionId"].as_str().unwrap().to_owned()
+}
+
 fn workspaces(reply: &Value) -> Vec<Value> {
     reply["result"]["workspaces"]
         .as_array()
@@ -173,6 +182,140 @@ async fn workspace_summaries_count_each_origin_and_agree_with_the_catalog() {
             .max()
             .unwrap(),
         mixed["latestUpdatedAt"]
+    );
+    drop(client);
+    drop(agent);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+/// #2330: a stored Session the catalog cannot decode — its config names no
+/// model provider and id, the fields a `SessionSummary` requires — is skipped
+/// by the catalog, and the aggregate skips it too: it moves no count, no time
+/// and no workspace position.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn workspace_summaries_leave_out_a_session_the_catalog_cannot_decode() {
+    let store = seeded_store(&[
+        ("/workspace/kept", "client", 1_000, 5_000),
+        ("/workspace/kept", "client", 2_000, 6_000),
+        ("/workspace/kept", "client", 100, 9_000),
+        ("/workspace/other", "client", 1_500, 7_000),
+        ("/workspace/skipped-only", "client", 200, 9_500),
+    ])
+    .await;
+    let connection = store.connection();
+    connection
+        .execute_batch(
+            "UPDATE agent_sessions SET config='{\"cwd\":\"/seeded\"}' WHERE created_at_ms IN (100, 200)",
+        )
+        .unwrap();
+    drop(connection);
+    let (server, agent) = launch_with_agent(Arc::new(MockTools), store.config()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let reply = client
+        .rpc(
+            "session.workspace.summaries",
+            json!({"cwds":["/workspace/skipped-only","/workspace/kept","/workspace/other"]}),
+        )
+        .await;
+    assert_ok(&reply);
+    let listed: Vec<String> = workspaces(&reply)
+        .into_iter()
+        .map(|row| row["cwd"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        listed,
+        ["/workspace/other", "/workspace/kept"],
+        "a skipped workspace has no row and a skipped Session does not move one: {reply}"
+    );
+    let kept = row(&reply, "/workspace/kept");
+    assert_eq!(kept["sessionCount"], 2, "{kept}");
+    assert_eq!(kept["createdAt"], 1_000, "{kept}");
+    assert_eq!(
+        kept["latestUpdatedAt"], 6_000,
+        "the skipped row's newer time does not move the workspace: {kept}"
+    );
+    let catalog = client
+        .rpc(
+            "session.catalog",
+            json!({"cwd":["/workspace/skipped-only","/workspace/kept","/workspace/other"],"limit":200}),
+        )
+        .await;
+    assert_ok(&catalog);
+    let rows = catalog["result"]["sessions"].as_array().unwrap();
+    assert_eq!(rows.len(), 3, "the catalog skips the same rows: {catalog}");
+    assert!(
+        rows.iter()
+            .all(|row| row["cwd"] != "/workspace/skipped-only"),
+        "{catalog}"
+    );
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row["cwd"] == "/workspace/kept")
+            .count() as u64,
+        kept["sessionCount"]
+    );
+    drop(client);
+    drop(agent);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+/// #2330: the cursor carries the workspaces already returned, so a workspace
+/// whose newest Session closes between pages — lowering its latest activity
+/// behind the page boundary — is not listed a second time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn workspace_summaries_do_not_repeat_a_workspace_after_its_newest_session_closes() {
+    let store = Store::new();
+    let workspace_a = store.0.join("workspace-a");
+    let workspace_b = store.0.join("workspace-b");
+    std::fs::create_dir(&workspace_a).unwrap();
+    std::fs::create_dir(&workspace_b).unwrap();
+    let workspace_a = workspace_a.canonicalize().unwrap();
+    let workspace_b = workspace_b.canonicalize().unwrap();
+    let workspace_a = workspace_a.to_str().unwrap();
+    let workspace_b = workspace_b.to_str().unwrap();
+    let (server, agent) = launch_with_agent(Arc::new(MockTools), store.config()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let older = create_in(&mut client, workspace_a).await;
+    let newest = create_in(&mut client, workspace_a).await;
+    let other = create_in(&mut client, workspace_b).await;
+    let connection = store.connection();
+    for (session, updated) in [(&older, 1_000), (&newest, 2_000), (&other, 900)] {
+        connection
+            .execute(
+                "UPDATE session_catalog SET updated_at_ms=?2 WHERE session_id=?1",
+                params![session, updated],
+            )
+            .unwrap();
+    }
+    drop(connection);
+    let first = client
+        .rpc("session.workspace.summaries", json!({"limit":1}))
+        .await;
+    assert_ok(&first);
+    assert_eq!(workspaces(&first)[0]["cwd"], workspace_a);
+    let cursor = first["result"]["nextCursor"].as_str().unwrap().to_owned();
+    assert_ok(
+        &client
+            .rpc("session.close", json!({"sessionId":newest}))
+            .await,
+    );
+    let second = client
+        .rpc(
+            "session.workspace.summaries",
+            json!({"limit":1,"cursor":cursor}),
+        )
+        .await;
+    assert_ok(&second);
+    let listed: Vec<String> = workspaces(&second)
+        .into_iter()
+        .map(|row| row["cwd"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        listed,
+        [workspace_b],
+        "the workspace already returned is not listed again: {second}"
     );
     drop(client);
     drop(agent);
@@ -518,7 +661,7 @@ async fn workspace_summaries_cost() {
     let summarized = started.elapsed();
     assert_eq!(summaries, WORKSPACES);
     eprintln!(
-        "fixture: {WORKSPACES} workspaces, {} counted Sessions (90% client, 5% acp, 5% automation), page {PAGE}",
+        "fixture: {WORKSPACES} workspaces, {} counted Sessions (60% client, 20% acp, 20% automation), page {PAGE}",
         ids.len()
     );
     eprintln!(

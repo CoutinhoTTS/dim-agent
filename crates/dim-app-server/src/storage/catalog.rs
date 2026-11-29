@@ -16,6 +16,15 @@ use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
+/// The stored rows a catalog read decodes into a `SessionSummary`: its model id
+/// and provider are required fields, and a config that is not JSON yields
+/// neither. The catalog query and the workspace aggregate apply the same
+/// condition, so a row the catalog skips never moves a count, a time or a page
+/// position.
+const DECODABLE: &str = "json_valid(s.config) \
+     AND json_type(s.config, '$.model.providerId') = 'text' \
+     AND json_type(s.config, '$.model.modelId') = 'text'";
+
 pub(super) fn create(connection: &Connection, session: &str) -> Result<()> {
     connection.execute(
         "INSERT INTO session_catalog SELECT session_id, created_at_ms, NULL, json_extract(config, '$.cwd') FROM agent_sessions WHERE session_id=?1",
@@ -340,7 +349,8 @@ impl SessionStore {
                  CROSS JOIN timeline_branches b ON b.session_id=c.session_id AND b.branch_id='main' \
                  LEFT JOIN session_metadata m ON m.session_id=c.session_id \
                  WHERE o.protocol_version<=?1 AND o.agent_id IN (SELECT value FROM json_each(?2)) \
-                 AND (c.session_id NOT IN (SELECT value FROM json_each(?3)){})",
+                 AND (c.session_id NOT IN (SELECT value FROM json_each(?3)){}) \
+                 AND ({DECODABLE})",
                 if acp_history { " OR s.origin = 'acp'" } else { "" }
             );
             let hosts = serde_json::to_string(&hosts).map_err(error)?.into();
@@ -472,16 +482,20 @@ impl SessionStore {
             .map(|cursor| {
                 let invalid = || AgentError::InvalidInput("invalid workspace cursor".into());
                 let bytes = URL_SAFE_NO_PAD.decode(cursor).map_err(|_| invalid())?;
-                let (time, cwd, filters): (u64, String, String) =
+                let (time, cwd, filters, returned): (u64, String, String, Vec<String>) =
                     serde_json::from_slice(&bytes).map_err(|_| invalid())?;
                 if filters != digest || time > i64::MAX as u64 {
                     return Err(invalid());
                 }
-                Ok((time, cwd))
+                Ok((time, cwd, returned))
             })
             .transpose()?;
         let limit = request.limit.unwrap_or(50);
         self.timeline.db.run_read_cancellable(cancel, move |connection| {
+            let (cursor, mut returned) = match cursor {
+                Some((time, cwd, returned)) => (Some((time, cwd)), returned),
+                None => (None, Vec::new()),
+            };
             let mut sql = String::from(
                 "SELECT cwd, session_count, non_acp_session_count, created_at, latest_updated_at FROM (\
                  SELECT c.cwd AS cwd, COUNT(*) AS session_count, \
@@ -494,6 +508,9 @@ impl SessionStore {
                  AND o.agent_id IN (SELECT value FROM json_each(?2)) \
                  AND s.origin!='internal' \
                  AND c.session_id NOT IN (SELECT value FROM json_each(?3))");
+            sql.push_str(" AND (");
+            sql.push_str(DECODABLE);
+            sql.push(')');
             let hosts = serde_json::to_string(&hosts).map_err(error)?.into();
             let closed = serde_json::to_string(&closed).map_err(error)?.into();
             let mut values: Vec<rusqlite::types::Value> =
@@ -505,11 +522,18 @@ impl SessionStore {
                     values.len()
                 ));
             }
+            if !returned.is_empty() {
+                values.push(serde_json::to_string(&returned).map_err(error)?.into());
+                sql.push_str(&format!(
+                    " AND c.cwd NOT IN (SELECT value FROM json_each(?{}))",
+                    values.len()
+                ));
+            }
             sql.push_str(" GROUP BY c.cwd) ");
-            if let Some((time, cwd)) = cursor {
-                values.push((time as i64).into());
+            if let Some((time, cwd)) = &cursor {
+                values.push((*time as i64).into());
                 let time = values.len();
-                values.push(cwd.into());
+                values.push(cwd.clone().into());
                 let cwd = values.len();
                 sql.push_str(&format!(
                     "WHERE latest_updated_at<?{time} OR (latest_updated_at=?{time} AND cwd>?{cwd}) "
@@ -535,14 +559,18 @@ impl SessionStore {
             let next_cursor = if fetched > limit {
                 workspaces.truncate(limit);
                 match workspaces.last() {
-                    Some(last) => Some(URL_SAFE_NO_PAD.encode(
-                        serde_json::to_vec(&(
-                            last.latest_updated_at,
-                            &last.cwd,
-                            &digest,
+                    Some(last) => {
+                        returned.extend(workspaces.iter().map(|workspace| workspace.cwd.clone()));
+                        Some(URL_SAFE_NO_PAD.encode(
+                            serde_json::to_vec(&(
+                                last.latest_updated_at,
+                                &last.cwd,
+                                &digest,
+                                &returned,
+                            ))
+                            .map_err(error)?,
                         ))
-                        .map_err(error)?,
-                    )),
+                    }
                     None => None,
                 }
             } else {

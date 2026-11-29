@@ -233,9 +233,9 @@ connection, so cancellation cannot interrupt a later write. RPC ownership lasts 
 | Discovery | `hello.features` lists it only while a native store is open, beside `session.catalog` and under the same condition; a client that does not see it keeps walking the catalog. The method is its own capability: there is no separate flag |
 | `cwds` | Exact workspace paths, applied before the page boundary, with the shape and the canonical set `cwd` has for the catalog (§3.1): a string selects one workspace; a non-empty array of strings selects any of them, deduplicated and held in path order. An empty array, or an element that is not a string, is refused `invalid_params`. Without it a page lists workspaces from the whole catalog |
 | `limit` | 1 to 200, default 50. A larger one is rejected, not clamped, as `history`'s `limit` is |
-| `cursor` | Opaque. It encodes the last returned workspace's `(latestUpdatedAt, cwd)` and a digest of the request's `cwds`, pages by keyset, and a client echoes it back unchanged. `cwds` enters the digest as its canonical set. It is not a workspace path and not a Session id |
+| `cursor` | Opaque. It encodes the last returned workspace's `(latestUpdatedAt, cwd)`, a digest of the request's `cwds`, and the workspaces already returned. It pages by keyset and leaves those workspaces out of later pages, and a client echoes it back unchanged. `cwds` enters the digest as its canonical set. It is not a workspace path and not a Session id |
 | Order | `latestUpdatedAt` descending, then `cwd` ascending |
-| Counted Sessions | The origins `client`, `unknown`, `acp` and `automation`, and no other: `internal` Sessions belong to another Session and are not counted. A Session this daemon closed is not counted either, because the default catalog read omits it (§3.3); this method has no `includeClosed`, and a client that needs closed rows reads `session.catalog {includeClosed: true}` |
+| Counted Sessions | The origins `client`, `unknown`, `acp` and `automation`, and no other: `internal` Sessions belong to another Session and are not counted. A Session this daemon closed is not counted either, because the default catalog read omits it (§3.3); this method has no `includeClosed`, and a client that needs closed rows reads `session.catalog {includeClosed: true}`. The row must also be one the catalog can decode: its stored config names a model provider and model id as text, the fields a `SessionSummary` requires. A row whose config is not JSON or lacks either field is skipped by the catalog and not counted here, so it moves no count, time or position |
 | `sessionCount` | The counted Sessions whose workspace is exactly `cwd` |
 | `nonAcpSessionCount` | Those of them whose origin is not `acp`, so `sessionCount - nonAcpSessionCount` is the ACP count; a client that hides ACP work needs no second read |
 | `createdAt` | The earliest `createdAt` among the counted Sessions, the value `session.catalog` reports |
@@ -243,15 +243,18 @@ connection, so cancellation cannot interrupt a later write. RPC ownership lasts 
 | Reply | `WorkspaceSummary` entries, one per workspace with at least one counted Session, and `nextCursor`, absent on the last page. No Session id, title, preview or other content beyond these fields |
 
 A `cursor` that does not decode, or whose digest does not match the request's `cwds`, is rejected as `invalid_params`
-rather than treated as the first page. A workspace whose latest activity moves between two pages moves to the first
-page, and the later pages neither repeat nor skip another workspace. A cursor taken under a set of workspaces
+rather than treated as the first page. The cursor carries the workspaces it has already returned, so a workspace listed
+on an earlier page is not listed again: when its newest Session closes or leaves the counted set between pages, its
+`latestUpdatedAt` falls behind the boundary and the later page skips it instead of repeating it. A workspace that was
+not returned and whose activity rises ahead of the boundary is not picked up by that page either; it appears on a
+fresh read, as a Session that moves to the first page does in the catalog. A cursor taken under a set of workspaces
 continues under the same set in any order, and under no other set or single workspace; a cursor taken under a single
 workspace is accepted under that workspace written as a one-element list.
 
 The read never loads or restores a Session, as the catalog read does not (§3.4): it groups the projection's rows and
 the stored creation and origin records. A read with `cwds` is bounded by those workspaces: `session_catalog_by_workspace`
 indexes `(cwd, updated_at_ms DESC, session_id)`, so it visits the counted Sessions of the requested workspaces and no
-other ([native storage format](native-storage-format.md#索引与实际查询)). A read without `cwds` walks the projection
+other ([native storage format](native-storage-format.md#2245-v54工作区聚合索引)). A read without `cwds` walks the projection
 once to group it, then pages the sorted workspace list. Either way the reply carries one row per workspace, not one per
 Session, so a project list's cost no longer grows with the number of Sessions it groups.
 
@@ -285,7 +288,7 @@ Timeline: the catalog is display data for a picker, which
 | `hello.features` (App Server) | The method list a client discovers the catalog through: the catalog is listed under the conditions that list `session.summaries`, plus the native-store condition `session.fork` also requires |
 | Agents' catalog read | The agent filtering, and the protocol-version bound: a Session is listed when its recorded version does not exceed the connection's, as `session.summaries` applies it |
 | Agents' index and the connection hub | The live `running` and `attachedClients` of the listed Sessions, read from the process's state without a lease, as `session.summaries` reads them; the process-local closed set the aggregate leaves out of its counts (§3.7) |
-| SessionStore workspace index | `session_catalog_by_workspace` over `(cwd, updated_at_ms DESC, session_id)`, a derived index the store recreates at every open ([native storage format](native-storage-format.md#索引与实际查询)); it bounds a requested-workspace aggregate to those workspaces |
+| SessionStore workspace index | `session_catalog_by_workspace` over `(cwd, updated_at_ms DESC, session_id)`, written and maintained with the projection's table ([native storage format](native-storage-format.md#2245-v54工作区聚合索引)); it bounds a requested-workspace aggregate to those workspaces |
 | [Approval](../../architecture/rust-agent/plugins/Permission.md#approval-data-face) and [Questions](../plugins/Questions.md#2-data-and-state) | Agents reads each live owner's pending summary through the loaded Session to count requests and select the oldest start. |
 
 ## 6. Clients
@@ -355,8 +358,8 @@ page boundary. The CLI's `/resume` owns its scopes and the key that cycles them
 - [Native storage format](native-storage-format.md#557-v30-格式决定): the `agent_sessions.origin` column and its upgrade
   step, beside the catalog table, its two indexes, the same-transaction write from creation on, delete and fork
   maintenance, and the upgrade's backfill and its one-time cost.
-- [Native storage format](native-storage-format.md#索引与实际查询): the `(cwd, updated_at_ms DESC, session_id)`
-  index the workspace aggregate reads, created at open as a derived index rather than a format step.
+- [Native storage format](native-storage-format.md#2245-v54工作区聚合索引): the `(cwd, updated_at_ms DESC, session_id)`
+  index the workspace aggregate reads, and the v54 step that adds it to an existing store.
 - [Session deletion and fork](session-deletion-and-fork.md#32-sequence): its delete and fork row lists name
   `session_catalog` beside the other rows they remove and write.
 - [Documentation index](../../INDEX.md) lists this page.
@@ -428,7 +431,11 @@ page boundary. The CLI's `/resume` owns its scopes and the key that cycles them
   `automation` and excludes `internal`, and `nonAcpSessionCount` is that count minus the ACP Sessions; `createdAt` is
   the earliest creation and `latestUpdatedAt` the newest activity time the catalog reports for the same workspace.
 - A Session this daemon closed leaves the counts and does not move `latestUpdatedAt`, as it leaves the default catalog
-  page; after a restart it is counted again.
+  page; after a restart it is counted again. A workspace listed on a page whose newest Session closes before the next
+  page is not listed again by that page's cursor.
+- A stored Session whose config lacks the model provider or model id the catalog decodes is absent from the catalog
+  and does not change a count, `createdAt`, `latestUpdatedAt` or the workspace order, including a workspace that only
+  holds such rows.
 - `cwds` selects exactly the named workspaces; an empty array and an element that is not a string are refused
   `invalid_params`; a cursor taken under one canonical set is refused under another, and accepted under the same set in
   any order and under a single workspace written as a one-element list.
