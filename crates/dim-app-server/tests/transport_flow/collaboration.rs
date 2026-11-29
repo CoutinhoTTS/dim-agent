@@ -8809,44 +8809,60 @@ async fn deleting_a_leader_with_a_pending_member_approval_removes_the_team() {
     let runs = Arc::new(AtomicUsize::new(0));
     let (server, _agent) = approval_team(runs.clone(), store.config()).await;
     let mut client = Client::new_version(&server, false, 4).await;
-    let created = client.rpc("session.create", json!({
-        "cwd": store.0, "permissionPolicy": {"preset": "workspace-write", "allowedTools": ["agent"]}
-    })).await;
-    assert_ok(&created);
-    let lead = created["result"]["sessionId"].as_str().unwrap();
-    assert_ok(
-        &client
-            .rpc("session.attach", json!({"sessionId": lead}))
-            .await,
-    );
-    say(&mut client, lead, tool(json!({
-        "action": "request", "profile": {"name": "worker", "description": "approval fixture", "systemPrompt": "work", "tools": ["agent", "danger"]},
-        "prompt": "tool:danger {}"
-    })), "queue").await;
-    let ask = client.notice("approval.request").await;
-    let detail = client
-        .rpc(
-            "session.collaboration.approval.get",
-            json!({
-                "sessionId": lead, "branchId": "main", "requestId": ask["params"]["requestId"]
-            }),
-        )
-        .await;
-    assert_eq!(detail["result"]["state"], "pending", "{detail}");
-    let member = detail["result"]["descriptor"]["member"]["sessionId"]
-        .as_str()
+    let collaboration = server
+        .service::<dim_app_server::collaboration::Collaboration>()
         .unwrap();
-    assert!(!store.rows(member).is_empty());
-    assert_ok(
-        &client
-            .rpc("session.delete", json!({"sessionId": lead}))
-            .await,
-    );
-    assert!(store.rows(lead).is_empty() && store.rows(member).is_empty());
-    assert_eq!(runs.load(Ordering::SeqCst), 0);
+    for before_submission in [true, false] {
+        let created = client.rpc("session.create", json!({
+            "cwd": store.0, "permissionPolicy": {"preset": "workspace-write", "allowedTools": ["agent"]}
+        })).await;
+        assert_ok(&created);
+        let lead = created["result"]["sessionId"].as_str().unwrap();
+        assert_ok(
+            &client
+                .rpc("session.attach", json!({"sessionId": lead}))
+                .await,
+        );
+        let hold = before_submission.then(|| collaboration.hold_next_approval_forward());
+        say(&mut client, lead, tool(json!({
+            "action": "request", "profile": {"name": "worker", "description": "approval fixture", "systemPrompt": "work", "tools": ["agent", "danger"]},
+            "prompt": "tool:danger {}"
+        })), "queue").await;
+        let (member, release) = if let Some(reached) = hold {
+            let (member, release) = tokio::time::timeout(Duration::from_secs(30), reached)
+                .await
+                .expect("the member starts forwarding its approval")
+                .unwrap();
+            (member, Some(release))
+        } else {
+            let ask = client.notice("approval.request").await;
+            let detail = client.rpc("session.collaboration.approval.get", json!({
+                "sessionId": lead, "branchId": "main", "requestId": ask["params"]["requestId"]
+            })).await;
+            assert_eq!(detail["result"]["state"], "pending", "{detail}");
+            (
+                detail["result"]["descriptor"]["member"]["sessionId"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+                None,
+            )
+        };
+        assert!(!store.rows(&member).is_empty());
+        assert_ok(
+            &client
+                .rpc("session.delete", json!({"sessionId": lead}))
+                .await,
+        );
+        assert!(store.rows(lead).is_empty() && store.rows(&member).is_empty());
+        if let Some(release) = release {
+            release.send(()).unwrap();
+        }
+    }
     let socket = server.unix_path.clone().unwrap();
     server.shutdown();
     server.join().await.unwrap();
+    assert_eq!(runs.load(Ordering::SeqCst), 0);
     tokio::fs::remove_dir_all(socket.parent().unwrap())
         .await
         .unwrap();

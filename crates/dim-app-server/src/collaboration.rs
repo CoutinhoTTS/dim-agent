@@ -288,6 +288,9 @@ pub struct Collaboration {
     /// The subagent model policy's source; local execution only.
     settings: Option<Arc<SettingsService>>,
     tasks: TaskTracker,
+    #[cfg(feature = "testing")]
+    approval_forward_hold:
+        Mutex<Option<tokio::sync::oneshot::Sender<approvals::HeldApprovalForward>>>,
     stop: CancellationToken,
 }
 struct Peer {
@@ -486,13 +489,13 @@ impl Collaboration {
 
     /// Writes one recorded leader input. The record ends unless Agents
     /// reloads under the write.
-    async fn carry_out_leader_write(self: Arc<Self>, key: String) {
+    async fn carry_out_leader_write(&self, key: &str) {
         let Some(write) = self
             .directory
             .leader_writes
             .lock()
             .unwrap()
-            .get(&key)
+            .get(key)
             .cloned()
         else {
             return;
@@ -506,7 +509,7 @@ impl Collaboration {
         match result {
             Err(AgentError::Reloading(_)) => {}
             outcome => {
-                self.directory.leader_writes.lock().unwrap().remove(&key);
+                self.directory.leader_writes.lock().unwrap().remove(key);
                 // A leader that closed has no line to write on.
                 if let Err(error) = outcome
                     && !matches!(error, AgentError::Closed(_))
@@ -1047,6 +1050,8 @@ impl DynPlugin for CollaborationPlugin {
                 directory,
                 settings,
                 tasks: TaskTracker::new(),
+                #[cfg(feature = "testing")]
+                approval_forward_hold: Mutex::default(),
                 stop: CancellationToken::new(),
             });
             let owner = service.clone();
@@ -1119,9 +1124,10 @@ impl DynPlugin for CollaborationPlugin {
                 .cloned()
                 .collect();
             for key in writes {
+                let owner = service.clone();
                 service
                     .tasks
-                    .spawn(service.clone().carry_out_leader_write(key));
+                    .spawn(async move { owner.carry_out_leader_write(&key).await });
             }
             ctx.provide_as::<Collaboration>(service)?;
             use dim_agent_runtime::PartScope;
