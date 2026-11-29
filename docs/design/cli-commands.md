@@ -1200,7 +1200,12 @@ with a name the command makes before a byte is read, and the bytes land in it as
 any decoding. A refusal before that point — the malformed source, the undeclared source or a
 draft that cannot be created — reads no input at all; everything after it — input that is not
 UTF-8 or JSON, `settings.read` failing, the write's refusal or conflict — reports the file the
-input is in, byte for byte.
+input is in, byte for byte. One failure is in between: opening the draft for the copy or copying
+the input into it can fail before the draft is complete, and a partial draft is not the text the
+user piped, so the failure removes it instead of reporting it as the copy the error keeps;
+when the removal is refused or the draft outlives it, the error also names the remaining file
+as the partial write it is rather than a recovery copy and carries a refused removal's own
+error.
 
 The dead file of a first import: a native user-scope import reads `<home>/<source>.json` once
 and never syncs the file again ([settings
