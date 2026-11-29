@@ -450,7 +450,7 @@ SessionTitle and FileAccess use the process repository operations in the [resour
 
 | Family | Operations |
 | --- | --- |
-| Timeline (`timelineStore`) | `createSession`, `sessionConfig`, `releaseSession`, `rollbackSession`, `append` (sync), `head`, `branches`, `readPage`, `readSegments`, `query`, `trace`, `batchEnd`, `batchEndAt`, `saveSnapshot`, `latestSnapshot` |
+| Timeline (`timelineStore`) | `createSession`, `sessionScope`, `releaseSession`, `rollbackSession`, `append` (sync), `head`, `branches`, `readPage`, `readSegments`, `query`, `trace`, `batchEnd`, `batchEndAt`, `saveSnapshot`, `latestSnapshot` |
 | Timeline completion (`timelineStore`) | `commits`, `closeCommits`; notifications `{subscriptionId, batchId, branchId, through, result}` |
 | Session rows (`store`) | The repository operations listed in §5.2 |
 | Worktree association (`store`) | `associateWorktree`; [service faces](service-faces.md) §4.8 |
@@ -506,7 +506,7 @@ operation, without repeated remote probes. `trace` takes the same position and r
 `query` takes the scope, query and optional page described in §5.2 and keeps that canonical reply.
 
 `createSession {sessionId,config}`, `releaseSession {sessionId}`, `rollbackSession {sessionId}`
-and `saveSnapshot {sessionId,branchId,snapshot}` return `{}`. `sessionConfig {sessionId}` returns
+and `saveSnapshot {sessionId,branchId,snapshot}` return `{}`. `sessionScope {sessionId}` returns
 `{config}`. `latestSnapshot {sessionId,branchId,through,interpreter}` returns `{snapshot}`.
 These are storage lifecycle steps. `createSession` prepares the backend record; it does not
 initialize or publish an Agent Session. Its id is caller-selected, so the native store's shared
@@ -568,8 +568,8 @@ resolve paths, decide permission or create a second Session lifecycle.
 | `owner` | `{sessionId}` | `{agentId}` |
 | `hasRecords` | `{sessionId}` | `{exists}` |
 | `createOwnedSession` | `{sessionId,config,agentId,protocolVersion,leaderSessionId,origin,worktree}` | `{}` |
-| `sessionConfig` | `{sessionId}` | `{config}` |
-| `sessionConfigText` | `{sessionId}` | `{configText}` |
+| `sessionScope` | `{sessionId}` | `{config}` |
+| `sessionScopeText` | `{sessionId}` | `{configText}` |
 | `fork` | `{sourceSessionId,sessionId,at,configText}` | `{}` |
 | `delete` | `{sessionId}` | `{removed}` |
 | `worktreeDirectories` | `{}` | `{directories:[{repository,root,lastUsedAtMs}]}` |

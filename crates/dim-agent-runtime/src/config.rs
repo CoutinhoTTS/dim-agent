@@ -215,17 +215,6 @@ pub struct TimelineIdentity {
     pub session_id: String,
     pub branch_id: String,
 }
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SessionIdentity {
-    /// Set only for idle instance release, never for business close.
-    #[serde(skip)]
-    pub unloading: tokio_util::sync::CancellationToken,
-    pub session_id: String,
-    /// True when this Session was loaded from storage rather than newly created.
-    pub restored: bool,
-}
-
 /// One Session as its own scope describes it: its identity, whether it was
 /// restored, the configuration it was created with, and the Agent that owns it.
 #[derive(Debug, Clone, Serialize)]
