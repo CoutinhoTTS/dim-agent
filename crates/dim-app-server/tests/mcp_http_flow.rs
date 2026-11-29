@@ -993,7 +993,7 @@ async fn connection_generations_live_until_the_last_lease_and_force_close_togeth
     first.tools(&cancel).await.unwrap();
     let second_state = second.subscribe();
     let mut second = Some(second);
-    let closing = {
+    let mut closing = {
         let mcp = fixture.mcp.clone();
         let cancel = cancel.clone();
         tokio::spawn(async move {
@@ -1009,7 +1009,9 @@ async fn connection_generations_live_until_the_last_lease_and_force_close_togeth
             drop(second.take());
         } else {
             assert!(
-                !closing.is_finished(),
+                tokio::time::timeout(Duration::from_millis(100), &mut closing)
+                    .await
+                    .is_err(),
                 "disconnect returned before the second cleanup completed"
             );
         }
@@ -1439,6 +1441,7 @@ async fn a_failed_start_waits_for_its_cooldown() {
     assert!(connection.tools(&cancel).await.is_err());
     assert_eq!(starts(&fixture), 1);
     assert_eq!(connection.state(), McpServerState::Failed);
+    tokio::time::pause();
     let retry = connection.tools(&cancel).await.unwrap_err();
     assert_eq!(
         retry.to_string(),
@@ -1454,12 +1457,24 @@ async fn a_failed_start_waits_for_its_cooldown() {
         "a request inside the cooldown starts nothing"
     );
     let mut state = connection.subscribe();
-    settled("the cooldown ends", async {
-        while *state.borrow_and_update() == McpServerState::Failed {
-            state.changed().await.unwrap();
+    tokio::time::advance(Duration::from_millis(100)).await;
+    assert_eq!(
+        *state.borrow_and_update(),
+        McpServerState::Failed,
+        "the cooldown must hold until its deadline"
+    );
+    tokio::time::advance(Duration::from_secs(1)).await;
+    for _ in 0..100 {
+        if state.has_changed().unwrap() {
+            break;
         }
-    })
-    .await;
+        tokio::task::yield_now().await;
+    }
+    tokio::time::resume();
+    assert!(
+        state.has_changed().unwrap(),
+        "the cooldown must end at its deadline"
+    );
     assert_ne!(
         connection.state(),
         McpServerState::Failed,
