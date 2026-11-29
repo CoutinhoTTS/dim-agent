@@ -474,17 +474,21 @@ async fn until(
     what: &str,
     done: impl Fn(&[Arc<AgentEvent>]) -> bool,
 ) -> Vec<Arc<AgentEvent>> {
-    for _ in 0..1500 {
-        let events = local_events(session).await;
-        if done(&events) {
-            return events;
+    tokio::time::timeout(FLOW_GUARD, async {
+        for _ in 0..1500 {
+            let events = local_events(session).await;
+            if done(&events) {
+                return events;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    panic!(
-        "timed out waiting for {what}: {:#?}",
-        local_events(session).await
-    );
+        panic!(
+            "timed out waiting for {what}: {:#?}",
+            local_events(session).await
+        );
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {what}: the timeline query did not answer"))
 }
 
 fn results(events: &[Arc<AgentEvent>]) -> Vec<ToolResult> {
@@ -794,7 +798,14 @@ fn exit_drains_output_even_when_offload_is_slow() {
             sizes.push(bytes.len());
         }
         harness.run(&session, &[("exec", json!({"command": "/bin/sh -c 'sleep 30 & printf inherited'"}))]).await;
-        let events = until(&session, "inherited pipe", |events| tool_results(events) == 9).await;
+        // The result must arrive well before the 30 s descendant exits, so
+        // waiting for the pipe to close cannot pass this case.
+        let events = tokio::time::timeout(
+            Duration::from_secs(5),
+            until(&session, "inherited pipe", |events| tool_results(events) == 9),
+        )
+        .await
+        .expect("the tool result must arrive while the descendant still holds the pipe");
         let results = results(&events);
         assert!(text(results.last().unwrap()).contains("inherited"), "{}", text(results.last().unwrap()));
         session.idle("main").await.unwrap();
