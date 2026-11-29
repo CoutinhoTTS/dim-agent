@@ -3853,6 +3853,10 @@ impl App {
         let escape = matches!(&event, InputEvent::Key(key) if key.code == KeyCode::Esc);
         let outcome = self.handle_input(event);
         self.restore_question();
+        if self.pending_menu_return.is_some() && !self.composer.is_empty() {
+            self.pending_menu_return = None;
+            self.palette_stash = None;
+        }
         if self.palette_return.is_some() {
             let back_to_menu = escape
                 && self
@@ -22110,6 +22114,37 @@ mod tests {
                 app.composer.text(),
                 "keep",
                 "an up-to-date check gives the draft back without a dialog"
+            );
+        }
+    }
+
+    /// A draft entered while an explicit update check waits is not replaced
+    /// when the offer arrives; its text and token stay in the composer.
+    #[test]
+    fn a_draft_typed_while_an_update_check_waits_survives_the_offer() {
+        for fullscreen in [false, true] {
+            let (mut app, sent, _home) = session_with_queue(false, &[]);
+            app.fullscreen = fullscreen;
+            typed(&mut app, "old");
+            let ctrl_o = crate::ui::terminal::KeyEvent::new(KeyCode::Char('o'), Modifiers::CTRL);
+            app.handle(InputEvent::Key(ctrl_o));
+            typed(&mut app, "upd");
+            press(&mut app, KeyCode::Enter);
+            assert!(matches!(sent.borrow().last(), Some(Command::CheckUpdate)));
+
+            app.composer.prepend_skill("/skill:review");
+            typed(&mut app, "new draft");
+            let draft = app.composer.text().to_owned();
+
+            app.apply(Update::UpgradeChecked(Ok(Some(update_offer()))));
+            assert!(matches!(app.prompt, Some(Prompt::Upgrade(_))));
+            press(&mut app, KeyCode::Esc);
+            assert!(app.prompt.is_none());
+            assert!(!app.composer.palette_open());
+            assert_eq!(
+                app.composer.text(),
+                draft,
+                "the draft and token typed while waiting stay put"
             );
         }
     }
