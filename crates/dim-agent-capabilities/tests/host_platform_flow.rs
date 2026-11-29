@@ -2963,3 +2963,54 @@ async fn confine_none_starts_without_the_sandbox() {
     platform.settle(TaskRequest { task_id }).await.unwrap();
     std::fs::remove_dir_all(base).unwrap();
 }
+
+#[tokio::test]
+async fn an_escaped_descendant_holding_stderr_does_not_block_the_terminal() {
+    let base = std::env::temp_dir().join(unique("dim-stderr-escaped"));
+    std::fs::create_dir_all(&base).unwrap();
+    let platform = testing::current(ShellStatus::Unavailable {
+        code: "test",
+        reason: String::new(),
+    });
+    let stderr = base.join("stderr.log");
+    let task_id = "escaped".to_owned();
+    platform
+        .spawn(SpawnRequest {
+            task_id: task_id.clone(),
+            command: String::new(),
+            program: Some("/bin/sh".into()),
+            args: vec!["-c".into(), "sleep 0.2 & printf out".into()],
+            cwd: path_string(&base),
+            workspace: path_string(&base),
+            roots: Vec::new(),
+            output_dir: path_string(&base),
+            timeout_ms: None,
+            confine: SpawnConfine::None,
+            stdin: SpawnStdin::Null,
+            stderr: SpawnStderr::File {
+                path: stderr.to_string_lossy().into_owned(),
+            },
+            env: Default::default(),
+            remove_env_prefixes: Vec::new(),
+        })
+        .await
+        .unwrap();
+    let started = std::time::Instant::now();
+    let reply = tokio::time::timeout(
+        Duration::from_secs(2),
+        platform.wait(
+            WaitRequest {
+                task_id: task_id.clone(),
+                timeout_ms: None,
+            },
+            never_cancelled(),
+        ),
+    )
+    .await
+    .expect("the stderr pump ends after the grace")
+    .unwrap();
+    assert_eq!(reply.status, WaitStatus::Exited);
+    assert!(started.elapsed() < Duration::from_secs(2));
+    platform.settle(TaskRequest { task_id }).await.unwrap();
+    std::fs::remove_dir_all(base).unwrap();
+}

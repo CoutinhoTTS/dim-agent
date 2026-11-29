@@ -126,16 +126,23 @@ impl ExecShellSettingsHost {
         })
     }
 
-    fn cancelled(
-        cancelled: crate::host::CancelledFn,
-    ) -> (CancellationToken, tokio::task::JoinHandle<()>) {
+    fn cancelled(cancelled: crate::host::CancelledFn) -> (CancellationToken, CancelWaiter) {
         let token = CancellationToken::new();
         let waiter = token.clone();
         let handle = tokio::spawn(async move {
             let _ = cancelled().await;
             waiter.cancel();
         });
-        (token, handle)
+        (token, CancelWaiter(handle))
+    }
+}
+
+/// Aborts the bridge task however the operation returns, including on `?`.
+struct CancelWaiter(tokio::task::JoinHandle<()>);
+
+impl Drop for CancelWaiter {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 
@@ -151,15 +158,13 @@ impl ExecShellSettingsHost {
             .storage
             .as_ref()
             .ok_or(ExecShellSettingsError::Unavailable)?;
-        let (cancel, waiter) = Self::cancelled(cancelled);
+        let (cancel, _waiter) = Self::cancelled(cancelled);
         let file = storage.path(*root, relative)?;
         let bytes = optional_bytes(storage.read(&file, &cancel).await);
-        let result = match bytes {
+        match bytes {
             Ok(bytes) => self.shell_settings_snapshot(bytes.as_deref()).await,
             Err(error) => Err(error),
-        };
-        waiter.abort();
-        result
+        }
     }
 
     /// Atomically selects an available shell, or automatic detection when the
@@ -188,18 +193,15 @@ impl ExecShellSettingsHost {
                 return Err(ExecShellSettingsError::Invalid { message: reason });
             }
         }
-        let (cancel, waiter) = Self::cancelled(cancelled);
+        let (cancel, _waiter) = Self::cancelled(cancelled);
         let file = storage.path(*root, relative)?;
         let mut lease = storage.lock(&file, &cancel).await?;
         let current = optional_bytes(lease.read(&cancel).await)?;
-        let result = if revision(current.as_deref()) != request.expected_revision {
-            Err(ExecShellSettingsError::Conflict)
-        } else {
-            let snapshot = self.shell_settings_snapshot(Some(&bytes)).await?;
-            lease.replace(bytes, None, &cancel).await?;
-            Ok(snapshot)
-        };
-        waiter.abort();
-        result
+        if revision(current.as_deref()) != request.expected_revision {
+            return Err(ExecShellSettingsError::Conflict);
+        }
+        let snapshot = self.shell_settings_snapshot(Some(&bytes)).await?;
+        lease.replace(bytes, None, &cancel).await?;
+        Ok(snapshot)
     }
 }

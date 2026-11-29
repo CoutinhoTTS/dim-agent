@@ -54,6 +54,24 @@ async fn wire<T: DeserializeOwned>(root: &Ctx, name: &str, method: &str) -> T {
     serde_json::from_value(reply).unwrap_or_else(|error| panic!("{name}.{method}: {error}"))
 }
 
+/// What the face `name` answers `method` to `args`.
+async fn call_args(
+    port: &Arc<dyn HostDispatch>,
+    method: &str,
+    args: Vec<RpcValue>,
+) -> Result<Value, Error> {
+    match port.invoke(method, RpcValue::List(args))? {
+        RpcValue::Reference(reply) if reply.is_future() => Ok(reply.wait_async().await?.json()?),
+        value => Ok(value.json()?),
+    }
+}
+
+/// A cancellation callback that never resolves: the call is not cancelled.
+fn never_callback() -> RpcValue {
+    let pending = RpcValue::future(std::future::pending::<Result<RpcValue, Error>>());
+    RpcValue::callback(move |_| Ok(pending.clone()))
+}
+
 /// What a zero-argument operation of the face `name` answers.
 async fn wire_without_request<T: DeserializeOwned>(root: &Ctx, name: &str, method: &str) -> T {
     let reply = match face(root, name)
@@ -673,6 +691,18 @@ async fn the_exec_shell_preference_answers_through_the_face() {
         })
     };
     let read = binding.read(never()).await.unwrap();
+    let wire_read = call_args(
+        &face(&root, "execShellSettingsHost"),
+        "read",
+        vec![never_callback()],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        wire_read,
+        serde_json::to_value(&read).unwrap(),
+        "the binding and the wire answer the same"
+    );
     assert_eq!(read.revision, "absent");
     assert!(read.config_error.is_none());
     let shell = read
@@ -695,6 +725,16 @@ async fn the_exec_shell_preference_answers_through_the_face() {
     assert_eq!(updated.executable_path.as_deref(), Some(shell.as_str()));
     assert_ne!(updated.revision, "absent");
 
+    let request = json!({"expectedRevision": "absent", "executablePath": shell});
+    let wire_conflict = call_args(
+        &face(&root, "execShellSettingsHost"),
+        "update",
+        vec![RpcValue::Data(request.clone()), never_callback()],
+    )
+    .await
+    .unwrap_err();
+    let text = format!("{wire_conflict:?}");
+    assert!(text.contains("conflict"), "{text}");
     let conflict = binding
         .update(
             dim_agent_capabilities::host_platform::UpdateExecShellSettings {

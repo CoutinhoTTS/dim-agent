@@ -111,10 +111,10 @@ delete after deciding with `session_output_owners` that no Session still needs
 the directory (ADR 013 D4). An absent directory counts as removed.
 
 `execShellSettingsHost` is a separate data face provided by the HostPlatform
-part; it owns the preference file: `read(cancel)` reads the current version-1 preference and detected shell
-choices, returning the byte revision, optional explicit executable and any parse
-error; `update(expected_revision, executable_path, cancel)` validates the
-selection with the same resolver used by execution, then replaces the preference
+part; it owns the preference file: `read(cancelled)` reads the current version-1
+preference and detected shell choices, returning the byte revision, optional
+explicit executable and any parse error; `update(request, cancelled)` validates
+the selection with the same resolver used by execution, then replaces the preference
 atomically under a FileStorage lease if its byte revision still matches. An
 absent executable selects automatic detection; a malformed preference can be
 repaired using its current revision. Missing files have revision `absent`.

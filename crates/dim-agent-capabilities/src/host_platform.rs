@@ -4664,6 +4664,15 @@ pub(crate) mod shell {
             directory: &Path,
             size: PtySize,
         ) -> Result<(Arc<ShellTask>, ExecShellRuntime), ProcessSpecError> {
+            if !tokio::fs::metadata(cwd)
+                .await
+                .is_ok_and(|metadata| metadata.is_dir())
+            {
+                return Err(ProcessSpecError {
+                    code: "cwd_not_found",
+                    reason: format!("Working directory not found: {}", cwd.display()),
+                });
+            }
             let runtime = match self.persistent_shell().await {
                 ShellStatus::Available(shell) => shell,
                 ShellStatus::Unavailable { code, reason } => {

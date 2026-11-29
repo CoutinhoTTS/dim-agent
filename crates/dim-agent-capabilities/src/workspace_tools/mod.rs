@@ -20,7 +20,7 @@ pub use pending::call_positions;
 
 use crate::{
     host::{HostError, HostFuture, SessionFiles, ToolDriver, ToolExecutionContext, ToolHost},
-    host_platform::{HostInfo, HostPlatform},
+    host_platform::{HostInfo, HostPlatform, OutputPageError},
     methods::{Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, params, reply},
     timeline_tree::TreeCommands,
     tool_registry::ToolConcurrency,
@@ -540,21 +540,21 @@ impl DynPlugin for WorkspaceToolsPlugin {
                                 .output_page(task_id, cursor.unwrap_or(0), limit)
                                 .await
                                 .map_err(|error| match error {
-                                    crate::host_platform::OutputPageError::Unknown => RpcError::app(
+                                    OutputPageError::Unknown => RpcError::app(
                                         -32000,
                                         "exec_task_unknown",
                                         "No such task is known on this branch",
                                     ),
-                                    crate::host_platform::OutputPageError::Unavailable => RpcError::app(
+                                    OutputPageError::Unavailable => RpcError::app(
                                         -32000,
                                         "exec_output_unavailable",
                                         "The task's output file is no longer available; it was removed or its Session was deleted",
                                     ),
-                                    crate::host_platform::OutputPageError::Closed => RpcError::reloading(),
-                                    crate::host_platform::OutputPageError::InvalidLimit => {
+                                    OutputPageError::Closed => RpcError::reloading(),
+                                    OutputPageError::InvalidLimit => {
                                         RpcError::invalid("limit must be at least 1")
                                     }
-                                    crate::host_platform::OutputPageError::Read(error) => error.into(),
+                                    OutputPageError::Read(error) => error.into(),
                                 })?;
                             return reply(page);
                         }

@@ -2438,3 +2438,17 @@ async fn a_missing_working_directory_is_reported_as_cwd_not_found() {
     );
     shell.shutdown().await;
 }
+
+#[tokio::test]
+async fn a_run_settles_its_host_task_and_removes_its_log() {
+    let mut shell = Shell::launch().await;
+    let reply = shell.run("settle", "printf done", "private").await;
+    assert_eq!(reply["result"]["status"], "completed", "{reply}");
+    assert_eq!(shell.list().await, json!([]));
+    let directory = shell
+        .home
+        .join("rust/.dim/exec/shell-input")
+        .join(&shell.sid);
+    assert!(!directory.exists(), "the run's log directory is removed");
+    shell.shutdown().await;
+}
