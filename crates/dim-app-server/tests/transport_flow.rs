@@ -457,16 +457,21 @@ async fn launch_inner(
     install_collaboration: impl FnOnce(&mut AgentBuilder),
     extra: impl FnOnce(&mut AgentBuilder),
 ) -> dim_app_server::Result<RunningServer> {
+    use std::os::unix::fs::PermissionsExt;
     if config.startup_timeout == ServerConfig::default().startup_timeout {
         // These flows do not test the startup deadline; the deadline has its
         // own cases with explicit short bounds. A whole-suite run can make
         // assembly slower than the product's 10 s default.
         config.startup_timeout = Duration::from_secs(30);
     }
-    config.unix_path = Some(std::path::PathBuf::from("/tmp").join(format!(
-        "dim-server-test-{}/server.sock",
-        uuid::Uuid::new_v4()
-    )));
+    // The bind only unlinks the socket file itself, so the directory
+    // follows the server's shutdown signal and is removed with it (#2380).
+    let socket_dir = tempfile::Builder::new()
+        .prefix("dim-server-test-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in("/tmp")
+        .expect("a socket directory under /tmp");
+    config.unix_path = Some(socket_dir.path().join("server.sock"));
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(Arc::new(
         dim_agent_runtime::MemoryTimelineStore::default(),
@@ -481,7 +486,13 @@ async fn launch_inner(
         dim_modality::install(&mut builder);
     }
     extra(&mut builder);
-    serve(builder, config).await
+    let server = serve(builder, config).await?;
+    let shutdown = server.shutdown_signal();
+    tokio::spawn(async move {
+        shutdown.cancelled().await;
+        drop(socket_dir);
+    });
+    Ok(server)
 }
 /// Provides the Session `ToolHost` from a child plugin; restarting it reloads
 /// ToolRegistry and every capability downstream of it.
