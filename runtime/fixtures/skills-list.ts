@@ -8,7 +8,7 @@ export const part = definePlugin({
   inject: ['skillsBranch', 'sessionMethods', 'timelineContext'],
   async apply(ctx) {
     const skills = ctx.use<SkillsBranch>('skillsBranch')
-    const { branchId } = await ctx.use<Services['timelineContext']>('timelineContext').get()
+    const { branchId } = await ctx.use<Services['timelineContext']>('timelineContext').identity()
     const namespace = `session.skillface.${branchId}`
     await ctx.use<SessionMethods>('sessionMethods').register(
       namespace,
