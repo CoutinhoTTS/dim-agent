@@ -747,6 +747,9 @@ async fn foreground_output_is_canonical_and_offloaded_like_ts() {
 #[test]
 fn exit_drains_output_even_when_offload_is_slow() {
     use std::sync::Condvar;
+    // Longer than any poll below, so an expired hold fails the phase instead of
+    // quietly releasing the pool before the observation.
+    const HOLD: Duration = Duration::from_secs(30);
     // Two blocking threads: one phase holds both (the offload stalls), the
     // other holds one and leaves one to the offload so its progress is visible.
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -809,11 +812,10 @@ fn exit_drains_output_even_when_offload_is_slow() {
                 occupied.push(tokio::task::spawn_blocking(move || {
                     entered.blocking_send(()).unwrap();
                     let (done, wait) = &*blocker;
-                    let _ = wait
-                        .wait_timeout_while(done.lock().unwrap(), Duration::from_secs(5), |done| {
-                            !*done
-                        })
-                        .unwrap();
+                    wait.wait_timeout_while(done.lock().unwrap(), HOLD, |done| !*done)
+                        .unwrap()
+                        .1
+                        .timed_out()
                 }));
             }
             drop(entered);
@@ -830,7 +832,10 @@ fn exit_drains_output_even_when_offload_is_slow() {
             *released.0.lock().unwrap() = true;
             released.1.notify_all();
             for task in occupied {
-                task.await.unwrap();
+                assert!(
+                    !task.await.unwrap(),
+                    "the offload hold expired before the release"
+                );
             }
             tokio::time::timeout(FLOW_GUARD, session.idle("main")).await.unwrap().unwrap();
             let results = results(&local_events(&session).await);
@@ -870,9 +875,10 @@ fn exit_drains_output_even_when_offload_is_slow() {
             let occupied = tokio::task::spawn_blocking(move || {
                 entered.send(()).unwrap();
                 let (done, wait) = &*blocker;
-                let _ = wait
-                    .wait_timeout_while(done.lock().unwrap(), Duration::from_secs(5), |done| !*done)
-                    .unwrap();
+                wait.wait_timeout_while(done.lock().unwrap(), HOLD, |done| !*done)
+                    .unwrap()
+                    .1
+                    .timed_out()
             });
             ready.await.unwrap();
             std::fs::write(harness.cwd.join(format!("go-{attempt}")), "go").unwrap();
@@ -895,7 +901,10 @@ fn exit_drains_output_even_when_offload_is_slow() {
             );
             *released.0.lock().unwrap() = true;
             released.1.notify_one();
-            occupied.await.unwrap();
+            assert!(
+                !occupied.await.unwrap(),
+                "the capture must reach its length while the worker is still held"
+            );
             tokio::time::timeout(FLOW_GUARD, session.idle("main")).await.unwrap().unwrap();
             let results = results(&local_events(&session).await);
             let result = results.last().unwrap();
