@@ -397,8 +397,14 @@ whether a usable model is configured or not. `/connect`, `/login`, `/models`,
 settings and `/web` remain available without a Session. Home reads the
 [startup model preview](../model-configuration.md#model-preview-before-creation)
 for its model label. A five-second deadline covers parameter preparation,
-including saved model preferences, and the preview request. Failure or timeout
-shows `Cannot preview startup model: …` and leaves Home available.
+including saved model preferences, and the preview request. When the preview
+confirms that the signed-in Dim account's plan has expired, Home shows a
+localized explanation and the subscription link when supplied. Otherwise,
+failure or timeout shows `Cannot preview startup model: …`. After a successful
+preview, Home shows the model immediately and checks expiration without waiting
+to accept input. The confirmed notice remains above the Home composer without
+changing the selected model. Sign-out or an explicit usage read that no longer
+confirms expiration clears it.
 Only submitting the first message or shell command creates one, using the launch
 options unless the user selected a model at Home. Shell commands follow the
 [CLI shell contract](../cli-commands.md).
@@ -414,8 +420,19 @@ background setup process is introduced.
 
 ```text
 start -> Tui Home + model preview -> first message -> create / attach -> ui.open / ui.attach -> submit
+         | confirmed expired: plan notice + renew link
          ` configure or exit: no Session
 resume -> attach -> ui.open / ui.attach
+```
+
+The signed-in Dim OAuth panel opened by `/login` shows the same explanation
+above the plan details when its existing `account.usage` reply confirms expiry.
+It makes no additional request and keeps **View plan** as the account's
+subscription-page action.
+
+```text
+/login -> DimAgent OAuth -> account.usage -> plan details + View plan
+                                          `-> confirmed expired: show warning above plan details
 ```
 
 #### Later: UI events toward the agent (not implemented)

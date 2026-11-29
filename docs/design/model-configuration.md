@@ -79,6 +79,25 @@ returning. Credentials and connection details are not returned. A direct
 connection's preview identity is temporary, not an identity to reuse for creation.
 Errors use the ordinary model-resolution errors and leave creation available.
 
+An authenticated local Home may send `accountDiagnosticMs`, the remaining time
+budget, when `hello.features` includes `session.model.preview.accountDiagnostic`.
+Only a default preview that exhausts the model candidates without a directory
+failure is eligible. A selected model, an explicit launch target and a directory
+failure do not trigger the diagnostic. When the signed-in Dim account owner
+confirms expiration, the preview returns `appError: dim_subscription_expired`
+and the account owner's `subscriptionUrl`. Unknown account status, a spent
+budget and older peers keep the ordinary error. Creation and model updates do
+not perform this read.
+
+A successful local Home preview can also show confirmed Dim plan expiration,
+regardless of provider or explicit model selection. Home applies the preview
+first, then calls `account.plan.expiration` if advertised in `hello.features`.
+The method takes `{}`, is protected-local, and returns `{subscriptionUrl?}`
+within five seconds. The existing account owner supplies the URL only on confirmed
+expiration and applies the same shared usage read, cooldown and `Retry-After`.
+Signed-out accounts cause no upstream read. Unknown status and timeouts are
+silent on a successful preview. The unsuccessful-preview path is unchanged.
+
 The initial TUI Home displays this preview without adopting it as a model choice.
 Submission still resolves the original launch inputs against the current defaults;
 the attached Session's adopted configuration replaces the preview. A preview is

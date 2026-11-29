@@ -661,6 +661,7 @@ type AccountSnapshot = {
 // its account service's usage report. Parts the service does not report are
 // absent; an unlimited bucket reports its totals as 0 with `unlimited: true`.
 type Usage = {
+  planExpired?: boolean // true only when the provider confirms expiration
   subscriptionUrl?: string
   pricingUrl?: string
   subscriptionId?: number

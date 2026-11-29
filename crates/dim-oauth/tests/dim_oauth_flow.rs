@@ -931,6 +931,148 @@ async fn client_for(server: &RunningServer) -> Client {
     .unwrap()
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn preview_confirms_expiration_without_repeating_the_usage_request() {
+    let fixture = oauth::start().await;
+    let home = home();
+    *fixture.service.models.lock().unwrap() = Some(json!({"data": []}));
+    *fixture.service.usage_response.lock().unwrap() = Some((
+        reqwest::StatusCode::OK,
+        json!({"data":{"subscription":{"subscription":{"status":"canceled"},"last_term":{"status":"ended"}}}}),
+    ));
+    let capture = Arc::new(OnceLock::new());
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    defaults::install(&mut builder);
+    defaults::mock_hosts(&mut builder);
+    let owner = capture.clone();
+    builder.plugin(move |_| Ok(Box::new(Capture(owner.clone())) as Box<dyn DynPlugin>));
+    let server = serve(
+        builder,
+        ServerConfig {
+            product_home: Some(home.clone()),
+            database_path: Some(home.join("dimcode.sqlite")),
+            unix_path: Some(home.join("preview.sock")),
+            managed_provider: Some(dim_oauth::row(ClientIds {
+                global: "global-client".into(),
+                cn: "cn-client".into(),
+            })),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let mut first = client_for(&server).await;
+    let mut second = client_for(&server).await;
+    let count = || fixture.service.calls("GET /api/me/usage");
+    let preview = json!({"cwd":home,"accountDiagnosticMs":5000});
+    assert!(first.offers("session.model.preview.accountDiagnostic"));
+    assert!(first.offers("account.plan.expiration"));
+    let signed_out = first
+        .rpc("session.model.preview", preview.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(dim_client::app_error(&signed_out), Some("provider_failed"));
+    assert_eq!(
+        first
+            .rpc("account.plan.expiration", json!({}))
+            .await
+            .unwrap(),
+        json!({})
+    );
+    assert_eq!(count(), 0);
+    let provider = capture.get().unwrap();
+    login(provider, &fixture.base).await;
+    fixture
+        .service
+        .rejected
+        .lock()
+        .unwrap()
+        .push("access-0".into());
+    let (left, right) = tokio::join!(
+        first.rpc("session.model.preview", preview.clone()),
+        second.rpc("account.plan.expiration", json!({})),
+    );
+    assert_eq!(
+        right.unwrap(),
+        json!({"subscriptionUrl": format!("{}/console/subscription", fixture.base)})
+    );
+    for reply in [
+        left,
+        first.rpc("session.model.preview", preview.clone()).await,
+    ] {
+        let error = reply.unwrap_err();
+        assert_eq!(
+            dim_client::app_error(&error),
+            Some("dim_subscription_expired")
+        );
+        assert_eq!(
+            error
+                .downcast_ref::<dim_client::RpcError>()
+                .unwrap()
+                .data
+                .as_ref()
+                .unwrap()["subscriptionUrl"],
+            format!("{}/console/subscription", fixture.base)
+        );
+    }
+    assert_eq!(count(), 2, "one shared usage read and one 401 replay");
+    assert_eq!(fixture.service.calls("POST /oauth/token refresh_token"), 1);
+    let expired = first
+        .rpc("account.usage", json!({"providerId":PROVIDER}))
+        .await
+        .unwrap();
+    assert_eq!(expired["planExpired"], true);
+    assert_eq!(expired["plan"]["status"], "canceled");
+
+    *fixture.service.usage_response.lock().unwrap() = Some((
+        reqwest::StatusCode::OK,
+        json!({"data":{"subscription":{"current_term":{"end_at":"2099-01-01T00:00:00Z"},"last_term":{"status":"ended"}}}}),
+    ));
+    let usage = first
+        .rpc("account.usage", json!({"providerId":PROVIDER}))
+        .await
+        .unwrap();
+    assert_eq!(usage["planExpired"], false);
+    assert_eq!(
+        second
+            .rpc("account.plan.expiration", json!({}))
+            .await
+            .unwrap(),
+        json!({})
+    );
+    let renewed = first
+        .rpc("session.model.preview", preview.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(dim_client::app_error(&renewed), Some("provider_failed"));
+    assert_eq!(
+        count(),
+        4,
+        "the explicit refresh replaced the expired result"
+    );
+
+    provider.logout(PROVIDER, &cancel()).await.unwrap();
+    login(provider, &fixture.base).await;
+    *fixture.service.usage_response.lock().unwrap() =
+        Some((reqwest::StatusCode::TOO_MANY_REQUESTS, json!({})));
+    for _ in 0..2 {
+        let error = second
+            .rpc("session.model.preview", preview.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(dim_client::app_error(&error), Some("provider_failed"));
+    }
+    assert_eq!(
+        count(),
+        5,
+        "new login has its own budget and throttling is not retried"
+    );
+    drop((first, second));
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
 async fn select_model(client: &mut Client) {
     let created = client
         .rpc(

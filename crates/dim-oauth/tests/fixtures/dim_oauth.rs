@@ -45,6 +45,7 @@ pub struct Service {
     pub models: Mutex<Option<Value>>,
     pub models_wait: AtomicBool,
     pub models_release: tokio::sync::Notify,
+    pub usage_response: Mutex<Option<(StatusCode, Value)>>,
     pub reset_keys: Mutex<Vec<String>>,
     pub reset_forbidden: AtomicBool,
     pub title_requests: Mutex<Vec<(String, Value)>>,
@@ -214,6 +215,9 @@ pub async fn start() -> Fixture {
                 s.record("GET /api/me/usage".into());
                 if s.rejects(&headers) {
                     return unauthorized();
+                }
+                if let Some((status, body)) = s.usage_response.lock().unwrap().clone() {
+                    return (status, Json(body)).into_response();
                 }
                 Json(json!({"success":true,"data":{
                     "subscription":{"product":{"name":"Fixture plan"},"subscription":{"id":42,"status":"active","cancel_at_period_end":true},

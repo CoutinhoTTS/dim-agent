@@ -345,6 +345,7 @@ struct Worker {
     output_request: Option<(u64, bool)>,
     repository_request: Option<(u64, uuid::Uuid)>,
     catalog_request: Option<(u64, String, bool, SessionsScope, bool)>,
+    account_expiration_request: Option<u64>,
     /// When the next snapshot goes out; set by the first unpublished change.
     publish_at: Option<tokio::time::Instant>,
     /// The `shell.run` in flight: its request id and run id.
@@ -960,6 +961,7 @@ impl Worker {
             output_request: None,
             repository_request: None,
             catalog_request: None,
+            account_expiration_request: None,
             publish_at: None,
             shell: None,
             ui_id: None,
@@ -1046,9 +1048,20 @@ impl Worker {
         if self.client.offers("session.model.preview")
             && let Err(error) = self.preview_model().await
         {
-            self.send(Update::Notice(format!(
-                "Cannot preview startup model: {error}"
-            )));
+            if let Some(rpc) = error.downcast_ref::<client::RpcError>()
+                && app_error(rpc) == Some("dim_subscription_expired")
+            {
+                self.send(Update::DimSubscriptionExpired(
+                    rpc.data
+                        .as_ref()
+                        .and_then(|data| data["subscriptionUrl"].as_str())
+                        .map(str::to_owned),
+                ));
+            } else {
+                self.send(Update::Notice(format!(
+                    "Cannot preview startup model: {error}"
+                )));
+            }
         }
         self.read_skills().await;
         Ok(())
@@ -1078,7 +1091,8 @@ impl Worker {
             #[serde(default)]
             auto_compact_window_elevation: Option<crate::wire::AutoCompactWindowElevation>,
         }
-        let preview: Preview = tokio::time::timeout(Duration::from_secs(5), async {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let preview: Preview = tokio::time::timeout_at(deadline, async {
             let mut params = session_create_from_options(&mut self.client, &self.options).await?;
             let object = params.as_object_mut().expect("creation parameters");
             object.remove("permissionPolicy");
@@ -1086,6 +1100,19 @@ impl Worker {
             object.remove("worktree");
             // Creation-only member: `session.model.preview` denies it.
             object.remove("toolMode");
+            if self
+                .client
+                .offers("session.model.preview.accountDiagnostic")
+            {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                let budget = remaining.saturating_sub(Duration::from_millis(150));
+                if !budget.is_zero() {
+                    object.insert(
+                        "accountDiagnosticMs".into(),
+                        (budget.as_millis() as u64).into(),
+                    );
+                }
+            }
             self.client.typed("session.model.preview", params).await
         })
         .await??;
@@ -1101,6 +1128,13 @@ impl Worker {
         self.notice_elevation(preview.auto_compact_window_elevation);
         self.preview = Some(configuration.clone());
         self.send(Update::Ready(configuration));
+        if self.client.offers("account.plan.expiration") {
+            self.account_expiration_request = self
+                .client
+                .send("account.plan.expiration", json!({}))
+                .await
+                .ok();
+        }
         Ok(())
     }
 
@@ -2723,6 +2757,9 @@ impl Worker {
                     .account(&provider_id)
                     .await
                     .map_err(|error| error.to_string());
+                if matches!(account, Ok(None)) {
+                    self.account_expiration_request = None;
+                }
                 self.send(Update::Login(account));
             }
             Command::ChatGptProfiles => self.chatgpt_profiles().await,
@@ -2751,6 +2788,12 @@ impl Worker {
             }
             Command::LoginUsage(provider_id) => {
                 let usage = self.account_usage(&provider_id).await;
+                if usage
+                    .as_ref()
+                    .is_ok_and(|usage| usage.plan_expired.is_some())
+                {
+                    self.account_expiration_request = None;
+                }
                 self.send(Update::Usage(usage));
             }
             Command::Logout(target) => {
@@ -2781,6 +2824,9 @@ impl Worker {
                         .account(&target.provider_id)
                         .await
                         .map_err(|error| error.to_string());
+                    if matches!(account, Ok(None)) {
+                        self.account_expiration_request = None;
+                    }
                     self.send(Update::Login(account));
                 } else {
                     let providers = self.providers().await;
@@ -5323,6 +5369,22 @@ impl Worker {
                 && !workspaces.is_empty()
             {
                 self.send(Update::RepositoryWorkspaces { picker, workspaces });
+            }
+            return Ok(());
+        }
+        if self.account_expiration_request == Some(id) {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Expiration {
+                subscription_url: Option<String>,
+            }
+            self.account_expiration_request = None;
+            if let Ok(value) = result
+                && let Ok(Expiration {
+                    subscription_url: Some(url),
+                }) = serde_json::from_value(value)
+            {
+                self.send(Update::DimSubscriptionExpired(Some(url)));
             }
             return Ok(());
         }

@@ -100,6 +100,7 @@ pub enum Call {
     Shutdown(Shutdown),
     Create(Box<Create>),
     ModelPreview(ModelPreview),
+    AccountExpiration,
     Summaries(Summaries),
     ActiveSessions,
     Catalog(Catalog),
@@ -542,6 +543,8 @@ pub struct CreateWorktree {
 pub struct ModelPreview {
     pub cwd: String,
     #[serde(default, deserialize_with = "optional_non_null")]
+    pub account_diagnostic_ms: Option<u64>,
+    #[serde(default, deserialize_with = "optional_non_null")]
     pub model: Option<ModelSelection>,
     #[serde(default, deserialize_with = "optional_non_null")]
     pub model_preferences: Option<crate::provider::ModelPreferences>,
@@ -938,7 +941,7 @@ pub struct BranchCreate {
 /// Methods still decoded by the built-in protocol cannot be shadowed by
 /// runtime contributions. Session-looking names not listed here remain valid
 /// contributed names (for example `session.shell`).
-const BUILTIN_METHODS: [&str; 43] = [
+const BUILTIN_METHODS: [&str; 44] = [
     "hello",
     "daemon.ping",
     "daemon.shutdown",
@@ -954,6 +957,7 @@ const BUILTIN_METHODS: [&str; 43] = [
     "ui.replace",
     "session.create",
     "session.model.preview",
+    "account.plan.expiration",
     "session.model.get",
     "session.summaries",
     "session.active",
@@ -1036,6 +1040,10 @@ pub fn decode(bytes: &[u8]) -> Result<Request, (Option<RequestId>, RpcError)> {
             "daemon.shutdown" => Call::Shutdown(params(raw_params)?),
             "session.create" => Call::Create(Box::new(params(raw_params)?)),
             "session.model.preview" => Call::ModelPreview(params(raw_params)?),
+            "account.plan.expiration" => {
+                let _: Empty = params(raw_params)?;
+                Call::AccountExpiration
+            }
             "session.model.get" => Call::ModelGet(params(raw_params)?),
             "session.summaries" => Call::Summaries(params(raw_params)?),
             "session.active" => {
@@ -1314,6 +1322,12 @@ pub struct ModelPreviewResult {
 }
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct AccountExpiration {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subscription_url: Option<String>,
+}
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CreateResult {
     pub session_id: String,
     pub model: ModelId,
@@ -1521,6 +1535,7 @@ pub enum Reply {
     Ping(PingResult),
     Create(CreateResult),
     ModelPreview(ModelPreviewResult),
+    AccountExpiration(AccountExpiration),
     Fork(ForkResult),
     /// The `session.delete` reply: whether this call removed the Session.
     Deleted(DeleteResult),

@@ -48,6 +48,33 @@ fn data(envelope: &Body) -> Result<&Body, ManagedError> {
     })
 }
 
+pub(super) fn is_expired(usage: &Usage) -> bool {
+    let plan = usage.plan.as_ref();
+    let current_end = plan.and_then(|plan| plan.expires_at.as_deref());
+    let has_current =
+        current_end.is_some() || plan.is_some_and(|plan| plan.current_term_start.is_some());
+    if plan
+        .and_then(|plan| plan.status.as_deref())
+        .is_some_and(|status| status.eq_ignore_ascii_case("expired"))
+        || (!has_current
+            && plan
+                .and_then(|plan| plan.last_term_status.as_deref())
+                .is_some_and(|status| status.eq_ignore_ascii_case("ended")))
+    {
+        return true;
+    }
+    let end = if has_current {
+        current_end
+    } else {
+        plan.and_then(|plan| plan.last_term_end.as_deref())
+            .or_else(|| usage.credits.as_ref()?.resets_at.as_deref())
+    };
+    end.and_then(|date| {
+        time::OffsetDateTime::parse(date, &time::format_description::well_known::Rfc3339).ok()
+    })
+    .is_some_and(|end| end <= time::OffsetDateTime::now_utc())
+}
+
 pub(super) fn project_usage(envelope: &Body) -> Result<Usage, ManagedError> {
     let body = data(envelope)?;
     let subscription = object(body.get("subscription"));

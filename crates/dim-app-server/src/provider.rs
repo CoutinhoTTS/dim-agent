@@ -2672,6 +2672,7 @@ impl ProviderService {
         let explicit_target = explicit.is_some();
         let mut candidates = std::collections::VecDeque::new();
         let mut providers = std::collections::VecDeque::new();
+        let mut selection_failed = false;
         let mut after = None;
         if let Some(id) = explicit {
             candidates.push_back(id);
@@ -2695,7 +2696,14 @@ impl ProviderService {
                         Err(HostError::Cancelled(message)) => {
                             return Err(HostError::Cancelled(message));
                         }
-                        Err(_) => self.check(cancel)?,
+                        Err(HostError::Failed {
+                            kind: HostErrorKind::NoAvailableModel,
+                            ..
+                        }) => {}
+                        Err(_) => {
+                            self.check(cancel)?;
+                            selection_failed = true;
+                        }
                     }
                 }
             }
@@ -2752,7 +2760,11 @@ impl ProviderService {
             let mut catalog = match read {
                 Ok(Some(c)) => c,
                 Ok(None) => continue,
-                Err(_) if !explicit_target => continue,
+                Err(HostError::Cancelled(message)) => return Err(HostError::Cancelled(message)),
+                Err(_) if !explicit_target => {
+                    selection_failed = true;
+                    continue;
+                }
                 Err(e) => return Err(e),
             };
             catalog.apply_startup_limits(limits.0, limits.1);
@@ -2809,11 +2821,18 @@ impl ProviderService {
                 }),
             });
         }
-        Err(failure(if explicit_target {
-            "Explicit model is unavailable"
-        } else {
-            "No available model"
-        }))
+        Err(HostError::classified(
+            if selection_failed {
+                HostErrorKind::Other
+            } else {
+                HostErrorKind::NoAvailableModel
+            },
+            if explicit_target {
+                "Explicit model is unavailable"
+            } else {
+                "No available model"
+            },
+        ))
     }
 
     /// Applies a preference patch to the adopted model without reselecting

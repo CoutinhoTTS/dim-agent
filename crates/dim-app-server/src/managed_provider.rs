@@ -283,6 +283,9 @@ pub trait ManagedProvider: Send + Sync + 'static {
     fn cancel_attempt(&self, attempt: ManagedLoginAttempt) -> ManagedFuture<()>;
     fn logout(&self, provider: &str) -> ManagedFuture<AccountSnapshot>;
     fn usage(&self, provider: &str) -> ManagedFuture<Usage>;
+    fn expired_subscription(&self, _cancel: CancellationToken) -> ManagedFuture<Option<String>> {
+        Box::pin(async { Ok(None) })
+    }
     fn referral(&self, _provider: &str) -> ManagedFuture<Referral> {
         Box::pin(async { Err(ManagedError::InvalidInput) })
     }
@@ -635,6 +638,14 @@ impl ManagedProviders {
         cancel: &CancellationToken,
     ) -> Result<Usage, ManagedProviderError> {
         Ok(self.provider(cancel)?.usage(id).await?)
+    }
+    pub(crate) async fn expired_subscription(&self, cancel: &CancellationToken) -> Option<String> {
+        self.provider(cancel)
+            .ok()?
+            .expired_subscription(cancel.clone())
+            .await
+            .ok()
+            .flatten()
     }
     pub async fn referral(
         &self,

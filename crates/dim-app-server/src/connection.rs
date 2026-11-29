@@ -7,7 +7,7 @@ use crate::{
     skills_management::skills_error,
 };
 use dim_agent_capabilities::{
-    host::{ModelPortError, ModelSelectionRequest},
+    host::{HostError, HostErrorKind, ModelPortError, ModelSelectionRequest},
     methods::{Accepted, CallSite, CallerConnection, Callers, NotifyError, RpcError},
     permission::{Permission, PermissionState, PermissionUpdateError},
     skills::SkillsBranch,
@@ -785,6 +785,7 @@ impl Connection {
                     | Call::CatalogCancel(_)
                     | Call::SessionMethods(_)
                     | Call::ModelPreview(_)
+                    | Call::AccountExpiration
                     | Call::Delete(_)
                     | Call::Fork(_)
                     | Call::BranchEnd(_)
@@ -860,7 +861,9 @@ impl Connection {
                         "Model preview requires a protected local connection",
                     ));
                 }
-                if p.startup.is_some() && self.entry != Entry::Local {
+                if (p.startup.is_some() || p.account_diagnostic_ms.is_some())
+                    && self.entry != Entry::Local
+                {
                     return Err(RpcError::app(
                         -32000,
                         "local_transport_required",
@@ -868,6 +871,13 @@ impl Connection {
                     ));
                 }
                 (None, None)
+            }
+            Call::AccountExpiration if self.entry != Entry::Local => {
+                return Err(RpcError::app(
+                    -32000,
+                    "local_transport_required",
+                    "Account expiration requires a protected local connection",
+                ));
             }
             Call::BranchEnd(p) => {
                 if p.branch_id.is_empty() {
@@ -1191,6 +1201,13 @@ impl Connection {
             }
             Call::Create(params) => self.create(rpc, *params).await,
             Call::ModelPreview(params) => rpc.preview_model(params).await,
+            Call::AccountExpiration => {
+                let subscription_url = tokio::select! {
+                    _ = self.closed.cancelled() => None,
+                    result = tokio::time::timeout(std::time::Duration::from_secs(5), rpc.expired_subscription()) => result.ok().flatten(),
+                };
+                Ok(Reply::AccountExpiration(AccountExpiration { subscription_url }))
+            }
             Call::CatalogCancel(params) => {
                 if let Some(Some(cancel)) = self
                     .ids
@@ -1847,6 +1864,7 @@ impl Connection {
                                 }),
                                 Some(PathBuf::from(&session.config().cwd)),
                                 p.model_preferences.values().into(),
+                                None,
                             )
                             .await?
                         }
@@ -2114,6 +2132,7 @@ impl Connection {
                     params.model,
                     params.model_preferences.unwrap_or_default(),
                     params.startup,
+                    None,
                 )
                 .await?;
         }
@@ -2692,7 +2711,17 @@ pub(crate) struct RpcService {
 }
 
 impl RpcService {
+    async fn expired_subscription(&self) -> Option<String> {
+        self.ctx
+            .get_at(&crate::managed_provider::owner_key())?
+            .expired_subscription(&self.unloading)
+            .await
+    }
+
     async fn preview_model(&self, params: ModelPreview) -> Result<Reply, RpcError> {
+        let diagnostic_deadline = params.account_diagnostic_ms.filter(|&ms| ms > 0).map(|ms| {
+            tokio::time::Instant::now() + std::time::Duration::from_millis(ms.min(5_000))
+        });
         let cwd = session_cwd(&params.cwd).await?;
         let host = self
             .index
@@ -2708,6 +2737,7 @@ impl RpcService {
                 params.model,
                 params.model_preferences.unwrap_or_default().into(),
                 params.startup,
+                diagnostic_deadline,
             )
             .await?;
         Ok(Reply::ModelPreview(ModelPreviewResult {
@@ -2732,6 +2762,7 @@ impl RpcService {
         model: Option<ModelSelection>,
         preferences: ModelPreferenceUpdate,
         startup: Option<crate::provider::StartupInput>,
+        diagnostic_deadline: Option<tokio::time::Instant>,
     ) -> Result<Option<crate::provider::StartupSelection>, RpcError> {
         if !self.index.selects_models() && !preferences.is_empty() {
             return Err(RpcError::invalid(
@@ -2802,6 +2833,7 @@ impl RpcService {
                     explicit.or_else(|| profile.model.clone()),
                     Some(PathBuf::from(&config.cwd)),
                     preferences,
+                    diagnostic_deadline,
                 )
                 .await?;
         } else if let Some(model) = model {
@@ -2825,21 +2857,46 @@ impl RpcService {
         explicit: Option<dim_agent_types::ModelId>,
         cwd: Option<PathBuf>,
         preferences: ModelPreferenceUpdate,
+        diagnostic_deadline: Option<tokio::time::Instant>,
     ) -> Result<dim_agent_types::ModelSelection, RpcError> {
         if self.config.product_home.is_some() {
             let provider = self
                 .ctx
                 .get::<crate::provider::ProviderService>()
                 .ok_or_else(RpcError::reloading)?;
-            return provider
+            let allow_diagnostic = explicit.is_none();
+            let result = provider
                 .configuration_with_preference_update(
                     explicit,
                     cwd.as_deref(),
                     preferences,
                     &self.unloading,
                 )
-                .await
-                .map_err(provider_error);
+                .await;
+            if allow_diagnostic
+                && matches!(
+                    result,
+                    Err(HostError::Failed {
+                        kind: HostErrorKind::NoAvailableModel,
+                        ..
+                    })
+                )
+                && let Some(deadline) = diagnostic_deadline
+                && deadline > tokio::time::Instant::now()
+                && let Ok(Some(url)) =
+                    tokio::time::timeout_at(deadline, self.expired_subscription()).await
+            {
+                let mut error = RpcError::app(
+                    -32000,
+                    "dim_subscription_expired",
+                    "Your Dim plan has expired; Dim-hosted models are unavailable",
+                );
+                if let Some(data) = &mut error.data {
+                    data.details.insert("subscriptionUrl".into(), url.into());
+                }
+                return Err(error);
+            }
+            return result.map_err(provider_error);
         }
         if !preferences.is_empty() {
             return Err(provider_error(
