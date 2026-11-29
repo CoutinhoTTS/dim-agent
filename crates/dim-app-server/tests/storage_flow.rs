@@ -5967,7 +5967,7 @@ async fn readers_open_on_demand_and_only_one_stays_idle() {
         std::fs::rename(&moved, &database.0).unwrap();
         assert!(store.session_config("missing").await.unwrap().is_none());
         store.close().await.unwrap();
-        tokio::time::timeout(Duration::from_secs(5), db.close())
+        tokio::time::timeout(SETTLED, db.close())
             .await
             .expect("a failed reader open must not prevent shutdown")
             .unwrap();
@@ -6008,11 +6008,9 @@ async fn concurrent_and_cancelled_close_waits_for_the_same_durable_round() {
     assert!(!completed);
     drop(cancelled);
     let mut close = Box::pin(store.close());
-    assert!(
-        tokio::time::timeout(Duration::from_millis(10), close.as_mut())
-            .await
-            .is_err()
-    );
+    let completed =
+        std::future::poll_fn(|cx| Poll::Ready(close.as_mut().poll(cx).is_ready())).await;
+    assert!(!completed);
     store.release_session("session").await.unwrap();
     transaction.commit().unwrap();
     close.await.unwrap();
