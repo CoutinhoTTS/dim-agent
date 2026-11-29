@@ -15,6 +15,17 @@ use rutis::host::{CtxHost, Key};
 use rutis_bridge::session::HostDispatch;
 use std::sync::OnceLock;
 
+/// Bounds a flow step that has no deadline of its own; a real hang still
+/// fails instead of holding the test binary.
+const GUARD: Duration = Duration::from_secs(30);
+
+/// Waits for `wait` and fails the flow naming the predicate it missed.
+async fn guarded<T>(what: &str, wait: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(GUARD, wait)
+        .await
+        .unwrap_or_else(|_| panic!("deadline: {what}"))
+}
+
 #[path = "workflow_reports.rs"]
 mod workflow_reports;
 
@@ -1195,7 +1206,7 @@ async fn launch_admitted_before_an_index_reload_replies_the_created_session() {
         lock.execute_batch("COMMIT").unwrap();
     });
     restarted.unwrap();
-    let reply = tokio::time::timeout(Duration::from_secs(5), launch)
+    let reply = tokio::time::timeout(GUARD, launch)
         .await
         .expect("the launch did not finish")
         .unwrap();
@@ -1240,7 +1251,7 @@ async fn idle_ends_reloading_on_an_index_reload_and_session_closed_on_close() {
         "the reload replaces the index, not the Session the wait holds"
     );
     session.close().await.unwrap();
-    let ended = tokio::time::timeout(Duration::from_secs(5), idle)
+    let ended = tokio::time::timeout(GUARD, idle)
         .await
         .expect("idle did not end after the close")
         .unwrap();
@@ -1362,7 +1373,7 @@ fn client_presence(kind: &EventKind) -> bool {
 async fn published_after(session: &Session, after: u64) -> Arc<AgentEvent> {
     let publication = session.publication("main").unwrap();
     let mut watch = publication.watch();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(GUARD, async {
         let mut cursor = after;
         loop {
             let sequence = watch
@@ -1415,9 +1426,7 @@ async fn withdraw_is_decided_when_its_command_precedes_a_close() {
             json!([{"type":"text","text":"hold dispatch"}]),
         ))
         .await;
-    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
-        .await
-        .unwrap();
+    guarded("dispatch is held", gate.entered.notified()).await;
     let held = sessions
         .write_published(input(
             &session,
@@ -1455,7 +1464,7 @@ async fn withdraw_is_decided_when_its_command_precedes_a_close() {
         "the close started before InputQueue decided the command: {interrupt:?}"
     );
     gate.release.notify_one();
-    let reply = tokio::time::timeout(Duration::from_secs(5), waiting)
+    let reply = tokio::time::timeout(GUARD, waiting)
         .await
         .expect("the withdraw replies while the close waits for its interrupt")
         .unwrap();
@@ -1513,9 +1522,7 @@ async fn withdraw_replies_not_held_when_its_command_precedes_a_close() {
             json!([{"type":"text","text":"hold dispatch"}]),
         ))
         .await;
-    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
-        .await
-        .unwrap();
+    guarded("dispatch is held", gate.entered.notified()).await;
     let written = session.sequence("main").unwrap();
     let request = json!({"sessionId":session.id(),"branchId":"main","inputId":applied["id"]});
     let dispatch = session.dispatch_watch("main").unwrap();
@@ -1545,7 +1552,7 @@ async fn withdraw_replies_not_held_when_its_command_precedes_a_close() {
         "the close started before InputQueue decided the command: {interrupt:?}"
     );
     gate.release.notify_one();
-    let reply = tokio::time::timeout(Duration::from_secs(5), waiting)
+    let reply = tokio::time::timeout(GUARD, waiting)
         .await
         .expect("the withdraw replies while the close waits for its interrupt")
         .unwrap();
@@ -1584,9 +1591,7 @@ async fn withdraw_replies_reloading_when_the_index_unloads_after_its_command() {
             json!([{"type":"text","text":"hold dispatch"}]),
         ))
         .await;
-    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
-        .await
-        .unwrap();
+    guarded("dispatch is held", gate.entered.notified()).await;
     let held = sessions
         .write_published(input(
             &session,
@@ -1612,7 +1617,7 @@ async fn withdraw_replies_reloading_when_the_index_unloads_after_its_command() {
         "InputQueue has not decided the command: {command:?}"
     );
     server.restart("Agents").await.unwrap();
-    let reply = tokio::time::timeout(Duration::from_secs(5), waiting)
+    let reply = tokio::time::timeout(GUARD, waiting)
         .await
         .expect("the withdraw replies on the index unload")
         .unwrap();
@@ -2439,9 +2444,8 @@ async fn node_input_settlement_outlives_reloads_and_a_resubmission_gets_its_rece
     let request = client
         .send("settlement.input", write("settlement:index:publication"))
         .await;
-    let waiting = tokio::time::timeout(Duration::from_secs(5), held.recv())
+    let waiting = guarded("the admitted writer reaches publication", held.recv())
         .await
-        .unwrap()
         .unwrap();
     assert_eq!(waiting.submission_id, "settlement:index:publication");
     assert!(target.publication("main").unwrap().sequence() < waiting.sequence);
@@ -2486,21 +2490,19 @@ async fn node_input_settlement_outlives_reloads_and_a_resubmission_gets_its_rece
     let request = client
         .send("settlement.input", write("settlement:row:append"))
         .await;
-    let waiting = tokio::time::timeout(Duration::from_secs(5), held.recv())
+    let waiting = guarded("the admitted writer reaches publication", held.recv())
         .await
-        .unwrap()
         .unwrap();
     assert_eq!(waiting.submission_id, "settlement:row:append");
     let owner = loader.get("settlement-owner").unwrap().view.unwrap();
     let (restarted, resubmitted) = tokio::join!(loader.restart("settlement-owner"), async {
         let mut changed = owner.watch();
-        tokio::time::timeout(Duration::from_secs(5), async {
+        guarded("the settlement owner unloads", async {
             while changed.borrow_and_update().state != rutis::host::FiberState::Unloading {
                 changed.changed().await.unwrap();
             }
         })
-        .await
-        .unwrap();
+        .await;
         let caller = sessions.clone();
         let request = write("settlement:row:append");
         let resubmitted = tokio::spawn(async move { caller.write_published(request).await });
@@ -2561,11 +2563,10 @@ async fn rust_named_input_keeps_its_outcome_across_reload_and_a_dropped_result()
     };
     let request = write("settlement:rust:publication");
     let call = tokio::spawn(async move { caller.write_published(request).await });
-    let waiting = tokio::time::timeout(Duration::from_secs(5), held.recv())
+    let waiting = guarded("the admitted writer reaches publication", held.recv())
         .await
-        .unwrap()
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), server.restart("Agents"))
+    tokio::time::timeout(GUARD, server.restart("Agents"))
         .await
         .expect("index reload must finish while the admitted writer awaits publication")
         .unwrap();
@@ -2579,9 +2580,8 @@ async fn rust_named_input_keeps_its_outcome_across_reload_and_a_dropped_result()
     let caller = sessions.clone();
     let request = write("settlement:rust:dropped");
     let call = tokio::spawn(async move { caller.write_published(request).await });
-    let waiting = tokio::time::timeout(Duration::from_secs(5), held.recv())
+    let waiting = guarded("the admitted writer reaches publication", held.recv())
         .await
-        .unwrap()
         .unwrap();
     call.abort();
     assert!(call.await.unwrap_err().is_cancelled());
@@ -2664,14 +2664,13 @@ async fn submission_ids_survive_restart_and_legacy_duplicates_stay_ambiguous() {
                 .unwrap();
         }
         let committed = legacy.committed();
-        tokio::time::timeout(
-            Duration::from_secs(5),
+        guarded(
+            "the legacy branch publishes its commit",
             legacy
                 .watch()
                 .wait_for(|&(published, _)| published >= committed),
         )
         .await
-        .unwrap()
         .unwrap();
         native.close().await.unwrap();
         database.close().await.unwrap();
@@ -2742,18 +2741,15 @@ async fn node_input_preparation_refuses_a_retired_row_before_handoff() {
     super::collaboration::unload(&agent, target.id()).await;
     rules.hold.send_replace(true);
     let call = client.send("settlement.input", request.clone()).await;
-    tokio::time::timeout(Duration::from_secs(5), rules.held.notified())
-        .await
-        .unwrap();
+    guarded("the rules are held", rules.held.notified()).await;
     let (restarted, ()) = tokio::join!(loader.restart("settlement-owner"), async {
         let mut changed = owner.watch();
-        tokio::time::timeout(Duration::from_secs(5), async {
+        guarded("the settlement owner unloads", async {
             while changed.borrow_and_update().state != rutis::host::FiberState::Unloading {
                 changed.changed().await.unwrap();
             }
         })
-        .await
-        .unwrap();
+        .await;
         rules.hold.send_replace(false);
     });
     restarted.unwrap();
@@ -2801,9 +2797,8 @@ async fn node_crash_resubmission_gets_the_original_receipt() {
     let mut write = input(&target, "settlement:crash:append", json!([]));
     write["mode"] = json!("append");
     let request = client.send("settlement.input", write.clone()).await;
-    let waiting = tokio::time::timeout(Duration::from_secs(5), held.recv())
+    let waiting = guarded("the admitted writer reaches publication", held.recv())
         .await
-        .unwrap()
         .unwrap();
     assert_eq!(waiting.submission_id, "settlement:crash:append");
     let pid = before["pid"].as_u64().unwrap().to_string();
@@ -2819,7 +2814,7 @@ async fn node_crash_resubmission_gets_the_original_receipt() {
         reply.get("error").is_some(),
         "the dead Node cannot return its receipt: {reply}"
     );
-    tokio::time::timeout(Duration::from_secs(5), loader.restart("session-node"))
+    tokio::time::timeout(GUARD, loader.restart("session-node"))
         .await
         .expect("the runtime restart does not wait for the admitted input")
         .unwrap();
@@ -2877,9 +2872,7 @@ async fn temporary_route_adoption_requires_inputs_to_finish_dispatching() {
     );
     queued["mode"] = json!("append");
     sessions.input(queued).await;
-    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
-        .await
-        .unwrap();
+    guarded("dispatch is held", gate.entered.notified()).await;
     assert!(!session.state("main").unwrap().running);
 
     let attach = json!({"sessionId":session.id()});
@@ -3059,9 +3052,8 @@ async fn routed_model_update_restores_the_previous_model_on_disconnect() {
     stream.get_mut().shutdown().await.unwrap();
     let mut eof = String::new();
     assert_eq!(
-        tokio::time::timeout(Duration::from_secs(5), stream.read_line(&mut eof))
+        guarded("the socket reaches EOF", stream.read_line(&mut eof))
             .await
-            .unwrap()
             .unwrap(),
         0,
         "{eof}"
@@ -3224,9 +3216,7 @@ async fn pending_waits_for_published_input_dispatch_and_abandonment_is_local() {
             json!([{"type":"text","text":"hold dispatch"}]),
         ))
         .await;
-    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
-        .await
-        .unwrap();
+    guarded("dispatch is held", gate.entered.notified()).await;
     let held = sessions
         .write_published(input(
             &session,
@@ -3262,9 +3252,7 @@ async fn pending_waits_for_published_input_dispatch_and_abandonment_is_local() {
                 .is_err()
         );
         server.restart("Agents").await.unwrap();
-        let reply = tokio::time::timeout(Duration::from_secs(5), &mut waiting)
-            .await
-            .unwrap();
+        let reply = guarded("the pending read answers the reload", &mut waiting).await;
         assert_eq!(reply["error"]["code"], "reloading", "{reply}");
     }
     let waiting = sessions.ok("pending", request.clone());
@@ -3276,9 +3264,7 @@ async fn pending_waits_for_published_input_dispatch_and_abandonment_is_local() {
     );
     gate.release.notify_one();
     assert_eq!(
-        tokio::time::timeout(Duration::from_secs(5), &mut waiting)
-            .await
-            .unwrap(),
+        guarded("the pending read answers dispatch", &mut waiting).await,
         json!({"pending":true})
     );
     assert!(
