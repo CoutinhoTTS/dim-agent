@@ -33,6 +33,7 @@ const open = computed(() => props.branchId === ROOT_BRANCH_ID
   : line.value === undefined
     ? branch.value?.status !== "failed"
     : line.value.state.kind === "working" || line.value.state.kind === "waiting")
+const linePanelOpen = computed(() => ui.detailOpen && ui.extension === undefined && ui.activeLineTab[props.sessionId] === undefined)
 const prompting = computed(() => approval.value !== undefined || questions.value.length > 0)
 const title = computed(() => lineName(t, line.value, props.branchId))
 const state = computed(() => props.branchId === ROOT_BRANCH_ID
@@ -177,6 +178,7 @@ function noModel(): void {
           :placeholder="t('lines.placeholder')"
           :create-branch="connection.supports('session.branch_create') ? createBranch : undefined"
           :open-lines="() => ui.openLines(sessionId)"
+          :lines-open="linePanelOpen"
           variant="panel"
         >
           <template #status>

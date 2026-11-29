@@ -85,6 +85,8 @@ const props = withDefaults(defineProps<{
   placeholder?: string
   createBranch?: (prompt: string) => Promise<void>
   openLines?: () => void
+  /** The lines panel opened by `/lines` is showing; closing it returns to the command list. */
+  linesOpen?: boolean
   /** Session commands the menu lists, each only when given. */
   sessionCommands?: SessionCommands
   /** The Skills the menu offers by `/skill:<name>`, from `session.skills`; absent where the Session serves none. */
@@ -204,6 +206,7 @@ const menuOpen = computed(() => focused.value && commandMode.value)
 watch(text, () => {
   if (!text.value.startsWith("/")) dismissed.value = false
 }, { flush: "sync" })
+watch(() => props.linesOpen === true, (open, wasOpen) => { if (wasOpen && !open) returnToCommands("escape") })
 watch(matches, () => { activeIndex.value = 0 }, { flush: "sync" })
 
 const hasDraft = computed(() => text.value.trim() !== "" || images.value.length > 0 || pastes.value.length > 0 || restored.value.length > 0)
@@ -672,7 +675,7 @@ async function runCommand(name: typeof availableCommands.value[number]["name"]):
   // while the command opens cannot retarget it (design §14).
   const line = props.branchId ?? ""
   const argument = name === "branch" || name === "goal" || name === "loop" || name === "effort"
-  const picker = name === "models" || name === "permissions" || name === "toolMode"
+  const picker = name === "models" || name === "permissions" || name === "toolMode" || name === "lines"
   commandReturn.value = picker ? { text: text.value, selected: activeIndex.value } : undefined
   text.value = argument ? `/${name} ` : ""
   await nextTick()
@@ -697,7 +700,7 @@ async function runCommand(name: typeof availableCommands.value[number]["name"]):
 }
 
 /** Puts the command list a picker was opened from back, with its query and row. */
-function returnToCommands(): void {
+function returnToCommands(reason: "escape" | "dismiss" = "escape"): void {
   const state = commandReturn.value
   if (state === undefined) return
   commandReturn.value = undefined
@@ -706,6 +709,7 @@ function returnToCommands(): void {
   activeIndex.value = Math.min(state.selected, Math.max(0, menuRows.value.length - 1))
   void nextTick(() => {
     resize()
+    if (reason !== "escape") return
     const element = field.value
     element?.focus()
     element?.setSelectionRange(text.value.length, text.value.length)

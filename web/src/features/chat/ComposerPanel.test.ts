@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import { createApp, defineComponent, h, nextTick, type App } from "vue"
+import { createApp, defineComponent, h, nextTick, reactive, type App } from "vue"
 import { createPinia, setActivePinia } from "pinia"
 import { i18n } from "../../i18n"
 import { useConnectionStore } from "../../stores/connection"
@@ -22,7 +22,8 @@ vi.mock("./ComposerModelMenu.vue", async () => {
         return () => open.value
           ? h("div", { class: "stub-model-panel" }, [
               h("button", { class: "stub-model-select", onClick: () => emit("select", { providerId: "p", modelId: "m" }) }, "select"),
-              h("button", { class: "stub-model-close", onClick: () => emit("close") }, "close"),
+              h("button", { class: "stub-model-close", onClick: () => emit("close", "escape") }, "close"),
+              h("button", { class: "stub-model-dismiss", onClick: () => emit("close", "dismiss") }, "dismiss"),
             ])
           : null
       },
@@ -41,7 +42,8 @@ vi.mock("./ComposerPermissionMenu.vue", async () => {
         expose({ open: () => { open.value = true } })
         return () => open.value
           ? h("div", { class: "stub-permission-panel" }, [
-              h("button", { class: "stub-permission-close", onClick: () => { open.value = false; emit("close") } }, "close"),
+              h("button", { class: "stub-permission-close", onClick: () => { open.value = false; emit("close", "escape") } }, "close"),
+              h("button", { class: "stub-permission-dismiss", onClick: () => emit("close", "dismiss") }, "dismiss"),
             ])
           : null
       },
@@ -106,23 +108,24 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
-function mountComposer(): { root: HTMLElement; field: HTMLTextAreaElement } {
+function mountComposer(): { root: HTMLElement; field: HTMLTextAreaElement; props: { linesOpen: boolean } } {
   const container = document.createElement("div")
   document.body.append(container)
   const pinia = createPinia()
   setActivePinia(pinia)
   useConnectionStore().hello = { features: ["provider.models.query"] } as never
-  const app = createApp({
-    render: () => h(ComposerPanel, {
-      running: false,
-      model: undefined,
-      modelSelectable: true,
-      send: async () => {},
-      selectModel: async () => {},
-      permission: { policy: undefined, select: async () => {} },
-      toolMode: { state: undefined, available: [], select: async () => {} },
-    }),
+  const props = reactive({
+    running: false,
+    model: undefined,
+    modelSelectable: true,
+    send: async () => {},
+    selectModel: async () => {},
+    permission: { policy: undefined, select: async () => {} },
+    toolMode: { state: undefined, available: [], select: async () => {} },
+    linesOpen: false,
+    openLines: () => { props.linesOpen = true },
   })
+  const app = createApp({ render: () => h(ComposerPanel, props) })
   app.use(pinia).use(i18n)
   app.component("UIcon", UIcon)
   app.component("UButton", UButton)
@@ -132,7 +135,7 @@ function mountComposer(): { root: HTMLElement; field: HTMLTextAreaElement } {
   const field = container.querySelector<HTMLTextAreaElement>("textarea")
   expect(field, "the composer field mounts").not.toBeNull()
   field!.focus()
-  return { root: container, field: field! }
+  return { root: container, field: field!, props }
 }
 
 async function setText(field: HTMLTextAreaElement, text: string): Promise<void> {
@@ -204,6 +207,7 @@ describe("ComposerPanel command menu Escape", () => {
       rowNamed(root, "/permissions")?.getAttribute("aria-selected"),
       "the selected row is restored",
     ).toBe("true")
+    expect(document.activeElement, "Escape returns focus to the composer").toBe(field)
   })
 
   it("keeps a narrowed list query when its panel closes", async () => {
@@ -228,5 +232,36 @@ describe("ComposerPanel command menu Escape", () => {
     await nextTick()
     expect(field.value).toBe("")
     expect(menu(root), "a chosen value closes the menu path").toBeNull()
+  })
+
+  it("returns from the lines panel to the filtered command list", async () => {
+    const { root, field, props } = mountComposer()
+    await setText(field, "/lin")
+    await press(field, "Enter")
+    expect(props.linesOpen, "the lines panel opens").toBe(true)
+    expect(field.value).toBe("")
+    expect(menu(root)).toBeNull()
+
+    props.linesOpen = false
+    await nextTick()
+    await nextTick()
+    expect(menu(root), "the command list returns from the lines panel").not.toBeNull()
+    expect(field.value, "the query is restored").toBe("/lin")
+    expect(rowNamed(root, "/lines")?.getAttribute("aria-selected")).toBe("true")
+    expect(document.activeElement, "closing the lines panel returns focus to the composer").toBe(field)
+  })
+
+  it("leaves focus on the chosen control when a picker is dismissed", async () => {
+    const { root, field } = mountComposer()
+    await setText(field, "/")
+    await press(field, "ArrowDown")
+    await press(field, "Enter")
+    expect(root.querySelector(".stub-permission-panel")).not.toBeNull()
+    const chosen = root.querySelector<HTMLButtonElement>(".stub-permission-dismiss")!
+    chosen.focus()
+    chosen.click()
+    await nextTick()
+    expect(field.value, "the query is restored").toBe("/")
+    expect(document.activeElement, "dismissal keeps the user's focus").toBe(chosen)
   })
 })

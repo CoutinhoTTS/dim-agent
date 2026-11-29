@@ -15,7 +15,7 @@ import { useModels } from "../../stores/models"
 type Option = { providerId: string; providerName: string; modelId: string; name: string }
 
 const props = defineProps<{ model: ModelId | undefined; preview?: ModelMenuPreview; selectable: boolean; disabled: boolean }>()
-const emit = defineEmits<{ select: [model: ModelId]; follow: []; retry: []; close: [] }>()
+const emit = defineEmits<{ select: [model: ModelId]; follow: []; retry: []; close: [reason: "escape" | "dismiss"] }>()
 const { t } = useI18n()
 const models = useModels()
 const adopted = useModels()
@@ -24,6 +24,7 @@ watch(() => props.model, (model) => {
   else adopted.clear()
 }, { immediate: true })
 const open = ref(false)
+const closing = ref<"escape" | "dismiss" | undefined>()
 const searchInput = ref<{ inputRef?: HTMLInputElement | null }>()
 const triggerRef = ref<{ $el?: HTMLElement | null }>()
 const query = ref("")
@@ -76,7 +77,13 @@ watch(open, async (isOpen) => {
   await nextTick()
   if (!matchMedia("(pointer: coarse)").matches) searchInput.value?.inputRef?.focus()
 })
-watch(open, (isOpen, wasOpen) => { if (wasOpen && !isOpen) emit("close") })
+watch(open, (isOpen, wasOpen) => {
+  if (isOpen) { closing.value = undefined; return }
+  if (!wasOpen) return
+  const reason = closing.value ?? "dismiss"
+  closing.value = undefined
+  emit("close", reason)
+})
 
 watch(query, (value) => { if (open.value) void models.load({ query: value }) })
 
@@ -86,12 +93,14 @@ function escape(): void {
     activeIndex.value = 0
     return
   }
+  closing.value = "escape"
   open.value = false
   triggerRef.value?.$el?.focus()
 }
 
 function select(option: Option): void {
   if (models.loading) return
+  closing.value = "dismiss"
   open.value = false
   if (!isCurrent(option)) emit("select", { providerId: option.providerId, modelId: option.modelId })
 }
