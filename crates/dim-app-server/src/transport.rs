@@ -687,6 +687,7 @@ async fn run_connection(
                                         if trusted || !hub.config().protected_profile() {
                                             let mut methods = vec![
                                                 "session.summaries",
+                                                "session.summaries.attention",
                                                 "session.active",
                                                 "daemon.shutdown.completed",
                                                 "daemon.shutdown.ifIdle",
@@ -699,6 +700,7 @@ async fn run_connection(
                                                 methods.push("session.catalog.includeClosed");
                                                 methods.push("session.catalog.acpHistory");
                                                 methods.push("session.catalog.automation");
+                                                methods.push("session.catalog.sessionIds");
                                             }
                                             methods
                                         } else {
