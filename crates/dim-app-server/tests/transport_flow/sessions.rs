@@ -2113,15 +2113,12 @@ async fn input_and_withdraw_reply_publication_unknown_when_the_store_fails_the_w
     // refuses the write leaves the event committed and unpublished, so the
     // write answers its commit and the publication wait is what fails.
     let at = json!({"sessionId":session.id(),"branchId":"main"});
-    // The wait is admitted before the write whose publication fails, so its
-    // ordering does not depend on scheduling: the close that the failed
-    // publication starts happens after the wait has reached the owner.
-    let next = session.sequence("main").unwrap() + 1;
-    let (publication, written) = tokio::join!(
-        sessions.line(&at, "waitPublished", json!([next])),
-        sessions.line(&at, "input", json!([input_message(&lost)])),
-    );
+    let written = sessions
+        .line(&at, "input", json!([input_message(&lost)]))
+        .await;
     assert_eq!(written["ok"], json!(true), "{written}");
+    let sequence = written["value"]["event"]["sequence"].as_u64().unwrap();
+    let publication = sessions.line(&at, "waitPublished", json!([sequence])).await;
     assert_eq!(
         publication["error"]["owner_code"], "Storage",
         "the publication is not confirmed: {publication}"
