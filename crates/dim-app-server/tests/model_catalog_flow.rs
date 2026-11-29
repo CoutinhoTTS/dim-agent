@@ -1,6 +1,6 @@
 use dim_app_server::model_catalog::{
-    BundledCatalog, CatalogCapabilities, ModelEdit, ModelEntry, ModelIdentification, ModelSource,
-    ProviderProjection, infer_capability_edits, rebase_override,
+    BundledCatalog, CatalogCapabilities, ModelEdit, ModelEntry, ModelIdentification,
+    ModelServiceTier, ModelSource, ProviderProjection, infer_capability_edits, rebase_override,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -214,6 +214,128 @@ fn media_lookup_and_explicit_capabilities_survive_editing() {
         },
     );
     assert_eq!(edited.metadata, model.metadata);
+}
+
+/// A service-tier declaration is kept as the model states it — `supported`
+/// plus the options and default it names — so a row identified later can
+/// still enumerate it, and a declaration that names no option is never
+/// silently read as an explicit denial (#2248).
+#[test]
+fn a_service_tier_declaration_keeps_the_set_it_states() {
+    let catalog = BundledCatalog::load().unwrap();
+    let codex = ProviderProjection {
+        provider_id: "openai-codex".into(),
+        ..Default::default()
+    };
+    let declared =
+        Some(json!({"supported": true, "default": "default", "options": ["default", "priority"]}));
+    assert_eq!(
+        tier(&bundled(&catalog, "openai-codex", "gpt-5.5")),
+        declared,
+        "the row states the set this case reads"
+    );
+    let filled = catalog
+        .project(&codex, &json!({"id": "gpt-5.5", "serviceTier": true}))
+        .unwrap();
+    assert_eq!(
+        tier(&filled),
+        declared,
+        "the row a declaration is identified with enumerates its options"
+    );
+    let mut stored = catalog.project(&codex, &json!({"id": "gpt-5.5"})).unwrap();
+    stored.metadata.get_or_insert_default().service_tier = Some(ModelServiceTier {
+        supported: true,
+        default: None,
+        options: Vec::new(),
+    });
+    let effective = catalog.effective_models(&codex, &[stored], &[]);
+    assert_eq!(
+        tier(&effective[0]),
+        declared,
+        "a stored declaration is filled the same way"
+    );
+    let own_set = catalog
+        .project(
+            &codex,
+            &json!({"id": "gpt-5.5", "serviceTier": {"supported": true, "options": ["priority"]}}),
+        )
+        .unwrap();
+    assert_eq!(
+        tier(&own_set),
+        Some(json!({"supported": true, "options": ["priority"]})),
+        "a declaration that states its own set keeps it, and names no default it did not state"
+    );
+
+    let custom = ProviderProjection {
+        provider_id: "custom".into(),
+        source: Some(ModelSource::Custom),
+        ..Default::default()
+    };
+    for (declaration, kept) in [
+        (json!(true), json!({"supported": true})),
+        (
+            json!({"supported": true, "options": []}),
+            json!({"supported": true}),
+        ),
+        (
+            json!({"supported": true, "default": "priority", "options": []}),
+            json!({"supported": true, "default": "priority"}),
+        ),
+        (json!(false), json!({"supported": false})),
+    ] {
+        let entry = catalog
+            .project(
+                &custom,
+                &json!({"id": "zzzz-private-tier", "serviceTier": declaration}),
+            )
+            .unwrap();
+        assert_eq!(
+            tier(&entry),
+            Some(kept.clone()),
+            "the declaration is kept as stated: {declaration}"
+        );
+        let effective = catalog.effective_models(&custom, &[entry], &[]);
+        assert_eq!(
+            tier(&effective[0]),
+            Some(kept),
+            "nothing enumerates the declaration, so it stays unresolved: {declaration}"
+        );
+    }
+    let outside = catalog
+        .project(
+            &custom,
+            &json!({
+                "id": "zzzz-private-tier",
+                "serviceTier": {"supported": true, "default": "flex", "options": ["default", "priority"]}
+            }),
+        )
+        .unwrap();
+    assert_eq!(
+        tier(&outside),
+        Some(json!({"supported": true, "default": "flex", "options": ["default", "priority"]})),
+        "a declared default is kept as stated until a read resolves it"
+    );
+
+    for declaration in [json!(""), json!("   ")] {
+        let entry = catalog
+            .project(
+                &custom,
+                &json!({"id": "zzzz-private-tier", "serviceTier": declaration}),
+            )
+            .unwrap();
+        assert_eq!(tier(&entry), None, "an empty tier names no declaration");
+    }
+    let trimmed = catalog
+        .project(
+            &custom,
+            &json!({"id": "zzzz-private-tier", "serviceTier": {"supported": true, "options": ["", " priority "]}}),
+        )
+        .unwrap();
+    assert_eq!(
+        tier(&trimmed),
+        Some(json!({"supported": true, "options": ["priority"]})),
+        "an empty option is not a tier, and a stated one is trimmed"
+    );
 }
 
 #[test]
@@ -818,6 +940,12 @@ fn bundled(catalog: &BundledCatalog, provider_id: &str, model_id: &str) -> Model
         .find(|row| row.model_id == model_id)
         .unwrap_or_else(|| panic!("{provider_id} lists no {model_id}"))
         .clone()
+}
+
+/// The service-tier capability a model entry states, in the shape a reply
+/// carries.
+fn tier(entry: &ModelEntry) -> Option<serde_json::Value> {
+    Some(serde_json::to_value(entry.metadata.as_ref()?.service_tier.as_ref()?).unwrap())
 }
 
 /// The identification an entry earned.

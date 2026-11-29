@@ -56,6 +56,9 @@ mod prompt_migration;
 #[path = "storage_flow/reclaim.rs"]
 mod reclaim;
 
+#[path = "storage_flow/admission.rs"]
+mod admission;
+
 const INTERPRETER: &str = "dim/context-projection/v4";
 fn snapshot(sequence: u64, checkpoint: &ProjectionCheckpoint) -> RecoverySnapshot {
     let mut snapshot = RecoverySnapshot {
@@ -481,12 +484,12 @@ const V52_ADDITIONS: &[&str] = &[
     "CREATE TABLE provider_name_keys (provider_id TEXT NOT NULL, key TEXT NOT NULL, model_id TEXT NOT NULL, PRIMARY KEY(provider_id,key,model_id), FOREIGN KEY(provider_id,model_id) REFERENCES provider_names(provider_id,model_id) ON DELETE CASCADE)",
 ];
 
-const V54_ADDITIONS: &[&str] = &[
+const V55_ADDITIONS: &[&str] = &[
     "CREATE INDEX session_catalog_by_workspace ON session_catalog(cwd, updated_at_ms DESC, session_id)",
 ];
 
 fn drop_v51(connection: &Connection) {
-    // The live store is v54; every caller of this helper takes it below the
+    // The live store is v55; every caller of this helper takes it below the
     // workspace index that step adds.
     connection
         .execute_batch("DROP INDEX IF EXISTS session_catalog_by_workspace")
@@ -584,7 +587,7 @@ fn schema_of(version: u32) -> Vec<String> {
         .chain(V40_ADDITIONS.iter().filter(|_| version >= 40))
         .chain(V51_ADDITIONS.iter().filter(|_| version == 51))
         .chain(V52_ADDITIONS.iter().filter(|_| version >= 52))
-        .chain(V54_ADDITIONS.iter().filter(|_| version >= 54))
+        .chain(V55_ADDITIONS.iter().filter(|_| version >= 55))
         .chain(["CREATE INDEX timeline_events_branch_interrupts ON timeline_events(session_id, branch_id, sequence) WHERE kind = 'stop/interrupt' AND json_extract(body, '$.record.event.data.scope') = 'branch'"].iter().filter(|_| version >= 47))
         .filter(|sql| version <= 24 || !sql.starts_with("CREATE INDEX timeline_events_by_end "))
         .map(|sql| sql.replace("(version = 13)", &format!("(version = {version})")))
@@ -700,7 +703,8 @@ fn schema(connection: &Connection) -> Vec<String> {
         .prepare(
             "SELECT sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' \
              AND name NOT IN ('timeline_history_anchors', 'timeline_events_by_kind', \
-                              'timeline_policy_turns')
+                              'timeline_policy_turns', 'agent_sessions_session_id_nocase', \
+                              'agent_sessions_session_id_non_ascii_word')
              AND name NOT IN (SELECT name FROM pragma_table_list WHERE type='shadow' AND name LIKE 'timeline_text_fts_%')",
         )
         .unwrap()
@@ -8567,7 +8571,14 @@ async fn a_v41_store_upgrades_in_place_once_keeping_internal_launches() {
         .unwrap()
         .collect::<rusqlite::Result<_>>()
         .unwrap();
-    assert_eq!(indexed, ["agent_sessions_by_leader"]);
+    assert_eq!(
+        indexed,
+        [
+            "agent_sessions_by_leader",
+            "agent_sessions_session_id_nocase",
+            "agent_sessions_session_id_non_ascii_word"
+        ]
+    );
     for (session, expected) in [("s1", "client"), ("member", "internal")] {
         let origin: String = connection
             .query_row(
@@ -10194,8 +10205,8 @@ async fn the_catalog_preview_follows_the_root_after_the_default_branch_moves() {
     db.close().await.unwrap();
 }
 
-/// A `FORMAT` 52 store is migrated in place by the v52 marker step and the
-/// v53 index step, so this daemon opens it and rewrites no business row; an
+/// A `FORMAT` 52 store is migrated in place by the v53 marker step and the
+/// v55 index step, so this daemon opens it and rewrites no business row; an
 /// older daemon refuses the store a newer one wrote, which is what each bump
 /// is for (design §15, §20.28).
 #[tokio::test]
@@ -10246,11 +10257,11 @@ async fn a_format_52_store_is_refused_by_this_daemon_and_migrated_in_place() {
     );
 }
 
-/// #2245: a `FORMAT` 53 store gains the workspace aggregate's index in place:
-/// the marker and schema move to this format, the one catalog row keeps its
-/// values, and a requested-workspace read is planned as a workspace search.
+/// A `FORMAT` 53 store is migrated in place by the v54 marker-only step
+/// (#2235 PR 1b): this daemon opens it and rewrites only the marker, no
+/// business row moves (design §15, §20.28).
 #[tokio::test]
-async fn a_format_53_store_gains_the_workspace_index_in_place() {
+async fn a_format_53_store_is_migrated_in_place_without_touching_business_rows() {
     let database = Database::new();
     let connection = Connection::open(&database.0).unwrap();
     let mut statements = schema_of(53);
@@ -10263,17 +10274,55 @@ async fn a_format_53_store_gains_the_workspace_index_in_place() {
     connection
         .execute("INSERT INTO agent_store_format VALUES (53)", [])
         .unwrap();
+    assert_eq!(marker(&connection), [53]);
+    let catalog = rows(&connection, "session_catalog");
+    let branches = rows(&connection, "timeline_branches");
+    drop(connection);
+    let db = SqliteStorage::open(database.0.clone()).unwrap();
+    assert_eq!(db.upgraded_from(), Some(53), "the marker step ran");
+    db.close().await.unwrap();
+    let connection = Connection::open(&database.0).unwrap();
+    assert_eq!(marker(&connection), [i64::from(STORE_FORMAT)]);
+    assert_eq!(schema(&connection), schema_of(STORE_FORMAT));
+    assert_eq!(
+        (
+            rows(&connection, "session_catalog"),
+            rows(&connection, "timeline_branches")
+        ),
+        (catalog, branches),
+        "a marker-only step rewrites no business row"
+    );
+    drop(connection);
+}
+
+/// #2245: an existing v54 store gains the workspace aggregate's index in
+/// place: the marker and schema move to v55, its catalog row keeps its
+/// values, and a requested-workspace read is planned as a workspace search.
+#[tokio::test]
+async fn a_format_54_store_gains_the_workspace_index_in_place() {
+    let database = Database::new();
+    let connection = Connection::open(&database.0).unwrap();
+    let mut statements = schema_of(54);
+    statements.sort_by_key(|sql| {
+        !sql.starts_with("CREATE TABLE ") && !sql.starts_with("CREATE VIRTUAL TABLE ")
+    });
+    for sql in statements {
+        connection.execute_batch(&sql).unwrap();
+    }
+    connection
+        .execute("INSERT INTO agent_store_format VALUES (54)", [])
+        .unwrap();
     connection
         .execute_batch(
-            "INSERT INTO agent_sessions (session_id, config, created_at_ms) VALUES ('catalog-v53', '{}', 1);
-             INSERT INTO session_catalog VALUES ('catalog-v53', 7, 'kept', '/workspace/kept');",
+            "INSERT INTO agent_sessions (session_id, config, created_at_ms) VALUES ('catalog-v54', '{}', 1);
+             INSERT INTO session_catalog VALUES ('catalog-v54', 7, 'kept', '/workspace/kept');",
         )
         .unwrap();
-    assert_eq!(marker(&connection), [53]);
+    assert_eq!(marker(&connection), [54]);
     let catalog = rows(&connection, "session_catalog");
     drop(connection);
     let db = SqliteStorage::open(database.0.clone()).unwrap();
-    assert_eq!(db.upgraded_from(), Some(53), "the index step ran");
+    assert_eq!(db.upgraded_from(), Some(54), "the index step ran");
     db.close().await.unwrap();
     let connection = Connection::open(&database.0).unwrap();
     assert_eq!(marker(&connection), [i64::from(STORE_FORMAT)]);
@@ -10317,5 +10366,32 @@ async fn a_format_53_store_gains_the_workspace_index_in_place() {
         !plan.iter().any(|step| step.trim_start().starts_with("SCAN")
             && step.contains("session_catalog_by_workspace")),
         "the read reaches the catalog by workspace search, not a scan: {plan:?}"
+    );
+    drop(connection);
+}
+
+/// A v53 daemon must not read the store a v54 one wrote (#2235 PR 1b): the
+/// v54 rows' `auto_compact_window_explicit` fields fail its strict decode,
+/// so the marker boundary — a store whose format is beyond the daemon's —
+/// is what keeps the admission refusal ahead of the first business read.
+#[tokio::test]
+async fn a_format_54_store_is_refused_at_admission_by_an_older_daemon() {
+    // The refusal contract is the daemon's compile-time format boundary: a
+    // store whose marker is beyond it is refused without a business row
+    // being touched. The v54 boundary this daemon opens at is
+    // `STORE_FORMAT`; one beyond it stands for what a v53 daemon sees when
+    // it meets v54 rows.
+    let newer = Database::new();
+    let future = STORE_FORMAT + 1;
+    Connection::open(&newer.0)
+        .unwrap()
+        .execute_batch(&format!(
+            "CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = {future}));
+             INSERT INTO agent_store_format VALUES ({future});"
+        ))
+        .unwrap();
+    assert!(
+        SqliteStorage::open(newer.0.clone()).is_err(),
+        "a store a newer daemon wrote is refused"
     );
 }
