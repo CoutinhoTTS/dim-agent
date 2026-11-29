@@ -95,6 +95,44 @@ impl ModelEntry {
             .get("max_context_window")?
             .as_u64()
     }
+
+    /// The entry as a catalog read serves it on `protocol`: its service-tier
+    /// declaration states a usable set, or no capability at all when the route
+    /// cannot send a tier or the model declares no limits and so has no
+    /// capability to adopt. Identification fills a declaration that lists no
+    /// options first, so this runs after a merge.
+    pub(crate) fn resolve_service_tier(
+        &mut self,
+        protocol: Option<dim_agent_types::ModelProtocol>,
+    ) {
+        let adoptable = protocol.is_some_and(crate::provider::expresses_service_tier)
+            && self.capabilities.missing_limits().is_empty();
+        let Some(metadata) = self.metadata.as_mut() else {
+            return;
+        };
+        let Some(tier) = metadata.service_tier.take() else {
+            return;
+        };
+        metadata.service_tier = Some(if adoptable {
+            tier.usable()
+        } else {
+            ModelServiceTier::unavailable()
+        });
+    }
+
+    /// A model a client creates out of a served entry arrives as the read
+    /// stated it, which is the capability its route offered, not the
+    /// declaration the source made. The listing's own item is still in `raw`,
+    /// so the entry a record stores keeps what the source stated and a later
+    /// route can serve it.
+    pub(crate) fn restore_service_tier(&mut self) {
+        let Some(metadata) = self.metadata.as_mut() else {
+            return;
+        };
+        if let Some(declared) = service_tier(None, &metadata.raw) {
+            metadata.service_tier = Some(declared);
+        }
+    }
 }
 
 /// The editable surface excludes model identity, lookup diagnostics and raw
@@ -1202,12 +1240,14 @@ fn merge_entry(mut current: ModelEntry, fallback: &ModelEntry, explicit: &[Strin
             (r, _) => r.clone(),
         };
         match (&mut cm.service_tier, &fm.service_tier) {
-            (Some(tier), Some(fallback)) if tier.supported => {
+            (Some(tier), Some(fallback)) if tier.supported && tier.options.is_empty() => {
+                // A declaration that states no set of its own is unresolved, so
+                // the row fills both what it offers and its default. One that
+                // states its own set keeps that set, and names a default only
+                // when it named one itself.
+                tier.options = fallback.options.clone();
                 if tier.default.is_none() {
                     tier.default = fallback.default.clone();
-                }
-                if tier.options.is_empty() {
-                    tier.options = fallback.options.clone();
                 }
             }
             (None, fallback) => cm.service_tier = fallback.clone(),
@@ -1789,11 +1829,7 @@ fn project_reasoning(
 }
 fn service_tier(value: Option<&Value>, raw: &Map<String, Value>) -> Option<ModelServiceTier> {
     if value == Some(&Value::Bool(false)) {
-        return Some(ModelServiceTier {
-            supported: false,
-            default: None,
-            options: vec![],
-        });
+        return Some(ModelServiceTier::unavailable());
     }
     let extra = raw.get("extra_capabilities");
     let direct = raw.get("serviceTier").or_else(|| raw.get("service_tier"));
@@ -1801,16 +1837,21 @@ fn service_tier(value: Option<&Value>, raw: &Map<String, Value>) -> Option<Model
     let fast = raw
         .get("experimental")
         .and_then(|v| v.pointer("/modes/fast/provider/body"))
-        .and_then(|v| string(v.get("service_tier").or_else(|| v.get("serviceTier"))));
+        .and_then(|v| string(v.get("service_tier").or_else(|| v.get("serviceTier"))))
+        .map(str::trim)
+        .filter(|tier| !tier.is_empty());
     let mut supported = None;
     let mut default = None;
     let mut options = vec![];
     for v in [direct, extra, value].into_iter().flatten() {
+        let text = v.as_str().map(str::trim).filter(|text| !text.is_empty());
         let preference = v
             .is_object()
             .then(|| string(v.get("default").or_else(|| v.get("default_tier"))))
             .flatten()
-            .or_else(|| v.as_str());
+            .map(str::trim)
+            .filter(|tier| !tier.is_empty())
+            .or(text);
         let support = v
             .as_bool()
             .or_else(|| v.get("supported").and_then(Value::as_bool));
@@ -1821,19 +1862,23 @@ fn service_tier(value: Option<&Value>, raw: &Map<String, Value>) -> Option<Model
             default = preference.map(str::to_owned);
         }
         if let Some(values) = v.get("options").and_then(Value::as_array) {
-            options.extend(strings(values));
-        } else if let Some(v) = v.as_str() {
-            options.push(v.to_owned());
+            options.extend(
+                values
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|option| !option.is_empty())
+                    .map(str::to_owned),
+            );
+        } else if let Some(text) = text {
+            options.push(text.to_owned());
         }
     }
     if let Some(fast) = fast {
-        options.extend(["default".into(), fast.into()]);
+        options.extend(["default".to_owned(), fast.to_owned()]);
     }
     let mut seen = HashSet::new();
     options.retain(|option| seen.insert(option.clone()));
-    let default = default
-        .or_else(|| options.iter().find(|v| *v == "default").cloned())
-        .or_else(|| options.first().cloned());
     let supported =
         supported.or_else(|| (default.is_some() || !options.is_empty()).then_some(true))?;
     Some(ModelServiceTier {
