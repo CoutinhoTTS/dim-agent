@@ -573,9 +573,9 @@ async fn timeline_export_reads_a_live_product_home_and_its_copies() {
             } else {
                 ""
             };
-            // v54 records the managed worktree's source workspace; earlier
+            // v55 records the managed worktree's source workspace; earlier
             // formats lack the column and the index over it.
-            let worktree_source = if (33..54).contains(&version) {
+            let worktree_source = if (33..55).contains(&version) {
                 "DROP INDEX session_worktrees_origins; ALTER TABLE session_worktrees DROP COLUMN source_cwd;"
             } else {
                 ""

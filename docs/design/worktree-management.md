@@ -106,7 +106,7 @@ Git 目录的源工作区都报告真实路径。
 
 | 情形 | 读取 |
 | --- | --- |
-| 关联写在 v54 之前，没有记录源目录；升级不回填，因为它不可恢复 | 后三类 |
+| 关联写在 v55 之前，没有记录源目录；升级不回填，因为它不可恢复 | 后三类 |
 | 目录没有关联的 Session（创建它的 Session 已删除），或只有按需识别写入的关联 | `worktree.list` 行 |
 | Session 没有托管根下的创建关联（不是在托管 worktree 里创建的） | 目录行 |
 | 托管根不可用或读取失败 | 目录行（`session.catalog`、`session.summaries`）省略字段，其余行照常返回；`worktree.list` 本身需要管理根，读取失败即报错 |
@@ -114,7 +114,7 @@ Git 目录的源工作区都报告真实路径。
 `worktree.list` 行按自己的 repository 与 root 匹配创建关联：同一路径被另一个仓库复用时，那个仓库的行不会
 继承第一个仓库的源目录；只经识别写入的关联没有 `source_cwd`，也不会被当成创建。`sourceCwd` 是可选回复
 字段：旧客户端忽略它，因此不需要新的 `hello.features` 条目；旧守护进程不返回它。列的格式由
-[native storage format](appserver/native-storage-format.md#v54托管-worktree-的来源工作区) 决定。
+[native storage format](appserver/native-storage-format.md#v55托管-worktree-的来源工作区) 决定。
 
 ## 5. 列出、删除与清理
 
@@ -179,7 +179,7 @@ agent 工具，不经过 Permission 批准，也从不服务给配对设备的�
 
 | Owner | 现有机制为何不够 | 需要的合同 | 顺序与失败 |
 | --- | --- | --- | --- |
-| SessionStore | `associate_worktree` 要求 Session 已存在，不能补写创建期记录；目录记录没有时间；删除目录记录会撞上未级联的关联外键 | 创建 Session 时同一事务写入目录记录、使用关联、源工作区与最后使用时间；关联写入/解除更新时间；按根查询任何存储中 Session 的 cwd；Session 创建、分叉、删除、关联写入与移除共用所有权锁，创建与关联在锁内重新核验 cwd/根；`store.removeWorktree` 与 `store.removeUnregisteredDirectory` 在锁内复核并把正在删除的路径登记到内存集合，放锁后运行调用方传入的删除（前者还在删除成功后删记录），同一路径及其上下路径的创建、关联、分叉与再次删除在删除期间被拒，创建在锁内把选中的目录登记进对称的“正在创建”集合、删除遇到它同样拒绝；删除目录记录的类型化操作（含核验缺失/Git 不登记的记录清理）。列变更遵守 native-storage-format.md（v54 记录源工作区） | 创建失败不留记录；删除成功才删记录，失败保留供重试，且不留下删除登记 |
+| SessionStore | `associate_worktree` 要求 Session 已存在，不能补写创建期记录；目录记录没有时间；删除目录记录会撞上未级联的关联外键 | 创建 Session 时同一事务写入目录记录、使用关联、源工作区与最后使用时间；关联写入/解除更新时间；按根查询任何存储中 Session 的 cwd；Session 创建、分叉、删除、关联写入与移除共用所有权锁，创建与关联在锁内重新核验 cwd/根；`store.removeWorktree` 与 `store.removeUnregisteredDirectory` 在锁内复核并把正在删除的路径登记到内存集合，放锁后运行调用方传入的删除（前者还在删除成功后删记录），同一路径及其上下路径的创建、关联、分叉与再次删除在删除期间被拒，创建在锁内把选中的目录登记进对称的“正在创建”集合、删除遇到它同样拒绝；删除目录记录的类型化操作（含核验缺失/Git 不登记的记录清理）。列变更遵守 native-storage-format.md（v55 记录源工作区） | 创建失败不留记录；删除成功才删记录，失败保留供重试，且不留下删除登记 |
 | Agents | 现有 `cwd` 只能指向已存在目录，不能把创建目录和创建 Session 合成一次请求 | `session.create` 与 `sessions.launch` 共用可选 `worktree`、嵌套回复、创建关联与失败清除；launch 保持既有策略上限与非交互语义 | 入口只校验格式与权限；Git、失败清除由 ManagedWorktrees 执行，创建失败时入口调用它清除 |
 | App Server 协议 | 客户端各自 `git worktree add` 会重新引入路径分歧；新成员会被旧 daemon 当作未知字段拒绝；客户端只能从 `repository` 去 `.git` 猜源项目 | `hello.features` 宣告 `session.create.worktree` 与 `sessions.launch.worktree`（仅在产品 home 与原生存储都存在时宣告）、`worktree.list`、`worktree.remove`、`worktree.prune`；`cwd` 声明为源工作区；三个操作注册为 `managementMethods` 的 `worktree` 命名空间，不服务配对设备；`sourceCwd`（§4.1）出现在 `worktree.list` 行与创建/启动回复的 `worktree` 对象上，`session.catalog` 与 `session.summaries` 的行也带它 | 客户端只在宣告存在时发送；失败不留半成品，重试创建新的 `<task-id>`；新增字段是可选的回复字段，旧客户端忽略 |
 | CLI 与 Desktop | 没有可调用的创建入口，只能让模型跑 Git | 各自的入口与展示（`--worktree`、`dimcode worktree ...`；TUI 的 `/worktree` 面板留待后续），只消费类型化结果与拒绝原因 | 由各自 owner 更新 cli-commands.md 与 clients.md；不拼路径、不读存储、不直接调用 Git |
@@ -201,6 +201,6 @@ agent 工具，不经过 Permission 批准，也从不服务给配对设备的�
 | §4.5 批次 | 不适用：不新增 Timeline 批次；创建事务与记录删除由 SessionStore 自己提交。 |
 | §4.6 模型上下文 | 不适用：不向模型上下文加入新事实。 |
 | §4.7 公开事件与服务 | 新增的公开内容只有 `managementMethods` 的 `worktree` 命名空间、`hello.features` 条目与 `store.worktreeOrigins` 读操作；§6 说明它们的消费者。 |
-| §4.8 基础设施 | 不修改 Timeline、Dispatcher 或装配；`store` 面新增 `removeUnregisteredDirectory` 与 `worktreeOrigins` 操作，复用 SessionStore 已有的记录，属于 SessionStore 自己的合同；`session_worktrees.source_cwd` 的列变更由 native-storage-format.md 的 v54 决定。 |
+| §4.8 基础设施 | 不修改 Timeline、Dispatcher 或装配；`store` 面新增 `removeUnregisteredDirectory` 与 `worktreeOrigins` 操作，复用 SessionStore 已有的记录，属于 SessionStore 自己的合同；`session_worktrees.source_cwd` 的列变更由 native-storage-format.md 的 v55 决定。 |
 | §4.9 事实取舍 | 不新增 Timeline 事件；列表、计数、时间与路径是命令结果，不进 Timeline。 |
 | ADR 002 | 无接线模块、无第二套容器；管理方法归 Process owner，配对设备不服务；配置不参与装载行。 |
