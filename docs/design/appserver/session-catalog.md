@@ -180,6 +180,31 @@ Backfilled and live rows are therefore column-identical
 ([native storage format](native-storage-format.md#556-v23-格式决定)). Dropping or narrowing the window would be a
 separate, visible change to what `session.summaries` lists.
 
+**Both supported host configurations serve `session.summaries`.** Every daemon this repository's executables start in
+a product or configured profile opens native storage: `serve` refuses a product home without one, and configured
+execution is refused without `--home` or `--database`, so these two profiles always list with the projection. A host
+without a native store (`ServerConfig.database_path: None`) is equally supported, not a degenerate one: an embedded
+host of the App Server library may start with no store, and a mock daemon started without `--home` or `--database`
+runs the same configuration, where the tests exercise the storeless row reads. No native Session is persisted or
+restored there: every Session such a host knows was created in the same process, `session.catalog`, `session.fork`
+and the `session.history` turn window are not advertised, and no idle unload pass runs, because a Session that
+could unload could never be restored — the runtime cannot restore an in-memory Session without a store
+([idle unload §1](idle-unload.md#1-summary), [session history window §5.3](session-history-window.md#53-where-the-reads-live)).
+The data files of plugins are no part of that persistence: an embedded host can still configure the plugin files
+root (`ServerConfig.plugin_files`), and a plugin then writes under the data directory it is given below the root.
+So the storeless read path above is first-class contract, not a fallback to be deleted.
+
+**The pieces of the storeless read.** Each row captures one cutoff snapshot for both of its reads: the preview reads
+the root through the root's sequence, and the activity and opening time read the default branch through that line's
+sequence. When a concurrent move ends that line under the read, the row is read again from the Session's new default,
+at most once: the attempt counter of two covers the first read and one re-read, and a line that ends again answers
+its error. On a host with a store none of this runs, because the projection answers the listing instead of reading
+line facts. The same host answer serves the publish path: a publish whose target omits its branch resolves the
+Session's default once per Session per request, failure included, so a Session whose read fails is written up with
+one `failed` receipt entry however many entries named it ([EventHub](../plugins/EventHub.md)). On a host without a
+store that failure is terminal for the request — a Session the process does not hold is not restorable — and nothing
+is cached beyond the request: the next publish resolves again.
+
 ### 3.4 Lease-free
 
 A catalog read never loads, restores or starts a Session: the projection answers the stored fields, so a listing costs
