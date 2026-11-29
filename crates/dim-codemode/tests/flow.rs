@@ -368,24 +368,33 @@ async fn a_child_ask_user_waits_and_returns_the_answer() {
     })
     .await
     .expect("the child ask_user batch is committed");
-    let pending = session
-        .session_service::<SessionMethods>()
-        .unwrap()
-        .provider("session.question.pending")
-        .unwrap()
-        .accept(
-            "session.question.pending".into(),
-            json!({"sessionId": session.id(), "branchId": "main"}),
-            None,
-            CancellationToken::new(),
-            |_| {},
-        )
-        .unwrap();
-    let pending = pending.reply.await.unwrap().unwrap();
-    assert!(
-        pending["batches"].to_string().contains(&call_id),
-        "the child ask_user batch is pending"
-    );
+    // The published batch precedes the Questions waiter's registration, so the
+    // pending lookup is retried until this request and call are answerable.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let pending = session
+            .session_service::<SessionMethods>()
+            .unwrap()
+            .provider("session.question.pending")
+            .unwrap()
+            .accept(
+                "session.question.pending".into(),
+                json!({"sessionId": session.id(), "branchId": "main"}),
+                None,
+                CancellationToken::new(),
+                |_| {},
+            )
+            .unwrap();
+        let pending = pending.reply.await.unwrap().unwrap();
+        if pending["batches"].to_string().contains(&call_id) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the child ask_user batch becomes answerable: {pending}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     respond(
         &session,
         json!({
