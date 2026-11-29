@@ -1590,6 +1590,14 @@ async fn catalog_refuses_an_unbounded_or_malformed_session_id_set() {
             .is_empty(),
         "ids the store does not hold answer no rows: {accepted}"
     );
+    let repeated = client
+        .rpc("session.catalog", json!({"sessionIds":["s-00","s-00"]}))
+        .await;
+    assert_ok(&repeated);
+    assert_eq!(
+        repeated["result"]["sessions"][0]["sessionId"], "s-00",
+        "a repeated id is one filter entry: {repeated}"
+    );
 
     let refused = client
         .rpc("session.catalog", json!({"sessionIds":ids(201)}))
@@ -1605,6 +1613,17 @@ async fn catalog_refuses_an_unbounded_or_malformed_session_id_set() {
             .unwrap_or_default()
             .contains("200"),
         "the refusal names the bound: {refused}"
+    );
+    let duplicated = client
+        .rpc("session.catalog", json!({"sessionIds":vec!["s-00"; 201]}))
+        .await;
+    assert_eq!(
+        duplicated["error"]["code"], -32602,
+        "the bound counts submitted entries before deduplication: {duplicated}"
+    );
+    assert_eq!(
+        duplicated["error"]["data"]["appError"], "invalid_params",
+        "{duplicated}"
     );
 
     for session_ids in [json!([]), json!(["s-00", 7]), json!("s-00")] {
@@ -1678,4 +1697,77 @@ async fn catalog_cursor_belongs_to_one_set_of_session_ids() {
     drop(agent);
     server.shutdown();
     server.join().await.unwrap();
+}
+
+/// #2246: a read that names Session ids seeks the set by the catalog's
+/// primary key and sorts only those rows, so its cost follows the set and the
+/// page rather than the catalog's size. The activity index the unfiltered read
+/// needs is what would scan the whole store for a named set, and the control
+/// below shows that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_session_id_filter_seeks_the_named_set_instead_of_scanning_the_catalog() {
+    let store = seeded_store(&[
+        ("s-00".to_owned(), "/workspace/a".to_owned(), 1000),
+        ("s-01".to_owned(), "/workspace/a".to_owned(), 2000),
+        ("s-02".to_owned(), "/workspace/a".to_owned(), 3000),
+    ])
+    .await;
+    let connection = store.connection();
+    let plan = |sql: &str| -> Vec<String> {
+        connection
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap()
+            .query_map([json!(["s-01"]).to_string()], |row| row.get(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    };
+    let select = "SELECT c.session_id AS session_id, c.updated_at_ms AS updated_at_ms \
+                  FROM session_catalog c \
+                  CROSS JOIN agent_sessions s ON s.session_id=c.session_id \
+                  WHERE c.session_id IN (SELECT value FROM json_each(?1))";
+    let page = format!("{select} ORDER BY updated_at_ms DESC, session_id LIMIT 51");
+    let continuation = format!(
+        "{select} AND c.updated_at_ms=3000 AND c.session_id>'s-00' \
+         UNION ALL {select} AND c.updated_at_ms<3000 \
+         ORDER BY updated_at_ms DESC, session_id LIMIT 51"
+    );
+    let listed = plan(&page);
+    assert!(
+        listed.iter().any(|line| line.contains("SEARCH c")),
+        "the named set is looked up: {listed:?}"
+    );
+    assert!(
+        !listed.iter().any(|line| line.contains("SCAN c")),
+        "the named set must not scan the catalog: {listed:?}"
+    );
+    assert!(
+        !listed
+            .iter()
+            .any(|line| line.contains("session_catalog_by_activity")),
+        "a named page seeks the set by the primary key: {listed:?}"
+    );
+    let continued = plan(&continuation);
+    assert!(
+        !continued.iter().any(|line| line.contains("SCAN c")),
+        "a named set's continuation seeks, never scans the catalog: {continued:?}"
+    );
+    assert!(
+        continued
+            .iter()
+            .filter(|line| line.contains("SEARCH c"))
+            .count()
+            >= 2,
+        "both branches of the continuation seek: {continued:?}"
+    );
+    let forced = "SELECT c.session_id AS session_id, c.updated_at_ms AS updated_at_ms \
+                  FROM session_catalog c INDEXED BY session_catalog_by_activity \
+                  CROSS JOIN agent_sessions s ON s.session_id=c.session_id \
+                  WHERE c.session_id IN (SELECT value FROM json_each(?1)) \
+                  ORDER BY updated_at_ms DESC, session_id LIMIT 51";
+    let lines = plan(forced);
+    assert!(
+        lines.iter().any(|line| line.contains("SCAN c")),
+        "the control: the activity index scans the catalog for a named set: {lines:?}"
+    );
 }

@@ -40,7 +40,7 @@ Issue：[#556](https://github.com/arcships/dim/issues/556)，要求有界的 `/r
 | 顺序 | `updatedAt` 降序，再 `sessionId` 升序 |
 | `query` | 对今天选择面板搜索的四个字段——Session ID、工作区、model ID 与预览——加上它的搜索文本从不持有的标题与 provider ID，做大小写不敏感的字面子串匹配。查询时由一个存储注册在连接上的 SQL 函数按 `str::to_lowercase` 把查询与每个字段做 Unicode 小写化（与选择面板相同的折叠）；匹配是逐字段的 `instr(fold(field), fold(query)) > 0`，因此是字面的，`%` 与 `_` 只匹配它们本身。它在目录查询里、页边界之前应用。模型取自存储的 Session 配置，即 `session.summaries` 报告的值，因此查询不解码任何事件 |
 | `cwd` | 工作区精确匹配，在页边界之前应用。字符串选择一个工作区；非空的字符串数组选择其中任意一个，去重并按路径顺序持有。空数组，或含非字符串元素的数组，被拒绝为 `invalid_params` |
-| `sessionIds` | 非空的 Session ID 数组，最多 200 个，去重后作为一个集合持有。它只选出它点名的 Session，作为同一条目录查询的又一个条件、在页边界之前应用：库里没有的 ID 不出现，被其他过滤隐藏的 ID 仍被隐藏，已关闭的 ID 除非 `includeClosed` 否则不出现。它是过滤而不是顺序——页保持 §3.2 的顺序，客户端对自己收到的行应用它自己的顺序。`limit` 仍然约束页，因此一次读取 N 个 ID 时，N 超过缺省值就发送 `limit: N`。201 个及以上的数组被拒绝为 `invalid_params` 而不是截断，空数组或含非字符串元素的数组同样；这个集合不做逐 ID 读取，也不引入第二条查询 |
+| `sessionIds` | 非空的数组，最多 200 个条目，去重后成为读取所过滤的集合。它只选出它点名的 Session，作为同一条目录查询的又一个条件、在页边界之前应用：库里没有的 ID 不出现，被其他过滤隐藏的 ID 仍被隐藏，已关闭的 ID 除非 `includeClosed` 否则不出现。它是过滤而不是顺序——页保持 §3.2 的顺序，客户端对自己收到的行应用它自己的顺序。`limit` 仍然约束页，因此一次读取 N 个 ID 时，N 超过缺省值就发送 `limit: N`。读取按目录主键查找这个集合、只对返回的那一页排序，而不走活动或预览索引，因此它的代价跟随集合与页、而不随目录大小增长，也不做逐 ID 读取、不引入第二条查询。超过 200 个条目（重复条目也计入）的数组被拒绝为 `invalid_params` 而不是截断，空数组或含非字符串元素的数组同样 |
 | `withPreview` | 布尔，缺省 `false`。`true` 只保留预览不为 NULL 的行，在页边界之前应用，因此隐藏无预览行的客户端拿到的是整页它显示的行；投影按预览建的局部索引让这条读取保持有界（[原生存储格式](../../../design/appserver/native-storage-format.md#556-v23-格式决定)） |
 | `withAutomationSessions` | 布尔，缺省 `false`。`true` 列出来源为 `automation` 的 Session——即已保存的配置在无人在场时启动的工作；`false` 去掉它们，在页边界之前应用。它只选这一类：既不列出 `internal` 行，也不列出 ACP 类，而 `withInternal` 也不会列出 `automation` 行。类别的含义与写入方见 [Session 分类 §3.5](../../../design/appserver/session-classification.md#35-catalog-visibility) |
 | `includeClosed` | 布尔，缺省 `false`，含义与 `session.summaries` 的相同（§3.3）：`true` 去掉进程内的关闭过滤，并把已关闭 Session 的行标记 `closed: true`。它属于游标的过滤集 |
@@ -131,7 +131,7 @@ Issue：[#556](https://github.com/arcships/dim/issues/556)，要求有界的 `/r
 | C7 | 预览即今天的规则，作用于按批次完整的窗口，实时批次与回填应用得完全相同 | 无上限的实时规则，随带第一条用户输入的批次写入预览；在第 256 个事件之后硬性截止 | 对第一条用户消息在窗口之后的 Session，或第一条用户输入是承载 256 的那个批次里紧接 256 之后的那条，它会改变 `session.summaries` 列出的内容，并让回填行与实时行不同。去掉或收窄窗口是另一次可见的变更 |
 | C8 | `withPreview` 在目录查询里丢掉无预览的行，走投影的局部索引 | 客户端一直取页，直到凑够它显示的行 | 冷启动创建的 Session 可能永远收不到消息，最新的行往往没有预览，那种循环会读到无界的一串；局部索引让服务端的读取保持有界 |
 | C9 | `query` 在查询时用 Unicode `str::to_lowercase` 折叠两侧，与选择面板相同 | 经 SQLite `LIKE` 只做 ASCII 匹配，它只折叠 ASCII | 它会静默漏掉选择面板今天能命中的重音与非拉丁大小写对 |
-| C11 | `sessionIds` 是目录查询的又一个条件，上限 200 个 ID | 每个 Session ID 读一次，或从已取的页里建客户端索引 | 已知集合会为每个 ID 付一次所有者读取；基于已持有页面的索引既读了集合从未点名的行，又仍会漏掉从未取过的那一页上的钉住项；过滤一次读取就回答集合，且沿用目录自己的顺序 |
+| C11 | `sessionIds` 是目录查询的又一个条件，上限 200 个条目，按目录主键查找 | 每个 Session ID 读一次，或从已取的页里建客户端索引 | 已知集合会为每个 ID 付一次所有者读取；基于已持有页面的索引既读了集合从未点名的行，又仍会漏掉从未取过的那一页上的钉住项；过滤一次读取就回答集合，且沿用目录自己的顺序，主键查找把这笔读取的代价留在集合而不是目录上 |
 
 ## 8. 对其他文档的修改
 
@@ -168,7 +168,8 @@ Issue：[#556](https://github.com/arcships/dim/issues/556)，要求有界的 `/r
 - 为一个 `cwd` 集合取得的游标在同一集合的另一种顺序下被接受，在其他集合或单个工作区下被拒绝；为一个工作区取得的游标在该工作区写成一个元素的数组时被接受。
 - 以不同于目录的顺序点名 `sessionIds` 的读取，按目录顺序回复它找到的行，库中没有的 ID 不出现，位于目录第一页之后的行也会被回答。
 - 被其他过滤隐藏的点名 ID 保持隐藏：`internal` ID 在没有 `withInternal` 的 `sessionIds` 读取里不出现，带上它就列出；本守护进程关闭的点名 ID 在没有 `includeClosed` 时不出现，带上它则以 `closed: true` 列出。
-- 200 个 ID 的读取被接受，201 个 ID、空数组或含非字符串元素的数组被拒绝为 `invalid_params` 而不是截断。
+- 200 个条目的读取被接受，201 个条目（包括同一个 ID 的 201 份）、空数组或含非字符串元素的数组被拒绝为 `invalid_params` 而不是截断；在上限之内，重复的 ID 只是一个过滤条目。
+- 点名读取的代价跟随集合与页而不是目录：库里有 100,000 个 Session 时，一个 ID 不命中、命中最旧一行、以及一次游标续读的语句步数与 100 行时相同，而且查询计划按主键查找 `session_catalog`，不是扫描活动索引。
 - 为一个 Session ID 集合取得的游标在写成另一种顺序的同一集合下被接受，在其他集合下被拒绝；有原生存储的守护进程在 `session.catalog` 旁列出 `session.catalog.sessionIds`。
 - 空的 `cwd` 数组，以及含非字符串元素的数组，被拒绝为 `invalid_params`。
 - 有原生存储的守护进程在 `session.catalog` 旁列出 `session.catalog.workspaces`、`session.catalog.includeClosed` 与 `session.catalog.automation`。

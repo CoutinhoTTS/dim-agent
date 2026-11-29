@@ -642,20 +642,34 @@ pub struct Catalog {
     pub include_closed: bool,
 }
 
-/// The Sessions a catalog read selects (#2246): a non-empty set of Session
-/// ids. Its serialized form is the deduplicated set in id order, so a list,
-/// the same list reordered and the same list with a repeated id are one
-/// filter.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct SessionIds(std::collections::BTreeSet<String>);
+/// The Sessions a catalog read selects (#2246): the non-empty set of ids it
+/// filters by, with the number of entries the request submitted. The set is the
+/// filter and the cursor value, so a list, the same list reordered and the same
+/// list with a repeated id are one filter; the submitted count is what the read
+/// bounds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionIds {
+    ids: std::collections::BTreeSet<String>,
+    submitted: usize,
+}
 
-/// The largest id set one catalog read accepts, the maximum `limit` the method
-/// already allows. A longer list is refused, not clamped.
+/// The largest id array one catalog read accepts, the maximum `limit` the method
+/// already allows. A longer array is refused, not clamped.
 pub const CATALOG_SESSION_IDS_MAX: usize = 200;
 
 impl SessionIds {
-    pub fn count(&self) -> usize {
-        self.0.len()
+    /// The entries the request submitted, before deduplication.
+    pub fn submitted(&self) -> usize {
+        self.submitted
+    }
+}
+
+impl Serialize for SessionIds {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        self.ids.serialize(serializer)
     }
 }
 
@@ -669,21 +683,22 @@ impl<'de> Deserialize<'de> for SessionIds {
                 "sessionIds must be a list of Session ids",
             ));
         };
-        let mut sessions = std::collections::BTreeSet::new();
+        let submitted = items.len();
+        let mut ids = std::collections::BTreeSet::new();
         for item in items {
             match item {
                 Value::String(session) => {
-                    sessions.insert(session);
+                    ids.insert(session);
                 }
                 _ => return Err(serde::de::Error::custom("sessionIds must hold Session ids")),
             }
         }
-        if sessions.is_empty() {
+        if ids.is_empty() {
             return Err(serde::de::Error::custom(
                 "sessionIds must name at least one Session",
             ));
         }
-        Ok(Self(sessions))
+        Ok(Self { ids, submitted })
     }
 }
 
