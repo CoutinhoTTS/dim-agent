@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import { createApp, defineComponent, h, nextTick, reactive, type App } from "vue"
+import { createApp, defineComponent, h, KeepAlive, nextTick, reactive, type App } from "vue"
 import { createPinia, setActivePinia } from "pinia"
 import { i18n } from "../../i18n"
 import { useConnectionStore } from "../../stores/connection"
@@ -263,5 +263,52 @@ describe("ComposerPanel command menu Escape", () => {
     await nextTick()
     expect(field.value, "the query is restored").toBe("/")
     expect(document.activeElement, "dismissal keeps the user's focus").toBe(chosen)
+  })
+
+  it("keeps the command return while the lines list hides the branch composer", async () => {
+    const container = document.createElement("div")
+    document.body.append(container)
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    useConnectionStore().hello = { features: ["provider.models.query"] } as never
+    const view = reactive({ show: true, linesOpen: false })
+    const props = reactive({
+      running: false,
+      model: undefined,
+      modelSelectable: true,
+      send: async () => {},
+      selectModel: async () => {},
+      openLines: () => { view.linesOpen = true },
+    })
+    const app = createApp({
+      render: () => h(KeepAlive, null, {
+        default: () => view.show
+          ? h(ComposerPanel, { ...props, linesOpen: view.linesOpen })
+          : null,
+      }),
+    })
+    app.use(pinia).use(i18n)
+    app.component("UIcon", UIcon)
+    app.component("UButton", UButton)
+    app.component("UTooltip", UTooltip)
+    app.mount(container)
+    mounted.push(app)
+
+    const first = container.querySelector<HTMLTextAreaElement>("textarea")!
+    first.focus()
+    await setText(first, "/lin")
+    await press(first, "Enter")
+    expect(view.linesOpen).toBe(true)
+    view.show = false
+    await nextTick()
+
+    view.show = true
+    view.linesOpen = false
+    await nextTick()
+    await nextTick()
+    const field = container.querySelector<HTMLTextAreaElement>("textarea")!
+    expect(field.value, "the branch composer keeps its query").toBe("/lin")
+    expect(menu(container), "the command list returns in the same composer").not.toBeNull()
+    expect(rowNamed(container, "/lines")?.getAttribute("aria-selected")).toBe("true")
   })
 })
