@@ -965,6 +965,7 @@ async fn exhausted_preview_leaves_expiration_to_the_shared_account_read() {
     let mut second = client_for(&server).await;
     let count = || fixture.service.calls("GET /api/me/usage");
     let preview = json!({"cwd":home});
+    let account_request = json!({"providerId":PROVIDER});
     assert!(first.offers("account.plan.expiration"));
     let signed_out = first
         .rpc("session.model.preview", preview.clone())
@@ -973,7 +974,7 @@ async fn exhausted_preview_leaves_expiration_to_the_shared_account_read() {
     assert_eq!(dim_client::app_error(&signed_out), Some("provider_failed"));
     assert_eq!(
         first
-            .rpc("account.plan.expiration", json!({}))
+            .rpc("account.plan.expiration", account_request.clone())
             .await
             .unwrap(),
         json!({})
@@ -981,6 +982,19 @@ async fn exhausted_preview_leaves_expiration_to_the_shared_account_read() {
     assert_eq!(count(), 0);
     let provider = capture.get().unwrap();
     login(provider, &fixture.base).await;
+    assert_eq!(
+        first
+            .rpc("account.plan.expiration", account_request.clone())
+            .await
+            .unwrap(),
+        json!({}),
+        "sign-in without a directory snapshot does not establish exhaustion"
+    );
+    assert_eq!(count(), 0);
+    first
+        .rpc("provider.refresh", account_request.clone())
+        .await
+        .unwrap();
     let error = first
         .rpc("session.model.preview", preview.clone())
         .await
@@ -1003,8 +1017,8 @@ async fn exhausted_preview_leaves_expiration_to_the_shared_account_read() {
         .unwrap()
         .push("access-0".into());
     let (left, right) = tokio::join!(
-        first.rpc("account.plan.expiration", json!({})),
-        second.rpc("account.plan.expiration", json!({})),
+        first.rpc("account.plan.expiration", account_request.clone()),
+        second.rpc("account.plan.expiration", account_request.clone()),
     );
     let confirmed = left.unwrap();
     assert_eq!(right.unwrap(), confirmed);
@@ -1040,7 +1054,7 @@ async fn exhausted_preview_leaves_expiration_to_the_shared_account_read() {
         assert_eq!(usage["planExpired"], false);
         assert_eq!(
             second
-                .rpc("account.plan.expiration", json!({}))
+                .rpc("account.plan.expiration", account_request.clone())
                 .await
                 .unwrap(),
             json!({})
@@ -1054,12 +1068,25 @@ async fn exhausted_preview_leaves_expiration_to_the_shared_account_read() {
 
     provider.logout(PROVIDER, &cancel()).await.unwrap();
     login(provider, &fixture.base).await;
+    assert_eq!(
+        second
+            .rpc("account.plan.expiration", account_request.clone())
+            .await
+            .unwrap(),
+        json!({}),
+        "an old login's catalog cannot establish exhaustion for the new login"
+    );
+    assert_eq!(count(), 5);
+    second
+        .rpc("provider.refresh", account_request.clone())
+        .await
+        .unwrap();
     *fixture.service.usage_response.lock().unwrap() =
         Some((reqwest::StatusCode::TOO_MANY_REQUESTS, json!({})));
     for _ in 0..2 {
         assert_eq!(
             second
-                .rpc("account.plan.expiration", json!({}))
+                .rpc("account.plan.expiration", account_request.clone())
                 .await
                 .unwrap(),
             json!({})

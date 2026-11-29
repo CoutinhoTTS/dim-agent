@@ -292,6 +292,7 @@ pub trait ManagedProvider: Send + Sync + 'static {
     fn usage(&self, provider: &str) -> ManagedFuture<Usage>;
     fn expired_subscription(
         &self,
+        _expected: AccountSnapshot,
         _cancel: CancellationToken,
     ) -> ManagedFuture<Option<SubscriptionExpiration>> {
         Box::pin(async { Ok(None) })
@@ -651,11 +652,12 @@ impl ManagedProviders {
     }
     pub(crate) async fn expired_subscription(
         &self,
+        expected: AccountSnapshot,
         cancel: &CancellationToken,
     ) -> Option<SubscriptionExpiration> {
         self.provider(cancel)
             .ok()?
-            .expired_subscription(cancel.clone())
+            .expired_subscription(expected, cancel.clone())
             .await
             .ok()
             .flatten()

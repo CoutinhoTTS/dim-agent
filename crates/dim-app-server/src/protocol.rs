@@ -100,7 +100,7 @@ pub enum Call {
     Shutdown(Shutdown),
     Create(Box<Create>),
     ModelPreview(ModelPreview),
-    AccountExpiration,
+    AccountExpiration(AccountExpirationRequest),
     Summaries(Summaries),
     ActiveSessions,
     AttentionWatch,
@@ -1072,10 +1072,7 @@ pub fn decode(bytes: &[u8]) -> Result<Request, (Option<RequestId>, RpcError)> {
             "daemon.shutdown" => Call::Shutdown(params(raw_params)?),
             "session.create" => Call::Create(Box::new(params(raw_params)?)),
             "session.model.preview" => Call::ModelPreview(params(raw_params)?),
-            "account.plan.expiration" => {
-                let _: Empty = params(raw_params)?;
-                Call::AccountExpiration
-            }
+            "account.plan.expiration" => Call::AccountExpiration(params(raw_params)?),
             "session.model.get" => Call::ModelGet(params(raw_params)?),
             "session.summaries" => Call::Summaries(params(raw_params)?),
             "session.attention.list" => Call::AttentionList(params(raw_params)?),
@@ -1363,6 +1360,11 @@ pub struct ModelPreviewResult {
 pub struct AccountExpiration {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expiration: Option<crate::managed_provider::SubscriptionExpiration>,
+}
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AccountExpirationRequest {
+    pub provider_id: String,
 }
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]

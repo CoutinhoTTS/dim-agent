@@ -44,7 +44,8 @@ use crate::{
     grok_oauth::GrokOAuthService,
     managed_oauth,
     managed_provider::{
-        AccountSnapshot, CredentialLease, ManagedModel, ManagedProviders, reason_excludes_modality,
+        AccountSnapshot, CredentialLease, ManagedModel, ManagedProviders, SubscriptionExpiration,
+        reason_excludes_modality,
     },
     model_catalog::{
         BundledCatalog, CatalogCapabilities, CatalogProvider, ModelEdit, ModelEntry, ModelMetadata,
@@ -2380,6 +2381,44 @@ impl ProviderService {
         })
         .await
     }
+
+    pub(crate) async fn expired_subscription(
+        self: &Arc<Self>,
+        provider_id: String,
+        cancel: &CancellationToken,
+    ) -> Option<SubscriptionExpiration> {
+        let account = self.oauth.status(&provider_id, cancel).await.ok()?;
+        account.account.as_ref()?;
+        let db = self.db.clone();
+        let catalog_account = self
+            .owned(cancel, move |_| {
+                Box::pin(async move {
+                    db.run_read(move |connection| {
+                        Ok(
+                            match persistence::read(
+                                connection,
+                                &provider_id,
+                                persistence::Models::Header,
+                            )? {
+                                Some(PersistedProviderRecord::Managed(catalog)) => {
+                                    Some(catalog.account)
+                                }
+                                _ => None,
+                            },
+                        )
+                    })
+                    .await
+                    .map_err(failure)
+                })
+            })
+            .await
+            .ok()??;
+        if !same_account(&catalog_account, &account) {
+            return None;
+        }
+        self.oauth.expired_subscription(account, cancel).await
+    }
+
     pub async fn refresh(
         self: &Arc<Self>,
         provider_id: String,

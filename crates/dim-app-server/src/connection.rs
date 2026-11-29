@@ -797,7 +797,7 @@ impl Connection {
                     | Call::WorkspaceSummaries(_)
                     | Call::SessionMethods(_)
                     | Call::ModelPreview(_)
-                    | Call::AccountExpiration
+                    | Call::AccountExpiration(_)
                     | Call::Delete(_)
                     | Call::Fork(_)
                     | Call::BranchEnd(_)
@@ -882,7 +882,7 @@ impl Connection {
                 }
                 (None, None)
             }
-            Call::AccountExpiration if self.entry != Entry::Local => {
+            Call::AccountExpiration(_) if self.entry != Entry::Local => {
                 return Err(RpcError::app(
                     -32000,
                     "local_transport_required",
@@ -1211,13 +1211,13 @@ impl Connection {
             }
             Call::Create(params) => self.create(rpc, *params).await,
             Call::ModelPreview(params) => rpc.preview_model(params).await,
-            Call::AccountExpiration => {
-                let owner = rpc.ctx.get_at(&crate::managed_provider::owner_key());
-                let expiration = if let Some(owner) = owner {
+            Call::AccountExpiration(params) => {
+                let provider = rpc.ctx.get::<crate::provider::ProviderService>();
+                let expiration = if let Some(provider) = provider {
                     tokio::select! {
                         biased;
                         _ = self.closed.cancelled() => None,
-                        result = tokio::time::timeout(std::time::Duration::from_secs(5), owner.expired_subscription(&rpc.unloading)) => result.ok().flatten(),
+                        result = tokio::time::timeout(std::time::Duration::from_secs(5), provider.expired_subscription(params.provider_id, &rpc.unloading)) => result.ok().flatten(),
                     }
                 } else {
                     None

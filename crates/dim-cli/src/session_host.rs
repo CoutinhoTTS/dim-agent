@@ -1073,7 +1073,10 @@ impl Worker {
                     == Some(true)
                 && let Ok(id) = self
                     .client
-                    .send("account.plan.expiration", Value::Object(Default::default()))
+                    .send(
+                        "account.plan.expiration",
+                        crate::login::target(ACCOUNT_NAMESPACE, DIM_OAUTH_ID),
+                    )
                     .await
             {
                 self.account_expiration_request = Some((id, notice));

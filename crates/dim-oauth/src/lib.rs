@@ -926,10 +926,14 @@ impl Inner {
 
     async fn read_usage(
         self: Arc<Self>,
-        automatic: bool,
+        expected: Option<&AccountSnapshot>,
         cancel: CancellationToken,
     ) -> Result<Option<(AccountSnapshot, Usage)>> {
         let account = self.store.read_status().await?;
+        if expected.is_some_and(|expected| !same_account(expected, &account)) {
+            return Err(ManagedError::AccountChanged);
+        }
+        let automatic = expected.is_some();
         if account.account.is_none() {
             return if automatic {
                 Ok(None)
@@ -1336,7 +1340,7 @@ impl ManagedProvider for DimOAuth {
         self.owned(|inner| async move {
             input(&provider)?;
             let (_, usage) = inner
-                .read_usage(false, CancellationToken::new())
+                .read_usage(None, CancellationToken::new())
                 .await?
                 .ok_or(ManagedError::TokenMissing)?;
             Ok(usage)
@@ -1344,11 +1348,13 @@ impl ManagedProvider for DimOAuth {
     }
     fn expired_subscription(
         &self,
+        expected: AccountSnapshot,
         cancel: CancellationToken,
     ) -> ManagedFuture<Option<SubscriptionExpiration>> {
         let inner = self.0.clone();
         Box::pin(async move {
-            let Some((account, usage)) = inner.clone().read_usage(true, cancel).await? else {
+            let Some((account, usage)) = inner.clone().read_usage(Some(&expected), cancel).await?
+            else {
                 return Ok(None);
             };
             if usage.plan_expired != Some(true) {
