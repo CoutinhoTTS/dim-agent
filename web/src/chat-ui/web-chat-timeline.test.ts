@@ -567,6 +567,34 @@ describe("WebChatTimeline history and following", () => {
     expect(row?.getBoundingClientRect().top).toBe(before.top)
   })
 
+  it("keeps the held row when a row above it grows before the scroll settles", async () => {
+    const projection = project(turns(12, 101))
+    const state = shallowReactive<Record<string, unknown>>({ rows: [...projection.rows], earlier: true })
+    const { root } = mountWith([], { props: state })
+    await idle()
+    await scrollTo(root, 0)
+    const before = visibleRow(root)
+
+    projection.prepend(project(turns(20, 1)), "before-101")
+    state.rows = [...projection.rows]
+    await idle()
+
+    const held = root.querySelector<HTMLElement>(`[data-timeline-row-key="${before.key}"]`)!
+    expect(held.getBoundingClientRect().top).toBe(before.top)
+    // A scroll is in progress, so the virtualizer measures nothing until it
+    // resets; a row above the held row grows first.
+    viewportOf(root).scrollTop = viewportOf(root).scrollTop
+    await new Promise(resolve => setTimeout(resolve, 0))
+    const above = [...root.querySelectorAll<HTMLElement>("[data-timeline-row-index]")]
+      .filter(row => row !== held && (row.compareDocumentPosition(held) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0)
+      .at(-1)!
+    grown.set(above, ROW_PX + 100)
+    state.rows = [...projection.rows]
+    await nextTick()
+
+    expect(held.getBoundingClientRect().top, "the held row keeps its offset").toBe(before.top)
+  })
+
   it("stops observing once the last earlier page is loaded", async () => {
     const state = shallowReactive<Record<string, unknown>>({ rows: project(turns(8, 1)).rows, earlier: true })
     const { root } = mountWith([], { props: state })
