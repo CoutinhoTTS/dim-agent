@@ -1371,19 +1371,19 @@ pub fn declared_modalities(input: &Map<String, Value>) -> Option<Vec<String>> {
     .find(|modalities| !modalities.is_empty())
 }
 
-/// The `vision` flag a model descriptor states, from its own top level or the
-/// nested `capabilities` object, or `None` when it states none. This is the
-/// descriptor's statement, not the flag it inherits from the row it identifies:
-/// an explicit denial keeps the row from lending it image input (#1980).
+/// The `vision` flag a model descriptor states, or `None` when it states none.
+/// The descriptor's own boolean wins; when its top level states no boolean —
+/// absent, `null` or any other value — the nested `capabilities` one applies.
+/// This is the descriptor's statement, not the flag it inherits from the row it
+/// identifies: an explicit denial keeps the row from lending it image input, and
+/// the boolean published on the entry is the one this reads (#1980).
 pub fn declared_vision(input: &Map<String, Value>) -> Option<bool> {
-    input
-        .get("vision")
-        .or_else(|| {
-            input
-                .get("capabilities")
-                .and_then(|capabilities| capabilities.get("vision"))
-        })
-        .and_then(Value::as_bool)
+    input.get("vision").and_then(Value::as_bool).or_else(|| {
+        input
+            .get("capabilities")
+            .and_then(|capabilities| capabilities.get("vision"))
+            .and_then(Value::as_bool)
+    })
 }
 
 /// The input modalities an entry ends up declaring (#1980). A descriptor's

@@ -1250,6 +1250,12 @@ async fn an_empty_relay_modalities_array_is_the_undeclared_value() {
             "vision":false,"modalities":[],"contextWindow":1000000,"maxOutputTokens":1000000}},
         {"id":"google/gemini-2.5-flash","dim":{"id":"google/gemini-2.5-flash",
             "endpoint_type":"openai","vision":false,
+            "contextWindow":1048576,"maxOutputTokens":65536}},
+        {"id":"zzzz-relay-null-nested","dim":{"id":"zzzz-relay-null-nested",
+            "endpoint_type":"openai","vision":null,"capabilities":{"vision":true},
+            "contextWindow":64000,"maxOutputTokens":8000}},
+        {"id":"google/gemini-2.5-pro","dim":{"id":"google/gemini-2.5-pro",
+            "endpoint_type":"openai","vision":null,"capabilities":{"vision":false},
             "contextWindow":1048576,"maxOutputTokens":65536}}
     ]}));
     let home = home();
@@ -1266,6 +1272,16 @@ async fn an_empty_relay_modalities_array_is_the_undeclared_value() {
             .capabilities
             .modalities
             .clone()
+    };
+    let vision = |id: &str| {
+        catalog
+            .models
+            .iter()
+            .find(|model| model.entry.model_id == id)
+            .unwrap()
+            .entry
+            .capabilities
+            .vision
     };
     // The relay's empty array does not overwrite the shipped declaration.
     assert_eq!(modalities("deepseek-v4.1-flash"), ["text", "image"]);
@@ -1286,6 +1302,12 @@ async fn an_empty_relay_modalities_array_is_the_undeclared_value() {
     // an absent array takes the row's set (#1980).
     assert_eq!(modalities("deepseek-flash"), ["text"]);
     assert_eq!(modalities("google/gemini-2.5-flash"), ["text"]);
+    // A null top-level flag leaves the nested boolean as the effective one for
+    // the published capability and the modalities alike (#1980).
+    assert!(vision("zzzz-relay-null-nested"));
+    assert_eq!(modalities("zzzz-relay-null-nested"), ["text", "image"]);
+    assert!(!vision("google/gemini-2.5-pro"));
+    assert_eq!(modalities("google/gemini-2.5-pro"), ["text"]);
     root.shutdown().await.unwrap();
     std::fs::remove_dir_all(home).unwrap();
 }
