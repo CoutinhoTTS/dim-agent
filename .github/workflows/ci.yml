@@ -57,14 +57,17 @@ jobs:
             fi
           }
           child_absent() {
-            local parent="$1" name="$2" names
+            local parent="$1" name="$2" names status
             if ! names=$(ls -A "$parent" 2>/dev/null); then
-              return 1
+              return 2
             fi
-            if printf '%s\n' "$names" | grep -Fxq "$name"; then
-              return 1
-            fi
-            return 0
+            status=0
+            grep -Fx -- "$name" <<< "$names" >/dev/null || status=$?
+            case "$status" in
+              0) return 1 ;;
+              1) return 0 ;;
+              *) return 2 ;;
+            esac
           }
           if [ ! -e "$GITHUB_WORKSPACE" ] && [ ! -L "$GITHUB_WORKSPACE" ]; then
             parent=$(dirname "$GITHUB_WORKSPACE")
@@ -293,14 +296,17 @@ jobs:
             fi
           }
           child_absent() {
-            local parent="$1" name="$2" names
+            local parent="$1" name="$2" names status
             if ! names=$(ls -A "$parent" 2>/dev/null); then
-              return 1
+              return 2
             fi
-            if printf '%s\n' "$names" | grep -Fxq "$name"; then
-              return 1
-            fi
-            return 0
+            status=0
+            grep -Fx -- "$name" <<< "$names" >/dev/null || status=$?
+            case "$status" in
+              0) return 1 ;;
+              1) return 0 ;;
+              *) return 2 ;;
+            esac
           }
           if [ ! -e "$GITHUB_WORKSPACE" ] && [ ! -L "$GITHUB_WORKSPACE" ]; then
             parent=$(dirname "$GITHUB_WORKSPACE")
@@ -692,14 +698,17 @@ jobs:
             fi
           }
           child_absent() {
-            local parent="$1" name="$2" names
+            local parent="$1" name="$2" names status
             if ! names=$(ls -A "$parent" 2>/dev/null); then
-              return 1
+              return 2
             fi
-            if printf '%s\n' "$names" | grep -Fxq "$name"; then
-              return 1
-            fi
-            return 0
+            status=0
+            grep -Fx -- "$name" <<< "$names" >/dev/null || status=$?
+            case "$status" in
+              0) return 1 ;;
+              1) return 0 ;;
+              *) return 2 ;;
+            esac
           }
           if [ ! -e "$GITHUB_WORKSPACE" ] && [ ! -L "$GITHUB_WORKSPACE" ]; then
             parent=$(dirname "$GITHUB_WORKSPACE")
@@ -817,14 +826,17 @@ jobs:
             fi
           }
           child_absent() {
-            local parent="$1" name="$2" names
+            local parent="$1" name="$2" names status
             if ! names=$(ls -A "$parent" 2>/dev/null); then
-              return 1
+              return 2
             fi
-            if printf '%s\n' "$names" | grep -Fxq "$name"; then
-              return 1
-            fi
-            return 0
+            status=0
+            grep -Fx -- "$name" <<< "$names" >/dev/null || status=$?
+            case "$status" in
+              0) return 1 ;;
+              1) return 0 ;;
+              *) return 2 ;;
+            esac
           }
           if [ ! -e "$GITHUB_WORKSPACE" ] && [ ! -L "$GITHUB_WORKSPACE" ]; then
             parent=$(dirname "$GITHUB_WORKSPACE")
@@ -1099,14 +1111,17 @@ jobs:
             fi
           }
           child_absent() {
-            local parent="$1" name="$2" names
+            local parent="$1" name="$2" names status
             if ! names=$(ls -A "$parent" 2>/dev/null); then
-              return 1
+              return 2
             fi
-            if printf '%s\n' "$names" | grep -Fxq "$name"; then
-              return 1
-            fi
-            return 0
+            status=0
+            grep -Fx -- "$name" <<< "$names" >/dev/null || status=$?
+            case "$status" in
+              0) return 1 ;;
+              1) return 0 ;;
+              *) return 2 ;;
+            esac
           }
           if [ ! -e "$GITHUB_WORKSPACE" ] && [ ! -L "$GITHUB_WORKSPACE" ]; then
             parent=$(dirname "$GITHUB_WORKSPACE")
@@ -1218,14 +1233,17 @@ jobs:
             fi
           }
           child_absent() {
-            local parent="$1" name="$2" names
+            local parent="$1" name="$2" names status
             if ! names=$(ls -A "$parent" 2>/dev/null); then
-              return 1
+              return 2
             fi
-            if printf '%s\n' "$names" | grep -Fxq "$name"; then
-              return 1
-            fi
-            return 0
+            status=0
+            grep -Fx -- "$name" <<< "$names" >/dev/null || status=$?
+            case "$status" in
+              0) return 1 ;;
+              1) return 0 ;;
+              *) return 2 ;;
+            esac
           }
           if [ ! -e "$GITHUB_WORKSPACE" ] && [ ! -L "$GITHUB_WORKSPACE" ]; then
             parent=$(dirname "$GITHUB_WORKSPACE")
