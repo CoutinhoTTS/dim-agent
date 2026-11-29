@@ -242,6 +242,51 @@ const ENVIRONMENT: &[&str] = &[
     "XDG_CONFIG_HOME",
 ];
 
+/// The process facts a platform is built from: what a product host reads once
+/// at start, and what a test or an evaluation states itself.
+pub struct HostFacts {
+    pub home: PathBuf,
+    pub os: Os,
+    /// Node's `process.arch` name (`arm64`, `x64`), as the TS texts use it.
+    pub arch: String,
+    /// IANA name of the local time zone at process start (TS `<timezone>`);
+    /// absent when the system does not report one.
+    pub timezone: Option<String>,
+    /// Environment of the service process at start; never a client's.
+    pub env: Vec<(OsString, OsString)>,
+    /// The fixed system roots, captured when the platform mounts. The sandbox
+    /// and file-access facts read this one list.
+    pub platform_roots: Vec<PathBuf>,
+    pub shell: ShellStatus,
+}
+
+impl HostFacts {
+    /// These facts with `home` replaced.
+    pub fn with_home(mut self, home: impl Into<PathBuf>) -> Self {
+        self.home = home.into();
+        self
+    }
+    /// The facts of this process, with an already resolved shell.
+    pub fn from_process(shell: ShellStatus) -> io::Result<Self> {
+        let env: Vec<_> = std::env::vars_os().collect();
+        Ok(Self {
+            home: native::home(&env)?,
+            os: Os::CURRENT,
+            arch: match std::env::consts::ARCH {
+                "aarch64" => "arm64",
+                "x86_64" => "x64",
+                "x86" => "ia32",
+                other => other,
+            }
+            .into(),
+            timezone: iana_time_zone::get_timezone().ok(),
+            env,
+            platform_roots: platform_roots(),
+            shell,
+        })
+    }
+}
+
 /// Process facts and the source of the exec shell preference.
 #[derive(Clone)]
 pub struct HostPlatform {
@@ -712,23 +757,20 @@ pub struct HostInfo {
 impl HostPlatform {
     /// Facts of the current process with an already resolved shell.
     pub fn current(shell: ShellStatus) -> io::Result<Self> {
-        let env: Vec<_> = std::env::vars_os().collect();
+        Self::from_facts(HostFacts::from_process(shell)?)
+    }
+    /// A platform over facts a caller states, such as a test or an evaluation.
+    pub fn from_facts(facts: HostFacts) -> io::Result<Self> {
         Ok(Self {
-            home: native::home(&env)?,
-            os: Os::CURRENT,
-            arch: match std::env::consts::ARCH {
-                "aarch64" => "arm64",
-                "x86_64" => "x64",
-                "x86" => "ia32",
-                other => other,
-            }
-            .into(),
-            timezone: iana_time_zone::get_timezone().ok(),
-            env,
-            platform_roots: platform_roots(),
+            home: facts.home,
+            os: facts.os,
+            arch: facts.arch,
+            timezone: facts.timezone,
+            env: facts.env,
+            platform_roots: facts.platform_roots,
             shell: Arc::new(Mutex::new(ResolvedShell {
                 config: Ok(None),
-                status: shell,
+                status: facts.shell,
             })),
             shell_file: None,
             commands: Arc::default(),
