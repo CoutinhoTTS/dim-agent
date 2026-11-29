@@ -1,17 +1,25 @@
 # Rust 会话存储格式
 
-## #2245 v55：工作区聚合索引
+## #2245 v56：工作区聚合索引
 
-v55 是格式决定 `(54, &["session_catalog_by_workspace"])`：只新增一个索引
+v56 是格式决定 `(55, &["session_catalog_by_workspace"])`：只新增一个索引
 `CREATE INDEX session_catalog_by_workspace ON session_catalog(cwd, updated_at_ms DESC, session_id)`，不改表、不改列、不搬数据。它服务 `session.workspace.summaries` 带 `cwds` 的读取（[客户端 Session 目录 §3.7](../design/appserver/session-catalog.md#37-sessionworkspacesummaries)）。
 
 **为什么需要它。** 工作区聚合按 `cwd` 分组，而目录已有的两个索引以活动时间排序，不带 `cwd` 前缀；没有这个索引，一个只请求几十个工作区的读取仍要扫完整个投影，正是这次能力要去掉的代价。索引的列顺序让 SQLite 在每个请求工作区上做一次范围查找，读取只访问这些工作区里的行；不带 `cwds` 的聚合仍遍历投影一次，那由请求本身决定。
 
-**为什么必须是格式步。** 索引属于格式：v54 的读取方按精确 schema 校验，不认识这个多出来的对象，会在新守护进程打开过的库上拒绝启动。升到 v55 让旧读取方干净拒绝并保留数据，而不是误判结构。已有的 v54 库（#2235 PR 1b 的只升标记步）原样进入本步，不重写任何业务行。
+**为什么必须是格式步。** 索引属于格式：v55 的读取方按精确 schema 校验，不认识这个多出来的对象，会在新守护进程打开过的库上拒绝启动。升到 v56 让旧读取方干净拒绝并保留数据，而不是误判结构。已有的 v55 库（#1956 的来源工作区步）原样进入本步，不重写任何业务行；v54 库连过两步后得到同一结构。
 
-**升级。** 步骤在原生准入事务里建索引并重写格式标记，与其它步骤一样：失败回滚索引与标记。没有回填，`session_catalog` 的每一行不变；本格式不提供降级。
+**升级。** 步骤在原生准入事务里建索引并重写格式标记，与其它步骤一样：失败回滚索引与标记。没有回填，`session_catalog` 与 `session_worktrees` 的每一行不变；本格式不提供降级。
 
-**验证。** `storage_flow` 的升级测试核对 v54 库升到 v55 后结构与标记、`session_catalog` 逐行不变，并核对带 `cwds` 的聚合查询计划按工作区做 `SEARCH` 而非扫描；`transport_flow` 的工作区流程测试核对计数、排序、游标与目录可解码性（[客户端 Session 目录 §10](../design/appserver/session-catalog.md#10-acceptance-flow-tests)）。
+**验证。** `storage_flow` 的升级测试核对 v55 库升到 v56 后结构与标记、Session/设置/目录/worktree 来源行逐行不变（未知来源保持 NULL），并核对 v54 库经两步到达同一结构；带 `cwds` 的聚合查询计划按工作区做 `SEARCH` 而非扫描；`transport_flow` 的工作区流程测试核对计数、排序、游标与目录可解码性（[客户端 Session 目录 §10](../design/appserver/session-catalog.md#10-acceptance-flow-tests)）。
+
+## v55：托管 worktree 的来源工作区
+
+v55 是 `(54, &["session_worktrees_origins"])`：`session_worktrees` 增加可空列 `source_cwd TEXT`，并增加只覆盖已记录来源的局部索引 `session_worktrees_origins(session_id, repository, root) WHERE source_cwd IS NOT NULL`。升级在原有事务里 `ALTER TABLE session_worktrees ADD COLUMN source_cwd TEXT` 后建索引；不扫业务表、不回填。
+
+托管创建在写入 Session 的同一事务里写入它校验过的规范源工作区。按需识别写入的关联与 v55 之前写入的行保持 `NULL`：源工作区是创建输入，旧记录里没有能恢复它的字段，所以升级不回填，这些行的 `sourceCwd` 不出现。可空即表达“没有记录”，不用空串或占位路径。
+
+读侧只读这一列，不从 `repository` 推导（[托管 Worktree §4.1](../worktree-management.md#41-来源工作区sourcecwd)）：持久化的 Git 公共目录无法区分工作树自己的 `.git` 与恰好命名为 `.git` 的独立 Git 目录，推导会给后者一个错误路径。主键、外键、其他列与 `session_worktrees_by_directory` 都不变；局部索引让目录读取只走已记录来源的行。
 
 ## v54：`context/configured` 携带显式 auto 压缩窗口的标记
 
@@ -1121,7 +1129,7 @@ from **v42** to **v43** for InputQueue's
 | v15 `session_file_owners_by_file` | `(file_id)` | 清扫判断文件是否已无 owner |
 | v23 `session_catalog_by_activity` | `(updated_at_ms DESC, session_id)` | 目录键集分页 |
 | v23 `session_catalog_with_preview` | `(updated_at_ms DESC, session_id) WHERE preview IS NOT NULL` | 过滤无预览行的目录分页 |
-| v55 `session_catalog_by_workspace` | `(cwd, updated_at_ms DESC, session_id)` | 按请求工作区聚合计数与最新活动（[#2245](../design/appserver/session-catalog.md#37-sessionworkspacesummaries)） |
+| v56 `session_catalog_by_workspace` | `(cwd, updated_at_ms DESC, session_id)` | 按请求工作区聚合计数与最新活动（[#2245](../design/appserver/session-catalog.md#37-sessionworkspacesummaries)） |
 | v16 主键 `session_metadata` | `(session_id)` | `read`、`setTitle`、列表联结标题、删除与创建回滚按 Session 删除 |
 | v28 主键 `session_grants` | `(session_id, path)` | 一个 Session 的 grant 读取、add 的 upsert、remove 与 delete 按 Session 定点删除 |
 | v29 主键 `session_output_owners` | `(session_id, path)` | 注册的 upsert、`owns` 的精确查找、fork 复制与 delete 按 Session 定点删除 |
