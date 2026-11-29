@@ -1150,10 +1150,6 @@ async fn a_rebuild_cancelled_by_shutdown_is_not_an_error() {
     pending_prompt_change(&timeline, "main");
 
     let mut held_close = dim_agent_runtime::testing::hold_close(&id, "main");
-    let _closing = tokio::spawn({
-        let session = session.clone();
-        async move { session.close().await }
-    });
     drop(client);
     server.shutdown();
     held_close.arrived().await;
