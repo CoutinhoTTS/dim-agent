@@ -75,6 +75,14 @@ Issue：[#556](https://github.com/arcships/dim/issues/556)，要求有界的 `/r
 
 客户端可以直接读取这些数据，无需先连接 Session。每次分页读取都取该页各行的实时状态。计数变化不影响活动时间、行顺序或分页游标。查看内容时再打开相应的 Session，通过审批重放或待回答问题查询取得详情。
 
+### 3.4.1 订阅待办和定位分支
+
+v3 及以上客户端在控制连接调用一次 `session.attention.watch {}`，空回复表示订阅已生效。随后 `session.attention.changed` 携带 `sessionId` 和上面的三个摘要字段。最后一条待办结束时两个计数都为零。每条通知读取所有者的当前值，连续变化可以合并，也可能收到相同的快照。订阅按连接独立生效，断开时结束，全程无需获取 Session 租约。Approval 和 Questions 在各自的待办状态变化时发出进程总线信号 `agent/session-attention-changed {sessionId}`，Agents 通过它们的数据面读取快照。
+
+`session.attention.list {limit?, cursor?}` 返回 `{branches, nextCursor?}`。每一行包含 `sessionId`、`branchId` 和该分支的三个摘要字段，仅列出有待办的分支。范围与未按 Agent 过滤的摘要相同，涵盖当前协议版本可见的已加载 Session，包括后台会话。每页默认 50 行，允许 1–200 行，按 Session ID 和分支 ID 排序。把返回的游标原样传回即可从该位置之后继续。每页独立读取当前状态，末页省略游标。
+
+客户端先安装通知处理器，再调用 watch。订阅生效或重连后从第一页读取已有待办。分页期间收到通知时，将对应会话标记为已变化并刷新显示。收到 `session.attention.reset {}` 表示有变化未能逐条送达，需从第一页重读。通知没有持久化游标。客户端可在 `hello.features` 中按方法名探测两个接口，打开具体 Session 和分支后读取审批或提问详情。
+
 ### 3.5 目录过滤（#557）
 
 层级与来源过滤是同一条目录查询的条件，在页边界之前应用，因此后面页上的匹配不会被已取的页挡住。[#557](https://github.com/arcships/dim/issues/557) 定义它们的字段与缺省值。本合同保留它们生效的位置，并要求有过滤时行的位置、游标与任何计数在多次刷新之间保持一致。

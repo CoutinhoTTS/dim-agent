@@ -1177,6 +1177,8 @@ export interface BackgroundExec {
 export interface Questions {
   /** Counts answerable `ask_user` calls across the Session, with the oldest registration time. */
   pendingSummary(): Promise<PendingRequestSummary>
+  /** Counts published waiters by branch, omitting branches without a pending call. */
+  pendingByBranch(): Promise<Record<string, PendingRequestSummary>>
 }
 
 export type AgentConfig2 = {

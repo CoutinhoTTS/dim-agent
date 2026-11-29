@@ -11,6 +11,7 @@
 use crate::{
     host::HostError,
     permission::{Decision, Permission, PermissionState},
+    session_broadcast::AttentionSource,
 };
 use dim_agent_runtime::{
     AgentError, CAPABILITY_RELOADING, Dispatcher, Names, QueryComparison, QueryFilter,
@@ -67,6 +68,7 @@ struct Inner {
 }
 
 pub struct Approval {
+    attention: AttentionSource,
     timeline: Arc<Timeline>,
     dispatcher: Arc<Dispatcher>,
     permission: Arc<Permission>,
@@ -174,6 +176,7 @@ impl Approval {
             Err(error) => {
                 if let Some(id) = registered_id {
                     take(&mut self.inner.lock().unwrap(), &id);
+                    self.attention.changed();
                 }
                 return Err(match error {
                     AgentError::Closed(_) | AgentError::Cancelled(_) => {
@@ -186,6 +189,7 @@ impl Approval {
         let EventKind::ApprovalRequest(data) = &event.kind else {
             unreachable!("before transforms keep the event key");
         };
+        self.attention.changed();
         let approval_id = &data.approval_id;
         let mut pending = PendingDrop {
             approval: self,
@@ -200,6 +204,7 @@ impl Approval {
                 _ = cancel.cancelled() => {
                     let taken = take(&mut self.inner.lock().unwrap(), approval_id);
                     if taken.is_some() {
+                        self.attention.changed();
                         self.cancelled(approval_id, CANCELLED);
                     }
                     return Err(HostError::Cancelled(CANCELLED.into()));
@@ -262,6 +267,7 @@ impl Approval {
                         recheck = true;
                         continue;
                     }
+                    self.attention.changed();
                     let terminal = committed.map_err(|error| HostError::failed(error.to_string()))?;
                     pending.disarm();
                     let mut published = self.timeline.watch();
@@ -492,10 +498,14 @@ impl Approval {
             }
             None => Err(ApprovalRespondError::Unknown),
         };
+        let changed = result != Err(ApprovalRespondError::Unknown);
         if let Some(waiter) = inner.responses.remove(&event.id) {
             let _ = waiter.send(result);
         }
         drop(inner);
+        if changed {
+            self.attention.changed();
+        }
         if cancelled {
             self.cancelled(&data.approval_id, CANCELLED);
         }
@@ -520,6 +530,9 @@ impl Approval {
             inner.responses.clear();
             std::mem::take(&mut inner.pending)
         };
+        if !pending.is_empty() {
+            self.attention.changed();
+        }
         for item in pending {
             self.cancelled(&item.request.approval_id, CAPABILITY_RELOADING);
         }
@@ -545,6 +558,7 @@ impl Drop for PendingDrop<'_> {
         }
         let taken = take(&mut self.approval.inner.lock().unwrap(), &self.approval_id);
         if taken.is_some() {
+            self.approval.attention.changed();
             self.approval.cancelled(&self.approval_id, CANCELLED);
         }
     }
@@ -559,6 +573,7 @@ fn take(inner: &mut Inner, approval_id: &str) -> Option<Pending> {
 }
 
 pub struct ApprovalPlugin {
+    identity: Key<dim_agent_runtime::TimelineIdentity>,
     approval: Key<Approval>,
     timeline: Key<Timeline>,
     dispatcher: Key<Dispatcher>,
@@ -569,6 +584,7 @@ impl ApprovalPlugin {
     pub fn new(names: &Names<'_>) -> Result<Self, Error> {
         Ok(Self {
             approval: names.key()?,
+            identity: names.key()?,
             timeline: names.key()?,
             dispatcher: names.key()?,
             permission: names.key()?,
@@ -582,6 +598,7 @@ impl DynPlugin for ApprovalPlugin {
     }
     fn injects(&self) -> Vec<TypeKey> {
         vec![
+            self.identity.erase(),
             self.timeline.erase(),
             self.dispatcher.erase(),
             self.permission.erase(),
@@ -595,6 +612,7 @@ impl DynPlugin for ApprovalPlugin {
             let permission = ctx.require_at(&self.permission)?;
             let policy = ctx.require_at(&self.policy)?;
             let service = Arc::new(Approval {
+                attention: AttentionSource::new(ctx, &ctx.require_at(&self.identity)?.session_id),
                 timeline,
                 dispatcher: dispatcher.clone(),
                 permission,

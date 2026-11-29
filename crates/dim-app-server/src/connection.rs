@@ -17,6 +17,7 @@ use dim_agent_runtime::{AgentError, Names, Session, TimelineQueryDirection, Time
 use dim_agent_types::{
     ContentBlock, DEFAULT_BRANCH_ID, InputMessageData, ROOT_BRANCH_ID, UserInput,
 };
+mod attention;
 mod mcp;
 mod subscription;
 mod tree;
@@ -138,6 +139,7 @@ pub(crate) struct Connection {
     /// is in flight and the window an attachment lives in is private.
     transitions: tokio::sync::Mutex<()>,
     next_attachment: AtomicU64,
+    attention_watch: OnceLock<()>,
 }
 struct Inflight {
     connection: Arc<Connection>,
@@ -315,6 +317,7 @@ impl Connection {
             attachments: Mutex::new(HashMap::new()),
             transitions: tokio::sync::Mutex::new(()),
             next_attachment: AtomicU64::new(1),
+            attention_watch: OnceLock::new(),
         });
         connection
             .hub
@@ -759,6 +762,8 @@ impl Connection {
                 Call::Hello(_)
                     | Call::Ping
                     | Call::Shutdown(_)
+                    | Call::AttentionList(_)
+                    | Call::AttentionWatch
                     | Call::ActiveSessions
                     | Call::Summaries(_)
                     | Call::Catalog(_)
@@ -779,6 +784,8 @@ impl Connection {
                     | Call::BranchGet(_)
                     | Call::ModelGet(_)
                     | Call::Keys(_)
+                    | Call::AttentionList(_)
+                    | Call::AttentionWatch
                     | Call::ActiveSessions
                     | Call::Summaries(_)
                     | Call::Catalog(_)
@@ -1233,6 +1240,11 @@ impl Connection {
                     )),
                     Err(error) => Err(RpcError::from(error)),
                 }
+            }
+            Call::AttentionList(params) => rpc.index.attention_page(params, self.protocol_version()).map(Reply::Attention),
+            Call::AttentionWatch => {
+                self.watch_attention(rpc);
+                Ok(Reply::empty())
             }
             Call::ActiveSessions => self.active_sessions(rpc).await,
             Call::Summaries(Summaries {
