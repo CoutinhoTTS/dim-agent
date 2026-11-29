@@ -464,6 +464,18 @@ pub struct ModelConfigurationView {
     pub capability_snapshot: Option<Box<dim_agent_types::ModelCapabilitySnapshot>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model_preferences: Option<dim_agent_types::ModelPreferences>,
+    /// The adopted startup compaction window in tokens, when one carries
+    /// over the configuration (#2235 PR 1b): clients resolve the effective
+    /// window of the session they read without re-deriving the startup
+    /// exemption.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_compact_window: Option<u64>,
+    /// The window was adopted from an explicit `auto` (#2235 PR 1b): it
+    /// holds no value, yet it is a deliberate choice a persisted setting
+    /// may not override. Absent when false, since a token or percentage
+    /// window already carries its own explicitness.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub auto_compact_window_explicit: bool,
 }
 /// The `session.methods` reply: the declared methods of the namespaces the
 /// Session lists whose providers are active, each `{name, mutating}`.
@@ -1364,10 +1376,32 @@ pub struct AttachResult {
     pub capability_snapshot: Option<Box<dim_agent_types::ModelCapabilitySnapshot>>,
     #[serde(rename = "modelPreferences", skip_serializing_if = "Option::is_none")]
     pub model_preferences: Option<dim_agent_types::ModelPreferences>,
+    /// The adopted startup compaction window in tokens, when the Session
+    /// carries one (#2235 PR 1b); `autoCompactWindowExplicit` marks the
+    /// explicit `auto` adoption that holds no value. Both absent when the
+    /// adopted configuration has no startup compaction choice.
+    #[serde(rename = "autoCompactWindow", skip_serializing_if = "Option::is_none")]
+    pub auto_compact_window: Option<u64>,
+    #[serde(
+        rename = "autoCompactWindowExplicit",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub auto_compact_window_explicit: bool,
 }
+#[derive(Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionAttention {
+    pub pending_approval_count: usize,
+    pub pending_question_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_attention_at: Option<u64>,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionSummary {
+    #[serde(flatten)]
+    pub attention: Option<SessionAttention>,
     #[serde(flatten)]
     pub session: SessionInfo,
     #[serde(skip_serializing_if = "Option::is_none")]
