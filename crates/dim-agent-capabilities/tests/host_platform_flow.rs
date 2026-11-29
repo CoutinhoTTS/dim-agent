@@ -3263,6 +3263,16 @@ async fn a_piped_stdout_preserves_unicode_and_reports_eof() {
         .unwrap();
     assert!(empty.eof);
     assert!(empty.data.is_empty());
+    platform
+        .wait(
+            WaitRequest {
+                task_id: task_id.clone(),
+                timeout_ms: None,
+            },
+            never_cancelled(),
+        )
+        .await
+        .unwrap();
     platform.settle(TaskRequest { task_id }).await.unwrap();
     std::fs::remove_dir_all(base).unwrap();
 }
@@ -4071,6 +4081,10 @@ async fn a_removed_path_skips_the_shell_prelude() {
         assert!(
             !text.contains(runtime.to_string_lossy().as_ref()),
             "the shell prelude must not add the managed runtime after removal: {text}"
+        );
+        assert!(
+            !text.contains("/dim-test-host-path"),
+            "the captured PATH and its shell prelude must be gone: {text}"
         );
         platform.settle(TaskRequest { task_id }).await.unwrap();
     }
