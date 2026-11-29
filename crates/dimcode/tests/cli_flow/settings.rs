@@ -760,32 +760,24 @@ fn settings_reset_reports_a_document_already_at_defaults() {
     );
 }
 
-/// The end-to-end flow the mock exchange cannot pin (#2235 PR 2 review): the
-/// real embedded daemon serializes `settings.sources`, its compaction owner
-/// rejects a window its strict decoder cannot read, and the first import of
+/// The end-to-end flow the mock exchange cannot pin (#2235): the embedded
+/// daemon serializes `settings.sources`, its compaction owner rejects a
+/// window its strict decoder cannot read, and the first import of
 /// `<home>/compaction.json` makes the command warn about the dead file.
 #[test]
-#[ignore = "requires DIM_TEST_APP_SERVER pointing to the built production App Server"]
 fn settings_commands_round_trip_through_the_real_app_server() {
-    let binary = std::env::var("DIM_TEST_APP_SERVER").unwrap();
     let home = Home::new();
     let _daemon = OwnedDaemon(home.0.join("rust/daemon.sock"));
-    let config = home.0.join("model.json");
-    fs::write(
-        &config,
-        include_str!("../../../dim-agent-aimux/examples/offline.json"),
-    )
-    .unwrap();
-    fs::write(home.0.join("compaction.json"), "{}").unwrap();
+    let path = home.0.join("path");
+    fs::create_dir_all(&path).unwrap();
+    fs::write(home.0.join("compaction.json"), r#"{"default":"75%"}"#).unwrap();
     let run = |args: &[&str], input: Option<&str>| {
         let mut command = command(&home);
         command
-            .arg("--server")
-            .arg(&binary)
-            .arg("--model-config")
-            .arg(&config)
-            .arg("--cwd")
-            .arg(&home.0)
+            .env("PATH", &path)
+            .env_remove("DIMCODE_DEFAULT_PLUGINS")
+            .env_remove("DIMCODE_WEB_ASSETS")
+            .env_remove("DIM_USER_AGENT")
             .args(args)
             .stdin(if input.is_some() {
                 Stdio::piped()
@@ -812,7 +804,7 @@ fn settings_commands_round_trip_through_the_real_app_server() {
         String::from_utf8_lossy(&list.stderr)
     );
     let stdout = String::from_utf8(list.stdout).unwrap();
-    assert!(stdout.contains("compaction\tat defaults"), "{stdout}");
+    assert!(stdout.contains("compaction\tcustom"), "{stdout}");
     let stderr = String::from_utf8(list.stderr).unwrap();
     assert!(
         stderr.contains("compaction.json is no longer read"),
@@ -825,7 +817,7 @@ fn settings_commands_round_trip_through_the_real_app_server() {
         String::from_utf8_lossy(&get.stderr)
     );
     let document: Value = serde_json::from_slice(&get.stdout).unwrap();
-    assert_eq!(document["default"], "auto", "{document}");
+    assert_eq!(document["default"], "75%", "{document}");
     let refused = run(
         &["settings", "set", "compaction", "-"],
         Some(r#"{"default":400000.0}"#),
@@ -835,7 +827,7 @@ fn settings_commands_round_trip_through_the_real_app_server() {
     assert!(stderr.contains("compaction window must be"), "{stderr}");
     let still = run(&["settings", "get", "compaction"], None);
     let document: Value = serde_json::from_slice(&still.stdout).unwrap();
-    assert_eq!(document["default"], "auto", "{document}");
+    assert_eq!(document["default"], "75%", "{document}");
     let saved = run(
         &["settings", "set", "compaction", "-"],
         Some(r#"{"default":"80%"}"#),
