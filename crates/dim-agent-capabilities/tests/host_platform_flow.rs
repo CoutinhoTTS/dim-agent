@@ -4029,7 +4029,7 @@ async fn a_removed_path_skips_the_shell_prelude() {
     let runtime = base.join("runtimes/removed/bin");
     std::fs::create_dir_all(&runtime).unwrap();
     let platform = toolchain_platform(
-        &[("PATH", "/usr/bin:/bin")],
+        &[("PATH", "/dim-test-host-path")],
         vec![InstalledToolchain {
             bin: runtime.clone(),
             root: runtime.parent().unwrap().to_path_buf(),
