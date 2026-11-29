@@ -628,6 +628,10 @@ pub struct Catalog {
     pub query: Option<String>,
     #[serde(default, deserialize_with = "optional_non_null")]
     pub cwd: Option<Workspaces>,
+    /// The Sessions this read selects, as a set of ids (#2246). The set is
+    /// part of the cursor's filter set.
+    #[serde(default, deserialize_with = "optional_non_null")]
+    pub session_ids: Option<SessionIds>,
     #[serde(default)]
     pub with_preview: bool,
     /// Whether Sessions whose origin is `internal` are listed (#557).
@@ -648,6 +652,66 @@ pub struct Catalog {
     /// keep their stored rows. The flag is part of the cursor's filter set.
     #[serde(default)]
     pub include_closed: bool,
+}
+
+/// The Sessions a catalog read selects (#2246): the non-empty set of ids it
+/// filters by, with the number of entries the request submitted. The set is the
+/// filter and the cursor value, so a list, the same list reordered and the same
+/// list with a repeated id are one filter; the submitted count is what the read
+/// bounds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionIds {
+    ids: std::collections::BTreeSet<String>,
+    submitted: usize,
+}
+
+/// The largest id array one catalog read accepts, the maximum `limit` the method
+/// already allows. A longer array is refused, not clamped.
+pub const CATALOG_SESSION_IDS_MAX: usize = 200;
+
+impl SessionIds {
+    /// The entries the request submitted, before deduplication.
+    pub fn submitted(&self) -> usize {
+        self.submitted
+    }
+}
+
+impl Serialize for SessionIds {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        self.ids.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for SessionIds {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let Value::Array(items) = Value::deserialize(deserializer)? else {
+            return Err(serde::de::Error::custom(
+                "sessionIds must be a list of Session ids",
+            ));
+        };
+        let submitted = items.len();
+        let mut ids = std::collections::BTreeSet::new();
+        for item in items {
+            match item {
+                Value::String(session) => {
+                    ids.insert(session);
+                }
+                _ => return Err(serde::de::Error::custom("sessionIds must hold Session ids")),
+            }
+        }
+        if ids.is_empty() {
+            return Err(serde::de::Error::custom(
+                "sessionIds must name at least one Session",
+            ));
+        }
+        Ok(Self { ids, submitted })
+    }
 }
 
 /// The workspaces a catalog read selects: one workspace, or any of a set.
