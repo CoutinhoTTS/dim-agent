@@ -1756,7 +1756,7 @@ async fn stop_waits_for_an_unpublished_turn_end_seen_by_a_reloaded_loop() {
         session.submit("stop during reload".into(), InputMode::Queue, "main").await.unwrap();
         model.entered.notified().await;
         let stopping = session.clone();
-        let stop = tokio::spawn(async move { stopping.stop("main", "user stop".into()).await });
+        let mut stop = tokio::spawn(async move { stopping.stop("main", "user stop".into()).await });
         let end = ends.recv().await.unwrap();
         assert_eq!(old_loop.state().phase, LoopPhase::Stopping);
         assert!(!chain_events(&session, "main", ..).await.unwrap().iter()
@@ -1771,11 +1771,12 @@ async fn stop_waits_for_an_unpublished_turn_end_seen_by_a_reloaded_loop() {
         }
         assert_eq!(session.service::<dyn LoopState>("main").unwrap().state().phase, LoopPhase::Idle);
         drop(old_loop);
-        assert!(
-            !stop.is_finished(),
-            "stop settled before turn/end {end} publication"
-        );
+        let premature = tokio::time::timeout(Duration::from_millis(25), &mut stop).await;
         release.notify_one();
+        assert!(
+            premature.is_err(),
+            "stop returned before turn/end {end} publication: {premature:?}"
+        );
         let returned = stop.await.unwrap().unwrap();
         assert!(returned >= end, "stop returned {returned} before turn/end {end}");
         assert_eq!(chain_events(&session, "main", ..).await.unwrap().iter()
