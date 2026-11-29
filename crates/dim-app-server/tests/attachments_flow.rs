@@ -737,16 +737,26 @@ async fn imported_image_is_a_session_reference_and_reads_are_scoped() {
         .await;
     assert!(text.get("error").is_none(), "{text}");
     active.idle("main").await.unwrap();
+    retry_during_publication(&server, &mut client, &session, json!({"content":[block]})).await;
+    server.shutdown();
+}
+
+async fn retry_during_publication(
+    server: &RunningServer,
+    client: &mut Client,
+    session: &str,
+    user: Value,
+) {
     let held_id = uuid::Uuid::new_v4().to_string();
     let mut publication = dim_app_server::storage::timeline_testing::hold_publication(
-        &session,
+        session,
         "main",
         "input/message",
     );
     let context = server
         .agent()
         .unwrap()
-        .routed_session(&session)
+        .routed_session(session)
         .unwrap()
         .line("main")
         .unwrap()
@@ -754,7 +764,7 @@ async fn imported_image_is_a_session_reference_and_reads_are_scoped() {
     let accepted = context
         .input(dim_agent_types::InputMessageData {
             submission_id: Some(held_id.clone()),
-            user: Some(serde_json::from_value(json!({"content":[block]})).unwrap()),
+            user: Some(serde_json::from_value(user.clone()).unwrap()),
             ..Default::default()
         })
         .await
@@ -762,7 +772,7 @@ async fn imported_image_is_a_session_reference_and_reads_are_scoped() {
     tokio::time::timeout(Duration::from_secs(5), publication.arrived())
         .await
         .unwrap();
-    let duplicate = json!({"sessionId":session,"submissionId":held_id,"user":{"content":[block]}});
+    let duplicate = json!({"sessionId":session,"submissionId":held_id,"user":user});
     {
         let retry = client.rpc("session.submit", duplicate.clone());
         tokio::pin!(retry);
@@ -785,7 +795,17 @@ async fn imported_image_is_a_session_reference_and_reads_are_scoped() {
         recovered["result"]["event"]["sequence"], accepted.event.sequence,
         "{recovered}"
     );
-    server.shutdown();
+    let active = server.agent().unwrap().get_session(session).unwrap();
+    let events = chain_events(&active, "main", ..).await.unwrap();
+    let matching = events.iter().filter(|event| {
+        matches!(&event.kind, EventKind::InputMessage(input)
+            if input.submission_id.as_deref() == Some(&held_id))
+    });
+    assert_eq!(
+        matching.count(),
+        1,
+        "a retry returns the one committed input"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -898,15 +918,19 @@ async fn restored_selections_use_the_stored_protocol_for_image_admission() {
             .rpc("session.attach", json!({"sessionId":session}))
             .await;
         assert!(attached.get("error").is_none(), "{attached}");
+        let active = server.agent().unwrap().get_session(&session).unwrap();
         let id = uuid::Uuid::new_v4().to_string();
+        let user = json!({"content":[image,image]});
         let reply = client
             .rpc(
                 "session.submit",
-                json!({"sessionId":session,"submissionId":id,"user":{"content":[image,image]}}),
+                json!({"sessionId":session,"submissionId":id,"user":user}),
             )
             .await;
         if driver == "gemini" {
             assert!(reply["result"]["event"].is_object(), "{reply}");
+            active.idle("main").await.unwrap();
+            retry_during_publication(&server, &mut client, &session, user).await;
         } else {
             assert!(
                 reply["error"]["message"]
@@ -915,7 +939,6 @@ async fn restored_selections_use_the_stored_protocol_for_image_admission() {
                 "{reply}"
             );
         }
-        let active = server.agent().unwrap().get_session(&session).unwrap();
         let recorded = chain_events(&active, "main", ..).await.unwrap();
         assert_eq!(recorded.iter().any(|event| matches!(&event.kind, EventKind::InputMessage(data) if data.submission_id.as_ref()==Some(&id))), driver=="gemini");
     }

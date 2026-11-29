@@ -1,5 +1,6 @@
 use super::*;
 use crate::tree_protocol as wire;
+use dim_agent_capabilities::host::{SessionFileErrorCode, SessionFiles};
 use dim_agent_capabilities::images::RequestImageBudget;
 use dim_agent_capabilities::input_queue::{
     CheckInterrupted, SubmitCheckRequest, SubmitChecks, SubmitDecision, SubmitEntry, append_blocks,
@@ -110,6 +111,13 @@ impl Connection {
                 .unwrap_or_else(|| crate::provider::image_destination(provider_id, metadata));
             let vision = snapshot.is_none_or(|snapshot| snapshot.capabilities.vision);
             let limits = snapshot.and_then(|snapshot| snapshot.capabilities.input_limits);
+            let interrupted = || {
+                if data.submission_id.is_some() {
+                    publication_unknown()
+                } else {
+                    RpcError::reloading()
+                }
+            };
             let mut images = Vec::with_capacity(count);
             for block in &user.content {
                 if let ContentBlock::Image { source } = block {
@@ -129,7 +137,7 @@ impl Connection {
                     }
                     let files = rpc
                         .ctx
-                        .get::<dim_agent_capabilities::host::SessionFiles>()
+                        .get::<SessionFiles>()
                         .ok_or_else(|| RpcError::invalid("Session file service is unavailable"))?;
                     let bytes = files
                         .0
@@ -139,43 +147,58 @@ impl Connection {
                             rpc.unloading.child_token(),
                         )
                         .await
-                        .map_err(|e| RpcError::invalid(e.to_string()))?;
+                        .map_err(|error| match error.code {
+                            SessionFileErrorCode::Cancelled => interrupted(),
+                            SessionFileErrorCode::Storage
+                            | SessionFileErrorCode::NodeUnavailable => {
+                                RpcError::from(AgentError::Storage(error.to_string()))
+                            }
+                            _ => RpcError::invalid(error.to_string()),
+                        })?;
                     if vision {
                         images.push((source.media_type.as_str(), bytes));
                     }
                 }
             }
-            if destination.protocol.is_none()
-                && RequestImageBudget::new(limits)
-                    .check_submission(&images, destination)
-                    .is_err()
-                && let Some(provider) = rpc.ctx.get::<crate::provider::ProviderService>()
-            {
-                destination.protocol = provider
-                    .stored_protocol(provider_id, model_id, &rpc.unloading)
-                    .await
-                    .map_err(|error| RpcError::invalid(error.to_string()))?;
-            }
-            if let Err(error) =
+            let check_budget = |destination| {
                 RequestImageBudget::new(limits).check_submission(&images, destination)
-            {
-                if let Some(id) = &data.submission_id {
-                    let line = self.line_ended_aware(&session, &branch)?;
-                    let context = line.context();
-                    let event = tokio::select! {
-                        biased;
-                        _ = self.closed.cancelled() => return Err(publication_unknown()),
-                        _ = rpc.unloading.cancelled() => return Err(publication_unknown()),
-                        result = context.lookup(id.clone()) => result?,
-                    };
-                    if let Some(event) = event {
-                        return Ok(Reply::Submit(SubmitResult {
-                            event,
-                            warnings: Vec::new(),
-                        }));
+            };
+            if let Err(overflow) = check_budget(destination) {
+                let admission = async {
+                    if let Some(id) = &data.submission_id
+                        && let Some(event) = self
+                            .line_ended_aware(&session, &branch)?
+                            .context()
+                            .lookup(id.clone())
+                            .await?
+                    {
+                        return Ok(Some(event));
                     }
+                    if destination.protocol.is_none()
+                        && let Some(provider) = rpc.ctx.get::<crate::provider::ProviderService>()
+                    {
+                        destination.protocol = provider
+                            .stored_protocol(provider_id, model_id, &rpc.unloading)
+                            .await
+                            .map_err(provider_error)?;
+                        check_budget(destination)
+                            .map_err(|error| RpcError::invalid(error.to_string()))?;
+                        return Ok(None);
+                    }
+                    Err(RpcError::invalid(overflow.to_string()))
+                };
+                let event = tokio::select! {
+                    biased;
+                    _ = self.closed.cancelled() => return Err(interrupted()),
+                    _ = rpc.unloading.cancelled() => return Err(interrupted()),
+                    result = admission => result?,
+                };
+                if let Some(event) = event {
+                    return Ok(Reply::Submit(SubmitResult {
+                        event,
+                        warnings: Vec::new(),
+                    }));
                 }
-                return Err(RpcError::invalid(error.to_string()));
             }
         }
         let checked = self
