@@ -160,8 +160,9 @@ App Server calls the branch's `BackgroundExec` in every profile; the operation m
 keeps its result. Only `cancelled` confirms cancellation; `failed` remains an error,
 including when the process tree could not be released. When the owner has not
 confirmed the release, the operation answers `running` — an explicit pending stop:
-the task stays running, keeps its cleanup and Session hold, and its terminal
-follows. An unknown task fails without stopping any command. Detached exec results name this operation and
+the task stays running, keeps its cleanup and Session hold. Its result does not
+arrive on its own: a later `exec_stop` reads it once the task ended, and a shell
+sweep that ends the task sends a failure notice. An unknown task fails without stopping any command. Detached exec results name this operation and
 distinguish their Task ID from Collaboration's Agent and Session identities.
 
 ```text

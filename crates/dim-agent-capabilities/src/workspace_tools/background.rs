@@ -63,7 +63,7 @@ pub enum TaskError {
     #[error("BackgroundExec is closed")]
     Closed,
     /// The stop is pending: the owner has not confirmed the task's release, so
-    /// the task is still running and its terminal will follow.
+    /// the task is still running; a later stop reads its result.
     #[error("the task is still running; the stop is pending")]
     Running,
 }

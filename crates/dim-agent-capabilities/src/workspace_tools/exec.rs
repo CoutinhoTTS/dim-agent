@@ -136,7 +136,7 @@ pub(super) async fn stop(
             dim_agent_runtime::CAPABILITY_RELOADING.into(),
         )),
         Err(super::background::TaskError::Running) => Ok(failed(
-            "The stop was requested; the command is still running because the owner has not confirmed its release. It is not stopped yet, and its result will follow.",
+            "The stop was requested; the command is still running because the owner has not confirmed its release. It is not stopped yet. Call exec_stop again to read its result once it has ended; if the shell cleans it up first, you receive a failure notice.",
             "exec_task_running",
         )),
     }
