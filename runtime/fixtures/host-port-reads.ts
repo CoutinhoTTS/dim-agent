@@ -11,7 +11,7 @@ export default definePlugin({
     'promptSuggestionSettingsHost', 'selectableModelsHost', 'modelSelectionHost'],
   async apply(ctx) {
     const execution = ctx.use<Read>('executionSettingsHost')
-    const toolchains = ctx.use<{ list(request: object): Promise<unknown> }>('toolchainSourceHost')
+    const toolchains = ctx.use<{ list(): Promise<unknown> }>('toolchainSourceHost')
     const suggestions = ctx.use<Read>('promptSuggestionSettingsHost')
     const models = ctx.use<{
       selectableModels(request: object): Promise<unknown>
@@ -27,7 +27,7 @@ export default definePlugin({
         kind: 'value',
         value: {
           execution: await execution.read({}),
-          toolchains: await toolchains.list({}),
+          toolchains: await toolchains.list(),
           suggestions: await suggestions.read({}),
           models: await models.selectableModels({}),
           modalities: await models.selectableForModality({}),

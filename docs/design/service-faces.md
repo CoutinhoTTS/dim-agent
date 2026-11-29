@@ -357,7 +357,7 @@ eventSubscriptions.list {sessionId} -> reply
 ```text
 executionSettingsHost.read({}) -> {sandbox, network}
   -> error {code: failed, message}
-toolchainSourceHost.list({}) -> {toolchains: [{bin, root}]}          # sync
+toolchainSourceHost.list() -> {toolchains: [{bin, root}]}             # sync
   -> error {code: failed, message}
 promptSuggestionSettingsHost.read({}) -> {enabled, maxChars}
   -> error {code: failed, message}
