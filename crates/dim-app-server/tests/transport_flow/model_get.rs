@@ -3,7 +3,7 @@
 use super::*;
 use dim_agent_capabilities::prompt_state::PromptSnapshot;
 use dim_agent_runtime::SessionLines;
-use dim_agent_runtime::{BranchLifecycle, ConfigureUpdate, Dispatcher, Timeline, TimelineContext};
+use dim_agent_runtime::{BranchLifecycle, ConfigureUpdate, Dispatcher, Timeline};
 use dim_agent_types::{
     ContextConfiguredData, EventKind, ModelConfiguration, PromptChange, PromptChangeReason,
     PromptChangedData, PromptDelivery, PromptEntry, PromptScope,

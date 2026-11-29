@@ -4,7 +4,7 @@
 //! provides. Each Session's parts see their own Session's copies.
 use super::session_typescript::{fixture, new_session, setup};
 use super::*;
-use dim_agent_runtime::{BranchLifecycle, SESSION_GROUP, SessionScope, TimelineContext};
+use dim_agent_runtime::{BranchLifecycle, SESSION_GROUP, SessionScope};
 use rutis::host::{CtxHost, Key};
 use rutis_bridge::session::{HostDispatch, Reply, Value as RpcValue};
 use std::sync::Mutex;
