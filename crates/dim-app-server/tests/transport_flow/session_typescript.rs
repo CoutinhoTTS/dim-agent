@@ -1429,22 +1429,34 @@ pub(super) async fn session_part_active(server: &RunningServer, part: &str) {
     .unwrap_or_else(|_| panic!("the Session mounts an active copy of {part}"));
 }
 
-/// The one copy of `part` in the Session `session`, once it is mounted.
+/// The one copy of `part` in the Session `session`, once it is mounted, in
+/// whatever state it reached: callers read copies that stay `Pending` behind a
+/// gate or turn `Failed`, so this waits for the copy to appear, not to start.
 pub(super) async fn session_copy(
     ctx: &rutis::Ctx,
     session: InstanceId,
     part: &str,
 ) -> rutis::host::FiberView {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    let (changed, mut observed) = tokio::sync::watch::channel(0u64);
+    let listener = ctx
+        .on_sync::<rutis::host::FiberStatusChanged>(move |_, _| {
+            changed.send_modify(|seen| *seen += 1);
+            Ok(None)
+        })
+        .expect("the Session context observes fiber status");
+    let found = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             if let Some(view) = session_copies(ctx, session, part).pop() {
                 return view;
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            if observed.changed().await.is_err() {
+                panic!("the Session mounts a copy of {part}");
+            }
         }
     })
-    .await
-    .unwrap_or_else(|_| panic!("the Session mounts a copy of {part}"))
+    .await;
+    drop(listener);
+    found.unwrap_or_else(|_| panic!("the Session mounts a copy of {part}"))
 }
 
 pub(super) async fn new_session(client: &mut Client, tools: Value) -> String {
