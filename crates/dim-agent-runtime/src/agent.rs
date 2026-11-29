@@ -241,17 +241,18 @@ impl Agent {
                 let mut entries = owner.0.entries.lock().unwrap();
                 match &result {
                     Ok(session) if !owner.0.closing.is_cancelled() => {
-                        // Ready is decided here, with the fault the Session
-                        // holds: one recorded by now is a startup failure, not
-                        // a published Session for its supervisor to close
-                        // (#1955).
-                        if session.failure().is_none() {
+                        // Ready is decided with the Session's faults held: a
+                        // report that completed by now keeps it out of the
+                        // published set, and one that waits for this decision
+                        // is a fault of the published Session (#1955).
+                        let faults = session.0.owner.lifecycle.faults.hold();
+                        if faults.failure().is_some() {
+                            Some(session.clone())
+                        } else {
                             *session.0.agent.lock().unwrap() = Arc::downgrade(&owner.0);
                             entries.insert(id.clone(), Entry::Ready(session.clone()));
                             session.activate();
                             None
-                        } else {
-                            Some(session.clone())
                         }
                     }
                     Ok(session) => Some(session.clone()),
