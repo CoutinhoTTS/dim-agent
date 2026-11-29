@@ -102,6 +102,8 @@ pub enum Call {
     ModelPreview(ModelPreview),
     Summaries(Summaries),
     ActiveSessions,
+    AttentionWatch,
+    AttentionList(AttentionList),
     Catalog(Catalog),
     CatalogCancel(CatalogCancel),
     WorkspaceSummaries(WorkspaceSummaries),
@@ -967,7 +969,7 @@ pub struct BranchCreate {
 /// Methods still decoded by the built-in protocol cannot be shadowed by
 /// runtime contributions. Session-looking names not listed here remain valid
 /// contributed names (for example `session.shell`).
-const BUILTIN_METHODS: [&str; 44] = [
+const BUILTIN_METHODS: [&str; 46] = [
     "hello",
     "daemon.ping",
     "daemon.shutdown",
@@ -986,6 +988,8 @@ const BUILTIN_METHODS: [&str; 44] = [
     "session.model.get",
     "session.summaries",
     "session.active",
+    "session.attention.watch",
+    "session.attention.list",
     "session.catalog",
     "session.catalog.cancel",
     "session.workspace.summaries",
@@ -1068,6 +1072,11 @@ pub fn decode(bytes: &[u8]) -> Result<Request, (Option<RequestId>, RpcError)> {
             "session.model.preview" => Call::ModelPreview(params(raw_params)?),
             "session.model.get" => Call::ModelGet(params(raw_params)?),
             "session.summaries" => Call::Summaries(params(raw_params)?),
+            "session.attention.list" => Call::AttentionList(params(raw_params)?),
+            "session.attention.watch" => {
+                let _: Empty = params(raw_params)?;
+                Call::AttentionWatch
+            }
             "session.active" => {
                 let _: Empty = params(raw_params)?;
                 Call::ActiveSessions
@@ -1492,6 +1501,47 @@ pub struct SessionAttention {
     pub last_attention_at: Option<u64>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AttentionList {
+    #[serde(default, deserialize_with = "optional_non_null")]
+    pub limit: Option<usize>,
+    #[serde(default, deserialize_with = "optional_non_null")]
+    pub cursor: Option<AttentionCursor>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AttentionCursor {
+    pub session_id: String,
+    pub branch_id: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BranchAttention {
+    #[serde(flatten)]
+    pub key: AttentionCursor,
+    #[serde(flatten)]
+    pub attention: SessionAttention,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttentionPage {
+    pub branches: Vec<BranchAttention>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<AttentionCursor>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttentionNotice {
+    pub session_id: String,
+    #[serde(flatten)]
+    pub attention: SessionAttention,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionSummary {
@@ -1564,6 +1614,7 @@ pub enum Reply {
     ActiveSessions(Vec<ActiveSession>),
     Catalog(CatalogResult),
     WorkspaceSummaries(WorkspaceSummariesResult),
+    Attention(AttentionPage),
     Submit(SubmitResult),
     InputLookup(InputLookupResult),
     History(crate::tree_protocol::HistoryResult),
@@ -1674,6 +1725,8 @@ macro_rules! notifications {
     };
 }
 notifications! {
+    AttentionChanged(AttentionNotice) = "session.attention.changed",
+    AttentionReset(Empty) = "session.attention.reset",
     UiExtensionsChanged { revision: u64 } = "ui.extensions.changed",
     McpState(McpStateResult) = "session.mcp.state",
     UiShutdown(UiShutdownNotice) = "ui.shutdown",

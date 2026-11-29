@@ -73,9 +73,17 @@ Issue：[#556](https://github.com/arcships/dim/issues/556)，要求有界的 `/r
 
 目录读取从不装载、恢复或启动 Session：存储的字段由投影回答，因此列目录不花任何模型、工具或 MCP 启动。`running` 与 `attachedClients` 取自进程的内存状态，与 `session.summaries` 相同：已卸载的 Session 读作未运行，两个字段都不落盘，因此读取它们不取租约、也不装载任何东西。
 
-当 `hello.features` 包含 `session.summaries.attention` 时，`session.summaries` 和 `session.catalog` 的每一行都汇总该 Session 所有分支的待处理请求。`pendingApprovalCount` 是待审批请求数，`pendingQuestionCount` 是已发布且仍待回答的 `ask_user` 调用数。一次调用可以包含多道题，只需提交一次回答。`lastAttentionAt` 是当前最早待处理请求的开始时间，单位为 Unix 毫秒。没有待处理请求时，两项计数均为零，省略时间字段。已卸载的 Session 也遵循这个规则。
+当 `hello.features` 包含 `session.summaries.attention` 时，`session.summaries` 和 `session.catalog` 的每一行都汇总该 Session 所有分支的待处理请求。`pendingApprovalCount` 是已发布且待审批的请求数，`pendingQuestionCount` 是已发布且仍待回答的 `ask_user` 调用数。一次调用可以包含多道题，只需提交一次回答。`lastAttentionAt` 是当前最早待处理请求的开始时间，单位为 Unix 毫秒。没有待处理请求时，两项计数均为零，省略时间字段。已卸载的 Session 也遵循这个规则。
 
 客户端可以直接读取这些数据，无需先连接 Session。每次分页读取都取该页各行的实时状态。计数变化不影响活动时间、行顺序或分页游标。查看内容时再打开相应的 Session，通过审批重放或待回答问题查询取得详情。
+
+### 3.4.1 订阅待办和定位分支
+
+v3 及以上客户端在控制连接调用一次 `session.attention.watch {}`，空回复表示订阅已生效。随后 `session.attention.changed` 携带 `sessionId` 和上面的三个摘要字段。最后一条待办结束时两个计数都为零。每条通知读取所有者的当前值，连续变化可以合并，也可能收到相同的快照。订阅按连接独立生效，断开时结束，全程无需获取 Session 租约。Approval 和 Questions 在各自的待办状态变化时发出进程总线信号 `agent/session-attention-changed {sessionId}`，Agents 通过它们的数据面读取快照。
+
+`session.attention.list {limit?, cursor?}` 返回 `{branches, nextCursor?}`。每一行包含 `sessionId`、`branchId` 和该分支的三个摘要字段，仅列出有待办的分支。范围与未按 Agent 过滤的摘要相同，涵盖当前协议版本可见的已加载 Session，包括后台会话。每页默认 50 行，允许 1–200 行，按 Session ID 和分支 ID 排序。把返回的游标原样传回即可从该位置之后继续。每页独立读取当前状态，末页省略游标。
+
+客户端先安装通知处理器，再调用 watch。订阅生效或重连后从第一页读取已有待办。分页期间收到通知时，将对应会话标记为已变化并刷新显示。收到 `session.attention.reset {}` 表示有变化未能逐条送达，需从第一页重读。通知没有持久化游标。客户端可在 `hello.features` 中按方法名探测两个接口，打开具体 Session 和分支后读取审批或提问详情。
 
 ### 3.5 目录过滤（#557）
 

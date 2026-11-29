@@ -17,6 +17,7 @@
 use dim_agent_capabilities::{
     host::{HostError, HostFuture, ToolExecutionContext},
     methods::{Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, params},
+    session_broadcast::AttentionSource,
     timeline_tree::TreeCommands,
     tool_registry::{
         ToolCallPublication, ToolClaim, ToolConcurrency, ToolContribution, ToolHandler,
@@ -30,7 +31,7 @@ use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::{Arc, Mutex},
 };
 use tokio::sync::oneshot;
@@ -286,6 +287,8 @@ struct Waiters {
 /// The waiter `ask_user` registered for one call before its batch was
 /// published. Dropping it unregisters the call.
 struct Claim {
+    attention: AttentionSource,
+    publication_task: Option<tokio::task::JoinHandle<()>>,
     /// The branch, the `request_id` of the call's `step/tool-call`, and its
     /// call id.
     key: (String, String, String),
@@ -313,6 +316,7 @@ impl ToolClaim for Claim {
                 answered = &mut answer => answered,
                 _ = cancel.cancelled() => {
                     if self.waiters.lock().unwrap().table.remove(&self.key).is_some() {
+                        self.attention.changed();
                         return Err(HostError::Cancelled(CANCELLED.into()));
                     }
                     answer.await
@@ -330,11 +334,24 @@ impl Drop for Claim {
     /// this is a no-op then; every path from the claim that does not reach its
     /// dispatch ends here.
     fn drop(&mut self) {
-        self.waiters.lock().unwrap().table.remove(&self.key);
+        if let Some(task) = &self.publication_task {
+            task.abort();
+        }
+        if self
+            .waiters
+            .lock()
+            .unwrap()
+            .table
+            .remove(&self.key)
+            .is_some()
+        {
+            self.attention.changed();
+        }
     }
 }
 
 pub struct Questions {
+    attention: AttentionSource,
     config: Arc<SessionConfig>,
     waiters: Arc<Mutex<Waiters>>,
 }
@@ -346,18 +363,31 @@ impl Questions {
     /// Counts answerable `ask_user` calls across the Session, with the oldest registration time.
     pub fn pending_summary(&self) -> PendingRequestSummary {
         let waiters = self.waiters.lock().unwrap();
-        PendingRequestSummary::from_start_times(
-            waiters
-                .table
-                .values()
-                .filter(|waiter| {
-                    waiter
-                        .publication
-                        .as_ref()
-                        .is_none_or(ToolCallPublication::is_published)
-                })
-                .map(|waiter| waiter.started_at),
-        )
+        PendingRequestSummary::from_start_times(waiters.published().map(|(_, time)| time))
+    }
+
+    /// Counts published waiters by branch, omitting branches without a pending call.
+    pub fn pending_by_branch(&self) -> BTreeMap<String, PendingRequestSummary> {
+        let waiters = self.waiters.lock().unwrap();
+        let mut branches = BTreeMap::<String, PendingRequestSummary>::new();
+        for (branch, time) in waiters.published() {
+            branches.entry(branch.to_owned()).or_default().include(time);
+        }
+        branches
+    }
+}
+
+impl Waiters {
+    fn published(&self) -> impl Iterator<Item = (&str, u64)> {
+        self.table
+            .iter()
+            .filter(|(_, waiter)| {
+                waiter
+                    .publication
+                    .as_ref()
+                    .is_none_or(ToolCallPublication::is_published)
+            })
+            .map(|((branch, _, _), waiter)| (branch.as_str(), waiter.started_at))
     }
 }
 
@@ -396,12 +426,29 @@ impl Questions {
             key.clone(),
             Waiter {
                 started_at: dim_agent_runtime::core::unix_millis(),
-                publication,
+                publication: publication.clone(),
                 questions: questions.clone(),
                 sender,
             },
         );
+        drop(waiters);
+        let publication_task = match publication {
+            Some(batch) if !batch.is_published() => {
+                let attention = self.attention.clone();
+                Some(tokio::spawn(async move {
+                    if batch.published().await {
+                        attention.changed();
+                    }
+                }))
+            }
+            _ => {
+                self.attention.changed();
+                None
+            }
+        };
         Ok(Claim {
+            attention: self.attention.clone(),
+            publication_task,
             key,
             questions,
             answer: Mutex::new(Some(answer)),
@@ -470,6 +517,8 @@ impl Questions {
             },
         };
         let waiter = waiters.table.remove(&key).expect("checked entry");
+        drop(waiters);
+        self.attention.changed();
         let _ = waiter.sender.send(answered);
         Ok(json!({}))
     }
@@ -559,6 +608,7 @@ fn ask_user_definition() -> ToolDefinition {
 /// The Questions Session part: `ask_user` registered with `toolRegistry` and
 /// `session.question` with `sessionMethods`.
 pub struct QuestionsPlugin {
+    identity: Key<dim_agent_runtime::SessionIdentity>,
     questions: Key<Questions>,
     config: Key<SessionConfig>,
     tools: Key<ToolRegistry>,
@@ -569,6 +619,7 @@ impl QuestionsPlugin {
     pub fn new(names: &Names<'_>) -> rutis::Result<Self> {
         Ok(Self {
             questions: names.key()?,
+            identity: names.key()?,
             config: names.key()?,
             tools: names.key()?,
             methods: names.key()?,
@@ -582,6 +633,7 @@ impl DynPlugin for QuestionsPlugin {
     }
     fn injects(&self) -> Vec<TypeKey> {
         vec![
+            self.identity.erase(),
             self.config.erase(),
             self.tools.erase(),
             self.methods.erase(),
@@ -595,6 +647,7 @@ impl DynPlugin for QuestionsPlugin {
             let methods = ctx.require_at(&self.methods)?;
             let tree = ctx.require_at(&self.tree)?;
             let questions = Arc::new(Questions {
+                attention: AttentionSource::new(ctx, &ctx.require_at(&self.identity)?.session_id),
                 config,
                 waiters: Arc::new(Mutex::default()),
             });
@@ -602,7 +655,12 @@ impl DynPlugin for QuestionsPlugin {
             ctx.effect(move || async move {
                 let mut waiters = owner.waiters.lock().unwrap();
                 waiters.closed = true;
+                let changed = !waiters.table.is_empty();
                 waiters.table.clear();
+                drop(waiters);
+                if changed {
+                    owner.attention.changed();
+                }
                 Ok(())
             })?;
             ctx.provide_at(self.questions.clone(), questions.clone())?;

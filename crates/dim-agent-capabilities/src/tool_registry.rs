@@ -60,9 +60,9 @@ pub enum ToolConcurrency {
 
 /// Tracks when the Timeline publishes the batch that owns a tool call.
 #[derive(Clone, Default)]
-pub struct ToolCallPublication(Arc<std::sync::OnceLock<BatchPosition>>);
+pub struct ToolCallPublication(watch::Sender<Option<BatchPosition>>);
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct BatchPosition {
     sequence: u64,
     head: watch::Receiver<(u64, bool)>,
@@ -70,18 +70,34 @@ struct BatchPosition {
 
 impl ToolCallPublication {
     pub(crate) fn assign(&self, timeline: &dim_agent_runtime::Timeline, sequence: u64) {
-        self.0
-            .set(BatchPosition {
-                sequence,
-                head: timeline.watch(),
-            })
-            .expect("a batch is assigned once");
+        let previous = self.0.send_replace(Some(BatchPosition {
+            sequence,
+            head: timeline.watch(),
+        }));
+        assert!(previous.is_none(), "a batch is assigned once");
     }
 
     pub fn is_published(&self) -> bool {
         self.0
-            .get()
+            .borrow()
+            .as_ref()
             .is_some_and(|batch| batch.head.borrow().0 >= batch.sequence)
+    }
+
+    /// Resolves at this batch's publication, or returns false if its Timeline closes first.
+    pub async fn published(&self) -> bool {
+        let mut assigned = self.0.subscribe();
+        let mut batch = {
+            let Ok(position) = assigned.wait_for(Option::is_some).await else {
+                return false;
+            };
+            position.clone().expect("assigned batch")
+        };
+        batch
+            .head
+            .wait_for(|(head, closed)| *head >= batch.sequence || *closed)
+            .await
+            .is_ok_and(|head| head.0 >= batch.sequence)
     }
 }
 

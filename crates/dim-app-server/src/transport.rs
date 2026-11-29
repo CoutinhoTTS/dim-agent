@@ -688,6 +688,8 @@ async fn run_connection(
                                             let mut methods = vec![
                                                 "session.summaries",
                                                 "session.summaries.attention",
+                                                "session.attention.list",
+                                                "session.attention.watch",
                                                 "session.active",
                                                 "daemon.shutdown.completed",
                                                 "daemon.shutdown.ifIdle",
