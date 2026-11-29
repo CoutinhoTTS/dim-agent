@@ -108,11 +108,11 @@ async fn connect(server: &Server) -> Client {
     client
 }
 
-fn directory(name: &str) -> std::path::PathBuf {
-    let directory = std::path::PathBuf::from("/tmp")
-        .join(format!("dim-{name}-{}", uuid::Uuid::new_v4().simple()));
-    std::fs::create_dir_all(&directory).unwrap();
-    directory
+fn directory(name: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("dim-{name}-"))
+        .tempdir_in("/tmp")
+        .unwrap()
 }
 
 fn startup(base: &str, window: Value) -> Value {
@@ -240,7 +240,8 @@ async fn the_persisted_window_compacts_the_next_turns_and_explicit_windows_exemp
     tokio::time::timeout(Duration::from_secs(240), async {
         let (mock, address) = provider().await;
         let base = format!("http://{address}/v1");
-        let directory = directory("compaction-settings-transport");
+        let temp = directory("compaction-settings-transport");
+        let directory = temp.path();
         let home = directory.join("home");
         std::fs::create_dir_all(&home).unwrap();
         use std::os::unix::fs::PermissionsExt;
@@ -332,7 +333,8 @@ async fn the_persisted_window_compacts_the_next_turns_and_explicit_windows_exemp
 async fn the_model_config_profile_compacts_on_the_persisted_window() {
     tokio::time::timeout(Duration::from_secs(240), async {
         let (mock, address) = provider().await;
-        let directory = directory("compaction-settings-configured");
+        let temp = directory("compaction-settings-configured");
+        let directory = temp.path();
         let models_path = directory.join("models.json");
         std::fs::write(
             &models_path,
