@@ -1162,13 +1162,15 @@ names the model ids its bundled destination does not serve for real-time chat,
 as the catalog sync policy states them ([Build](../../architecture/build.md#bundled-provider-catalog)).
 The row stays in the catalog with its descriptor, so discovery is unchanged;
 only conversational selection refuses it, as `provider_unavailable`. The
-statement belongs to the bundled destination: a builtin record re-pointed at
-another base URL, a route the user configures as a separate Provider, or a
-connection's configured temporary route has no such statement for its own
-selection. Session selection reads the connection's route and resolves that
-route's model; a stored binding carries the same destination. A normal startup
-with no such route keeps the bundled statement, so the unsupported target stays
-unavailable. Availability follows the configured route, never the id alone.
+statement belongs to the destination and model id the selection uses. A builtin
+record re-pointed at another base URL, a route the user configures as a
+separate Provider, or a temporary route whose destination differs has no such
+statement; a temporary route that still names the bundled destination keeps it,
+so the bare id remains unavailable there while a deployment id the statement
+does not name is admitted. Session selection reads the route's destination, and
+a startup that names the route binds it before the first request. A normal
+startup with no route keeps the bundled statement. Availability follows the
+configured route and id, never the id alone.
 
 **Rules the configured profile applies.** Its candidates are every provider and
 model entry of the model file, ordered by provider and then model id. The file

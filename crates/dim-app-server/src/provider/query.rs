@@ -284,7 +284,7 @@ impl ProviderService {
                                 &provider_id,
                                 &record,
                                 native.get(&provider_id).copied().unwrap_or(true),
-                                false,
+                                None,
                             );
                             let preferences = record
                                 .model_preferences

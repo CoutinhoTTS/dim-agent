@@ -58,7 +58,7 @@ async fn run(
         .catalog_target(
             model.provider_id.clone(),
             model.model_id.clone(),
-            false,
+            None,
             &cancel,
         )
         .await?

@@ -2386,22 +2386,6 @@ async fn bundled_chat_unavailability_marks_the_route_without_ruling_out_another_
         normal_startup.is_err(),
         "normal startup refuses the bundled destination"
     );
-    let routed_startup = provider
-        .startup_configuration(
-            dim_app_server::protocol::ModelSelection {
-                provider: Some(FIREWORKS.into()),
-                model_id: Some(NEMOTRON.into()),
-            },
-            &home,
-            ModelPreferences::default(),
-            serde_json::from_value(json!({})).unwrap(),
-            Some(FIREWORKS),
-            None,
-            &cancel,
-        )
-        .await
-        .unwrap();
-    assert_eq!(routed_startup.model.model_id, NEMOTRON);
     let original = stored_record(&home, FIREWORKS);
     assert!(
         matches!(

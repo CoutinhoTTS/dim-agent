@@ -250,7 +250,10 @@ impl StartupConnectionInput {
 
 impl ProviderService {
     /// Resolves a startup model and validates its Session-only declarations.
-    /// No Provider, preference or credential record is written.
+    /// No Provider, preference or credential record is written. A startup
+    /// without a direct connection binds the connection's configured temporary
+    /// route, so the first request uses the route the selection was admitted
+    /// on.
     #[expect(
         clippy::too_many_arguments,
         reason = "a startup call carries its target, limits, current configuration and route together"
@@ -261,7 +264,7 @@ impl ProviderService {
         cwd: &Path,
         preferences: ModelPreferences,
         input: StartupInput,
-        chat_route_provider: Option<&str>,
+        selection_scope: Option<&str>,
         current: Option<&ModelConfiguration>,
         cancel: &CancellationToken,
     ) -> Result<StartupSelection, HostError> {
@@ -426,7 +429,7 @@ impl ProviderService {
                         &model_id,
                         cwd,
                         (input.context_window, input.max_output_tokens),
-                        chat_route_provider,
+                        selection_scope,
                         cancel,
                     )
                     .await?,
@@ -440,7 +443,7 @@ impl ProviderService {
                 preferences,
                 Saved::ALL,
                 (input.context_window, input.max_output_tokens),
-                chat_route_provider,
+                selection_scope,
                 cancel,
             )
             .await?
@@ -513,6 +516,7 @@ impl ProviderService {
                 });
             }
         }
+        let direct_connection = admitted.is_some();
         let pending = if let Some((mut source, connection)) = admitted {
             if let Some(previous) = current
                 .and_then(|model| model.metadata.as_ref())
@@ -547,6 +551,19 @@ impl ProviderService {
             }
             None
         };
+        if !direct_connection
+            && pending.is_none()
+            && let Some(scope) = selection_scope
+            && self
+                .scoped_route_destination(scope, &model.provider_id)
+                .is_some()
+            && let Some(mut admission) = self.scoped_model(scope, &model).map_err(|_| {
+                failure("The configured model route does not match the selected model")
+            })?
+        {
+            admission.auto_compact_window_elevation = elevation;
+            return Ok(admission);
+        }
         Ok(StartupSelection {
             model,
             owner: self.clone(),
@@ -560,7 +577,7 @@ impl ProviderService {
         model_id: &str,
         cwd: &Path,
         limits: (Option<u64>, Option<u64>),
-        chat_route_provider: Option<&str>,
+        selection_scope: Option<&str>,
         cancel: &CancellationToken,
     ) -> Result<ModelId, HostError> {
         let effective = self
@@ -570,7 +587,7 @@ impl ProviderService {
                 ModelPreferences::default(),
                 Saved::Withhold,
                 limits,
-                chat_route_provider,
+                selection_scope,
                 cancel,
             )
             .await;
@@ -584,7 +601,9 @@ impl ProviderService {
                 .catalog_target(
                     effective.provider_id.clone(),
                     model_id.to_owned(),
-                    chat_route_provider == Some(effective.provider_id.as_str()),
+                    selection_scope.and_then(|scope| {
+                        self.scoped_route_destination(scope, &effective.provider_id)
+                    }),
                     cancel,
                 )
                 .await;
@@ -613,7 +632,8 @@ impl ProviderService {
                 .catalog_target(
                     provider_id.clone(),
                     model_id.to_owned(),
-                    chat_route_provider == Some(provider_id.as_str()),
+                    selection_scope
+                        .and_then(|scope| self.scoped_route_destination(scope, &provider_id)),
                     cancel,
                 )
                 .await;

@@ -1808,11 +1808,6 @@ impl Connection {
                         .ctx
                         .get::<crate::provider::ProviderService>()
                         .ok_or_else(RpcError::reloading)?;
-                    let chat_route_provider = p
-                        .provider_id
-                        .as_deref()
-                        .filter(|id| provider.has_scoped_route(&self.id, id))
-                        .map(str::to_owned);
                     let admission = provider
                         .startup_configuration(
                             crate::protocol::ModelSelection {
@@ -1822,7 +1817,7 @@ impl Connection {
                             Path::new(&session.config().cwd),
                             p.model_preferences.values(),
                             startup,
-                            chat_route_provider.as_deref(),
+                            Some(&self.id),
                             Some(&current),
                             &rpc.unloading,
                         )
@@ -2744,20 +2739,13 @@ impl RpcService {
                     })
                     .unwrap_or_default()
             });
-            let chat_route_provider = scope.and_then(|scope| {
-                target
-                    .provider
-                    .as_deref()
-                    .filter(|id| provider.has_scoped_route(scope, id))
-                    .map(str::to_owned)
-            });
             let admission = provider
                 .startup_configuration(
                     target,
                     Path::new(&config.cwd),
                     preferences.values(),
                     startup,
-                    chat_route_provider.as_deref(),
+                    scope,
                     None,
                     &self.unloading,
                 )
@@ -2822,19 +2810,12 @@ impl RpcService {
                 .ctx
                 .get::<crate::provider::ProviderService>()
                 .ok_or_else(RpcError::reloading)?;
-            let chat_route_provider = scope.and_then(|scope| {
-                explicit.as_ref().and_then(|target| {
-                    provider
-                        .has_scoped_route(scope, &target.provider_id)
-                        .then(|| target.provider_id.clone())
-                })
-            });
             return provider
                 .configuration_with_preference_update(
                     explicit,
                     cwd.as_deref(),
                     preferences,
-                    chat_route_provider.as_deref(),
+                    scope,
                     &self.unloading,
                 )
                 .await

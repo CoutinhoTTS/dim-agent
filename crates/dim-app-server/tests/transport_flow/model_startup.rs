@@ -2077,14 +2077,17 @@ async fn the_startup_replies_share_one_elevation_spelling() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A configured Fireworks route on the vendor's official URL is a capable
-/// alternative even though the saved Provider record still points at its
-/// bundled URL. Selection (create and model change) and startup use that
-/// destination; a normal startup with no route keeps the bundled statement.
+/// A configured Fireworks route is admitted against the model ID the Session
+/// will use. The official URL with the bare Nemotron ID is still the bundled
+/// target and stays unavailable, while a deployment ID on that URL is a
+/// capable target. Ordinary create/model-change and startup use the same
+/// route, including a startup object that carries limits but no direct
+/// connection.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn chat_availability_follows_the_configured_fireworks_route() {
     const MODEL: &str = "accounts/fireworks/models/nemotron-3-ultra-nvfp4";
     const DEFAULT: &str = "accounts/fireworks/routers/deepseek-v4p1-flash-1017-flex";
+    const DEPLOYMENT: &str = "accounts/fireworks/deployments/nemotron-3-ultra";
     const OFFICIAL: &str = "https://api.fireworks.ai/inference/v1";
     let home = std::env::temp_dir().join(format!("dim-chat-route-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&home).unwrap();
@@ -2102,6 +2105,26 @@ async fn chat_availability_follows_the_configured_fireworks_route() {
                 "provider.update",
                 json!({"providerId":"fireworks","expectedVersion":version,
                     "patch":{"enabled":true,"credential":{"action":"set","value":"fireworks-key"}}}),
+            )
+            .await,
+    );
+
+    // The deployment target is a user model of the saved Provider, on the
+    // official URL; only its deployment ID distinguishes it from the
+    // serverless model.
+    let management = client
+        .rpc("provider.management", json!({"providerId":"fireworks"}))
+        .await;
+    assert_ok(&management);
+    let version = management["result"]["providers"][0]["version"].clone();
+    assert_ok(
+        &client
+            .rpc(
+                "provider.models.create",
+                json!({"providerId":"fireworks","expectedVersion":version,
+                    "model":{"modelId":DEPLOYMENT,"displayName":DEPLOYMENT,"status":"active",
+                        "capabilities": dim_agent_types::CatalogCapabilities::with_limits(64000, 2048)},
+                    "reply":"summary"}),
             )
             .await,
     );
@@ -2141,8 +2164,8 @@ async fn chat_availability_follows_the_configured_fireworks_route() {
         .await;
     assert!(refused.get("error").is_some(), "{refused}");
 
-    // A route on the official URL is the configured deployment: create binds
-    // it.
+    // A route on the official URL still names the bundled target: the bare
+    // Nemotron ID stays unavailable.
     assert_ok(
         &client
             .rpc(
@@ -2152,19 +2175,28 @@ async fn chat_availability_follows_the_configured_fireworks_route() {
             )
             .await,
     );
-    let created = client
+    let bare_route = client
         .rpc(
             "session.create",
             json!({"cwd":home,"model":{"provider":"fireworks","modelId":MODEL}}),
         )
         .await;
+    assert!(bare_route.get("error").is_some(), "{bare_route}");
+
+    // The deployment ID on the same URL is the configured target.
+    let created = client
+        .rpc(
+            "session.create",
+            json!({"cwd":home,"model":{"provider":"fireworks","modelId":DEPLOYMENT}}),
+        )
+        .await;
     assert_ok(&created);
     let created_id = created["result"]["sessionId"].as_str().unwrap().to_owned();
-    let bound = |id: &str| {
+    let bound = |id: &str, expected: &str| {
         let session = server.agent().unwrap().get_session(id).unwrap();
         let state = session.get::<PromptSnapshot>("main").unwrap().unwrap();
         let model = &state.configuration.as_ref().unwrap();
-        assert_eq!(model.model_id, MODEL);
+        assert_eq!(model.model_id, expected);
         assert_ne!(model.provider_id, "fireworks");
         let metadata = model.metadata.as_ref().unwrap();
         assert_eq!(metadata.extensions["scopedRouteProvider"], "fireworks");
@@ -2180,35 +2212,63 @@ async fn chat_availability_follows_the_configured_fireworks_route() {
             OFFICIAL
         );
     };
-    bound(&created_id);
+    bound(&created_id, DEPLOYMENT);
 
-    // Model change on an ordinary Session uses the same route.
+    // Model change on an ordinary Session uses the same route and target.
     assert_ok(
         &client
             .rpc(
                 "session.model.update",
                 json!({"sessionId":ordinary_id,"branchId":"main",
-                    "providerId":"fireworks","modelId":MODEL}),
+                    "providerId":"fireworks","modelId":DEPLOYMENT}),
             )
             .await,
     );
-    bound(&ordinary_id);
+    bound(&ordinary_id, DEPLOYMENT);
 
-    // Startup selection carries its own configured deployment on the same
-    // official URL, with no provider record route.
+    // Startup options without a direct connection are admitted on the same
+    // route and bind it for the first request.
     let startup = client
+        .rpc(
+            "session.create",
+            json!({"cwd":home,"model":{"provider":"fireworks","modelId":DEPLOYMENT},
+                "startup":{"contextWindow":64000,"maxOutputTokens":2048}}),
+        )
+        .await;
+    assert_ok(&startup);
+    let startup_id = startup["result"]["sessionId"].as_str().unwrap().to_owned();
+    bound(&startup_id, DEPLOYMENT);
+
+    // The same startup options do not turn the bare ID into a deployment.
+    let bare_startup = client
+        .rpc(
+            "session.create",
+            json!({"cwd":home,"model":{"provider":"fireworks","modelId":MODEL},
+                "startup":{"contextWindow":64000,"maxOutputTokens":2048}}),
+        )
+        .await;
+    assert!(bare_startup.get("error").is_some(), "{bare_startup}");
+
+    // A standalone startup connection does not inherit the bundled marker.
+    let direct = client
         .rpc(
             "session.create",
             json!({"cwd":home,"model":{"modelId":MODEL},"startup":{"connection":{
                 "baseUrl":OFFICIAL,"apiFormat":"openai-compatible","apiKey":"startup-key"}}}),
         )
         .await;
-    assert_ok(&startup);
-    let startup_id = startup["result"]["sessionId"].as_str().unwrap().to_owned();
-    let session = server.agent().unwrap().get_session(&startup_id).unwrap();
+    assert_ok(&direct);
+    let direct_id = direct["result"]["sessionId"].as_str().unwrap().to_owned();
+    let session = server.agent().unwrap().get_session(&direct_id).unwrap();
     let state = session.get::<PromptSnapshot>("main").unwrap().unwrap();
     let model = state.configuration.as_ref().unwrap();
     assert_eq!(model.model_id, MODEL);
+    assert!(
+        model
+            .metadata
+            .as_ref()
+            .is_none_or(|metadata| { !metadata.extensions.contains_key("scopedRouteProvider") })
+    );
     assert_eq!(
         model
             .metadata
