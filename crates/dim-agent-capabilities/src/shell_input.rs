@@ -224,8 +224,8 @@ async fn flush_progress(
         *cursor += page.bytes;
         pending.push_str(&page.text);
         if pending.len() > PROGRESS_MAX_BYTES {
-            let kept = crate::host_platform::output::tail_bytes(pending, PROGRESS_MAX_BYTES)
-                .to_owned();
+            let kept =
+                crate::host_platform::output::tail_bytes(pending, PROGRESS_MAX_BYTES).to_owned();
             *skipped += pending.len() - kept.len();
             *pending = kept;
         }

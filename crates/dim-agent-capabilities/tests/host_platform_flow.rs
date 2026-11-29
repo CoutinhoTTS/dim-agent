@@ -282,14 +282,16 @@ async fn spawn_isolates_the_environment_and_terminate_releases_the_tree() {
     });
     let cwd = std::env::temp_dir();
 
-    let mut tree = platform
-        .spawn_tree(ProcessSpec {
+    let mut tree = testing::spawn_tree(
+        &platform,
+        ProcessSpec {
             executable: "/bin/sh".into(),
             args: vec!["-c".into(), "env; cat".into()],
             cwd: cwd.clone(),
             env: env(&[("ONLY", "this")]),
-        })
-        .unwrap();
+        },
+    )
+    .unwrap();
     let mut output = String::new();
     tree.stdout().read_to_string(&mut output).await.unwrap();
     assert!(tree.wait().await.unwrap().success());
@@ -297,14 +299,16 @@ async fn spawn_isolates_the_environment_and_terminate_releases_the_tree() {
     assert!(!output.contains("HOME="), "{output}");
 
     let spawn_tree = || {
-        platform
-            .spawn_tree(ProcessSpec {
+        testing::spawn_tree(
+            &platform,
+            ProcessSpec {
                 executable: "/bin/sh".into(),
                 args: vec!["-c".into(), "sleep 100 & echo $!; wait".into()],
                 cwd: cwd.clone(),
                 env: vec![],
-            })
-            .unwrap()
+            },
+        )
+        .unwrap()
     };
     let grandchild = |tree: &mut ProcessTree| {
         let mut stdout = tree.stdout();
@@ -332,14 +336,16 @@ async fn spawn_isolates_the_environment_and_terminate_releases_the_tree() {
     drained(&mut stdout, pid).await;
 
     assert!(
-        platform
-            .spawn_tree(ProcessSpec {
+        testing::spawn_tree(
+            &platform,
+            ProcessSpec {
                 executable: "/bin/sh".into(),
                 args: vec!["-c".into(), "true".into()],
                 cwd: cwd.join("dim-missing-cwd-for-spawn"),
                 env: vec![],
-            })
-            .is_err()
+            }
+        )
+        .is_err()
     );
 }
 
@@ -472,33 +478,33 @@ async fn spawn_with_stdin_delivers_the_bytes_and_closes_the_pipe() {
     });
     let cwd = std::env::temp_dir();
     let payload = br#"{"hook_event_name":"Stop"}"#.to_vec();
-    let mut tree = platform
-        .spawn_with_stdin_process(
-            ProcessSpec {
-                executable: "/bin/sh".into(),
-                args: vec!["-c".into(), "cat; echo done".into()],
-                cwd: cwd.clone(),
-                env: vec![],
-            },
-            payload.clone(),
-        )
-        .unwrap();
+    let mut tree = testing::spawn_with_stdin_process(
+        &platform,
+        ProcessSpec {
+            executable: "/bin/sh".into(),
+            args: vec!["-c".into(), "cat; echo done".into()],
+            cwd: cwd.clone(),
+            env: vec![],
+        },
+        payload.clone(),
+    )
+    .unwrap();
     let mut output = String::new();
     tree.stdout().read_to_string(&mut output).await.unwrap();
     assert!(tree.wait().await.unwrap().success());
     assert_eq!(output, "{\"hook_event_name\":\"Stop\"}done\n");
 
-    let mut tree = platform
-        .spawn_with_stdin_process(
-            ProcessSpec {
-                executable: "/bin/sh".into(),
-                args: vec!["-c".into(), "echo ok".into()],
-                cwd,
-                env: vec![],
-            },
-            vec![b'x'; 4 * 1024 * 1024],
-        )
-        .unwrap();
+    let mut tree = testing::spawn_with_stdin_process(
+        &platform,
+        ProcessSpec {
+            executable: "/bin/sh".into(),
+            args: vec!["-c".into(), "echo ok".into()],
+            cwd,
+            env: vec![],
+        },
+        vec![b'x'; 4 * 1024 * 1024],
+    )
+    .unwrap();
     let mut output = String::new();
     tree.stdout().read_to_string(&mut output).await.unwrap();
     assert!(tree.wait().await.unwrap().success());
@@ -648,14 +654,16 @@ async fn a_confined_helper_reads_its_grants_and_writes_only_its_directory() {
     );
     let has_home = std::env::var_os("HOME").is_some();
 
-    let mut control = platform
-        .spawn_tree(ProcessSpec {
+    let mut control = testing::spawn_tree(
+        &platform,
+        ProcessSpec {
             executable: "/bin/sh".into(),
             args: vec!["-c".into(), script.clone().into()],
             cwd: write.clone(),
             env: vec![],
-        })
-        .unwrap();
+        },
+    )
+    .unwrap();
     let mut control_output = String::new();
     control
         .stdout()
@@ -723,14 +731,16 @@ async fn a_confined_helper_reads_its_grants_and_writes_only_its_directory() {
     let probe = format!(
         "if exec 3<>/dev/tcp/127.0.0.1/{port} 2>/dev/null; then echo tcp=yes; else echo tcp=no; fi\n"
     );
-    let mut control = platform
-        .spawn_tree(ProcessSpec {
+    let mut control = testing::spawn_tree(
+        &platform,
+        ProcessSpec {
             executable: bash.clone(),
             args: vec!["-c".into(), probe.clone().into()],
             cwd: write.clone(),
             env: vec![],
-        })
-        .unwrap();
+        },
+    )
+    .unwrap();
     let mut control_output = String::new();
     control
         .stdout()
@@ -1327,11 +1337,10 @@ async fn an_exec_resolves_a_command_only_the_toolchain_source_provides() {
         root: bin.parent().unwrap().to_path_buf(),
     };
     let platform = toolchain_platform(&[("PATH", "/usr/bin:/bin")], vec![installed]);
-    let (spec, _) = platform
-        .build_process_spec("command -v fixturetool", &base)
+    let (spec, _) = testing::build_process_spec(&platform, "command -v fixturetool", &base)
         .await
         .unwrap();
-    let mut tree = platform.spawn_tree(spec).unwrap();
+    let mut tree = testing::spawn_tree(&platform, spec).unwrap();
     let mut output = String::new();
     tree.stdout().read_to_string(&mut output).await.unwrap();
     assert!(tree.wait().await.unwrap().success());
@@ -1343,11 +1352,10 @@ async fn an_exec_resolves_a_command_only_the_toolchain_source_provides() {
         root: bin.parent().unwrap().to_path_buf(),
     };
     let platform = toolchain_platform(&[("PATH", shadow.to_str().unwrap())], vec![installed]);
-    let (spec, _) = platform
-        .build_process_spec("command -v fixturetool", &base)
+    let (spec, _) = testing::build_process_spec(&platform, "command -v fixturetool", &base)
         .await
         .unwrap();
-    let mut tree = platform.spawn_tree(spec).unwrap();
+    let mut tree = testing::spawn_tree(&platform, spec).unwrap();
     let mut output = String::new();
     tree.stdout().read_to_string(&mut output).await.unwrap();
     assert!(tree.wait().await.unwrap().success());

@@ -609,8 +609,7 @@ async fn exec_and_external_shell_callers_use_live_shell_preferences() {
     let platform = harness.root.get::<HostPlatform>().unwrap();
     let session = harness.session().await;
 
-    let refusal = platform
-        .build_process_spec("true", &harness.cwd)
+    let refusal = platform_testing::build_process_spec(&platform, "true", &harness.cwd)
         .await
         .err()
         .unwrap();
@@ -624,13 +623,12 @@ async fn exec_and_external_shell_callers_use_live_shell_preferences() {
         )
         .unwrap();
         let command = "printf '%s' \"$0\"";
-        let (spec, shell) = platform
-            .build_process_spec(command, &harness.cwd)
+        let (spec, shell) = platform_testing::build_process_spec(&platform, command, &harness.cwd)
             .await
             .unwrap();
         assert_eq!(spec.executable, PathBuf::from(executable));
         assert_eq!(shell.executable_path, spec.executable);
-        let mut process = platform.spawn_tree(spec).unwrap();
+        let mut process = platform_testing::spawn_tree(&platform, spec).unwrap();
         let mut output = Vec::new();
         process.stdout().read_to_end(&mut output).await.unwrap();
         assert!(process.wait().await.unwrap().success());
@@ -654,8 +652,7 @@ async fn exec_and_external_shell_callers_use_live_shell_preferences() {
     std::fs::write(&config, r#"{"version":1,"executablePath":"/missing/sh"}"#).unwrap();
     let marker = harness.cwd.join("must-not-run");
     let command = "touch must-not-run";
-    let refusal = platform
-        .build_process_spec(command, &harness.cwd)
+    let refusal = platform_testing::build_process_spec(&platform, command, &harness.cwd)
         .await
         .err()
         .unwrap();

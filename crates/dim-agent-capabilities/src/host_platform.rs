@@ -875,8 +875,7 @@ impl HostPlatform {
         command
     }
     /// Starts `spec` as the root of its own process tree.
-    #[service(skip)]
-    pub fn spawn_tree(&self, spec: ProcessSpec) -> io::Result<ProcessTree> {
+    fn spawn_tree(&self, spec: ProcessSpec) -> io::Result<ProcessTree> {
         ProcessTree::spawn(Self::command(&spec, Stdio::null()))
     }
     /// [`Self::spawn_tree`] with standard input connected to a pipe.
@@ -1087,8 +1086,7 @@ impl HostPlatform {
         })
     }
 
-    #[service(skip)]
-    pub fn spawn_with_stdin_process(
+    fn spawn_with_stdin_process(
         &self,
         spec: ProcessSpec,
         stdin: Vec<u8>,
@@ -2135,7 +2133,7 @@ impl HostPlatform {
 
     /// Builds a command with the current exec shell and returns that same shell.
     /// Tool policies and cwd argument resolution belong to the caller.
-    pub async fn build_process_spec(
+    async fn build_process_spec(
         &self,
         command: &str,
         cwd: &Path,
@@ -2380,7 +2378,11 @@ fn compose_path(host: &[String], base: &OsStr, directories: &[PathBuf], windows:
 /// Appends the toolchain directories to the child environment's `PATH`; the
 /// PowerShell and cmd shells, and every process they start, resolve commands
 /// from it. Their separator is `;`.
-fn append_toolchain_path(env: &mut Vec<(OsString, OsString)>, directories: &[PathBuf], windows: bool) {
+fn append_toolchain_path(
+    env: &mut Vec<(OsString, OsString)>,
+    directories: &[PathBuf],
+    windows: bool,
+) {
     if directories.is_empty() {
         return;
     }
@@ -4077,7 +4079,7 @@ impl HostPlatform {
     }
 
     /// Starts `spec` as the root of a PTY process tree.
-    pub fn spawn_pty(&self, spec: ProcessSpec, size: PtySize) -> io::Result<PtyProcessTree> {
+    fn spawn_pty(&self, spec: ProcessSpec, size: PtySize) -> io::Result<PtyProcessTree> {
         let pty_system = portable_pty::native_pty_system();
         let pty = pty_system
             .openpty(portable_pty::PtySize {
