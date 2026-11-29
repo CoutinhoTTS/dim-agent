@@ -446,7 +446,9 @@ pub struct WaitReply {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub signal: Option<String>,
     pub duration_ms: u64,
-    pub output_path: String,
+    /// The capture path; absent for a piped stdout.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_path: Option<String>,
     pub output_bytes: u64,
     pub output_truncated: bool,
     pub preview: String,
@@ -1308,23 +1310,6 @@ impl HostPlatform {
                 "execution paths must be absolute".into(),
             ));
         }
-        let mut spec = match (request.program, request.command.is_empty()) {
-            (Some(program), true) if !program.is_empty() => self
-                .direct_process_spec(&program, &request.args, &cwd)
-                .await
-                .map_err(Self::process_error)?,
-            (None, false) => {
-                self.build_process_spec(&request.command, &cwd)
-                    .await
-                    .map_err(Self::process_error)?
-                    .0
-            }
-            _ => {
-                return Err(HostPlatformError::Invalid(
-                    "name either a shell command or a program with arguments".into(),
-                ));
-            }
-        };
         let path_value = request
             .env
             .iter()
@@ -1337,6 +1322,23 @@ impl HostPlatform {
                     .remove_env_prefixes
                     .iter()
                     .any(|prefix| env_name_has_prefix(OsStr::new("PATH"), prefix)));
+        let mut spec = match (request.program, request.command.is_empty()) {
+            (Some(program), true) if !program.is_empty() => self
+                .direct_process_spec(&program, &request.args, &cwd)
+                .await
+                .map_err(Self::process_error)?,
+            (None, false) => {
+                self.build_process_spec_inner(&request.command, &cwd, !path_removed)
+                    .await
+                    .map_err(Self::process_error)?
+                    .0
+            }
+            _ => {
+                return Err(HostPlatformError::Invalid(
+                    "name either a shell command or a program with arguments".into(),
+                ));
+            }
+        };
         spec.env.retain(|(name, _)| {
             !request.env.keys().any(|key| env_name_eq(name, key))
                 && !request
@@ -2151,7 +2153,7 @@ impl HostPlatform {
         let Some(source) = self.toolchain.as_ref() else {
             return Vec::new();
         };
-        let reply = match source.list() {
+        let reply = match source.list(crate::port_faces::Empty {}) {
             Ok(reply) => reply,
             Err(error) => {
                 tracing::warn!(%error, "the installed runtimes cannot cross as data");
@@ -2193,6 +2195,15 @@ impl HostPlatform {
         command: &str,
         cwd: &Path,
     ) -> Result<(ProcessSpec, ExecShellRuntime), ProcessSpecError> {
+        self.build_process_spec_inner(command, cwd, true).await
+    }
+
+    async fn build_process_spec_inner(
+        &self,
+        command: &str,
+        cwd: &Path,
+        prepend_path: bool,
+    ) -> Result<(ProcessSpec, ExecShellRuntime), ProcessSpecError> {
         let shell = match self.exec_shell().await {
             ShellStatus::Available(shell) => shell,
             ShellStatus::Unavailable { code, reason } => {
@@ -2224,20 +2235,24 @@ impl HostPlatform {
             .map(|toolchain| toolchain.bin)
             .collect();
         let command = if kind == ShellKind::Posix {
-            prepend_runtime_path(
-                command,
-                &env,
-                self,
-                Path::new(&shell.executable_path),
-                shell.edition,
-                cwd,
-                &toolchain,
-            )
-            .await
-            .map_err(|reason| ProcessSpecError {
-                code: "EXEC_SHELL_PATH_MAPPING_FAILED",
-                reason,
-            })?
+            if prepend_path {
+                prepend_runtime_path(
+                    command,
+                    &env,
+                    self,
+                    Path::new(&shell.executable_path),
+                    shell.edition,
+                    cwd,
+                    &toolchain,
+                )
+                .await
+                .map_err(|reason| ProcessSpecError {
+                    code: "EXEC_SHELL_PATH_MAPPING_FAILED",
+                    reason,
+                })?
+            } else {
+                command.to_owned()
+            }
         } else {
             append_toolchain_path(&mut env, &toolchain, true);
             command.to_owned()

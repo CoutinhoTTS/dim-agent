@@ -141,7 +141,7 @@ fn missing_reply(output_path: &str) -> WaitReply {
         exit_code: None,
         signal: None,
         duration_ms: 0,
-        output_path: output_path.to_owned(),
+        output_path: Some(output_path.to_owned()),
         output_bytes: 0,
         output_truncated: false,
         preview: String::new(),

@@ -142,6 +142,9 @@ struct ShellInput {
     generation: CancellationToken,
     /// Run tasks, owned by this generation rather than by their calls.
     runs: TaskTracker,
+    /// Orders a launch against the generation's close: the winner decides
+    /// whether the run starts at all. Lock order is launch, then registry.
+    launch: tokio::sync::Mutex<()>,
     registry: Mutex<Registry>,
 }
 
@@ -170,6 +173,7 @@ fn spawn_failed(error: HostPlatformError) -> RpcError {
             "shell_unavailable",
             format!("EXEC_SHELL_PATH_MAPPING_FAILED: {reason}"),
         ),
+        HostPlatformError::Cancelled => RpcError::interrupted(),
         other => refused("spawn_failed", format!("Failed to spawn process: {other}")),
     }
 }
@@ -390,6 +394,10 @@ impl ShellInput {
             _ = cancel.cancelled() => return Err(RpcError::interrupted()),
             _ = prepared => {}
         }
+        let launch = self.launch.lock().await;
+        if self.runs.is_closed() {
+            return Err(RpcError::interrupted());
+        }
         let host_task_id = format!("shell-{}-{}", self.identity.session_id(), p.run_id);
         let request = SpawnRequest {
             task_id: host_task_id.clone(),
@@ -491,6 +499,7 @@ impl ShellInput {
             ended.cancel();
             return Err(RpcError::interrupted());
         }
+        drop(launch);
         tokio::select! {
             reply = reply => reply.unwrap_or_else(|_| Err(RpcError::interrupted())),
             // An Rpc reload or this provider's unload ends only the wait; the
@@ -849,11 +858,13 @@ impl DynPlugin for ShellInputPlugin {
                 identity,
                 generation: ctx.cancellation_token(),
                 runs: TaskTracker::new(),
+                launch: tokio::sync::Mutex::new(()),
                 registry: Mutex::default(),
             });
             let owner = shell.clone();
             ctx.effect(move || async move {
                 {
+                    let _launch = owner.launch.lock().await;
                     let _registry = owner.registry.lock().unwrap();
                     owner.runs.close();
                 }

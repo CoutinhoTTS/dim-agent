@@ -295,35 +295,19 @@ impl HostPlatform {
         let stop_pumps = CancellationToken::new();
         let stdout = tree.stdout();
         let stderr_pipe = tree.stderr();
-        let mut pumps = Vec::new();
-        match &pipe {
-            Some(pipe) => pumps.push(tokio::spawn(pump_pipe(
-                stdout,
-                pipe.clone(),
-                stop_pumps.clone(),
-            ))),
-            None => pumps.push(tokio::spawn(pump(
-                stdout,
-                output.clone(),
-                stop_pumps.clone(),
-            ))),
-        }
-        match stderr_tail {
-            Some(tail) => pumps.push(tokio::spawn(pump_tail(
-                stderr_pipe,
-                tail,
-                stop_pumps.clone(),
-            ))),
-            None => pumps.push(tokio::spawn(pump(
-                stderr_pipe,
-                output.clone(),
-                stop_pumps.clone(),
-            ))),
-        }
+        let stdout_pump = match &pipe {
+            Some(pipe) => tokio::spawn(pump_pipe(stdout, pipe.clone(), stop_pumps.clone())),
+            None => tokio::spawn(pump(stdout, output.clone(), stop_pumps.clone())),
+        };
+        let stderr_pump = match stderr_tail {
+            Some(tail) => tokio::spawn(pump_tail(stderr_pipe, tail, stop_pumps.clone())),
+            None => tokio::spawn(pump(stderr_pipe, output.clone(), stop_pumps.clone())),
+        };
         let running = RunningCommand {
             tree,
             stop_pumps,
-            pumps,
+            stdout_pump: Some(stdout_pump),
+            stderr_pump: Some(stderr_pump),
             output: output.clone(),
             pipe,
         };
@@ -465,7 +449,8 @@ impl CommandTask {
 struct RunningCommand {
     tree: ProcessTree,
     output: Arc<Output>,
-    pumps: Vec<JoinHandle<()>>,
+    stdout_pump: Option<JoinHandle<()>>,
+    stderr_pump: Option<JoinHandle<()>>,
     stop_pumps: CancellationToken,
     pipe: Option<Arc<PipeBuffer>>,
 }
@@ -523,22 +508,33 @@ impl RunningCommand {
         kill: &CancellationToken,
         shutdown: &CancellationToken,
     ) -> Settled {
-        let mut pumps = std::mem::take(&mut self.pumps);
-        let mut drained = Box::pin(futures_util::future::join_all(pumps.iter_mut()));
-        tokio::select! {
-            biased;
-            _ = &mut drained => {}
-            _ = kill.cancelled() => {
-                self.stop_pumps.cancel();
-                drained.await;
+        let stdout = self.stdout_pump.take();
+        let stderr = self.stderr_pump.take();
+        if self.pipe.is_some() && drain_stdout {
+            if let Some(pump) = stdout {
+                self.drain_stdout(pump, kill, shutdown).await;
             }
-            _ = shutdown.cancelled() => {
-                self.stop_pumps.cancel();
-                drained.await;
+            if let Some(pump) = stderr {
+                self.drain_stderr(pump, kill, shutdown).await;
             }
-            _ = tokio::time::sleep(EXIT_STDIO_GRACE), if !(self.pipe.is_some() && drain_stdout) => {
-                self.stop_pumps.cancel();
-                drained.await;
+        } else {
+            let pumps: Vec<JoinHandle<()>> = [stdout, stderr].into_iter().flatten().collect();
+            let mut drained = Box::pin(futures_util::future::join_all(pumps));
+            tokio::select! {
+                biased;
+                _ = &mut drained => {}
+                _ = kill.cancelled() => {
+                    self.stop_pumps.cancel();
+                    drained.await;
+                }
+                _ = shutdown.cancelled() => {
+                    self.stop_pumps.cancel();
+                    drained.await;
+                }
+                _ = tokio::time::sleep(EXIT_STDIO_GRACE) => {
+                    self.stop_pumps.cancel();
+                    drained.await;
+                }
             }
         }
         if let Some(pipe) = &self.pipe {
@@ -565,6 +561,56 @@ impl RunningCommand {
             preview_truncated,
             inline: capture.inline.clone(),
             failure: capture.failure.clone(),
+        }
+    }
+
+    /// A piped stdout whose child exited must reach its slow reader; only an
+    /// explicit kill or shutdown cuts it short.
+    async fn drain_stdout(
+        &self,
+        pump: JoinHandle<()>,
+        kill: &CancellationToken,
+        shutdown: &CancellationToken,
+    ) {
+        let mut pump = Box::pin(pump);
+        tokio::select! {
+            biased;
+            _ = &mut pump => {}
+            _ = kill.cancelled() => {
+                self.stop_pumps.cancel();
+                let _ = pump.await;
+            }
+            _ = shutdown.cancelled() => {
+                self.stop_pumps.cancel();
+                let _ = pump.await;
+            }
+        }
+    }
+
+    /// The stderr tail keeps the exit grace so a descendant holding the pipe
+    /// cannot hold the terminal.
+    async fn drain_stderr(
+        &self,
+        pump: JoinHandle<()>,
+        kill: &CancellationToken,
+        shutdown: &CancellationToken,
+    ) {
+        let mut pump = Box::pin(pump);
+        tokio::select! {
+            biased;
+            _ = &mut pump => {}
+            _ = kill.cancelled() => {
+                self.stop_pumps.cancel();
+                let _ = pump.await;
+            }
+            _ = shutdown.cancelled() => {
+                self.stop_pumps.cancel();
+                let _ = pump.await;
+            }
+            _ = tokio::time::sleep(EXIT_STDIO_GRACE) => {
+                self.stop_pumps.cancel();
+                let _ = pump.await;
+            }
         }
     }
 }

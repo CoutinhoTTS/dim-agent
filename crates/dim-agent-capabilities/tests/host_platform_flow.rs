@@ -1697,9 +1697,9 @@ async fn the_host_platform_service_serves_a_shell() {
     assert_eq!(terminal.status, WaitStatus::Exited);
     assert_eq!(terminal.exit_code, Some(7));
     assert!(terminal.preview.contains("hi"));
-    assert!(std::path::Path::new(&terminal.output_path).exists());
+    assert!(std::path::Path::new(terminal.output_path.as_deref().unwrap()).exists());
     assert!(
-        std::fs::read_to_string(&terminal.output_path)
+        std::fs::read_to_string(terminal.output_path.as_deref().unwrap())
             .unwrap()
             .contains("hi")
     );
@@ -1707,7 +1707,7 @@ async fn the_host_platform_service_serves_a_shell() {
     {
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(
-            std::fs::metadata(&terminal.output_path)
+            std::fs::metadata(terminal.output_path.as_deref().unwrap())
                 .unwrap()
                 .permissions()
                 .mode()
@@ -1742,7 +1742,7 @@ async fn the_host_platform_service_serves_a_shell() {
         })
         .await
         .unwrap();
-    assert!(std::path::Path::new(&terminal.output_path).exists());
+    assert!(std::path::Path::new(terminal.output_path.as_deref().unwrap()).exists());
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -3892,5 +3892,187 @@ async fn a_capture_reads_a_large_burst() {
     }
     assert_eq!(total, 10_000_000);
     platform.settle(TaskRequest { task_id }).await.unwrap();
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+#[tokio::test]
+async fn a_tail_with_a_piped_stdout_does_not_wait_for_a_descendant() {
+    let base = std::env::temp_dir().join(unique("dim-pipe-tail-descendant"));
+    std::fs::create_dir_all(&base).unwrap();
+    let platform = testing::current(ShellStatus::Unavailable {
+        code: "test",
+        reason: String::new(),
+    });
+    let task_id = "pipe-tail".to_owned();
+    platform
+        .spawn(
+            SpawnRequest {
+                task_id: task_id.clone(),
+                command: String::new(),
+                program: Some("/bin/sh".into()),
+                args: vec!["-c".into(), "sleep 5 >/dev/null & printf out".into()],
+                cwd: path_string(&base),
+                workspace: path_string(&base),
+                roots: Vec::new(),
+                output_dir: path_string(&base),
+                timeout_ms: None,
+                confine: SpawnConfine::None,
+                stdin: SpawnStdin::Null,
+                stdout: StdoutSink::Pipe,
+                stderr: StderrSink::Tail { bytes: 1024 },
+                env: Default::default(),
+                remove_env_prefixes: Vec::new(),
+            },
+            never_cancelled(),
+        )
+        .await
+        .unwrap();
+    let output = read_pipe(&platform, &task_id).await;
+    assert_eq!(output, b"out");
+    let reply = tokio::time::timeout(
+        Duration::from_secs(2),
+        platform.wait(
+            WaitRequest {
+                task_id: task_id.clone(),
+                timeout_ms: None,
+            },
+            never_cancelled(),
+        ),
+    )
+    .await
+    .expect("the stderr tail keeps the exit grace")
+    .unwrap();
+    assert_eq!(reply.status, WaitStatus::Exited);
+    assert!(reply.output_path.is_none());
+    platform.settle(TaskRequest { task_id }).await.unwrap();
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+#[tokio::test]
+async fn an_exactly_full_first_tail_is_not_truncated() {
+    let base = std::env::temp_dir().join(unique("dim-stderr-exact"));
+    std::fs::create_dir_all(&base).unwrap();
+    let platform = testing::current(ShellStatus::Unavailable {
+        code: "test",
+        reason: String::new(),
+    });
+    let task_id = "exact".to_owned();
+    platform
+        .spawn(
+            SpawnRequest {
+                task_id: task_id.clone(),
+                command: String::new(),
+                program: Some("/bin/sh".into()),
+                args: vec![
+                    "-c".into(),
+                    "dd if=/dev/zero bs=8192 count=1 1>&2 2>/dev/null".into(),
+                ],
+                cwd: path_string(&base),
+                workspace: path_string(&base),
+                roots: Vec::new(),
+                output_dir: path_string(&base),
+                timeout_ms: None,
+                confine: SpawnConfine::None,
+                stdin: SpawnStdin::Null,
+                stdout: StdoutSink::Capture,
+                stderr: StderrSink::Tail { bytes: 8192 },
+                env: Default::default(),
+                remove_env_prefixes: Vec::new(),
+            },
+            never_cancelled(),
+        )
+        .await
+        .unwrap();
+    platform
+        .wait(
+            WaitRequest {
+                task_id: task_id.clone(),
+                timeout_ms: None,
+            },
+            never_cancelled(),
+        )
+        .await
+        .unwrap();
+    let tail = platform
+        .stderr_tail(StderrTailRequest {
+            task_id: task_id.clone(),
+            limit: Some(8192),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        base64::engine::general_purpose::STANDARD
+            .decode(tail.data)
+            .unwrap()
+            .len(),
+        8192
+    );
+    assert!(!tail.truncated, "nothing was dropped");
+    platform.settle(TaskRequest { task_id }).await.unwrap();
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+#[tokio::test]
+async fn a_removed_path_skips_the_shell_prelude() {
+    let base = std::env::temp_dir().join(unique("dim-path-shell-removed"));
+    std::fs::create_dir_all(&base).unwrap();
+    let runtime = base.join("runtimes/removed/bin");
+    std::fs::create_dir_all(&runtime).unwrap();
+    let platform = toolchain_platform(
+        &[("PATH", "/usr/bin:/bin")],
+        vec![InstalledToolchain {
+            bin: runtime.clone(),
+            root: runtime.parent().unwrap().to_path_buf(),
+        }],
+    );
+    for (task_id, env, prefixes) in [
+        (
+            "shell-unset",
+            [("PATH".to_owned(), None)].into(),
+            Vec::new(),
+        ),
+        ("shell-prefix", Default::default(), vec!["PATH".to_owned()]),
+    ] {
+        let task_id = task_id.to_owned();
+        platform
+            .spawn(
+                SpawnRequest {
+                    task_id: task_id.clone(),
+                    command: "printf '%s' \"$PATH\"".into(),
+                    program: None,
+                    args: Vec::new(),
+                    cwd: path_string(&base),
+                    workspace: path_string(&base),
+                    roots: Vec::new(),
+                    output_dir: path_string(&base),
+                    timeout_ms: None,
+                    confine: SpawnConfine::None,
+                    stdin: SpawnStdin::Null,
+                    stdout: StdoutSink::Capture,
+                    stderr: StderrSink::Merge,
+                    env,
+                    remove_env_prefixes: prefixes,
+                },
+                never_cancelled(),
+            )
+            .await
+            .unwrap();
+        let reply = platform
+            .wait(
+                WaitRequest {
+                    task_id: task_id.clone(),
+                    timeout_ms: None,
+                },
+                never_cancelled(),
+            )
+            .await
+            .unwrap();
+        let text = reply.text.as_deref().unwrap_or_default();
+        assert!(
+            !text.contains(runtime.to_string_lossy().as_ref()),
+            "the shell prelude must not add the managed runtime after removal: {text}"
+        );
+        platform.settle(TaskRequest { task_id }).await.unwrap();
+    }
     std::fs::remove_dir_all(base).unwrap();
 }

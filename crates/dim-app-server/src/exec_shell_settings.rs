@@ -77,7 +77,10 @@ impl DynPlugin for ExecShellSettingsPlugin {
                                 let _: Empty = params(value)?;
                                 reply(
                                     settings
-                                        .read(cancelled_fn(&stopping))
+                                        .read(
+                                            dim_agent_capabilities::Empty {},
+                                            cancelled_fn(&stopping),
+                                        )
                                         .await
                                         .map_err(shell_failed)?,
                                 )

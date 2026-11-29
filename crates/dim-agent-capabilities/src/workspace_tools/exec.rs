@@ -1660,6 +1660,7 @@ fn settled_from_reply(reply: &WaitReply) -> (Settled, Option<CommandExit>) {
             .text
             .is_none()
             .then(|| reply.output_path.clone())
+            .flatten()
             .filter(|path| std::path::Path::new(path).exists()),
         output_bytes: reply.output_bytes,
         truncated: reply.output_truncated,

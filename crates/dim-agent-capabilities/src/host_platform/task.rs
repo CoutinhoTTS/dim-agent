@@ -202,7 +202,7 @@ impl TaskRecord {
             exit_code,
             signal,
             duration_ms,
-            output_path: output.path,
+            output_path: (!output.path.is_empty()).then_some(output.path),
             output_bytes: output.bytes,
             output_truncated: output.truncated,
             preview: output.preview,

@@ -72,10 +72,10 @@ fn never_callback() -> RpcValue {
     RpcValue::callback(move |_| Ok(pending.clone()))
 }
 
-/// What a zero-argument operation of the face `name` answers.
+/// What an operation of the face `name` answers to the empty request.
 async fn wire_without_request<T: DeserializeOwned>(root: &Ctx, name: &str, method: &str) -> T {
     let reply = match face(root, name)
-        .invoke(method, RpcValue::List(Vec::new()))
+        .invoke(method, serde_json::json!([{}]).into())
         .unwrap_or_else(|error| panic!("{name}.{method}: {error}"))
     {
         RpcValue::Reference(reply) if reply.is_future() => reply
@@ -141,7 +141,10 @@ async fn the_installed_runtimes_answer_the_same_through_the_binding_and_the_face
     let binding = root.get::<ToolchainSourceHost>().unwrap();
     let listed =
         wire_without_request::<ToolchainSourceReply>(&root, "toolchainSourceHost", "list").await;
-    assert_eq!(binding.list().unwrap(), listed);
+    assert_eq!(
+        binding.list(dim_agent_capabilities::Empty {}).unwrap(),
+        listed
+    );
     assert_eq!(
         listed,
         ToolchainSourceReply {
@@ -177,7 +180,11 @@ async fn a_runtime_whose_path_cannot_cross_is_left_out_and_the_others_still_list
     ];
     dim_agent_capabilities::toolchain::provide(&root, &ToolchainSourceHost::fixed(installed))
         .unwrap();
-    let listed = root.get::<ToolchainSourceHost>().unwrap().list().unwrap();
+    let listed = root
+        .get::<ToolchainSourceHost>()
+        .unwrap()
+        .list(dim_agent_capabilities::Empty {})
+        .unwrap();
     assert_eq!(
         listed.toolchains,
         [ToolchainView {
@@ -653,6 +660,7 @@ async fn abandoning_each_prompt_override_face_cancels_its_owner_read() {
 async fn the_exec_shell_preference_answers_through_the_face() {
     let dir = std::env::temp_dir().join(format!("dim-exec-shell-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
+    let dir = dir.canonicalize().unwrap();
     let root = Ctx::root().unwrap();
     let plugin = root.plugin(FileStoragePlugin::new(vec![dir.clone()]));
     let mut status = plugin.watch();
@@ -690,11 +698,14 @@ async fn the_exec_shell_preference_answers_through_the_face() {
             }) as rutis::host::BoxFuture<'static, Result<(), rutis::Error>>
         })
     };
-    let read = binding.read(never()).await.unwrap();
+    let read = binding
+        .read(dim_agent_capabilities::Empty {}, never())
+        .await
+        .unwrap();
     let wire_read = call_args(
         &face(&root, "execShellSettingsHost"),
         "read",
-        vec![never_callback()],
+        vec![serde_json::json!({}).into(), never_callback()],
     )
     .await
     .unwrap();

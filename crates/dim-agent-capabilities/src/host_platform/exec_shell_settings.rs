@@ -152,6 +152,7 @@ impl ExecShellSettingsHost {
     /// running shells.
     pub async fn read(
         &self,
+        _request: crate::port_faces::Empty,
         cancelled: crate::host::CancelledFn,
     ) -> Result<ExecShellSettings, ExecShellSettingsError> {
         let (storage, root, relative) = self

@@ -375,21 +375,21 @@ shell.stop   reaches the runId before the lock: remembered; the second admission
              starts and the run replies stopped
 ```
 
-`spawn` 持有登记表的 std 互斥锁，因此 `shell.list` 从不显示尚未启动的运行，`shell.stop` 也不会错过已启动的运行；卸载清理函数在同一把锁内关闭任务跟踪器，因此跟踪器关闭后不会再有运行启动。持锁期间没有 await：并发的 `shell.list` 或 `shell.stop` 最多等一次 fork 和 exec。构造命令期间开始关闭的 Session 在第二次准入时被拒绝（`session_closed`），不会启动一个马上就会被 `closing()` 终止的命令。
+登记项在 host 启动进程之前写入它的 std 互斥锁，因此 `shell.list` 从准入时就能看到运行，`shell.stop` 也不会错过已启动的运行；启动失败会撤回登记项。`shell.run` 从第二次准入到 `spawn` 返回、supervisor 注册完成之间持有一把异步 launch gate；卸载清理函数在关闭任务跟踪器之前拿同一把 gate。先拿到 gate 的关闭会先关闭跟踪器，于是运行看到 `runs.is_closed()`，什么都不启动。先拿到 gate 的 launch 会让关闭等 supervisor 注册，然后由本代取消经 kill/wait/settle 结束运行。锁顺序是 launch gate，然后 registry。`spawn(request, cancelled)` 另在命令构造和隔离准备之后、写记录和启动进程之前检查本代与 Session 关闭；被取消的等待返回 `operation_interrupted`。持 registry 锁期间没有 await。构造命令期间开始关闭的 Session 在第二次准入时被拒绝（`session_closed`），不会启动一个马上就会被 `closing()` 终止的命令。
 
 ### A.5 对其他插件的改动
 
 **Rpc：Session 方法的逐次调用进度**（[overview B.2](../overview.md#b2-app-server-进程插件) Rpc 行，`callChannel`）。`shell.run` 在命令运行期间流式发送输出（A7）。session-boundary A.2 已定义做法：方法声明 `progress`，提供方在所服务的调用上发送进度数据，Rpc 以 `management.progress {id, method, data}` 发给调用方连接，排在回复之前，断开后丢弃。按 [#125](https://github.com/arcships/dim/pull/125) 的决定，C1（[#47](https://github.com/arcships/dim/issues/47)）包含它，[#83](https://github.com/arcships/dim/pull/83) 把它实现为处理函数的 `Progress` 参数，ShellInput 是第一个使用者。#83 的评审要求进度尽力送达：背压时 Rpc 丢弃进度而不关闭连接，回复仍会送达。单条进度仍须放得进 Rpc 的 16 MiB 单帧，ShellInput 的 64 KiB 上限保证这一点（A.1）。只需要 `progress`，不需要 `notify`、`closed` 或 `takeFinalReply`。已否决：Session 广播通知（C6 把进程级状态的已提交变更发给 Session 的每个客户端，而命令输出是一次调用的回复数据）；`shell.output` 之类的轮询方法（在契约之外多一条路径，并增加延迟）；只在退出时输出。
 
-**HostPlatform：命令构造器与输出规则**（S7，[#52](https://github.com/arcships/dim/issues/52)；[overview B.1](../overview.md#b1-session-与分支-capability) HostPlatform 行）。ShellInput 不自己构造 argv，也不复制 `exec` 的任何规则。它需要 S7 提供：
+**HostPlatform：命令构造与输出规则**（S7，[#52](https://github.com/arcships/dim/issues/52)；[overview B.1](../overview.md#b1-session-与分支-capability) HostPlatform 行）。ShellInput 不自己构造 argv，也不复制 `exec` 的任何规则。`spawn` 提供它们：
 
 | # | 需要 | 原因 |
 | --- | --- | --- |
-| H1 | 一个由 `exec` 和 ShellInput 共用的公开构造器，把命令文本和工作目录变成 `exec` 现在 spawn 的 `ProcessSpec`：exec shell 的可执行文件、各 shell 的参数、强制环境变量、POSIX shell 的运行时 `PATH` 前缀（含 Git Bash 路径映射），以及拒绝 shell 无法使用的工作目录（网络共享上的 Command Prompt）。`exec` 工具自己的策略留在 `exec`：拒绝后台 `&`、拒绝重度搜索、超时和 `cwd` 参数 | `!` 按 `exec` 的方式运行命令 |
-| H2 | 拒绝以数据返回，带代码和原因：`EXEC_SHELL_UNAVAILABLE`、`EXEC_SHELL_CONFIG_INVALID` 以及构造器的其他拒绝 | ShellInput 以该原因报告 `shell_unavailable` |
-| H3 | `exec` 的输出规则与构造器一起公开：单个管道的增量解码器（一次读取末尾不完整的字符等下一次读取；无效字节解码为 `<0xNN>`）、去除控制字符、50 KiB 以内的最后 2000 行，以及根进程退出后的读取宽限期 | 客户端和模型看到的文本与 `exec` 产出的相同 |
+| H1 | `spawn` 完全按 `exec` 的方式构造命令：exec shell 的可执行文件、各 shell 的参数、强制环境变量、POSIX shell 的运行时 `PATH` 前缀（含 Git Bash 路径映射），以及拒绝 shell 无法使用的工作目录（网络共享上的 Command Prompt）。`exec` 工具自己的策略留在 `exec`：拒绝后台 `&`、拒绝重度搜索、超时和 `cwd` 参数 | `!` 按 `exec` 的方式运行命令 |
+| H2 | 拒绝以带代码和原因的 `HostPlatformError` 返回：`ExecShellUnavailable`、`ExecShellConfigInvalid`、`CwdNotFound` 以及构造器的其他拒绝 | ShellInput 以该原因报告 `shell_unavailable` 或 `spawn_failed` |
+| H3 | host 持有输出：`wait` 给出有界预览和终态，`output` 给出游标之后的分页文本，`tail` 给出有界尾部，全部使用 `exec` 的增量解码器、控制字符去除和 50 KiB 以内的最后 2000 行 | 客户端和模型看到的文本与 `exec` 产出的相同 |
 
-H1 到 H3 阻塞 ShellInput。S7 的另一半，即每次 spawn 时读取 exec shell 配置（ADR 002"现有插件"），不阻塞它：ShellInput 每次运行都调用构造器，因此总是使用构造器返回的 shell。S7 导出了解码器、`sanitize`、`truncate_preview` 和读取宽限。其余辅助函数由 ShellInput 的实现在 `workspace_tools::exec` 中公开，不改行为，也不复制：`tail_bytes` 和 `signal_name` 原样公开，`capture_preview` 改为作用于预览缓冲区的函数，`pump` 改为写入 `OutputSink`，`exec` 的输出（含文件转存）也实现它。
+H1 到 H3 阻塞 ShellInput。exec shell 配置由 `spawn` 在每次运行时读取（ADR 002"现有插件"），因此 ShellInput 使用 owner 解析出的 shell。ShellInput 不再持有进程树、管道泵或解码器；它启动 host 任务，通过 `output` 读取进度，并从 `wait` 取得结果。
 
 **Rpc 与 Session 门面：C1**（[#47](https://github.com/arcships/dim/issues/47)、[#83](https://github.com/arcships/dim/pull/83)）。除已合入的契约和 #83 的尽力送达进度外没有需求：`sessionMethods` 中的命名空间 `shell`、经 Session 分发（恢复已卸载的 Session）、该 Session 没有部分注册 `shell` 时 `unknown_method`、`shell` 已撤回且 ShellInput 正在启动或重载时 `service_reloading`，以及带 `report` 中断的调用归属（session-boundary A.1）。按 #83 的实现，接纳调用的 Rpc 装载卸载时调用的取消令牌触发，Rpc 卸载会等到调用了结；ShellInput 的处理函数在该令牌触发时返回（A.4 两种取消）。
 
@@ -515,7 +515,7 @@ ShellInput 用 Rust 实现，为 dim-agent-capabilities 的 `shell_input` 模块
 | 命名空间 `shell` | 在 `Keyed<SessionMethods>` 依赖（`dim_agent_capabilities::methods`）上调用 `methods.register(ctx, "shell", declarations, handler)`，在 `apply` 中于 ShellInput 自己的 effect 之后调用，因此它的卸载 effect 先运行。`declarations` 为 `MethodDecl { progress: true, ..MethodDecl::new("shell.run", true, Interruption::Report) }`、`MethodDecl::new("shell.stop", true, Interruption::Report)` 和 `MethodDecl::new("shell.list", false, Interruption::Report)` |
 | 处理函数 | 一个 `Handler`，以方法名、参数、调用的 `CancellationToken`（A.4 两种取消）和它的 `Progress` 调用，返回 `Result<Value, RpcError>` 的 future。自己的错误用 `RpcError::app(-32000, "shell_busy", ..)` 等，`invalid_params` 用 `RpcError::invalid`；运行时门面的错误用 `?` 转换（`From<AgentError> for RpcError`） |
 | 进度 | 处理函数的 `Progress` 参数：`progress.send(json!({"text": text}))`，有略去的字节时加上 `"skipped"`。运行任务持有它的克隆；回复之后的发送被丢弃 |
-| 命令构造 | `HostPlatform::spawn(SpawnRequest)` 从 `command` 与 `cwd` 构造命令、自行读取当前 shell，返回 `SpawnReply { taskId, outputPath }` 或 `HostPlatformError`（`shell_unavailable`、`spawn_failed`）。准备阶段与调用的取消令牌竞争 |
+| 命令构造 | `HostPlatform::spawn(SpawnRequest, cancelled)` 从 `command` 与 `cwd` 构造命令、自行读取当前 shell，返回 `SpawnReply { taskId, outputPath }` 或 `HostPlatformError`（`shell_unavailable`、`spawn_failed`）。准备完成后、写记录和 fork 前检查 `cancelled`；close 与 launch 由 ShellInput 的 launch gate 定序 |
 | 进程 | host 持有任务：`wait` 给出终态与有界预览，`output` 给出游标之后的分页文本，`tail` 给出有界尾部，`kill` 停止任务 |
 | 运行任务 | ShellInput 自己的 `TaskTracker`，与 `SessionMethods` 跟踪的调用分开；每个任务持有 host task id，观察 `ctx.cancelled()` 和 `SessionLifecycle::closing()`；`ctx.effect` 登记等待该跟踪器的卸载清理函数。调用的取消令牌、本代的取消令牌和 Session 阶段在第二次准入时于登记表锁内读取，卸载清理函数在同一把锁内关闭跟踪器。`SessionLifecycle::take_hold()` 返回的 `SessionHold` 也在那里取得，保存在运行的登记项中，任务在运行的最后一个事实之后清除该登记项 |
 | 记录的输入（A.3） | `TreeCommands::get(branch_id)?.input(..)` |

@@ -378,7 +378,8 @@ export type WaitReply = {
   exitCode?: number | null
   signal?: string | null
   durationMs: number | bigint
-  outputPath: string
+  /** The capture path; absent for a piped stdout. */
+  outputPath?: string | null
   outputBytes: number | bigint
   outputTruncated: boolean
   preview: string
@@ -601,6 +602,10 @@ export interface HostPlatform {
   persistentShell(): Promise<ShellStatus>
 }
 
+/** The request of an operation that takes none: the documented `{}`. */
+export type Empty = {
+}
+
 export type ShellChoice = {
   executablePath: string
   name: string
@@ -640,7 +645,7 @@ export interface ExecShellSettingsHost {
    * running shells.
    * @throws {ExecShellSettingsErrorThrown}
    */
-  read(cancelled: () => void | Promise<void>): Promise<ExecShellSettings>
+  read(request: Empty, cancelled: () => void | Promise<void>): Promise<ExecShellSettings>
   /**
    * Atomically selects an available shell, or automatic detection when the
    * path is absent. New invocations read this preference; existing processes
@@ -1233,7 +1238,7 @@ export interface ToolchainSourceHost {
    * The installed runtimes, in order.
    * @throws {ToolchainSourceErrorThrown}
    */
-  list(): Promise<ToolchainSourceReply>
+  list(request: Empty): Promise<ToolchainSourceReply>
 }
 
 export type WaitResult =
@@ -1770,7 +1775,7 @@ export type SessionsError =
   | { code: "publication_unknown"; message: string }
   | { code: "failed"; message: string }
 
-export type Empty = {
+export type Empty2 = {
 }
 
 /** Read-only policy access through the stable Agents directory. */
@@ -1784,7 +1789,7 @@ export interface SessionPermissions {
    * Reads the current host bound without creating or choosing a Session.
    * @throws {SessionsErrorThrown}
    */
-  permissionDefaults(request: Empty): Promise<import('./plugin.js').PermissionPolicy>
+  permissionDefaults(request: Empty2): Promise<import('./plugin.js').PermissionPolicy>
 }
 
 /**

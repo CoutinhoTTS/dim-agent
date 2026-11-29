@@ -76,7 +76,10 @@ impl ToolchainSourceHost {
 #[rutis::service]
 impl ToolchainSourceHost {
     /// The installed runtimes, in order.
-    pub fn list(&self) -> std::result::Result<ToolchainSourceReply, ToolchainSourceError> {
+    pub fn list(
+        &self,
+        _request: crate::port_faces::Empty,
+    ) -> std::result::Result<ToolchainSourceReply, ToolchainSourceError> {
         let toolchains = (self.0)().iter().filter_map(view).collect();
         Ok(ToolchainSourceReply { toolchains })
     }

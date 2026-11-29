@@ -91,8 +91,9 @@ under `$HOME`; the CLI's `--home` names native storage, not the reported user ho
 `HostPlatform::current`
 constructs such a platform, with public facts that hosts/tests may customize;
 the preference source and shell snapshot are private. A value that runs commands
-also needs `with_execution_settings`, which the plugin always calls with the
-provided port. Callers use `exec_shell()` rather than mutating a snapshot.
+is assembled by the plugin installer, which supplies the `ExecutionSettings`
+and `ToolchainSource` ports; the plugin always calls it with the provided ports.
+Callers use `exec_shell()` rather than mutating a snapshot.
 `persistent_shell().await` reads
 the current preference before creating a persistent shell and keeps its existing
 supported-shell fallback rules. An already running shell is not restarted when
@@ -116,7 +117,7 @@ delete after deciding with `session_output_owners` that no Session still needs
 the directory (ADR 013 D4). An absent directory counts as removed.
 
 `execShellSettingsHost` is a separate data face provided by the HostPlatform
-part; it owns the preference file: `read(cancelled)` reads the current version-1
+part; it owns the preference file: `read({}, cancelled)` reads the current version-1
 preference and detected shell choices, returning the byte revision, optional
 explicit executable and any parse error; `update(request, cancelled)` validates
 the selection with the same resolver used by execution, then replaces the preference
