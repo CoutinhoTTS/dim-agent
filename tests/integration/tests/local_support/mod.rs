@@ -385,7 +385,7 @@ impl LifecycleProbe {
 struct LifecycleProbePlugin {
     probe: Arc<LifecycleProbe>,
     lifecycle: Key<SessionLifecycle>,
-    identity: Key<SessionIdentity>,
+    identity: Key<SessionScope>,
     tree: Key<TreeCommands>,
 }
 impl LifecycleProbePlugin {
@@ -415,7 +415,7 @@ impl DynPlugin for LifecycleProbePlugin {
             let identity = ctx.require_at(&self.identity)?;
             let tree = ctx.require_at(&self.tree)?;
             let probe = self.probe.clone();
-            let id = identity.session_id.clone();
+            let id = identity.session_id();
             probe
                 .lifecycles
                 .lock()

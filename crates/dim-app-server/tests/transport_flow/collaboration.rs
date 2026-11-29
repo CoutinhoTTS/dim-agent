@@ -549,7 +549,7 @@ async fn launch_held_team(
 struct CaptureMemberConfig {
     configs: Arc<std::sync::Mutex<Vec<Arc<dim_agent_runtime::SessionConfig>>>>,
 
-    config: rutis::host::Key<dim_agent_runtime::SessionConfig>,
+    config: rutis::host::Key<dim_agent_runtime::SessionScope>,
 }
 impl CaptureMemberConfig {
     fn new(
@@ -574,8 +574,14 @@ impl rutis::host::DynPlugin for CaptureMemberConfig {
         ctx: &'a rutis::Ctx,
     ) -> rutis::host::BoxFuture<'a, rutis::Result<rutis::host::Effect>> {
         Box::pin(async move {
-            let config = ctx.require_at(&self.config)?;
-            self.configs.lock().unwrap().push(config);
+            let config = ctx
+                .require_at(&self.config)?
+                .describe()
+                .map_err(|error| {
+                    rutis::Error::msg(format!("Session description unavailable: {error}"))
+                })?
+                .config;
+            self.configs.lock().unwrap().push(Arc::new(config));
             Ok(rutis::host::Effect::Done)
         })
     }
@@ -6696,7 +6702,7 @@ struct DispatchGatePlugin {
 
     dispatcher: rutis::host::Key<dim_agent_runtime::Dispatcher>,
     timeline: rutis::host::Key<dim_agent_runtime::Timeline>,
-    identity: rutis::host::Key<dim_agent_runtime::SessionIdentity>,
+    identity: rutis::host::Key<dim_agent_runtime::SessionScope>,
 }
 impl DispatchGatePlugin {
     fn new(names: &dim_agent_runtime::Names<'_>, gate: Arc<DispatchGate>) -> rutis::Result<Self> {
@@ -6727,7 +6733,7 @@ impl rutis::host::DynPlugin for DispatchGatePlugin {
             let dispatcher = ctx.require_at(&self.dispatcher)?;
             let timeline = ctx.require_at(&self.timeline)?;
             let identity = ctx.require_at(&self.identity)?;
-            let session = identity.session_id.clone();
+            let session = identity.session_id();
             let gate = self.gate.clone();
             gate.contexts
                 .lock()
@@ -6777,7 +6783,7 @@ struct MemberHold {
 struct MemberHoldPlugin {
     hold: Arc<MemberHold>,
 
-    identity: rutis::host::Key<dim_agent_runtime::SessionIdentity>,
+    identity: rutis::host::Key<dim_agent_runtime::SessionScope>,
 }
 impl MemberHoldPlugin {
     fn new(names: &dim_agent_runtime::Names<'_>, hold: Arc<MemberHold>) -> rutis::Result<Self> {
@@ -6800,7 +6806,7 @@ impl rutis::host::DynPlugin for MemberHoldPlugin {
     ) -> rutis::host::BoxFuture<'a, rutis::Result<rutis::host::Effect>> {
         Box::pin(async move {
             let identity = ctx.require_at(&self.identity)?;
-            let session = identity.session_id.clone();
+            let session = identity.session_id();
             if self
                 .hold
                 .leader
