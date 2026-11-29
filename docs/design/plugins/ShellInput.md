@@ -515,7 +515,7 @@ ShellInput is implemented in Rust as the `shell_input` module of dim-agent-capab
 | Namespace `shell` | `methods.register(ctx, "shell", declarations, handler)` on the `Keyed<SessionMethods>` dependency (`dim_agent_capabilities::methods`), called in `apply` after ShellInput's own effects, so its unload effect runs first. `declarations` holds `MethodDecl { progress: true, ..MethodDecl::new("shell.run", true, Interruption::Report) }`, `MethodDecl::new("shell.stop", true, Interruption::Report)` and `MethodDecl::new("shell.list", false, Interruption::Report)` |
 | Handler | A `Handler`, called with the method name, the params, the call's `CancellationToken` (A.4 Two cancellations) and its `Progress`, returning a future of `Result<Value, RpcError>`. Own errors are `RpcError::app(-32000, "shell_busy", ..)` and the like, and `RpcError::invalid` for `invalid_params`; runtime facade errors convert with `?` (`From<AgentError> for RpcError`) |
 | Progress | The handler's `Progress` argument: `progress.send(json!({"text": text}))`, with `"skipped"` added when bytes were left out. The run task holds a clone; a send after the reply is dropped |
-| Command construction | `HostPlatform::spawn(SpawnRequest)` builds the command from `command` and `cwd`, reads the current shell itself, and answers `SpawnReply { taskId, outputPath }` or a `HostPlatformError` (`shell_unavailable`, `spawn_failed`). Preparation is raced against the call's token |
+| Command construction | `HostPlatform::spawn(SpawnRequest, cancelled)` builds the command from `command` and `cwd`, reads the current shell itself, and answers `SpawnReply { taskId, outputPath }` or a `HostPlatformError` (`shell_unavailable`, `spawn_failed`). Preparation is raced against the call's token; the host checks `cancelled` after preparation and before launch |
 | Process | The host owns the task: `wait` answers its terminal preview and status, `output` the paged text past a cursor, `tail` the bounded tail, and `kill` the stop |
 | Run tasks | ShellInput's own `TaskTracker`, separate from the calls `SessionMethods` tracks; each task owns a host task id and watches `ctx.cancelled()` and `SessionLifecycle::closing()`; `ctx.effect` registers the disposer that waits for the tracker. The call's token, the generation token and the Session phase are read under the registry lock at the second admission, and the disposer closes the tracker under that lock. The `SessionHold` from `SessionLifecycle::take_hold()` is taken there too and kept in the run's registry entry, which the task clears after the run's last fact |
 | Recorded input (A.3) | `TreeCommands::get(branch_id)?.input(..)` |
@@ -532,9 +532,10 @@ tokio::select! {
 let reply = platform.spawn(SpawnRequest {
     task_id, command, cwd, workspace: cwd.clone(), roots: Vec::new(),
     output_dir, timeout_ms: None, confine: SpawnConfine::None, stdin: SpawnStdin::Null,
-    stderr: SpawnStderr::Merge, env: Default::default(), remove_env_prefixes: Vec::new(),
+    stdout: StdoutSink::Capture, stderr: StderrSink::Merge, env: Default::default(),
+    remove_env_prefixes: Vec::new(),
     program: None, args: Vec::new(),
-}).await.map_err(spawn_failed)?;
+}, cancelled).await.map_err(spawn_failed)?;
 // Once the run task has started in ShellInput's tracker: the call waits for
 // the run's reply and stops waiting when its token fires.
 tokio::select! {

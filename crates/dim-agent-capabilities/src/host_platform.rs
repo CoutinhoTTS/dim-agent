@@ -727,19 +727,6 @@ pub struct SpawnRequest {
     pub remove_env_prefixes: Vec<String>,
 }
 
-/// A request to read a task's output from `cursor`, waiting for new bytes.
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ReadRequest {
-    pub task_id: String,
-    #[serde(default)]
-    pub cursor: Option<u64>,
-    #[serde(default)]
-    pub wait_ms: Option<u64>,
-    #[serde(default)]
-    pub limit: Option<u64>,
-}
-
 /// A request to consume a task's piped stdout.
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -1295,7 +1282,11 @@ impl HostPlatform {
 
     /// Starts a command on this node and returns the task id and output path.
     /// Requires the plugin-built owner.
-    pub async fn spawn(&self, request: SpawnRequest) -> Result<SpawnReply, HostPlatformError> {
+    pub async fn spawn(
+        &self,
+        request: SpawnRequest,
+        cancelled: crate::host::CancelledFn,
+    ) -> Result<SpawnReply, HostPlatformError> {
         if request.task_id.is_empty()
             || request.task_id.contains(['/', '\\', '\0', ':'])
             || matches!(request.task_id.as_str(), "." | "..")
@@ -1334,11 +1325,18 @@ impl HostPlatform {
                 ));
             }
         };
-        let path_replaced = request.env.keys().any(|key| env_name_is_path(key))
-            || request
-                .remove_env_prefixes
-                .iter()
-                .any(|prefix| env_name_has_prefix(OsStr::new("PATH"), prefix));
+        let path_value = request
+            .env
+            .iter()
+            .find(|(key, _)| env_name_is_path(key))
+            .map(|(_, value)| value);
+        let path_replaced = matches!(path_value, Some(Some(_)));
+        let path_removed = matches!(path_value, Some(None))
+            || (path_value.is_none()
+                && request
+                    .remove_env_prefixes
+                    .iter()
+                    .any(|prefix| env_name_has_prefix(OsStr::new("PATH"), prefix)));
         spec.env.retain(|(name, _)| {
             !request.env.keys().any(|key| env_name_eq(name, key))
                 && !request
@@ -1365,6 +1363,9 @@ impl HostPlatform {
                 .collect();
             append_toolchain_path(&mut spec.env, &toolchain, self.os == Os::Windows);
         }
+        if path_removed {
+            spec.env.retain(|(name, _)| !env_name_eq(name, "PATH"));
+        }
         let output_path = matches!(request.stdout, StdoutSink::Capture)
             .then(|| output_dir.join(format!("{}.log", request.task_id)));
         self.start_command(command::StartCommand {
@@ -1377,6 +1378,7 @@ impl HostPlatform {
             stdin: request.stdin,
             stdout: request.stdout,
             stderr: request.stderr,
+            cancelled,
         })
         .await
         .map_err(Self::process_error)?;
@@ -1903,6 +1905,15 @@ impl HostPlatform {
             ));
         }
         let limit = limit.min(4 * 1024 * 1024) as usize;
+        if self
+            .command_task(&request.task_id)
+            .ok()
+            .is_some_and(|task| task.pipe().is_some())
+        {
+            return Err(HostPlatformError::OutputUnavailable(
+                "task stdout is a pipe, not a capture".into(),
+            ));
+        }
         if let Some(shell) = self.shell_task(&request.task_id) {
             return shell
                 .page(request.cursor, limit)
@@ -1977,85 +1988,6 @@ impl HostPlatform {
         })
     }
 
-    /// Reads a task's output from `cursor`, waiting up to `waitMs` for new
-    /// bytes or the task's end. A shorter wait returns the current page.
-    pub async fn read(
-        &self,
-        request: ReadRequest,
-        cancelled: crate::host::CancelledFn,
-    ) -> Result<OutputPageReply, HostPlatformError> {
-        let limit = request.limit.unwrap_or(64 * 1024);
-        if limit == 0 {
-            return Err(HostPlatformError::Invalid(
-                "read limit must be positive".into(),
-            ));
-        }
-        let limit = limit.min(4 * 1024 * 1024) as usize;
-        let cursor = request.cursor.unwrap_or(0);
-        let deadline = Instant::now() + Duration::from_millis(request.wait_ms.unwrap_or(0));
-        loop {
-            let task = self
-                .task(&request.task_id)
-                .ok_or(HostPlatformError::TaskUnknown)?;
-            let command = match &task.kind {
-                TaskKind::Command(command) => command.clone(),
-                _ => {
-                    return self
-                        .output(OutputRequest {
-                            task_id: request.task_id,
-                            cursor: Some(cursor),
-                            limit: Some(limit as u64),
-                        })
-                        .await;
-                }
-            };
-            let page = command.page(cursor, limit).await?;
-            if page.bytes == 0 && command.stdout_closed() {
-                return Err(HostPlatformError::TaskEnded);
-            }
-            let terminal = task.is_terminal();
-            if page.bytes > 0 || terminal {
-                return Ok(OutputPageReply {
-                    text: page.text,
-                    bytes: page.bytes,
-                    total_bytes: page.total_bytes.max(page.bytes),
-                    next_cursor: page.next_cursor,
-                    truncated: page.truncated,
-                    retained_from: 0,
-                    reset: None,
-                });
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Ok(OutputPageReply {
-                    text: String::new(),
-                    bytes: 0,
-                    total_bytes: page.total_bytes,
-                    next_cursor: None,
-                    truncated: page.truncated,
-                    retained_from: 0,
-                    reset: None,
-                });
-            }
-            tokio::select! {
-                biased;
-                _ = cancelled() => return Err(HostPlatformError::Cancelled),
-                _ = command.changed().notified() => {}
-                _ = tokio::time::sleep(remaining) => {
-                    return Ok(OutputPageReply {
-                        text: String::new(),
-                        bytes: 0,
-                        total_bytes: page.total_bytes,
-                        next_cursor: None,
-                        truncated: page.truncated,
-                        retained_from: 0,
-                        reset: None,
-                    });
-                }
-            }
-        }
-    }
-
     /// Consumes a task's piped stdout. Only a task started with
     /// `stdout: "pipe"` has a readable stream.
     pub async fn read_output(
@@ -2128,6 +2060,15 @@ impl HostPlatform {
         &self,
         request: TaskRequest,
     ) -> Result<command::OutputTail, HostPlatformError> {
+        if self
+            .command_task(&request.task_id)
+            .ok()
+            .is_some_and(|task| task.pipe().is_some())
+        {
+            return Err(HostPlatformError::OutputUnavailable(
+                "task stdout is a pipe, not a capture".into(),
+            ));
+        }
         if let Some(shell) = self.shell_task(&request.task_id) {
             return Ok(shell.tail());
         }

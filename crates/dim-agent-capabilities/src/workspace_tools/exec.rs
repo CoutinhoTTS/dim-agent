@@ -1939,26 +1939,29 @@ pub(super) async fn execute(
         None => vec![tools.cwd.clone()],
     };
     let spawn = match platform
-        .spawn(SpawnRequest {
-            task_id: host_task_id,
-            command: input.command.clone(),
-            cwd: request.cwd.clone(),
-            workspace: tools.cwd.to_string_lossy().into_owned(),
-            roots: roots
-                .iter()
-                .map(|root| root.to_string_lossy().into_owned())
-                .collect(),
-            output_dir: tools.output_dir.to_string_lossy().into_owned(),
-            timeout_ms: effective_timeout,
-            confine: SpawnConfine::Settings,
-            program: None,
-            args: Vec::new(),
-            stdin: SpawnStdin::Null,
-            stdout: StdoutSink::Capture,
-            stderr: StderrSink::Merge,
-            env: Default::default(),
-            remove_env_prefixes: Vec::new(),
-        })
+        .spawn(
+            SpawnRequest {
+                task_id: host_task_id,
+                command: input.command.clone(),
+                cwd: request.cwd.clone(),
+                workspace: tools.cwd.to_string_lossy().into_owned(),
+                roots: roots
+                    .iter()
+                    .map(|root| root.to_string_lossy().into_owned())
+                    .collect(),
+                output_dir: tools.output_dir.to_string_lossy().into_owned(),
+                timeout_ms: effective_timeout,
+                confine: SpawnConfine::Settings,
+                program: None,
+                args: Vec::new(),
+                stdin: SpawnStdin::Null,
+                stdout: StdoutSink::Capture,
+                stderr: StderrSink::Merge,
+                env: Default::default(),
+                remove_env_prefixes: Vec::new(),
+            },
+            never_cancelled(),
+        )
         .await
     {
         Ok(spawn) => spawn,

@@ -532,10 +532,10 @@ tokio::select! {
 let reply = platform.spawn(SpawnRequest {
     task_id, command, cwd, workspace: cwd.clone(), roots: Vec::new(),
     output_dir, timeout_ms: None, confine: SpawnConfine::None,
-    stdin: SpawnStdin::Null, stderr: SpawnStderr::Merge,
+    stdin: SpawnStdin::Null, stdout: StdoutSink::Capture, stderr: StderrSink::Merge,
     env: Default::default(), remove_env_prefixes: Vec::new(),
     program: None, args: Vec::new(),
-}).await.map_err(spawn_failed)?;
+}, cancelled).await.map_err(spawn_failed)?;
 // Once the run task has started in ShellInput's tracker: the call waits for
 // the run's reply and stops waiting when its token fires.
 tokio::select! {

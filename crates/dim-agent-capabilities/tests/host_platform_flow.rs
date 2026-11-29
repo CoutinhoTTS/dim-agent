@@ -1487,19 +1487,34 @@ async fn the_host_platform_service_starts_and_waits_for_a_command() {
         }
     };
     let path = dir.to_string_lossy().into_owned();
-    let spawn = invoke(
-        "spawn",
-        serde_json::json!({
-            "taskId": "service-task",
-            "command": "printf hi",
-            "cwd": path,
-            "workspace": path,
-            "roots": [],
-            "outputDir": path,
-            "timeoutMs": 10000
-        }),
+    let cancel = {
+        let pending = rutis_bridge::session::Value::future(std::future::pending::<
+            Result<rutis_bridge::session::Value, rutis_bridge::session::Error>,
+        >());
+        rutis_bridge::session::Value::callback(move |_| Ok(pending.clone()))
+    };
+    let spawn = rutis_bridge::session::settle(
+        face.invoke(
+            "spawn",
+            rutis_bridge::session::Value::List(vec![
+                serde_json::json!({
+                    "taskId": "service-task",
+                    "command": "printf hi",
+                    "cwd": path,
+                    "workspace": path,
+                    "roots": [],
+                    "outputDir": path,
+                    "timeoutMs": 10000
+                })
+                .into(),
+                cancel,
+            ]),
+        )
+        .unwrap(),
     )
     .await
+    .unwrap()
+    .json()
     .unwrap();
     assert_eq!(spawn["taskId"], "service-task");
     let terminal = serde_json::to_value(
@@ -1543,23 +1558,26 @@ async fn the_host_platform_service_starts_and_waits_for_a_command() {
     assert!(matches!(missing, HostPlatformError::TaskUnknown));
 
     platform
-        .spawn(SpawnRequest {
-            task_id: "long-task".into(),
-            command: "seq 1 2500".into(),
-            cwd: path.clone(),
-            workspace: path.clone(),
-            roots: Vec::new(),
-            output_dir: path.clone(),
-            timeout_ms: Some(10_000),
-            confine: SpawnConfine::Settings,
-            program: None,
-            args: Vec::new(),
-            stdin: SpawnStdin::Null,
-            stdout: StdoutSink::Capture,
-            stderr: StderrSink::Merge,
-            env: Default::default(),
-            remove_env_prefixes: Vec::new(),
-        })
+        .spawn(
+            SpawnRequest {
+                task_id: "long-task".into(),
+                command: "seq 1 2500".into(),
+                cwd: path.clone(),
+                workspace: path.clone(),
+                roots: Vec::new(),
+                output_dir: path.clone(),
+                timeout_ms: Some(10_000),
+                confine: SpawnConfine::Settings,
+                program: None,
+                args: Vec::new(),
+                stdin: SpawnStdin::Null,
+                stdout: StdoutSink::Capture,
+                stderr: StderrSink::Merge,
+                env: Default::default(),
+                remove_env_prefixes: Vec::new(),
+            },
+            never_cancelled(),
+        )
         .await
         .unwrap();
     let long = platform
@@ -1939,23 +1957,26 @@ async fn a_wait_timeout_leaves_the_command_running() {
     let path = dir.to_string_lossy().into_owned();
     let spawn: serde_json::Value = serde_json::to_value(
         platform
-            .spawn(SpawnRequest {
-                task_id: "wait-timeout".into(),
-                command: "sleep 0.3".into(),
-                cwd: path_string(&dir),
-                workspace: path_string(&dir),
-                roots: Vec::new(),
-                output_dir: path_string(&dir),
-                timeout_ms: None,
-                confine: SpawnConfine::Settings,
-                program: None,
-                args: Vec::new(),
-                stdin: SpawnStdin::Null,
-                stdout: StdoutSink::Capture,
-                stderr: StderrSink::Merge,
-                env: Default::default(),
-                remove_env_prefixes: Vec::new(),
-            })
+            .spawn(
+                SpawnRequest {
+                    task_id: "wait-timeout".into(),
+                    command: "sleep 0.3".into(),
+                    cwd: path_string(&dir),
+                    workspace: path_string(&dir),
+                    roots: Vec::new(),
+                    output_dir: path_string(&dir),
+                    timeout_ms: None,
+                    confine: SpawnConfine::Settings,
+                    program: None,
+                    args: Vec::new(),
+                    stdin: SpawnStdin::Null,
+                    stdout: StdoutSink::Capture,
+                    stderr: StderrSink::Merge,
+                    env: Default::default(),
+                    remove_env_prefixes: Vec::new(),
+                },
+                never_cancelled(),
+            )
             .await
             .unwrap(),
     )
@@ -2706,23 +2727,26 @@ async fn a_program_with_piped_stdin_answers_read() {
     });
     let task_id = "piped".to_owned();
     platform
-        .spawn(SpawnRequest {
-            task_id: task_id.clone(),
-            command: String::new(),
-            program: Some("/bin/cat".into()),
-            args: Vec::new(),
-            cwd: path_string(&base),
-            workspace: path_string(&base),
-            roots: Vec::new(),
-            output_dir: path_string(&base),
-            timeout_ms: None,
-            confine: SpawnConfine::None,
-            stdin: SpawnStdin::Pipe,
-            stdout: StdoutSink::Capture,
-            stderr: StderrSink::Merge,
-            env: Default::default(),
-            remove_env_prefixes: Vec::new(),
-        })
+        .spawn(
+            SpawnRequest {
+                task_id: task_id.clone(),
+                command: String::new(),
+                program: Some("/bin/cat".into()),
+                args: Vec::new(),
+                cwd: path_string(&base),
+                workspace: path_string(&base),
+                roots: Vec::new(),
+                output_dir: path_string(&base),
+                timeout_ms: None,
+                confine: SpawnConfine::None,
+                stdin: SpawnStdin::Pipe,
+                stdout: StdoutSink::Capture,
+                stderr: StderrSink::Merge,
+                env: Default::default(),
+                remove_env_prefixes: Vec::new(),
+            },
+            never_cancelled(),
+        )
         .await
         .unwrap();
     platform
@@ -2734,16 +2758,13 @@ async fn a_program_with_piped_stdin_answers_read() {
         })
         .await
         .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
     let page = platform
-        .read(
-            ReadRequest {
-                task_id,
-                cursor: Some(0),
-                wait_ms: Some(1_000),
-                limit: Some(1_024),
-            },
-            never_cancelled(),
-        )
+        .output(OutputRequest {
+            task_id,
+            cursor: Some(0),
+            limit: Some(1_024),
+        })
         .await
         .unwrap();
     assert_eq!(page.text, "hi\n");
@@ -2760,23 +2781,26 @@ async fn stderr_tail_keeps_the_task_output_to_stdout() {
     });
     let task_id = "split".to_owned();
     platform
-        .spawn(SpawnRequest {
-            task_id: task_id.clone(),
-            command: String::new(),
-            program: Some("/bin/sh".into()),
-            args: vec!["-c".into(), "printf out; printf err >&2".into()],
-            cwd: path_string(&base),
-            workspace: path_string(&base),
-            roots: Vec::new(),
-            output_dir: path_string(&base),
-            timeout_ms: None,
-            confine: SpawnConfine::None,
-            stdin: SpawnStdin::Null,
-            stdout: StdoutSink::Capture,
-            stderr: StderrSink::Tail { bytes: 1024 },
-            env: Default::default(),
-            remove_env_prefixes: Vec::new(),
-        })
+        .spawn(
+            SpawnRequest {
+                task_id: task_id.clone(),
+                command: String::new(),
+                program: Some("/bin/sh".into()),
+                args: vec!["-c".into(), "printf out; printf err >&2".into()],
+                cwd: path_string(&base),
+                workspace: path_string(&base),
+                roots: Vec::new(),
+                output_dir: path_string(&base),
+                timeout_ms: None,
+                confine: SpawnConfine::None,
+                stdin: SpawnStdin::Null,
+                stdout: StdoutSink::Capture,
+                stderr: StderrSink::Tail { bytes: 1024 },
+                env: Default::default(),
+                remove_env_prefixes: Vec::new(),
+            },
+            never_cancelled(),
+        )
         .await
         .unwrap();
     let reply = platform
@@ -2820,23 +2844,26 @@ async fn closing_a_piped_stdin_ends_the_command() {
     });
     let task_id = "piped-close".to_owned();
     platform
-        .spawn(SpawnRequest {
-            task_id: task_id.clone(),
-            command: String::new(),
-            program: Some("/bin/cat".into()),
-            args: Vec::new(),
-            cwd: path_string(&base),
-            workspace: path_string(&base),
-            roots: Vec::new(),
-            output_dir: path_string(&base),
-            timeout_ms: None,
-            confine: SpawnConfine::None,
-            stdin: SpawnStdin::Pipe,
-            stdout: StdoutSink::Capture,
-            stderr: StderrSink::Merge,
-            env: Default::default(),
-            remove_env_prefixes: Vec::new(),
-        })
+        .spawn(
+            SpawnRequest {
+                task_id: task_id.clone(),
+                command: String::new(),
+                program: Some("/bin/cat".into()),
+                args: Vec::new(),
+                cwd: path_string(&base),
+                workspace: path_string(&base),
+                roots: Vec::new(),
+                output_dir: path_string(&base),
+                timeout_ms: None,
+                confine: SpawnConfine::None,
+                stdin: SpawnStdin::Pipe,
+                stdout: StdoutSink::Capture,
+                stderr: StderrSink::Merge,
+                env: Default::default(),
+                remove_env_prefixes: Vec::new(),
+            },
+            never_cancelled(),
+        )
         .await
         .unwrap();
     platform
@@ -2894,23 +2921,26 @@ async fn env_prefix_removal_drops_every_matching_name() {
     let platform = testing::platform_with(facts);
     let task_id = "env".to_owned();
     platform
-        .spawn(SpawnRequest {
-            task_id: task_id.clone(),
-            command: String::new(),
-            program: Some("/bin/sh".into()),
-            args: vec!["-c".into(), "env".into()],
-            cwd: path_string(&base),
-            workspace: path_string(&base),
-            roots: Vec::new(),
-            output_dir: path_string(&base),
-            timeout_ms: None,
-            confine: SpawnConfine::None,
-            stdin: SpawnStdin::Null,
-            stdout: StdoutSink::Capture,
-            stderr: StderrSink::Merge,
-            env: Default::default(),
-            remove_env_prefixes: vec!["GIT_".into()],
-        })
+        .spawn(
+            SpawnRequest {
+                task_id: task_id.clone(),
+                command: String::new(),
+                program: Some("/bin/sh".into()),
+                args: vec!["-c".into(), "env".into()],
+                cwd: path_string(&base),
+                workspace: path_string(&base),
+                roots: Vec::new(),
+                output_dir: path_string(&base),
+                timeout_ms: None,
+                confine: SpawnConfine::None,
+                stdin: SpawnStdin::Null,
+                stdout: StdoutSink::Capture,
+                stderr: StderrSink::Merge,
+                env: Default::default(),
+                remove_env_prefixes: vec!["GIT_".into()],
+            },
+            never_cancelled(),
+        )
         .await
         .unwrap();
     let reply = platform
@@ -2947,23 +2977,26 @@ async fn confine_none_starts_without_the_sandbox() {
     let platform = testing::platform_with(facts);
     let task_id = "unconfined".to_owned();
     platform
-        .spawn(SpawnRequest {
-            task_id: task_id.clone(),
-            command: String::new(),
-            program: Some("/bin/sh".into()),
-            args: vec!["-c".into(), "printf ran".into()],
-            cwd: path_string(&base),
-            workspace: path_string(&base),
-            roots: Vec::new(),
-            output_dir: path_string(&base),
-            timeout_ms: None,
-            confine: SpawnConfine::None,
-            stdin: SpawnStdin::Null,
-            stdout: StdoutSink::Capture,
-            stderr: StderrSink::Merge,
-            env: Default::default(),
-            remove_env_prefixes: Vec::new(),
-        })
+        .spawn(
+            SpawnRequest {
+                task_id: task_id.clone(),
+                command: String::new(),
+                program: Some("/bin/sh".into()),
+                args: vec!["-c".into(), "printf ran".into()],
+                cwd: path_string(&base),
+                workspace: path_string(&base),
+                roots: Vec::new(),
+                output_dir: path_string(&base),
+                timeout_ms: None,
+                confine: SpawnConfine::None,
+                stdin: SpawnStdin::Null,
+                stdout: StdoutSink::Capture,
+                stderr: StderrSink::Merge,
+                env: Default::default(),
+                remove_env_prefixes: Vec::new(),
+            },
+            never_cancelled(),
+        )
         .await
         .unwrap();
     let reply = platform
@@ -2991,23 +3024,26 @@ async fn an_escaped_descendant_holding_stderr_does_not_block_the_terminal() {
     });
     let task_id = "escaped".to_owned();
     platform
-        .spawn(SpawnRequest {
-            task_id: task_id.clone(),
-            command: String::new(),
-            program: Some("/bin/sh".into()),
-            args: vec!["-c".into(), "sleep 0.2 & printf out".into()],
-            cwd: path_string(&base),
-            workspace: path_string(&base),
-            roots: Vec::new(),
-            output_dir: path_string(&base),
-            timeout_ms: None,
-            confine: SpawnConfine::None,
-            stdin: SpawnStdin::Null,
-            stdout: StdoutSink::Capture,
-            stderr: StderrSink::Tail { bytes: 1024 },
-            env: Default::default(),
-            remove_env_prefixes: Vec::new(),
-        })
+        .spawn(
+            SpawnRequest {
+                task_id: task_id.clone(),
+                command: String::new(),
+                program: Some("/bin/sh".into()),
+                args: vec!["-c".into(), "sleep 0.2 & printf out".into()],
+                cwd: path_string(&base),
+                workspace: path_string(&base),
+                roots: Vec::new(),
+                output_dir: path_string(&base),
+                timeout_ms: None,
+                confine: SpawnConfine::None,
+                stdin: SpawnStdin::Null,
+                stdout: StdoutSink::Capture,
+                stderr: StderrSink::Tail { bytes: 1024 },
+                env: Default::default(),
+                remove_env_prefixes: Vec::new(),
+            },
+            never_cancelled(),
+        )
         .await
         .unwrap();
     let started = std::time::Instant::now();
@@ -3056,30 +3092,33 @@ async fn an_explicit_path_keeps_the_managed_runtime_fallback() {
     );
     let task_id = "fallback".to_owned();
     platform
-        .spawn(SpawnRequest {
-            task_id: task_id.clone(),
-            command: String::new(),
-            program: Some("/bin/sh".into()),
-            args: vec![
-                "-c".into(),
-                "command -v fixturetool; command -v fallbackonly".into(),
-            ],
-            cwd: path_string(&base),
-            workspace: path_string(&base),
-            roots: Vec::new(),
-            output_dir: path_string(&base),
-            timeout_ms: None,
-            confine: SpawnConfine::None,
-            stdin: SpawnStdin::Null,
-            stdout: StdoutSink::Capture,
-            stderr: StderrSink::Merge,
-            env: [(
-                "PATH".to_owned(),
-                Some(shadow.to_string_lossy().into_owned()),
-            )]
-            .into(),
-            remove_env_prefixes: Vec::new(),
-        })
+        .spawn(
+            SpawnRequest {
+                task_id: task_id.clone(),
+                command: String::new(),
+                program: Some("/bin/sh".into()),
+                args: vec![
+                    "-c".into(),
+                    "command -v fixturetool; command -v fallbackonly".into(),
+                ],
+                cwd: path_string(&base),
+                workspace: path_string(&base),
+                roots: Vec::new(),
+                output_dir: path_string(&base),
+                timeout_ms: None,
+                confine: SpawnConfine::None,
+                stdin: SpawnStdin::Null,
+                stdout: StdoutSink::Capture,
+                stderr: StderrSink::Merge,
+                env: [(
+                    "PATH".to_owned(),
+                    Some(shadow.to_string_lossy().into_owned()),
+                )]
+                .into(),
+                remove_env_prefixes: Vec::new(),
+            },
+            never_cancelled(),
+        )
         .await
         .unwrap();
     let reply = platform
@@ -3140,26 +3179,29 @@ async fn a_piped_stdout_keeps_reading_past_the_capture_budget() {
     });
     let task_id = "long-pipe".to_owned();
     let reply = platform
-        .spawn(SpawnRequest {
-            task_id: task_id.clone(),
-            command: String::new(),
-            program: Some("/bin/sh".into()),
-            args: vec![
-                "-c".into(),
-                "dd if=/dev/zero bs=1048576 count=65 2>/dev/null; printf END".into(),
-            ],
-            cwd: path_string(&base),
-            workspace: path_string(&base),
-            roots: Vec::new(),
-            output_dir: path_string(&base),
-            timeout_ms: None,
-            confine: SpawnConfine::None,
-            stdin: SpawnStdin::Null,
-            stdout: StdoutSink::Pipe,
-            stderr: StderrSink::Tail { bytes: 1024 },
-            env: Default::default(),
-            remove_env_prefixes: Vec::new(),
-        })
+        .spawn(
+            SpawnRequest {
+                task_id: task_id.clone(),
+                command: String::new(),
+                program: Some("/bin/sh".into()),
+                args: vec![
+                    "-c".into(),
+                    "dd if=/dev/zero bs=1048576 count=65 2>/dev/null; printf END".into(),
+                ],
+                cwd: path_string(&base),
+                workspace: path_string(&base),
+                roots: Vec::new(),
+                output_dir: path_string(&base),
+                timeout_ms: None,
+                confine: SpawnConfine::None,
+                stdin: SpawnStdin::Null,
+                stdout: StdoutSink::Pipe,
+                stderr: StderrSink::Tail { bytes: 1024 },
+                env: Default::default(),
+                remove_env_prefixes: Vec::new(),
+            },
+            never_cancelled(),
+        )
         .await
         .unwrap();
     assert!(reply.output_path.is_none(), "a pipe has no capture path");
@@ -3180,23 +3222,26 @@ async fn a_piped_stdout_preserves_unicode_and_reports_eof() {
     });
     let task_id = "unicode".to_owned();
     platform
-        .spawn(SpawnRequest {
-            task_id: task_id.clone(),
-            command: String::new(),
-            program: Some("/bin/sh".into()),
-            args: vec!["-c".into(), "printf 'héllo 世界￺'".into()],
-            cwd: path_string(&base),
-            workspace: path_string(&base),
-            roots: Vec::new(),
-            output_dir: path_string(&base),
-            timeout_ms: None,
-            confine: SpawnConfine::None,
-            stdin: SpawnStdin::Null,
-            stdout: StdoutSink::Pipe,
-            stderr: StderrSink::Tail { bytes: 1024 },
-            env: Default::default(),
-            remove_env_prefixes: Vec::new(),
-        })
+        .spawn(
+            SpawnRequest {
+                task_id: task_id.clone(),
+                command: String::new(),
+                program: Some("/bin/sh".into()),
+                args: vec!["-c".into(), "printf 'héllo 世界￺'".into()],
+                cwd: path_string(&base),
+                workspace: path_string(&base),
+                roots: Vec::new(),
+                output_dir: path_string(&base),
+                timeout_ms: None,
+                confine: SpawnConfine::None,
+                stdin: SpawnStdin::Null,
+                stdout: StdoutSink::Pipe,
+                stderr: StderrSink::Tail { bytes: 1024 },
+                env: Default::default(),
+                remove_env_prefixes: Vec::new(),
+            },
+            never_cancelled(),
+        )
         .await
         .unwrap();
     let output = read_pipe(&platform, &task_id).await;
@@ -3232,23 +3277,26 @@ async fn a_capture_and_a_pipe_reject_each_others_reads() {
     });
     let capture = "captured".to_owned();
     platform
-        .spawn(SpawnRequest {
-            task_id: capture.clone(),
-            command: String::new(),
-            program: Some("/bin/sh".into()),
-            args: vec!["-c".into(), "printf hi".into()],
-            cwd: path_string(&base),
-            workspace: path_string(&base),
-            roots: Vec::new(),
-            output_dir: path_string(&base),
-            timeout_ms: None,
-            confine: SpawnConfine::None,
-            stdin: SpawnStdin::Null,
-            stdout: StdoutSink::Capture,
-            stderr: StderrSink::Merge,
-            env: Default::default(),
-            remove_env_prefixes: Vec::new(),
-        })
+        .spawn(
+            SpawnRequest {
+                task_id: capture.clone(),
+                command: String::new(),
+                program: Some("/bin/sh".into()),
+                args: vec!["-c".into(), "printf hi".into()],
+                cwd: path_string(&base),
+                workspace: path_string(&base),
+                roots: Vec::new(),
+                output_dir: path_string(&base),
+                timeout_ms: None,
+                confine: SpawnConfine::None,
+                stdin: SpawnStdin::Null,
+                stdout: StdoutSink::Capture,
+                stderr: StderrSink::Merge,
+                env: Default::default(),
+                remove_env_prefixes: Vec::new(),
+            },
+            never_cancelled(),
+        )
         .await
         .unwrap();
     assert!(matches!(
@@ -3290,39 +3338,28 @@ async fn a_capture_and_a_pipe_reject_each_others_reads() {
 
     let piped = "piped".to_owned();
     platform
-        .spawn(SpawnRequest {
-            task_id: piped.clone(),
-            command: String::new(),
-            program: Some("/bin/sh".into()),
-            args: vec!["-c".into(), "printf hi".into()],
-            cwd: path_string(&base),
-            workspace: path_string(&base),
-            roots: Vec::new(),
-            output_dir: path_string(&base),
-            timeout_ms: None,
-            confine: SpawnConfine::None,
-            stdin: SpawnStdin::Null,
-            stdout: StdoutSink::Pipe,
-            stderr: StderrSink::Tail { bytes: 1024 },
-            env: Default::default(),
-            remove_env_prefixes: Vec::new(),
-        })
+        .spawn(
+            SpawnRequest {
+                task_id: piped.clone(),
+                command: String::new(),
+                program: Some("/bin/sh".into()),
+                args: vec!["-c".into(), "printf hi".into()],
+                cwd: path_string(&base),
+                workspace: path_string(&base),
+                roots: Vec::new(),
+                output_dir: path_string(&base),
+                timeout_ms: None,
+                confine: SpawnConfine::None,
+                stdin: SpawnStdin::Null,
+                stdout: StdoutSink::Pipe,
+                stderr: StderrSink::Tail { bytes: 1024 },
+                env: Default::default(),
+                remove_env_prefixes: Vec::new(),
+            },
+            never_cancelled(),
+        )
         .await
         .unwrap();
-    assert!(matches!(
-        platform
-            .read(
-                ReadRequest {
-                    task_id: piped.clone(),
-                    cursor: Some(0),
-                    wait_ms: Some(0),
-                    limit: Some(8),
-                },
-                never_cancelled(),
-            )
-            .await,
-        Err(HostPlatformError::OutputUnavailable(_))
-    ));
     assert!(matches!(
         platform
             .output(OutputRequest {
@@ -3349,7 +3386,7 @@ async fn a_capture_and_a_pipe_reject_each_others_reads() {
             .await,
         Err(HostPlatformError::OutputUnavailable(_))
     ));
-    platform
+    let terminal = platform
         .wait(
             WaitRequest {
                 task_id: piped.clone(),
@@ -3359,6 +3396,25 @@ async fn a_capture_and_a_pipe_reject_each_others_reads() {
         )
         .await
         .unwrap();
+    assert!(terminal.text.is_none(), "a pipe has no captured text");
+    assert!(matches!(
+        platform
+            .output(OutputRequest {
+                task_id: piped.clone(),
+                cursor: None,
+                limit: None,
+            })
+            .await,
+        Err(HostPlatformError::OutputUnavailable(_))
+    ));
+    assert!(matches!(
+        platform
+            .tail(TaskRequest {
+                task_id: piped.clone(),
+            })
+            .await,
+        Err(HostPlatformError::OutputUnavailable(_))
+    ));
     platform
         .settle(TaskRequest { task_id: piped })
         .await
@@ -3376,27 +3432,30 @@ async fn a_stderr_tail_is_bounded_and_reports_truncation() {
     });
     let task_id = "bounded".to_owned();
     platform
-        .spawn(SpawnRequest {
-            task_id: task_id.clone(),
-            command: String::new(),
-            program: Some("/bin/sh".into()),
-            args: vec![
-                "-c".into(),
-                "i=0; while [ $i -lt 5000 ]; do printf x >&2; i=$((i+1)); done; printf END >&2"
-                    .into(),
-            ],
-            cwd: path_string(&base),
-            workspace: path_string(&base),
-            roots: Vec::new(),
-            output_dir: path_string(&base),
-            timeout_ms: None,
-            confine: SpawnConfine::None,
-            stdin: SpawnStdin::Null,
-            stdout: StdoutSink::Capture,
-            stderr: StderrSink::Tail { bytes: 1024 },
-            env: Default::default(),
-            remove_env_prefixes: Vec::new(),
-        })
+        .spawn(
+            SpawnRequest {
+                task_id: task_id.clone(),
+                command: String::new(),
+                program: Some("/bin/sh".into()),
+                args: vec![
+                    "-c".into(),
+                    "i=0; while [ $i -lt 5000 ]; do printf x >&2; i=$((i+1)); done; printf END >&2"
+                        .into(),
+                ],
+                cwd: path_string(&base),
+                workspace: path_string(&base),
+                roots: Vec::new(),
+                output_dir: path_string(&base),
+                timeout_ms: None,
+                confine: SpawnConfine::None,
+                stdin: SpawnStdin::Null,
+                stdout: StdoutSink::Capture,
+                stderr: StderrSink::Tail { bytes: 1024 },
+                env: Default::default(),
+                remove_env_prefixes: Vec::new(),
+            },
+            never_cancelled(),
+        )
         .await
         .unwrap();
     platform
@@ -3456,8 +3515,33 @@ async fn a_bad_pipe_or_tail_shape_is_invalid() {
         },
     ] {
         let invalid = platform
-            .spawn(SpawnRequest {
-                task_id: "bad-tail".into(),
+            .spawn(
+                SpawnRequest {
+                    task_id: "bad-tail".into(),
+                    command: String::new(),
+                    program: Some("/bin/true".into()),
+                    args: Vec::new(),
+                    cwd: path_string(&base),
+                    workspace: path_string(&base),
+                    roots: Vec::new(),
+                    output_dir: path_string(&base),
+                    timeout_ms: None,
+                    confine: SpawnConfine::None,
+                    stdin: SpawnStdin::Null,
+                    stdout: StdoutSink::Capture,
+                    stderr,
+                    env: Default::default(),
+                    remove_env_prefixes: Vec::new(),
+                },
+                never_cancelled(),
+            )
+            .await;
+        assert!(matches!(invalid, Err(HostPlatformError::Invalid(_))));
+    }
+    let piped = platform
+        .spawn(
+            SpawnRequest {
+                task_id: "merge-pipe".into(),
                 command: String::new(),
                 program: Some("/bin/true".into()),
                 args: Vec::new(),
@@ -3468,33 +3552,345 @@ async fn a_bad_pipe_or_tail_shape_is_invalid() {
                 timeout_ms: None,
                 confine: SpawnConfine::None,
                 stdin: SpawnStdin::Null,
-                stdout: StdoutSink::Capture,
-                stderr,
+                stdout: StdoutSink::Pipe,
+                stderr: StderrSink::Merge,
                 env: Default::default(),
                 remove_env_prefixes: Vec::new(),
-            })
-            .await;
-        assert!(matches!(invalid, Err(HostPlatformError::Invalid(_))));
-    }
-    let piped = platform
-        .spawn(SpawnRequest {
-            task_id: "merge-pipe".into(),
-            command: String::new(),
-            program: Some("/bin/true".into()),
-            args: Vec::new(),
-            cwd: path_string(&base),
-            workspace: path_string(&base),
-            roots: Vec::new(),
-            output_dir: path_string(&base),
-            timeout_ms: None,
-            confine: SpawnConfine::None,
-            stdin: SpawnStdin::Null,
-            stdout: StdoutSink::Pipe,
-            stderr: StderrSink::Merge,
-            env: Default::default(),
-            remove_env_prefixes: Vec::new(),
-        })
+            },
+            never_cancelled(),
+        )
         .await;
     assert!(matches!(piped, Err(HostPlatformError::Invalid(_))));
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+#[tokio::test]
+async fn a_ready_cancellation_starts_no_process() {
+    let base = std::env::temp_dir().join(unique("dim-spawn-cancel"));
+    std::fs::create_dir_all(&base).unwrap();
+    let platform = testing::current(ShellStatus::Unavailable {
+        code: "test",
+        reason: String::new(),
+    });
+    let cancelled: dim_agent_capabilities::host::CancelledFn =
+        std::sync::Arc::new(|| Box::pin(async { Ok(()) }));
+    let task_id = "cancelled".to_owned();
+    let result = platform
+        .spawn(
+            SpawnRequest {
+                task_id: task_id.clone(),
+                command: String::new(),
+                program: Some("/bin/sh".into()),
+                args: vec!["-c".into(), "printf ran".into()],
+                cwd: path_string(&base),
+                workspace: path_string(&base),
+                roots: Vec::new(),
+                output_dir: path_string(&base),
+                timeout_ms: None,
+                confine: SpawnConfine::None,
+                stdin: SpawnStdin::Null,
+                stdout: StdoutSink::Capture,
+                stderr: StderrSink::Merge,
+                env: Default::default(),
+                remove_env_prefixes: Vec::new(),
+            },
+            cancelled,
+        )
+        .await;
+    assert!(matches!(result, Err(HostPlatformError::Cancelled)));
+    assert!(matches!(
+        platform
+            .wait(
+                WaitRequest {
+                    task_id,
+                    timeout_ms: Some(0),
+                },
+                never_cancelled(),
+            )
+            .await,
+        Err(HostPlatformError::TaskUnknown)
+    ));
+    assert!(!base.join("cancelled.log").exists());
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+#[tokio::test]
+async fn a_slow_reader_frees_space_and_the_pipe_resumes() {
+    let base = std::env::temp_dir().join(unique("dim-pipe-slow-release"));
+    std::fs::create_dir_all(&base).unwrap();
+    let platform = testing::current(ShellStatus::Unavailable {
+        code: "test",
+        reason: String::new(),
+    });
+    let task_id = "slow-release".to_owned();
+    platform
+        .spawn(
+            SpawnRequest {
+                task_id: task_id.clone(),
+                command: String::new(),
+                program: Some("/bin/sh".into()),
+                args: vec![
+                    "-c".into(),
+                    "dd if=/dev/zero bs=1048576 count=2 2>/dev/null".into(),
+                ],
+                cwd: path_string(&base),
+                workspace: path_string(&base),
+                roots: Vec::new(),
+                output_dir: path_string(&base),
+                timeout_ms: None,
+                confine: SpawnConfine::None,
+                stdin: SpawnStdin::Null,
+                stdout: StdoutSink::Pipe,
+                stderr: StderrSink::Tail { bytes: 1024 },
+                env: Default::default(),
+                remove_env_prefixes: Vec::new(),
+            },
+            never_cancelled(),
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let output = read_pipe(&platform, &task_id).await;
+    assert_eq!(output.len(), 2 * 1024 * 1024);
+    platform.settle(TaskRequest { task_id }).await.unwrap();
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+#[tokio::test]
+async fn a_slow_reader_after_exit_receives_every_byte() {
+    let base = std::env::temp_dir().join(unique("dim-pipe-after-exit"));
+    std::fs::create_dir_all(&base).unwrap();
+    let platform = testing::current(ShellStatus::Unavailable {
+        code: "test",
+        reason: String::new(),
+    });
+    let task_id = "after-exit".to_owned();
+    platform
+        .spawn(
+            SpawnRequest {
+                task_id: task_id.clone(),
+                command: String::new(),
+                program: Some("/bin/sh".into()),
+                args: vec![
+                    "-c".into(),
+                    "dd if=/dev/zero bs=1048576 count=2 2>/dev/null".into(),
+                ],
+                cwd: path_string(&base),
+                workspace: path_string(&base),
+                roots: Vec::new(),
+                output_dir: path_string(&base),
+                timeout_ms: None,
+                confine: SpawnConfine::None,
+                stdin: SpawnStdin::Null,
+                stdout: StdoutSink::Pipe,
+                stderr: StderrSink::Tail { bytes: 1024 },
+                env: Default::default(),
+                remove_env_prefixes: Vec::new(),
+            },
+            never_cancelled(),
+        )
+        .await
+        .unwrap();
+    let wait = platform.wait(
+        WaitRequest {
+            task_id: task_id.clone(),
+            timeout_ms: None,
+        },
+        never_cancelled(),
+    );
+    tokio::pin!(wait);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut wait)
+            .await
+            .is_err(),
+        "the terminal waits for the reader to drain the pipe"
+    );
+    let output = read_pipe(&platform, &task_id).await;
+    assert_eq!(output.len(), 2 * 1024 * 1024);
+    let reply = wait.await.unwrap();
+    assert_eq!(reply.status, WaitStatus::Exited);
+    platform.settle(TaskRequest { task_id }).await.unwrap();
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+#[tokio::test]
+async fn an_explicit_cancel_ends_a_pipe_promptly() {
+    let base = std::env::temp_dir().join(unique("dim-pipe-cancel"));
+    std::fs::create_dir_all(&base).unwrap();
+    let platform = testing::current(ShellStatus::Unavailable {
+        code: "test",
+        reason: String::new(),
+    });
+    let task_id = "cancel".to_owned();
+    platform
+        .spawn(
+            SpawnRequest {
+                task_id: task_id.clone(),
+                command: String::new(),
+                program: Some("/bin/sh".into()),
+                args: vec!["-c".into(), "sleep 5".into()],
+                cwd: path_string(&base),
+                workspace: path_string(&base),
+                roots: Vec::new(),
+                output_dir: path_string(&base),
+                timeout_ms: None,
+                confine: SpawnConfine::None,
+                stdin: SpawnStdin::Null,
+                stdout: StdoutSink::Pipe,
+                stderr: StderrSink::Tail { bytes: 1024 },
+                env: Default::default(),
+                remove_env_prefixes: Vec::new(),
+            },
+            never_cancelled(),
+        )
+        .await
+        .unwrap();
+    platform
+        .kill(TaskRequest {
+            task_id: task_id.clone(),
+        })
+        .await
+        .unwrap();
+    let reply = tokio::time::timeout(
+        Duration::from_secs(2),
+        platform.wait(
+            WaitRequest {
+                task_id: task_id.clone(),
+                timeout_ms: None,
+            },
+            never_cancelled(),
+        ),
+    )
+    .await
+    .expect("an explicit cancel ends promptly")
+    .unwrap();
+    assert_eq!(reply.status, WaitStatus::Cancelled);
+    platform.settle(TaskRequest { task_id }).await.unwrap();
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+#[tokio::test]
+async fn a_removed_path_stays_absent() {
+    let base = std::env::temp_dir().join(unique("dim-path-removed"));
+    std::fs::create_dir_all(&base).unwrap();
+    let runtime = base.join("runtimes/fallback/bin");
+    std::fs::create_dir_all(&runtime).unwrap();
+    let platform = toolchain_platform(
+        &[("PATH", "/usr/bin:/bin")],
+        vec![InstalledToolchain {
+            bin: runtime.clone(),
+            root: runtime.parent().unwrap().to_path_buf(),
+        }],
+    );
+    for (task_id, env, prefixes) in [
+        ("unset", [("PATH".to_owned(), None)].into(), Vec::new()),
+        ("prefix", Default::default(), vec!["PATH".to_owned()]),
+    ] {
+        let task_id = task_id.to_owned();
+        platform
+            .spawn(
+                SpawnRequest {
+                    task_id: task_id.clone(),
+                    command: String::new(),
+                    program: Some("/bin/sh".into()),
+                    args: vec!["-c".into(), "env".into()],
+                    cwd: path_string(&base),
+                    workspace: path_string(&base),
+                    roots: Vec::new(),
+                    output_dir: path_string(&base),
+                    timeout_ms: None,
+                    confine: SpawnConfine::None,
+                    stdin: SpawnStdin::Null,
+                    stdout: StdoutSink::Capture,
+                    stderr: StderrSink::Merge,
+                    env,
+                    remove_env_prefixes: prefixes,
+                },
+                never_cancelled(),
+            )
+            .await
+            .unwrap();
+        let reply = platform
+            .wait(
+                WaitRequest {
+                    task_id: task_id.clone(),
+                    timeout_ms: None,
+                },
+                never_cancelled(),
+            )
+            .await
+            .unwrap();
+        let text = reply.text.as_deref().unwrap_or_default();
+        assert!(
+            !text.lines().any(|line| line.starts_with("PATH=")),
+            "an explicit removal leaves PATH absent: {text}"
+        );
+        platform.settle(TaskRequest { task_id }).await.unwrap();
+    }
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+#[tokio::test]
+async fn a_capture_reads_a_large_burst() {
+    let base = std::env::temp_dir().join(unique("dim-capture-burst"));
+    std::fs::create_dir_all(&base).unwrap();
+    let platform = testing::current(ShellStatus::Unavailable {
+        code: "test",
+        reason: String::new(),
+    });
+    let task_id = "burst".to_owned();
+    platform
+        .spawn(
+            SpawnRequest {
+                task_id: task_id.clone(),
+                command: String::new(),
+                program: Some("/bin/sh".into()),
+                args: vec!["-c".into(), "yes line | head -c 10000000".into()],
+                cwd: path_string(&base),
+                workspace: path_string(&base),
+                roots: Vec::new(),
+                output_dir: path_string(&base),
+                timeout_ms: None,
+                confine: SpawnConfine::None,
+                stdin: SpawnStdin::Null,
+                stdout: StdoutSink::Capture,
+                stderr: StderrSink::Merge,
+                env: Default::default(),
+                remove_env_prefixes: Vec::new(),
+            },
+            never_cancelled(),
+        )
+        .await
+        .unwrap();
+    let reply = platform
+        .wait(
+            WaitRequest {
+                task_id: task_id.clone(),
+                timeout_ms: None,
+            },
+            never_cancelled(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply.output_bytes, 10_000_000, "{reply:?}");
+    let mut cursor = 0;
+    let mut total = 0;
+    loop {
+        let page = platform
+            .output(OutputRequest {
+                task_id: task_id.clone(),
+                cursor: Some(cursor),
+                limit: Some(64 * 1024),
+            })
+            .await
+            .unwrap();
+        if page.bytes == 0 {
+            break;
+        }
+        cursor += page.bytes;
+        total += page.text.len();
+    }
+    assert_eq!(total, 10_000_000);
+    platform.settle(TaskRequest { task_id }).await.unwrap();
     std::fs::remove_dir_all(base).unwrap();
 }

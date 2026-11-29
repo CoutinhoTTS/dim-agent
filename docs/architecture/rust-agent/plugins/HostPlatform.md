@@ -17,7 +17,7 @@ and tree-supervision primitives to local tools.
 
 `hostPlatform` is a process-scope data face. Its public methods are `info`, `execShell`,
 `persistentShell`, `sandboxBackend`, `execRoot`, the command task operations `spawn`, `wait`,
-`kill`, `settle`, `read`, `output`, `retainOutput`, `tail`, `readOutput` and `stderrTail`, the persistent shell
+`kill`, `settle`, `output`, `retainOutput`, `tail`, `readOutput` and `stderrTail`, the persistent shell
 operations `shell`, `write` and `resize`, and `spawnWithStdin`, `spawnConfined`,
 `removeOutputDirectory` and `childPath`. `spawn_tree`, `spawn_with_stdin_process`, `spawn_pty`,
 `build_process_spec`, `child_path_process`, `prepare_isolated_process` and
@@ -37,13 +37,14 @@ given their path.
 `removeOutputDirectory` accepts only a persistent-shell output directory below the canonical
 `execRoot` and refuses traversal and symlink components.
 
-`output` serves a text page. `read` serves the same page for a command task from `cursor` and
-waits up to `waitMs` for new bytes or the task's end; it answers `task_ended` once the task's
-stdout closed with no bytes left. `readOutput` is the other stdout mode: it consumes a task started
-with `stdout: Pipe` in order, waits up to `waitMs` when empty, and answers `eof` once stdout closed
-and every byte was consumed. A task with the other mode answers `output_unavailable`, as do
-`read`, `output`, `tail` and `retainOutput` for a piped task. Public reads are terminal records plus `output`, `read`, `tail`,
-`wait` and `retainOutput`; there is no public event cursor or shell state. The owner line queue is private to
+`output` serves a text page. `readOutput` is the other stdout mode: it consumes a task started
+with `stdout: Pipe` in order, waits up to `waitMs` when empty (`waitMs` defaults to 0, `limit` to
+64 KiB with a 4 MiB cap), and answers `eof` once stdout closed and every byte was consumed.
+`readOutput` on a `Capture` task answers `output_unavailable`, as do `output`, `tail` and
+`retainOutput` on a piped task. `stderrTail` answers the retained tail (`limit` defaults to 64 KiB
+with a 1 MiB cap); `stderr: {tail: {bytes}}` accepts 1 to 1 MiB. Public reads are terminal records
+plus `output`, `tail`, `wait`, `retainOutput` and `readOutput`; there is no public event cursor or
+shell state. The owner line queue is private to
 `ShellSession`. A shell command capture is read by its command id and records the bounded output,
 tail and task log. `wait`, `kill`, `output` and `tail` address shell command and job ids as well
 as exec tasks. A shell command ends from its marker; shell exit sweeps its command and job
@@ -191,8 +192,10 @@ the marker.
 
 ## Command construction
 
-`spawn` builds the command internally: `command` is a shell line, or `program`
-with `args` starts that program without a shell. `cwd` is an already resolved
+`spawn(request, cancelled)` builds the command internally: `command` is a shell
+line, or `program` with `args` starts that program without a shell. It checks
+`cancelled` after construction and isolation preparation and before the
+process starts; a cancelled call returns `cancelled` with no task record. `cwd` is an already resolved
 working directory. The builder preserves shell flags, forced environment
 overrides and runtime PATH prefixes, including Git Bash mapping. It does not
 start the user's command. `env` overrides or removes entries of the captured
@@ -205,8 +208,8 @@ default) records the task output; `stdout: "pipe"` captures nothing and exposes
 a bounded byte stream read by `readOutput` (1 MiB in memory, the pipe
 back-pressures the child while full). `stderr: "merge"` captures standard error
 into the task output, as `exec` reports it; `stderr: {"tail": {"bytes": N}}`
-keeps the last N bytes in memory, read with `stderrTail`, and a piped stdout
-requires this mode. `confine` selects the execution settings' sandbox by
+keeps the last N bytes in memory (`N` is validated at 1 to 1 MiB), read
+with `stderrTail`, and a piped stdout requires this mode. `confine` selects the execution settings' sandbox by
 default; `"none"` starts an unconfined process, as the operator's own
 `shell.run` does.
 

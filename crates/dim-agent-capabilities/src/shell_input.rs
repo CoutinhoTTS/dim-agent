@@ -300,6 +300,24 @@ impl ShellInput {
         self.generation.is_cancelled() || self.lifecycle.phase() >= SessionPhase::Closing
     }
 
+    /// Completes when this generation unloads or its Session starts closing,
+    /// so `spawn` can refuse to launch after close won.
+    fn launch_cancelled(self: &Arc<Self>) -> crate::host::CancelledFn {
+        let generation = self.generation.clone();
+        let lifecycle = self.lifecycle.clone();
+        Arc::new(move || {
+            let generation = generation.clone();
+            let lifecycle = lifecycle.clone();
+            Box::pin(async move {
+                tokio::select! {
+                    _ = generation.cancelled() => {}
+                    _ = lifecycle.closing() => {}
+                }
+                Ok(())
+            })
+        })
+    }
+
     /// Removes the run from the registry, releasing its Session hold. The
     /// caller cancels `ended` after the child is gone.
     fn withdraw(&self, run_id: &str) {
@@ -430,7 +448,7 @@ impl ShellInput {
             ended.cancel();
             return Err(RpcError::interrupted());
         }
-        if let Err(error) = self.platform.spawn(request).await {
+        if let Err(error) = self.platform.spawn(request, self.launch_cancelled()).await {
             {
                 let mut registry = self.registry.lock().unwrap();
                 if registry

@@ -445,14 +445,6 @@ export type OutputPageReply = {
   reset?: boolean | null
 }
 
-/** A request to read a task's output from `cursor`, waiting for new bytes. */
-export type ReadRequest = {
-  taskId: string
-  cursor?: number | bigint | null
-  waitMs?: number | bigint | null
-  limit?: number | bigint | null
-}
-
 /** A request to consume a task's piped stdout. */
 export type ReadOutputRequest = {
   taskId: string
@@ -536,7 +528,7 @@ export interface HostPlatform {
    * Requires the plugin-built owner.
    * @throws {HostPlatformErrorThrown}
    */
-  spawn(request: SpawnRequest): Promise<SpawnReply>
+  spawn(request: SpawnRequest, cancelled: () => void | Promise<void>): Promise<SpawnReply>
   /**
    * Waits for a task's terminal record. `timeoutMs` stops the wait and
    * answers `running`; it never kills the task. `cancelled` ends only the
@@ -581,12 +573,6 @@ export interface HostPlatform {
    * @throws {HostPlatformErrorThrown}
    */
   output(request: OutputRequest): Promise<OutputPageReply>
-  /**
-   * Reads a task's output from `cursor`, waiting up to `waitMs` for new
-   * bytes or the task's end. A shorter wait returns the current page.
-   * @throws {HostPlatformErrorThrown}
-   */
-  read(request: ReadRequest, cancelled: () => void | Promise<void>): Promise<OutputPageReply>
   /**
    * Consumes a task's piped stdout. Only a task started with
    * `stdout: "pipe"` has a readable stream.

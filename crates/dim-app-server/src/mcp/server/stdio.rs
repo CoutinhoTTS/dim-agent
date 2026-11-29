@@ -154,7 +154,7 @@ impl Config {
             remove_env_prefixes: Vec::new(),
         };
         platform
-            .spawn(request)
+            .spawn(request, never_cancelled())
             .await
             .map_err(|error| McpServerError::StartFailed(error.to_string()))?;
         Ok(StdioTransport {

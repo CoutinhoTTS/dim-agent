@@ -13,10 +13,7 @@ use std::{
     collections::VecDeque,
     io,
     path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Arc,
     time::Duration,
 };
 use tokio::{
@@ -114,10 +111,6 @@ pub(crate) struct Output {
     capture: Mutex<Capture>,
     /// Cancelled when the capture failed; the command is then terminated.
     failed: CancellationToken,
-    /// Woken after every push, so a waiting read sees the new bytes.
-    changed: Notify,
-    /// The stdout pipe reached EOF; no more output can arrive.
-    stdout_closed: AtomicBool,
 }
 impl Output {
     async fn ensure_file(&self) -> Result<String, String> {
@@ -163,6 +156,7 @@ pub(super) struct StartCommand<'a> {
     pub stdin: SpawnStdin,
     pub stdout: StdoutSink,
     pub stderr: StderrSink,
+    pub cancelled: crate::host::CancelledFn,
 }
 
 impl HostPlatform {
@@ -180,6 +174,7 @@ impl HostPlatform {
             stdin,
             stdout,
             stderr,
+            cancelled,
         } = request;
         if matches!(stdout, StdoutSink::Pipe) && matches!(stderr, StderrSink::Merge) {
             return Err(ProcessSpecError {
@@ -213,6 +208,16 @@ impl HostPlatform {
             SpawnConfine::Settings => self.prepare_isolated_process(spec, roots, None).await?,
             SpawnConfine::None => (spec, None, None),
         };
+        tokio::select! {
+            biased;
+            _ = cancelled() => {
+                return Err(ProcessSpecError {
+                    code: "cancelled",
+                    reason: "start cancelled before launch".into(),
+                });
+            }
+            _ = std::future::ready(()) => {}
+        }
         let path = output_dir.join(format!("{task_id}.log"));
         let pipe = matches!(stdout, StdoutSink::Pipe).then(PipeBuffer::new);
         let stderr_tail = match stderr {
@@ -232,8 +237,6 @@ impl HostPlatform {
                 failure: None,
             }),
             failed: CancellationToken::new(),
-            changed: Notify::new(),
-            stdout_closed: AtomicBool::new(false),
         });
         let task = Arc::new(CommandTask {
             output: output.clone(),
@@ -299,14 +302,11 @@ impl HostPlatform {
                 pipe.clone(),
                 stop_pumps.clone(),
             ))),
-            None => {
-                let stdout_output = output.clone();
-                let stdout_stop = stop_pumps.clone();
-                pumps.push(tokio::spawn(async move {
-                    pump(stdout, stdout_output.clone(), stdout_stop).await;
-                    stdout_output.stdout_closed.store(true, Ordering::SeqCst);
-                }));
-            }
+            None => pumps.push(tokio::spawn(pump(
+                stdout,
+                output.clone(),
+                stop_pumps.clone(),
+            ))),
         }
         match stderr_tail {
             Some(tail) => pumps.push(tokio::spawn(pump_tail(
@@ -391,8 +391,6 @@ impl OutputSink for Output {
             });
             self.failed.cancel();
         }
-        drop(capture);
-        self.changed.notify_one();
     }
 }
 
@@ -503,7 +501,8 @@ impl RunningCommand {
                 .err()
                 .map(|error| error.to_string())
         };
-        let output = self.close().await;
+        let drain_stdout = matches!(observed, Ok(Observed::Exited(_)));
+        let output = self.close(drain_stdout, &task.kill, &shutdown).await;
         drop(self);
         record.finish(command_terminal(
             &record,
@@ -515,12 +514,29 @@ impl RunningCommand {
     }
 
     /// Starts the bounded pipe drain and waits for output writes to finish.
-    async fn close(&mut self) -> Settled {
+    /// A piped stdout on a normal exit waits for every byte the child wrote:
+    /// the buffer back-pressures the child and the reader drains it. Other
+    /// outcomes keep the grace so an explicit cancellation stays prompt.
+    async fn close(
+        &mut self,
+        drain_stdout: bool,
+        kill: &CancellationToken,
+        shutdown: &CancellationToken,
+    ) -> Settled {
         let mut pumps = std::mem::take(&mut self.pumps);
         let mut drained = Box::pin(futures_util::future::join_all(pumps.iter_mut()));
         tokio::select! {
+            biased;
             _ = &mut drained => {}
-            _ = tokio::time::sleep(EXIT_STDIO_GRACE) => {
+            _ = kill.cancelled() => {
+                self.stop_pumps.cancel();
+                drained.await;
+            }
+            _ = shutdown.cancelled() => {
+                self.stop_pumps.cancel();
+                drained.await;
+            }
+            _ = tokio::time::sleep(EXIT_STDIO_GRACE), if !(self.pipe.is_some() && drain_stdout) => {
                 self.stop_pumps.cancel();
                 drained.await;
             }
@@ -606,7 +622,8 @@ fn command_terminal(
             .map_or_else(String::new, |path| path.to_string_lossy().into_owned()),
         bytes: output.output_bytes,
         truncated: output.truncated,
-        text: output.output_path.is_none().then(|| output.inline.clone()),
+        text: (task.output_path().is_some() && output.output_path.is_none())
+            .then(|| output.inline.clone()),
         preview: output.preview.clone(),
         preview_truncated: output.preview_truncated,
     };
@@ -640,14 +657,6 @@ impl CommandTask {
 
     pub(crate) async fn close_stdin(&self) {
         self.stdin.lock().await.take();
-    }
-
-    pub(crate) fn changed(&self) -> &Notify {
-        &self.output.changed
-    }
-
-    pub(crate) fn stdout_closed(&self) -> bool {
-        self.output.stdout_closed.load(Ordering::SeqCst)
     }
 
     pub(crate) async fn output_record(&self) -> OutputRecord {
@@ -783,7 +792,7 @@ impl PipeBuffer {
                     let bytes: Vec<u8> = state.bytes.drain(..take).collect();
                     let eof = state.eof && state.bytes.is_empty();
                     drop(state);
-                    self.writable.notify_waiters();
+                    self.writable.notify_one();
                     return Ok((bytes, eof));
                 }
                 if state.eof {
@@ -830,7 +839,7 @@ impl StderrTailRing {
 
     async fn push(&self, data: &[u8]) {
         let mut state = self.state.lock().await;
-        if data.len() >= self.bytes {
+        if data.len() > self.bytes {
             state.data.clear();
             state.data.extend(&data[data.len() - self.bytes..]);
             state.truncated = true;
