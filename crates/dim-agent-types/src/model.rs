@@ -1027,12 +1027,26 @@ pub enum SystemPrompt {
     Parts(Vec<SystemPromptPart>),
 }
 
+/// The active turn's adopted operator input in the projected model request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TurnInput {
+    Background,
+    Operator(usize),
+}
+
+impl From<Option<usize>> for TurnInput {
+    fn from(index: Option<usize>) -> Self {
+        index.map_or(Self::Background, Self::Operator)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct RequestMetadata {
-    /// Zero-based position of the newest operator input in the projected messages.
+    /// Operator message position for this turn, or background when it has no operator input.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub operator_message: Option<usize>,
+    pub turn_input: Option<TurnInput>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -1112,6 +1126,22 @@ pub struct ModelRequest {
 }
 
 impl ModelRequest {
+    /// The active operator message. Requests predating turn provenance use their last user role.
+    pub fn operator_message(&self) -> Option<usize> {
+        match self
+            .metadata
+            .as_ref()
+            .and_then(|metadata| metadata.turn_input)
+        {
+            Some(TurnInput::Background) => None,
+            Some(TurnInput::Operator(index)) => Some(index),
+            None => self
+                .messages
+                .iter()
+                .rposition(|message| message.role == crate::Role::User),
+        }
+    }
+
     pub fn new(
         provider_id: impl Into<String>,
         model_id: impl Into<String>,

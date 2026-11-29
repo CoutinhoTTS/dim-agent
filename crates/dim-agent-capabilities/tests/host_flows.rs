@@ -5236,15 +5236,25 @@ async fn runtime_updates_preserve_the_operator_image_on_a_tool_follow_up_and_ret
     let requests = Arc::new(Mutex::new(Vec::new()));
     let entered = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
-    let agent = MinimalHost::start(&builder(
+    let slot = Arc::new(Mutex::new(None));
+    let mut host = builder(
         Arc::new(LimitedFollowUp(requests.clone())),
         Arc::new(BoundaryTools {
             entered: entered.clone(),
             release: release.clone(),
         }),
-    ))
-    .await
-    .unwrap();
+    );
+    let handle = slot.clone();
+    host.require_feature(Feature::new("test.timeline-handle").branch(
+        "test.timeline-handle",
+        move |names| {
+            Ok(Box::new(TimelineHandle {
+                timeline: names.key()?,
+                slot: handle.clone(),
+            }))
+        },
+    ));
+    let agent = MinimalHost::start(&host).await.unwrap();
     let mut model = model_with_vision("vision", true);
     model
         .capability_snapshot
@@ -5295,6 +5305,58 @@ async fn runtime_updates_preserve_the_operator_image_on_a_tool_follow_up_and_ret
     }
     tokio::time::timeout(FLOW_GUARD, entered.notified())
         .await
+        .unwrap();
+    let events = chain_events(&session, "main", ..).await.unwrap();
+    let pin = requests.lock().unwrap().last().unwrap().clone();
+    let operator = pin.messages[pin.operator_message().unwrap()]
+        .as_ref()
+        .clone();
+    let turn = events
+        .iter()
+        .rev()
+        .find_map(|event| match &event.kind {
+            EventKind::TurnStart(data) => Some(data.turn_id.clone()),
+            _ => None,
+        })
+        .unwrap();
+    let input = events
+        .iter()
+        .rev()
+        .find_map(|event| match &event.kind {
+            EventKind::InputConsumed(data) => Some(data.input_id.clone()),
+            _ => None,
+        })
+        .unwrap();
+    let cut = events
+        .iter()
+        .rev()
+        .find(|event| matches!(event.kind, EventKind::ModelStart(_)))
+        .unwrap();
+    let timeline: Timeline = slot.lock().unwrap().clone().unwrap();
+    timeline
+        .append(
+            EventKind::ContextCompaction(ContextCompactionData {
+                turn_id: Some(turn),
+                request_id: None,
+                command: None,
+                start: None,
+                through: cut.sequence,
+                outcome: ContextCompactionResult::Completed {
+                    retain_from: cut.id.clone(),
+                    replacement: vec![operator],
+                    strategy: "test".into(),
+                    diagnostics: crate::context_flow::checkpoint_projection::diagnostics(),
+                    context_baseline: vec![],
+                    replacement_parts: Some(ReplacementParts {
+                        strategy: 0,
+                        digest: 0,
+                    }),
+                    pinned_inputs: Some(vec![input]),
+                    digest_entries: None,
+                },
+            })
+            .into(),
+        )
         .unwrap();
     let state = r#"<dim-state source="environment">changed</dim-state>"#;
     let branch =
@@ -5375,12 +5437,36 @@ async fn runtime_updates_preserve_the_operator_image_on_a_tool_follow_up_and_ret
     assert_eq!(images.len(), 1);
     assert_eq!(images[0].data.as_deref(), Some("bmV3"));
     session
+        .input(
+            InputMessageData {
+                mode: Some(InputMode::Queue),
+                blocks: vec![dim_agent_capabilities::context_block::raw(
+                    "background completion".into(),
+                    None,
+                )],
+                ..Default::default()
+            },
+            "main",
+        )
+        .await
+        .unwrap();
+    session.idle("main").await.unwrap();
+    let background = requests.lock().unwrap().last().unwrap().clone();
+    assert_eq!(
+        background.metadata.as_ref().unwrap().turn_input,
+        Some(TurnInput::Background)
+    );
+    assert!(
+        sent_image_sources(&background).is_empty(),
+        "ended-turn pins can be reduced"
+    );
+    session
         .input(InputMessageData::text(state, None), "main")
         .await
         .unwrap();
     session.idle("main").await.unwrap();
     let quoted = requests.lock().unwrap().last().unwrap().clone();
-    let current = quoted.metadata.as_ref().unwrap().operator_message.unwrap();
+    let current = quoted.operator_message().unwrap();
     assert_eq!(
         quoted.messages[current].as_ref(),
         &Message::text(Role::User, state)

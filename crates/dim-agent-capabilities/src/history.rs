@@ -783,12 +783,16 @@ impl StreamedContext {
         &self,
         timeline: &Timeline,
         through: u64,
+        turn_id: &str,
     ) -> dim_agent_runtime::Result<Option<usize>> {
         let Some(EventKind::ContextCompaction(data)) =
             self.compaction.as_deref().map(|event| &event.kind)
         else {
             return Ok(None);
         };
+        if data.turn_id.as_deref() != Some(turn_id) {
+            return Ok(None);
+        }
         let ContextCompactionResult::Completed {
             replacement,
             pinned_inputs: Some(ids),

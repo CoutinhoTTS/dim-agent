@@ -1929,17 +1929,16 @@ fn project(
 ) -> Arc<ModelRequest> {
     let mut result = (**request).clone();
     if let Some(metadata) = &mut result.metadata {
-        let prior = metadata
-            .operator_message
-            .and_then(|index| request.messages.get(index));
-        metadata.operator_message = kept
-            .iter()
-            .rposition(|entry| entry.operator)
-            .map(|index| replacement.len() + baseline.len() + index)
-            .or_else(|| {
-                prior
-                    .and_then(|message| replacement.iter().rposition(|pin| pin == message.as_ref()))
-            });
+        let kept_from = prefix_len - kept.len();
+        let operator = request.operator_message().and_then(|index| {
+            if index >= kept_from {
+                Some(replacement.len() + baseline.len() + (index - kept_from))
+            } else {
+                let source = request.messages.get(index)?;
+                replacement.iter().rposition(|pin| pin == source.as_ref())
+            }
+        });
+        metadata.turn_input = Some(TurnInput::from(operator));
     }
     result.messages = replacement
         .iter()

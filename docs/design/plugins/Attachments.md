@@ -160,9 +160,11 @@ message, and a failed result's text starts with
 `[Error: this tool result reports a failed tool call.]` because that wire form
 carries no field which reports the outcome.
 
-The newest operator message has first claim on the selected model's image count
+The active turn's newest operator message has first claim on the model's image count
 and encoded-byte budget, including across later state, rule and branch updates. History projection identifies
-the operator from the adopted input, even when their text quotes a runtime update. Earlier messages and tool results use the remaining space,
+the operator from the adopted input, even when their text quotes a runtime update.
+A compacted input keeps that priority through retries within its turn. Once
+the turn ends, its images use the history budget, including in background turns. Earlier messages and tool results use the remaining space,
 newest message first. Each sendable image that fits travels as pixels. Excess
 history travels as its content reference in the same position. The Timeline
 retains the original blocks, including images from a failed turn.
@@ -171,7 +173,8 @@ On submission, the App Server checks the owned file lengths before adopting
 a batch whose images alone would exceed a known limit. This counts base64
 padding and repeated occurrences of formats the selected destination sends as
 pixels. Submission reads the protocol and compatible preset from the selected route's
-configuration. Credential acquisition belongs to the later model call. The final HTTP encoder measures the entire
+configuration. For older selections missing that protocol, the stored provider
+catalog supplies it. Credential acquisition belongs to the later model call. The final HTTP encoder measures the entire
 body, including framing, text and tools. See [ModelProvider](../../architecture/rust-agent/plugins/ModelProvider.md).
 
 ### File import and read

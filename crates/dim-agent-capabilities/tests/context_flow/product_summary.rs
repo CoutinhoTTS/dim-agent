@@ -1599,7 +1599,7 @@ async fn startup_summaries_keep_selection_and_strategy_reasoning_without_narrowi
             .unwrap(),
         );
         selected.metadata = Some(RequestMetadata {
-            operator_message: None,
+            turn_input: None,
             session_id: Some("old-session".into()),
             run_id: Some("old-run".into()),
             trace_id: Some("old-trace".into()),
@@ -1994,7 +1994,7 @@ async fn a_stored_allowance_from_before_the_rule_is_repaired_at_the_request() {
 fn startup_selection(adopted: ModelSelection, auto_compact_window: u64) -> ModelSelection {
     let mut selected = adopted;
     selected.metadata = Some(RequestMetadata {
-        operator_message: None,
+        turn_input: None,
         startup: Some(ModelStartup {
             connection: None,
             auto_compact_window: Some(auto_compact_window),

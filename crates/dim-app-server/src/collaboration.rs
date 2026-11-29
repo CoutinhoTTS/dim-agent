@@ -2202,7 +2202,7 @@ impl CollaborationSession {
             capability_snapshot: adopted.capability_snapshot,
             config: adopted.config,
             metadata: adopted.metadata.map(|metadata| RequestMetadata {
-                operator_message: None,
+                turn_input: None,
                 session_id: None,
                 run_id: None,
                 trace_id: None,

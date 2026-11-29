@@ -102,7 +102,7 @@ impl Connection {
             if count > 20 {
                 return Err(RpcError::invalid("At most 20 images may be submitted"));
             }
-            let destination = rpc
+            let mut destination = rpc
                 .config
                 .model_catalog
                 .as_ref()
@@ -144,6 +144,17 @@ impl Connection {
                         images.push((source.media_type.as_str(), bytes));
                     }
                 }
+            }
+            if destination.protocol.is_none()
+                && RequestImageBudget::new(limits)
+                    .check_submission(&images, destination)
+                    .is_err()
+                && let Some(provider) = rpc.ctx.get::<crate::provider::ProviderService>()
+            {
+                destination.protocol = provider
+                    .stored_protocol(provider_id, model_id, &rpc.unloading)
+                    .await
+                    .map_err(|error| RpcError::invalid(error.to_string()))?;
             }
             if let Err(error) =
                 RequestImageBudget::new(limits).check_submission(&images, destination)

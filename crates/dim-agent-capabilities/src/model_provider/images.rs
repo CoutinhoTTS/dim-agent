@@ -75,21 +75,11 @@ impl ImageRoute<'_> {
         mut budget: Option<&mut RequestImageBudget>,
     ) -> Result<Arc<ModelRequest>, HostError> {
         let messages = &self.request.messages;
-        let latest = self
-            .request
-            .metadata
-            .as_ref()
-            .and_then(|metadata| metadata.operator_message)
-            .or_else(|| {
-                messages
-                    .iter()
-                    .rposition(|message| message.role == Role::User)
-            })
-            .filter(|&index| {
-                messages
-                    .get(index)
-                    .is_some_and(|message| message.role == Role::User)
-            });
+        let latest = self.request.operator_message().filter(|&index| {
+            messages
+                .get(index)
+                .is_some_and(|message| message.role == Role::User)
+        });
         let order = latest.filter(|_| budget.is_some()).into_iter().chain(
             (0..messages.len())
                 .rev()
@@ -384,7 +374,7 @@ mod tests {
         });
         request.metadata = Some(RequestMetadata {
             session_id: Some("owner".into()),
-            operator_message: Some(0),
+            turn_input: Some(TurnInput::Operator(0)),
             ..Default::default()
         });
         let error = adapt(

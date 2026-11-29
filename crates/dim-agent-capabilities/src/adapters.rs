@@ -15,10 +15,14 @@ pub struct EchoModel;
 impl EchoModel {
     /// Selects the latest mock command or tool result, skipping runtime state and rules.
     pub fn last_message(request: &ModelRequest) -> Option<&Message> {
-        let operator = request
+        let operator = match request
             .metadata
             .as_ref()
-            .and_then(|metadata| metadata.operator_message);
+            .and_then(|metadata| metadata.turn_input)
+        {
+            Some(TurnInput::Operator(index)) => Some(index),
+            _ => None,
+        };
         request
             .messages
             .iter()

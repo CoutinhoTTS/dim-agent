@@ -44,8 +44,8 @@ The adapter selects replacements before copying content. An unchanged request
 keeps its Arc without cloning text, thinking, tool arguments or result blocks.
 When images change, only those messages are copied; other messages stay shared.
 
-ModelProvider reserves space for the newest operator message across runtime
-updates. History projection carries the operator message position into the request.
+ModelProvider reserves space for the active turn's newest operator message across runtime
+updates. History projection carries the operator message position or the absence of operator input into the request.
 ModelProvider then fills remaining space from newer history and tool results. Excess historical pixels become
 content references in place. When the operator message's sendable images alone
 exceed the limit, preparation fails and names the limit. A later text input

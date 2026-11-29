@@ -733,6 +733,9 @@ export type ModelCapabilitySnapshot = {
   serviceTier?: ModelServiceTier | null
 }
 
+/** The active turn's adopted operator input in the projected model request. */
+export type TurnInput = "background" | { operator: number | bigint }
+
 export type ModelProtocol =
   | "openai-chat"
   | "openai-compatible"
@@ -775,8 +778,8 @@ export type ModelStartup = {
 }
 
 export type RequestMetadata = {
-  /** Zero-based position of the newest operator input in the projected messages. */
-  operatorMessage?: number | bigint | null
+  /** Operator message position for this turn, or background when it has no operator input. */
+  turnInput?: TurnInput | null
   sessionId?: string | null
   runId?: string | null
   traceId?: string | null

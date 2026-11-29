@@ -787,3 +787,139 @@ async fn imported_image_is_a_session_reference_and_reads_are_scoped() {
     );
     server.shutdown();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restored_selections_use_the_stored_protocol_for_image_admission() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    async fn product(home: &Home) -> RunningServer {
+        let mut builder = AgentBuilder::new(AgentConfig::default());
+        defaults::install_local_execution(
+            &mut builder,
+            dim_agent_capabilities::model_provider::ModelProviderPlugin::new,
+            WorkspaceToolsConfig {
+                boundary: None,
+                output_root: home.0.join("outputs"),
+            },
+            Default::default(),
+        );
+        dim_app_server::permission_rules::install(&mut builder);
+        defaults::mock_model_hosts(&mut builder);
+        dim_modality::install(&mut builder);
+        serve(
+            builder,
+            ServerConfig {
+                product_home: Some(home.0.clone()),
+                target_home: Some(home.0.clone()),
+                unix_path: Some(home.0.join("server.sock")),
+                websocket_address: None,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+    }
+    let home = Home::new();
+    let gif = home.0.join("work/input.gif");
+    std::fs::write(
+        &gif,
+        STANDARD
+            .decode("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7")
+            .unwrap(),
+    )
+    .unwrap();
+    let server = product(&home).await;
+    let mut client = Client::connect(&server).await;
+    let mut cases = Vec::new();
+    for driver in ["gemini", "openai-compatible"] {
+        let provider = uuid::Uuid::new_v4().to_string();
+        let cwd = home.0.join("work").join(driver);
+        std::fs::create_dir(&cwd).unwrap();
+        let input_path = cwd.join("input.gif");
+        std::fs::copy(&gif, &input_path).unwrap();
+        let mut caps = dim_agent_types::CatalogCapabilities::with_limits(16000, 200);
+        caps.vision = true;
+        caps.input_limits = Some(dim_agent_types::ModelInputLimits {
+            max_images: std::num::NonZeroU32::new(1),
+            ..Default::default()
+        });
+        let created = client.rpc("provider.create",json!({"providerId":provider,"displayName":driver,"connection":{"driverKind":driver,"baseUrl":"http://127.0.0.1:1/v1","auth":{"type":"bearer"},"credential":{"action":"set","value":"fixture-token"}},"models":[{"modelId":"image-model","displayName":"image model","status":"active","capabilities":caps}],"enabled":true})).await;
+        assert!(created.get("error").is_none(), "{created}");
+        let selected = client
+            .rpc(
+                "provider.select",
+                json!({"providerId":provider,"modelId":"image-model","cwd":cwd}),
+            )
+            .await;
+        assert!(selected.get("error").is_none(), "{selected}");
+        let session = client.create(&cwd).await;
+        let active = server.agent().unwrap().get_session(&session).unwrap();
+        let mut model = active.config().model.clone();
+        assert_eq!(model.provider_id, provider);
+        model.metadata = None;
+        active
+            .configure(
+                dim_agent_runtime::ConfigureUpdate {
+                    model: Some(model),
+                    ..Default::default()
+                },
+                "main",
+            )
+            .await
+            .unwrap();
+        active.idle("main").await.unwrap();
+        let imported = client
+            .rpc(
+                "attachment.import",
+                json!({"sessionId":session,"path":input_path,"image":true}),
+            )
+            .await;
+        assert_eq!(
+            imported["result"]["image"]["mediaType"], "image/gif",
+            "{imported}"
+        );
+        let disconnected = client.rpc("provider.update",json!({"providerId":provider, "expectedVersion":created["result"]["version"],"patch":{"credential":{"action":"clear"},"enabled":false}})).await;
+        assert!(
+            disconnected.get("error").is_none(),
+            "{disconnected} {created}"
+        );
+        cases.push((
+            driver,
+            session,
+            json!({"type":"image","source":imported["result"]["image"]}),
+        ));
+    }
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+    let server = product(&home).await;
+    let mut client = Client::connect(&server).await;
+    for (driver, session, image) in cases {
+        let attached = client
+            .rpc("session.attach", json!({"sessionId":session}))
+            .await;
+        assert!(attached.get("error").is_none(), "{attached}");
+        let id = uuid::Uuid::new_v4().to_string();
+        let reply = client
+            .rpc(
+                "session.submit",
+                json!({"sessionId":session,"submissionId":id,"user":{"content":[image,image]}}),
+            )
+            .await;
+        if driver == "gemini" {
+            assert!(reply["result"]["event"].is_object(), "{reply}");
+        } else {
+            assert!(
+                reply["error"]["message"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("at most 1")),
+                "{reply}"
+            );
+        }
+        let active = server.agent().unwrap().get_session(&session).unwrap();
+        let recorded = chain_events(&active, "main", ..).await.unwrap();
+        assert_eq!(recorded.iter().any(|event| matches!(&event.kind, EventKind::InputMessage(data) if data.submission_id.as_ref()==Some(&id))), driver=="gemini");
+    }
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+}
