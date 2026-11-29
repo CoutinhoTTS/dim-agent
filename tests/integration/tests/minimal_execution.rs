@@ -316,6 +316,12 @@ async fn local_events(session: &Session) -> Vec<Arc<AgentEvent>> {
 
 /// Ceiling on one [`until`] wait, the bound the old polls already had.
 const WAIT_GUARD: Duration = Duration::from_secs(60);
+/// How long [`until_settled`] reads while the shell writes nothing before it
+/// calls the consumer stuck: the #1593 bound.
+const SETTLE_IDLE: Duration = Duration::from_secs(10);
+/// How often [`until_settled`] reads the task logs to notice progress. A
+/// publication still settles the wait immediately.
+const SETTLE_TICK: Duration = Duration::from_millis(100);
 
 /// Waits until `done` holds over the facts `main` published, waking on the
 /// branch's next publication instead of polling. The subscription is taken
@@ -348,6 +354,72 @@ async fn until(
             published.borrow().0
         )
     })
+}
+
+/// Bytes written so far across every task log the branch started.
+fn exec_output_bytes(events: &[Arc<AgentEvent>]) -> u64 {
+    events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::ExecStarted(data) => Some(data.output_path.as_str()),
+            _ => None,
+        })
+        .map(|path| std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0))
+        .sum()
+}
+
+/// Waits for a shell burst that publishes no fact while it runs.
+///
+/// The settlement is notification-driven, but a burst that stops writing and
+/// one that writes slowly look the same to the publication watch, so this
+/// keeps #1593's growth budget: no new byte in [`SETTLE_IDLE`] fails at once
+/// with the bytes observed, while progress may continue until [`WAIT_GUARD`],
+/// which fails with the bytes observed and the time since the last growth.
+async fn until_settled(
+    session: &Session,
+    what: &str,
+    done: impl Fn(&[Arc<AgentEvent>]) -> bool,
+) -> Vec<Arc<AgentEvent>> {
+    let mut published = session
+        .publication("main")
+        .expect("main is a published line")
+        .watch();
+    let started = tokio::time::Instant::now();
+    let mut last_growth = started;
+    let mut observed = 0u64;
+    let mut events;
+    loop {
+        events = local_events(session).await;
+        if done(&events) {
+            return events;
+        }
+        let written = exec_output_bytes(&events);
+        if written > observed {
+            observed = written;
+            last_growth = tokio::time::Instant::now();
+        }
+        let idle = last_growth.elapsed();
+        if idle >= SETTLE_IDLE {
+            panic!(
+                "timed out waiting for {what}: no new shell output for {idle:?}, \
+                 {observed} bytes written: {events:#?}"
+            );
+        }
+        if started.elapsed() >= WAIT_GUARD {
+            panic!(
+                "timed out waiting for {what}: no settlement within {WAIT_GUARD:?}, \
+                 {observed} bytes written, {idle:?} since the last growth: {events:#?}"
+            );
+        }
+        tokio::select! {
+            changed = published.changed() => {
+                if changed.is_err() {
+                    panic!("the branch closed while waiting for {what}: {events:#?}");
+                }
+            }
+            _ = tokio::time::sleep(SETTLE_TICK) => {}
+        }
+    }
 }
 
 fn results(events: &[Arc<AgentEvent>]) -> Vec<ToolResult> {
@@ -1370,7 +1442,7 @@ async fn occupying_task_settles_when_the_output_bursts_past_the_retained_window(
             )],
         )
         .await;
-    let events = until(&session, "exec wake", |events| {
+    let events = until_settled(&session, "exec wake", |events| {
         !notifications(events).is_empty()
     })
     .await;
@@ -1430,7 +1502,7 @@ async fn an_occupying_burst_settles_while_a_background_job_runs() {
         text(&results(&events)[1])
     );
 
-    let events = until(&session, "both ends", |events| ended(events).len() == 2).await;
+    let events = until_settled(&session, "both ends", |events| ended(events).len() == 2).await;
     let ends = ended(&events);
     for (task, expected) in [(&job, "done"), (&occupying, "400100\n")] {
         let (_, end) = ends
