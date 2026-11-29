@@ -52,6 +52,14 @@ use tokio_util::sync::CancellationToken;
 
 const PROVIDER: &str = "dimcode-api-oauth";
 
+/// Bounds a wait whose only failure is a deadlock: correct code returns in
+/// milliseconds once the held lease is released.
+const HANG: Duration = Duration::from_secs(30);
+
+/// The quiet window a negative observation assertion samples; a late leak is
+/// a false pass, not a false failure.
+const QUIET: Duration = Duration::from_secs(5);
+
 struct Capture(Arc<OnceLock<Arc<ManagedProviders>>>);
 impl DynPlugin for Capture {
     fn name(&self) -> &str {
@@ -865,7 +873,7 @@ async fn a_new_session_and_a_search_switch_do_not_wait_for_the_renewal_lease() {
     let switched = Instant::now();
     assert!(providers.refresh_usable(&cancel()).await);
     assert!(
-        switched.elapsed() < Duration::from_secs(5),
+        switched.elapsed() < dim_app_server::managed_provider::ACCOUNT_OBSERVATION_TIMEOUT,
         "a search switch waited for the renewal's account lease"
     );
 
@@ -876,7 +884,7 @@ async fn a_new_session_and_a_search_switch_do_not_wait_for_the_renewal_lease() {
     let id = create_web_session(&mut client, &home).await;
     let tools = submit_and_record(&mut client, &id, "unchanged account", &mut requests).await;
     assert!(
-        started.elapsed() < Duration::from_secs(5),
+        started.elapsed() < dim_app_server::managed_provider::ACCOUNT_OBSERVATION_TIMEOUT,
         "a new Session waited for the renewal's account lease"
     );
     assert!(
@@ -1572,7 +1580,7 @@ async fn an_idle_process_renews_its_grant_before_it_expires() {
     assert_eq!(fixture.service.refreshes.load(Ordering::SeqCst), 1);
     drop(lease);
     // Shutdown ends the refresher instead of waiting out the hour.
-    tokio::time::timeout(Duration::from_secs(5), root.shutdown())
+    tokio::time::timeout(HANG, root.shutdown())
         .await
         .unwrap()
         .unwrap();
@@ -1898,7 +1906,7 @@ async fn an_unchanged_account_observation_does_not_wait_for_the_renewal_lease() 
     )
     .await
     .expect("the background renewal did not start");
-    tokio::time::timeout(Duration::from_secs(5), provider.observe_account(PROVIDER))
+    tokio::time::timeout(HANG, provider.observe_account(PROVIDER))
         .await
         .expect("an unchanged observation waited for the renewal's account lease")
         .unwrap();
@@ -1961,7 +1969,7 @@ async fn a_record_with_a_client_secret_is_observed_without_the_lease() {
     .await
     .expect("the startup observation did not publish the signed-in record");
     let (_holding, held) = hold_account_lease(&home).await;
-    tokio::time::timeout(Duration::from_secs(5), provider.observe_account(PROVIDER))
+    tokio::time::timeout(HANG, provider.observe_account(PROVIDER))
         .await
         .expect("an unchanged observation of a record with a client secret took the account lease")
         .unwrap();
@@ -1986,7 +1994,7 @@ async fn an_empty_home_observes_signed_out_without_the_account_lease() {
     .await
     .expect("the store never published its initialized observation");
     let (_holding, held) = hold_account_lease(&home).await;
-    tokio::time::timeout(Duration::from_secs(5), provider.observe_account(PROVIDER))
+    tokio::time::timeout(HANG, provider.observe_account(PROVIDER))
         .await
         .expect("an empty home took the account lease to observe its signed-out state")
         .unwrap();
@@ -2016,7 +2024,7 @@ async fn a_timed_out_observation_leaves_no_lease_retry() {
     // The observation stays blocked on the held lease until this wait ends.
     assert!(providers.refresh_usable(&cancel()).await);
     drop(held);
-    let published = tokio::time::timeout(Duration::from_secs(5), account.changed()).await;
+    let published = tokio::time::timeout(QUIET, account.changed()).await;
     assert!(
         published.is_err(),
         "a timed-out observation kept polling the account lease and published after it was released"
@@ -2043,7 +2051,7 @@ async fn a_dropped_observation_ends_its_lease_wait() {
     tokio::task::yield_now().await;
     drop(observation);
     drop(held);
-    let published = tokio::time::timeout(Duration::from_secs(5), account.changed()).await;
+    let published = tokio::time::timeout(QUIET, account.changed()).await;
     assert!(
         published.is_err(),
         "an observation its caller dropped kept polling the account lease and published after it was released"
@@ -2156,7 +2164,7 @@ async fn a_fresh_grant_is_read_without_the_account_lease() {
     assert!(!holder.is_empty());
     for providers in [&first.providers, &second.providers] {
         let lease = tokio::time::timeout(
-            Duration::from_secs(5),
+            HANG,
             providers.credential(PROVIDER, "fixture-model", &cancel()),
         )
         .await

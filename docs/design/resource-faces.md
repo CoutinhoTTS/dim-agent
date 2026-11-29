@@ -393,7 +393,7 @@ or changed one:
 ### 4.4 `glob`, `grep` and `mentions`
 
 - `glob {pattern, path, limit?}` walks the node's tree once and returns the bounded preview it
-  returns today (at most 100 records, `limit` 1–100).
+  returns today (at most 100 records, `limit` clamped to 1–100).
 - `grep {pattern, path, include?, outputMode?, lineNumbers?, limit?, multiline?, literal?,
   timeoutMs?}` searches the node's tree once, with the existing per-file match cap, preview byte
   cap, deadline and smart-case rules.

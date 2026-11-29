@@ -29,6 +29,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Allow connections to this computer" => "Permitir conexiones a este equipo",
         "Computer name" => "Nombre del equipo",
         "Sharing token" => "Token de acceso",
+        "Addresses" => "Direcciones",
         "Reset sharing token" => "Restablecer token de acceso",
         "Disconnect all shared terminals and issue a new token?" => {
             "¿Desconectar todos los terminales remotos y generar un nuevo token?"
