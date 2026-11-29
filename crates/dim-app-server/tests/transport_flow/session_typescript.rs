@@ -1431,7 +1431,12 @@ pub(super) async fn session_part_active(server: &RunningServer, part: &str) {
 
 /// The one copy of `part` in the Session `session`, once it is mounted, in
 /// whatever state it reached: callers read copies that stay `Pending` behind a
-/// gate or turn `Failed`, so this waits for the copy to appear, not to start.
+/// closed dependency gate or turn `Failed`, so this waits for the copy to
+/// appear, not to start.
+///
+/// A fiber mounted directly into `Pending` need not emit `FiberStatusChanged`,
+/// so the loop re-reads on a short tick besides waking on any status event; the
+/// event keeps the common case immediate and the tick closes the silent mount.
 pub(super) async fn session_copy(
     ctx: &rutis::Ctx,
     session: InstanceId,
@@ -1449,8 +1454,13 @@ pub(super) async fn session_copy(
             if let Some(view) = session_copies(ctx, session, part).pop() {
                 return view;
             }
-            if observed.changed().await.is_err() {
-                panic!("the Session mounts a copy of {part}");
+            tokio::select! {
+                changed = observed.changed() => {
+                    if changed.is_err() {
+                        panic!("the Session context stopped observing fiber status");
+                    }
+                }
+                _ = tokio::time::sleep(Duration::from_millis(20)) => {}
             }
         }
     })
