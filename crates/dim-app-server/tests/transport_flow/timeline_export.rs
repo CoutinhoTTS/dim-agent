@@ -541,7 +541,7 @@ async fn timeline_export_reads_a_live_product_home_and_its_copies() {
             let catalog = if version < 23 {
                 "DROP TABLE session_catalog;"
             } else {
-                // The live store is v54; every copy below it lacks the
+                // The live store is v55; every copy below it lacks the
                 // workspace index that step adds.
                 "DROP INDEX session_catalog_by_workspace;"
             };

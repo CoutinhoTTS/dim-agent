@@ -482,7 +482,7 @@ impl SessionStore {
             .map(|cursor| {
                 let invalid = || AgentError::InvalidInput("invalid workspace cursor".into());
                 let bytes = URL_SAFE_NO_PAD.decode(cursor).map_err(|_| invalid())?;
-                let (time, cwd, filters, returned): (u64, String, String, Vec<String>) =
+                let (time, cwd, filters, returned): (u64, String, String, u64) =
                     serde_json::from_slice(&bytes).map_err(|_| invalid())?;
                 if filters != digest || time > i64::MAX as u64 {
                     return Err(invalid());
@@ -494,11 +494,12 @@ impl SessionStore {
         self.timeline.db.run_read_cancellable(cancel, move |connection| {
             let (cursor, mut returned) = match cursor {
                 Some((time, cwd, returned)) => (Some((time, cwd)), returned),
-                None => (None, Vec::new()),
+                None => (None, 0),
             };
             let mut sql = String::from(
-                "SELECT cwd, session_count, non_acp_session_count, created_at, latest_updated_at FROM (\
-                 SELECT c.cwd AS cwd, COUNT(*) AS session_count, \
+                "SELECT cwd, session_count, non_acp_session_count, created_at, latest_updated_at");
+            let mut page = String::from(
+                "SELECT c.cwd AS cwd, COUNT(*) AS session_count, \
                  SUM(CASE WHEN s.origin!='acp' THEN 1 ELSE 0 END) AS non_acp_session_count, \
                  MIN(s.created_at_ms) AS created_at, MAX(c.updated_at_ms) AS latest_updated_at \
                  FROM session_catalog c INDEXED BY session_catalog_by_workspace \
@@ -508,35 +509,45 @@ impl SessionStore {
                  AND o.agent_id IN (SELECT value FROM json_each(?2)) \
                  AND s.origin!='internal' \
                  AND c.session_id NOT IN (SELECT value FROM json_each(?3))");
-            sql.push_str(" AND (");
-            sql.push_str(DECODABLE);
-            sql.push(')');
+            page.push_str(" AND (");
+            page.push_str(DECODABLE);
+            page.push(')');
             let hosts = serde_json::to_string(&hosts).map_err(error)?.into();
             let closed = serde_json::to_string(&closed).map_err(error)?.into();
             let mut values: Vec<rusqlite::types::Value> =
                 vec![i64::from(version).into(), hosts, closed];
             if let Some(cwds) = request.cwds {
                 values.push(serde_json::to_string(&cwds).map_err(error)?.into());
-                sql.push_str(&format!(
+                page.push_str(&format!(
                     " AND c.cwd IN (SELECT value FROM json_each(?{}))",
                     values.len()
                 ));
             }
-            if !returned.is_empty() {
-                values.push(serde_json::to_string(&returned).map_err(error)?.into());
-                sql.push_str(&format!(
-                    " AND c.cwd NOT IN (SELECT value FROM json_each(?{}))",
-                    values.len()
-                ));
-            }
-            sql.push_str(" GROUP BY c.cwd) ");
-            if let Some((time, cwd)) = &cursor {
-                values.push((*time as i64).into());
+            page.push_str(" GROUP BY c.cwd");
+            let boundary = cursor.map(|(time, cwd)| {
+                values.push((time as i64).into());
                 let time = values.len();
-                values.push(cwd.clone().into());
+                values.push(cwd.into());
                 let cwd = values.len();
+                (time, cwd)
+            });
+            if boundary.is_some() {
+                sql.push_str(", at_or_above");
+            }
+            sql.push_str(" FROM (");
+            if let Some((time, cwd)) = boundary {
                 sql.push_str(&format!(
-                    "WHERE latest_updated_at<?{time} OR (latest_updated_at=?{time} AND cwd>?{cwd}) "
+                    "SELECT grouped.*, SUM(CASE WHEN latest_updated_at>?{time} \
+                     OR (latest_updated_at=?{time} AND cwd>=?{cwd}) THEN 1 ELSE 0 END) OVER () \
+                     AS at_or_above FROM ({page}) AS grouped"
+                ));
+            } else {
+                sql.push_str(&page);
+            }
+            sql.push(')');
+            if let Some((time, cwd)) = boundary {
+                sql.push_str(&format!(
+                    " WHERE latest_updated_at<?{time} OR (latest_updated_at=?{time} AND cwd>?{cwd})"
                 ));
             }
             sql.push_str(" ORDER BY latest_updated_at DESC, cwd");
@@ -546,8 +557,12 @@ impl SessionStore {
             let mut rows = statement.query(rusqlite::params_from_iter(values)).map_err(error)?;
             let mut workspaces = Vec::new();
             let mut fetched = 0usize;
+            let mut at_or_above = None;
             while let Some(row) = rows.next().map_err(error)? {
                 fetched += 1;
+                if boundary.is_some() && at_or_above.is_none() {
+                    at_or_above = Some(read_sequence(row, 5).map_err(error)?);
+                }
                 workspaces.push(WorkspaceSummary {
                     cwd: row.get(0).map_err(error)?,
                     session_count: read_sequence(row, 1).map_err(error)?,
@@ -556,17 +571,24 @@ impl SessionStore {
                     latest_updated_at: read_sequence(row, 4).map_err(error)?,
                 });
             }
+            if let Some(at_or_above) = at_or_above
+                && at_or_above < returned
+            {
+                return Err(AgentError::InvalidInput(
+                    "workspace cursor is stale; restart from the first page".into(),
+                ));
+            }
             let next_cursor = if fetched > limit {
                 workspaces.truncate(limit);
                 match workspaces.last() {
                     Some(last) => {
-                        returned.extend(workspaces.iter().map(|workspace| workspace.cwd.clone()));
+                        returned += limit as u64;
                         Some(URL_SAFE_NO_PAD.encode(
                             serde_json::to_vec(&(
                                 last.latest_updated_at,
                                 &last.cwd,
                                 &digest,
-                                &returned,
+                                returned,
                             ))
                             .map_err(error)?,
                         ))

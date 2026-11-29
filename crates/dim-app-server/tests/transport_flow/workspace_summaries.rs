@@ -261,11 +261,11 @@ async fn workspace_summaries_leave_out_a_session_the_catalog_cannot_decode() {
     server.join().await.unwrap();
 }
 
-/// #2330: the cursor carries the workspaces already returned, so a workspace
-/// whose newest Session closes between pages — lowering its latest activity
-/// behind the page boundary — is not listed a second time.
+/// #2330: a workspace whose newest Session closes between pages can fall
+/// behind the page boundary. Its cursor can no longer guarantee the earlier
+/// page is not repeated, so the read refuses it and the client restarts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn workspace_summaries_do_not_repeat_a_workspace_after_its_newest_session_closes() {
+async fn workspace_summaries_invalidate_a_cursor_when_a_returned_workspace_falls_behind() {
     let store = Store::new();
     let workspace_a = store.0.join("workspace-a");
     let workspace_b = store.0.join("workspace-b");
@@ -307,15 +307,23 @@ async fn workspace_summaries_do_not_repeat_a_workspace_after_its_newest_session_
             json!({"limit":1,"cursor":cursor}),
         )
         .await;
-    assert_ok(&second);
-    let listed: Vec<String> = workspaces(&second)
-        .into_iter()
-        .map(|row| row["cwd"].as_str().unwrap().to_owned())
-        .collect();
+    assert_eq!(second["error"]["code"], -32602, "{second}");
+    assert_eq!(second["error"]["data"]["appError"], "invalid_params");
+    assert!(
+        second["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("restart from the first page"),
+        "the refusal tells the client to restart: {second}"
+    );
+    let restarted = client
+        .rpc("session.workspace.summaries", json!({"limit":1}))
+        .await;
+    assert_ok(&restarted);
     assert_eq!(
-        listed,
-        [workspace_b],
-        "the workspace already returned is not listed again: {second}"
+        workspaces(&restarted)[0]["cwd"],
+        workspace_a,
+        "a fresh read starts from the new first page: {restarted}"
     );
     drop(client);
     drop(agent);
