@@ -798,6 +798,12 @@ export type ModelId = {
   modelId: string
 }
 
+/** Declared limits of one model request on the selected provider. */
+export type ModelInputLimits = {
+  maxImages?: number | null
+  maxRequestBytes?: number | null
+}
+
 /**
  * The adopted capabilities of a model: an exact value a Session carries and
  * ContextCompaction reads. Both limits are required and positive; absence is
@@ -805,6 +811,7 @@ export type ModelId = {
  * converts through [`CatalogCapabilities::declared`].
  */
 export type ModelCapabilities = {
+  inputLimits?: ModelInputLimits | null
   modalities: string[]
   toolCalling: boolean
   streaming: boolean
@@ -862,6 +869,9 @@ export type ModelCapabilitySnapshot = {
   serviceTier?: ModelServiceTier | null
 }
 
+/** The active turn's adopted operator input in the projected model request. */
+export type TurnInput = "background" | { operator: number | bigint }
+
 export type ModelProtocol =
   | "openai-chat"
   | "openai-compatible"
@@ -904,6 +914,8 @@ export type ModelStartup = {
 }
 
 export type RequestMetadata = {
+  /** Operator message position for this turn, or background when it has no operator input. */
+  turnInput?: TurnInput | null
   sessionId?: string | null
   runId?: string | null
   traceId?: string | null

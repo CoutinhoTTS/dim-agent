@@ -2308,6 +2308,7 @@ async fn restoring_a_session_keeps_its_adopted_system_and_model() {
         call.request.metadata,
         Some(RequestMetadata {
             session_id: Some("restored-prompt".into()),
+            turn_input: Some(TurnInput::Operator(0)),
             ..initial_metadata.clone().unwrap_or_default()
         })
     );
@@ -2384,6 +2385,7 @@ async fn restoring_a_session_keeps_its_adopted_system_and_model() {
             request.metadata,
             Some(RequestMetadata {
                 session_id: Some("restored-prompt".into()),
+                turn_input: Some(TurnInput::Operator(request.messages.len() - 1)),
                 ..selection.metadata.clone().unwrap_or_default()
             })
         );
