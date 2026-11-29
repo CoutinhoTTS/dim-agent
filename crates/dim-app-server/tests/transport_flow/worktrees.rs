@@ -14,6 +14,7 @@ use dim_agent_runtime::{AgentError, Session, SessionConfig};
 use dim_agent_types::{ApprovalCallData, InputMode, PermissionPolicy, PermissionPreset};
 use dim_app_server::protocol::SessionOrigin;
 use dim_app_server::storage::SessionStore;
+use std::ffi::OsStr;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -2875,6 +2876,169 @@ async fn a_worktree_row_names_the_session_it_was_created_for() {
         listed.get("sourceCwd").is_none(),
         "without the Session it was created for, a row names no source workspace: {listed}"
     );
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+/// A repository whose Git directory is a separate `.git` directory: the common
+/// directory's parent is not the source workspace, so the field names the real
+/// source instead of the path a derivation from the common directory would give.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_separate_git_directory_worktree_reports_the_real_source_workspace() {
+    let home = PathBuf::from("/tmp").join(format!("dim-wt-separate-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&home).unwrap();
+    let home = home.canonicalize().unwrap();
+    let repo = home.join("work");
+    std::fs::create_dir_all(&repo).unwrap();
+    let git_dir = home.join("backup/proj/.git");
+    std::fs::create_dir_all(git_dir.parent().unwrap()).unwrap();
+    git(
+        &repo,
+        &[
+            "init",
+            "-q",
+            "--separate-git-dir",
+            git_dir.to_str().unwrap(),
+        ],
+    );
+    std::fs::write(repo.join("seed.txt"), "seed").unwrap();
+    git(&repo, &["add", "."]);
+    git(
+        &repo,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-qm",
+            "initial",
+        ],
+    );
+    assert_eq!(git_dir.file_name().and_then(OsStr::to_str), Some(".git"));
+    assert_ne!(git_dir.parent(), Some(repo.as_path()));
+    let work = Work {
+        home: home.clone(),
+        repo: repo.clone(),
+    };
+    let server = host(&work).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let created = client
+        .rpc("session.create", json!({"cwd": repo, "worktree": {}}))
+        .await;
+    assert_ok(&created);
+    let session_id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let task_id = created["result"]["worktree"]["taskId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        created["result"]["worktree"]["repository"],
+        json!(git_dir),
+        "the association records the separate Git directory"
+    );
+    assert_eq!(
+        created["result"]["worktree"]["sourceCwd"],
+        json!(repo),
+        "the reply names the working tree, not the Git directory's parent"
+    );
+    assert_eq!(
+        worktree_row(&mut client, &task_id).await["sourceCwd"],
+        json!(repo)
+    );
+    assert_eq!(
+        catalog_row(&mut client, &session_id).await["sourceCwd"],
+        json!(repo)
+    );
+    assert_eq!(
+        summary_row(&mut client, &session_id).await["sourceCwd"],
+        json!(repo)
+    );
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+/// A worktree path recorded for another repository: its row names no source
+/// workspace, because only the creation association of its own repository and
+/// root can establish one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reused_worktree_path_names_no_source_for_another_repository() {
+    let work = Work::new();
+    let server = host(&work).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let created = client
+        .rpc("session.create", json!({"cwd": work.repo, "worktree": {}}))
+        .await;
+    assert_ok(&created);
+    let task_id = created["result"]["worktree"]["taskId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let root = PathBuf::from(created["result"]["worktree"]["root"].as_str().unwrap());
+    let shared = client.rpc("session.create", json!({"cwd": root})).await;
+    assert_ok(&shared);
+    let shared_id = shared["result"]["sessionId"].as_str().unwrap().to_owned();
+    let other = work.home.join("other/repo/.git");
+    std::fs::create_dir_all(&other).unwrap();
+    server
+        .service::<SessionStore>()
+        .unwrap()
+        .associate_worktree(
+            &shared_id,
+            WorktreeDirectory {
+                repository: other.clone(),
+                root: root.clone(),
+            },
+            root.clone(),
+        )
+        .await
+        .unwrap();
+    let listed = client.rpc("worktree.list", json!({})).await;
+    assert_ok(&listed);
+    let rows = listed["result"]["worktrees"].as_array().unwrap();
+    let own = rows
+        .iter()
+        .find(|row| {
+            row["taskId"] == json!(task_id) && row["repository"] == json!(work.repo.join(".git"))
+        })
+        .unwrap();
+    assert_eq!(own["sourceCwd"], json!(work.repo));
+    let reused = rows
+        .iter()
+        .find(|row| row["taskId"] == json!(task_id) && row["repository"] == json!(other))
+        .unwrap_or_else(|| panic!("the other repository's row: {listed}"));
+    assert_eq!(reused["sessions"], json!([shared_id]), "{reused}");
+    assert!(
+        reused.get("sourceCwd").is_none(),
+        "a row only inherits a source from its own repository's creation: {reused}"
+    );
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+/// An unavailable managed root must not fail a catalog read of ordinary
+/// Sessions; it only leaves the rows unenriched.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unavailable_managed_root_leaves_catalog_rows_listed() {
+    let work = Work::new();
+    let server = host(&work).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let plain = client
+        .rpc("session.create", json!({"cwd": work.repo}))
+        .await;
+    assert_ok(&plain);
+    let session_id = plain["result"]["sessionId"].as_str().unwrap().to_owned();
+    let root = work.home.join("worktrees");
+    std::os::unix::fs::symlink("worktrees", &root).unwrap();
+    let catalog = client.rpc("session.catalog", json!({})).await;
+    assert_ok(&catalog);
+    let entry = row(&catalog["result"]["sessions"], "sessionId", &session_id);
+    assert!(entry.get("sourceCwd").is_none(), "{entry}");
+    let summaries = client.rpc("session.summaries", json!({})).await;
+    assert_ok(&summaries);
+    let entry = row(&summaries["result"], "sessionId", &session_id);
+    assert!(entry.get("sourceCwd").is_none(), "{entry}");
     server.shutdown();
     server.join().await.unwrap();
 }

@@ -1,5 +1,7 @@
 use super::*;
-use dim_app_server::storage::{PreparedWorktree, SessionStore, WorktreeDirectory, WorktreeUsage};
+use dim_app_server::storage::{
+    PreparedWorktree, SessionStore, WorktreeDirectory, WorktreeOrigin, WorktreeUsage,
+};
 
 #[tokio::test]
 async fn worktree_usage_survives_reopen_but_is_not_copied_by_fork_or_owned_by_sessions() {
@@ -382,6 +384,7 @@ async fn a_v32_store_upgrades_without_inventing_worktree_usage() {
 /// Git removal succeeded.
 #[tokio::test]
 async fn managed_creation_records_use_and_removal_refuses_an_association() {
+    use tokio_util::sync::CancellationToken;
     let database = Database::new();
     let directory = database.0.parent().unwrap().canonicalize().unwrap();
     let worktree = WorktreeDirectory {
@@ -414,6 +417,7 @@ async fn managed_creation_records_use_and_removal_refuses_an_association() {
             Some(PreparedWorktree {
                 directory: worktree.clone(),
                 subtree: worktree.root.clone(),
+                source: worktree.repository.parent().unwrap().to_path_buf(),
             }),
         )
         .await
@@ -429,6 +433,76 @@ async fn managed_creation_records_use_and_removal_refuses_an_association() {
             subtree: worktree.root.clone(),
         }]
     );
+    let source = worktree.repository.parent().unwrap().to_path_buf();
+    assert_eq!(
+        sessions
+            .worktree_origins(&["managed".into()], &CancellationToken::new())
+            .await
+            .unwrap(),
+        [WorktreeOrigin {
+            session_id: "managed".into(),
+            repository: worktree.repository.clone(),
+            root: worktree.root.clone(),
+            source: source.clone(),
+        }]
+    );
+    let plan: Vec<String> = Connection::open(&database.0)
+        .unwrap()
+        .prepare(
+            "EXPLAIN QUERY PLAN SELECT session_id, repository, root, source_cwd \
+             FROM session_worktrees \
+             WHERE session_id IN (SELECT value FROM json_each(?1)) AND source_cwd IS NOT NULL \
+             ORDER BY session_id, repository, root",
+        )
+        .unwrap()
+        .query_map([r#"["managed"]"#], |row| row.get(3))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert!(
+        plan.iter()
+            .any(|step| step.contains("session_worktrees_origins")),
+        "the origins read walks only the rows that recorded a source: {plan:?}"
+    );
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    assert!(matches!(
+        sessions
+            .worktree_origins(&["managed".into()], &cancelled)
+            .await,
+        Err(AgentError::Cancelled(_))
+    ));
+
+    // A discovery association records no source, so the Session has no origin.
+    sessions
+        .create_owned_session(
+            "discovered",
+            &SessionConfig::default(),
+            "agent",
+            3,
+            None,
+            SessionOrigin::Client,
+            None,
+        )
+        .await
+        .unwrap();
+    sessions
+        .associate_worktree("discovered", worktree.clone(), worktree.root.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        sessions
+            .worktree_origins(
+                &["managed".into(), "discovered".into()],
+                &CancellationToken::new()
+            )
+            .await
+            .unwrap()
+            .len(),
+        1,
+        "only the managed creation records a source"
+    );
+    assert!(sessions.delete_session("discovered").await.unwrap());
 
     let refused = sessions
         .remove_worktree(worktree.clone(), |_| Box::pin(async { Ok(()) }))

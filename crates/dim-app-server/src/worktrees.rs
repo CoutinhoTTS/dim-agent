@@ -21,6 +21,7 @@ use dim_agent_runtime::{AgentError, Names};
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -164,28 +165,6 @@ impl From<AgentError> for WorktreeError {
             other => Self::Store(other.to_string()),
         }
     }
-}
-
-/// The source workspace one Session association names, in realpath form: the
-/// working-tree directory its launch subdirectory maps to.
-///
-/// The record holds the Git common directory (`repository`), the worktree
-/// root and the Session's subtree, never the launch spelling: the entry
-/// canonicalizes `cwd`, and the Session row stores the worktree subtree. For
-/// the layouts creation accepts the common directory is the source working
-/// tree's own `.git`, so its parent is the source repository directory and the
-/// subtree's path inside the root is the launch subdirectory. A common
-/// directory elsewhere (a separate Git directory, a submodule's module
-/// directory) names no working tree, so nothing is derived.
-fn source_workspace(repository: &Path, root: &Path, subtree: &Path) -> Option<PathBuf> {
-    if repository.file_name() != Some(OsStr::new(".git")) {
-        return None;
-    }
-    let project = repository.parent()?;
-    Some(match subtree.strip_prefix(root).ok()? {
-        relative if relative.as_os_str().is_empty() => project.to_path_buf(),
-        relative => project.join(relative),
-    })
 }
 
 impl ManagedWorktrees {
@@ -421,6 +400,7 @@ impl ManagedWorktrees {
                         root: root_dir,
                     },
                     subtree,
+                    source: source.clone(),
                 },
                 branch: branch_name,
                 base,
@@ -629,71 +609,79 @@ impl ManagedWorktrees {
             .flat_map(|view| view.sessions.iter().cloned())
             .collect::<Vec<_>>();
         if !listed.is_empty() {
-            let created = self
-                .sessions
-                .created_worktrees(listed)
-                .await
-                .map_err(WorktreeError::from)?;
+            let origins = match self.sessions.worktree_origins(listed, cancel.clone()).await {
+                Ok(origins) => origins,
+                Err(AgentError::Cancelled(reason)) => {
+                    return Err(WorktreeError::Interrupted(reason));
+                }
+                Err(error) => return Err(error.into()),
+            };
+            let mut sources: HashMap<(String, String), &crate::storage::WorktreeOrigin> =
+                HashMap::new();
+            for origin in &origins {
+                let root = origin.root.to_string_lossy().into_owned();
+                sources
+                    .entry((origin.repository.to_string_lossy().into_owned(), root))
+                    .or_insert(origin);
+            }
             for view in &mut views {
-                let creation = created
-                    .iter()
-                    .filter(|association| association.root == view.root)
-                    .min_by(|left, right| left.session_id.cmp(&right.session_id));
-                view.source_cwd = creation
-                    .and_then(|association| {
-                        source_workspace(
-                            Path::new(&association.repository),
-                            Path::new(&association.root),
-                            Path::new(&association.subtree),
-                        )
-                    })
-                    .map(|source| source.to_string_lossy().into_owned());
+                let Some(repository) = view.repository.clone() else {
+                    continue;
+                };
+                view.source_cwd = sources
+                    .get(&(repository, view.root.clone()))
+                    .map(|origin| origin.source.to_string_lossy().into_owned());
             }
         }
         Ok(views)
     }
 
-    /// The source workspace of each Session a catalog page lists, for the
-    /// Sessions created in a managed worktree. A Session created outside one,
-    /// or whose association was removed with it, has no entry.
+    /// The recorded source workspace of each Session a catalog page lists. A
+    /// Session created outside a managed worktree, or whose creation is not
+    /// recorded, has no entry. Enrichment is optional: an unavailable managed
+    /// root or a failed read leaves the page unenriched, while cancellation is
+    /// reported to the caller.
     pub(crate) async fn session_sources(
         &self,
         sessions: &[String],
+        cancel: &CancellationToken,
     ) -> Result<Vec<(String, String)>, WorktreeError> {
         let root = match canonical(self.root.clone()).await {
             Ok(root) => root,
-            Err(error @ WorktreeError::Store(_)) => {
-                if path_exists(&self.root).await? {
-                    return Err(error);
-                }
+            Err(error) => {
+                tracing::warn!(
+                    root = %self.root.display(),
+                    error = error.message(),
+                    "the managed worktree root is unavailable; rows are not enriched"
+                );
                 return Ok(Vec::new());
             }
-            Err(error) => return Err(error),
         };
-        let mut sources = Vec::new();
-        for association in self
+        let origins = match self
             .sessions
-            .created_worktrees(sessions.to_vec())
+            .worktree_origins(sessions.to_vec(), cancel.clone())
             .await
-            .map_err(WorktreeError::from)?
         {
-            let association_root = Path::new(&association.root);
-            if !association_root.starts_with(&root) {
-                continue;
+            Ok(origins) => origins,
+            Err(AgentError::Cancelled(reason)) => return Err(WorktreeError::Interrupted(reason)),
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "worktree origins were not read; rows are not enriched"
+                );
+                return Ok(Vec::new());
             }
-            let Some(source) = source_workspace(
-                Path::new(&association.repository),
-                association_root,
-                Path::new(&association.subtree),
-            ) else {
-                continue;
-            };
-            sources.push((
-                association.session_id,
-                source.to_string_lossy().into_owned(),
-            ));
-        }
-        Ok(sources)
+        };
+        Ok(origins
+            .into_iter()
+            .filter(|origin| origin.root.starts_with(&root))
+            .map(|origin| {
+                (
+                    origin.session_id,
+                    origin.source.to_string_lossy().into_owned(),
+                )
+            })
+            .collect())
     }
 
     async fn view(
@@ -1621,8 +1609,7 @@ pub struct CreatedWorktreeReply {
     pub cwd: String,
     pub repository: String,
     /// The canonical source workspace this creation started from, as the
-    /// association names it; absent when the stored repository is not its
-    /// working tree's `.git` directory.
+    /// creation records it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_cwd: Option<String>,
     pub base: String,
@@ -1637,12 +1624,7 @@ impl CreatedWorktree {
             root: directory.root.to_string_lossy().into_owned(),
             cwd: self.prepared.subtree.to_string_lossy().into_owned(),
             repository: directory.repository.to_string_lossy().into_owned(),
-            source_cwd: source_workspace(
-                &directory.repository,
-                &directory.root,
-                &self.prepared.subtree,
-            )
-            .map(|source| source.to_string_lossy().into_owned()),
+            source_cwd: Some(self.prepared.source.to_string_lossy().into_owned()),
             base: self.base.clone(),
             branch: self.branch.clone(),
         }

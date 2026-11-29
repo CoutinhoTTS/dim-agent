@@ -1458,7 +1458,7 @@ impl AgentIndex {
             closed.iter().cloned().collect()
         };
         let mut page = store
-            .catalog(request, agent, version, hosts, excluded, cancel)
+            .catalog(request, agent, version, hosts, excluded, cancel.clone())
             .await?;
         for summary in &mut page.sessions {
             summary.closed = closed.contains(&summary.session.session_id);
@@ -1493,16 +1493,22 @@ impl AgentIndex {
                 .iter()
                 .map(|summary| summary.session.session_id.clone())
                 .collect();
-            let mut sources = HashMap::new();
-            for (session, source) in managed
-                .session_sources(&sessions)
-                .await
-                .map_err(|error| AgentError::Storage(error.message().to_owned()))?
-            {
-                sources.entry(session).or_insert(source);
-            }
-            for summary in &mut page.sessions {
-                summary.source_cwd = sources.get(&summary.session.session_id).cloned();
+            match managed.session_sources(&sessions, &cancel).await {
+                Ok(sources) => {
+                    let sources: HashMap<_, _> = sources.into_iter().collect();
+                    for summary in &mut page.sessions {
+                        summary.source_cwd = sources.get(&summary.session.session_id).cloned();
+                    }
+                }
+                Err(crate::worktrees::WorktreeError::Interrupted(reason)) => {
+                    return Err(AgentError::Cancelled(reason));
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        error = error.message(),
+                        "worktree sources were not read for the catalog"
+                    );
+                }
             }
         }
         Ok(page)
