@@ -35,6 +35,7 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
+mod attention;
 mod configuration;
 pub(crate) use configuration::check_configuration;
 mod fork;
@@ -60,31 +61,7 @@ impl From<CreateSessionError> for RpcError {
 /// `SessionConfig`, whose serde form is camelCase.
 const INITIAL_TITLE: &str = "initialTitle";
 
-impl SessionAttention {
-    pub(crate) fn read(session: &Session) -> Self {
-        let questions = session
-            .session_service::<dim_agent_questions::Questions>()
-            .map(|owner| owner.pending_summary())
-            .unwrap_or_default();
-        let mut attention = Self {
-            pending_question_count: questions.count,
-            last_attention_at: questions.oldest_at,
-            ..Self::default()
-        };
-        for branch in session.branches() {
-            if let Ok(owner) = session.service::<Approval>(&branch.id) {
-                let approvals = owner.pending_summary();
-                attention.pending_approval_count += approvals.count;
-                attention.last_attention_at = attention
-                    .last_attention_at
-                    .into_iter()
-                    .chain(approvals.oldest_at)
-                    .min();
-            }
-        }
-        attention
-    }
-}
+const ATTENTION_CHANGE_CAPACITY: usize = 128;
 
 /// The process default profile carries the process Session defaults.
 fn process_default(defaults: &SessionConfig) -> AgentProfile {
@@ -409,6 +386,7 @@ impl Inner {
 /// dependencies and is not restartable: Agents register here, so they and
 /// this state outlive a reload of the `Agents` directory logic.
 pub(crate) struct AgentDirectory {
+    pub(crate) attention_changes: tokio::sync::broadcast::Sender<String>,
     inner: Mutex<Inner>,
     /// The Settings of the newest generation that provided one. An ownership
     /// can settle after that generation reloaded, so the directory keeps the
@@ -565,7 +543,14 @@ impl Plugin for AgentDirectoryPlugin {
         "AgentDirectory"
     }
     async fn apply(&self, ctx: &Ctx, (): Self::Deps) -> rutis::Result {
+        let (attention_changes, _) = tokio::sync::broadcast::channel(ATTENTION_CHANGE_CAPACITY);
+        let changes = attention_changes.clone();
+        ctx.on::<dim_agent_capabilities::session_broadcast::AttentionChanged>(move |event, _| {
+            let _ = changes.send(event.session_id.clone());
+            async { Ok(None) }
+        })?;
         ctx.provide_as::<AgentDirectory>(Arc::new(AgentDirectory {
+            attention_changes,
             inner: Mutex::new(Inner::default()),
             settings: Mutex::new(Weak::new()),
             finished: AtomicBool::new(false),
@@ -585,7 +570,7 @@ impl Plugin for AgentDirectoryPlugin {
 /// lookups, Session admission and creating and closing Agents through the
 /// loader. A reload of it is a reload of the directory logic only.
 pub struct AgentIndex {
-    directory: Arc<AgentDirectory>,
+    pub(crate) directory: Arc<AgentDirectory>,
     activity: Arc<ProcessActivity>,
     builder: AgentBuilder,
     session_defaults: SessionConfig,

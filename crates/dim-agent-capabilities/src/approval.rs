@@ -11,6 +11,7 @@
 use crate::{
     host::HostError,
     permission::{Decision, Permission, PermissionState},
+    session_broadcast::AttentionSource,
 };
 use dim_agent_runtime::{
     AgentError, CAPABILITY_RELOADING, Dispatcher, Names, QueryComparison, QueryFilter,
@@ -49,6 +50,7 @@ pub enum ApprovalRespondError {
 }
 
 struct Pending {
+    sequence: u64,
     started_at: u64,
     request: ApprovalRequestData,
     cancel: CancellationToken,
@@ -67,6 +69,7 @@ struct Inner {
 }
 
 pub struct Approval {
+    attention: AttentionSource,
     timeline: Arc<Timeline>,
     dispatcher: Arc<Dispatcher>,
     permission: Arc<Permission>,
@@ -86,11 +89,16 @@ impl Approval {
             .map(|item| item.request.clone())
             .collect()
     }
-    /// Counts unanswered requests on this branch, with the oldest request's creation time.
+    /// Counts published, unanswered requests on this branch, with their oldest creation time.
     pub fn pending_summary(&self) -> PendingRequestSummary {
         let inner = self.inner.lock().unwrap();
+        let published = self.timeline.sequence();
         PendingRequestSummary::from_start_times(
-            inner.pending.iter().map(|request| request.started_at),
+            inner
+                .pending
+                .iter()
+                .filter(|request| request.sequence <= published)
+                .map(|request| request.started_at),
         )
     }
     /// Answers request `request_id` with `decision`: what the `approval`
@@ -160,6 +168,7 @@ impl Approval {
                     return Err(AgentError::Closed("Approval".into()));
                 }
                 inner.pending.push(Pending {
+                    sequence: event.sequence,
                     started_at: event.create_at,
                     request: data.clone(),
                     cancel: registered,
@@ -186,6 +195,20 @@ impl Approval {
         let EventKind::ApprovalRequest(data) = &event.kind else {
             unreachable!("before transforms keep the event key");
         };
+        let response = async {
+            let mut publication = self.timeline.watch();
+            let arrived = publication.wait_for(|&(head, closed)| head >= event.sequence || closed);
+            tokio::select! {
+                answer = &mut received => return answer,
+                published = arrived => {
+                    if published.is_ok_and(|head| head.0 >= event.sequence) {
+                        self.attention.changed();
+                    }
+                }
+            }
+            received.await
+        };
+        tokio::pin!(response);
         let approval_id = &data.approval_id;
         let mut pending = PendingDrop {
             approval: self,
@@ -196,12 +219,9 @@ impl Approval {
         let decision = loop {
             tokio::select! {
                 biased;
-                decision = &mut received => break decision,
+                decision = &mut response => break decision,
                 _ = cancel.cancelled() => {
-                    let taken = take(&mut self.inner.lock().unwrap(), approval_id);
-                    if taken.is_some() {
-                        self.cancelled(approval_id, CANCELLED);
-                    }
+                    self.cancel_pending(approval_id);
                     return Err(HostError::Cancelled(CANCELLED.into()));
                 }
                 decision = async {
@@ -262,6 +282,7 @@ impl Approval {
                         recheck = true;
                         continue;
                     }
+                    self.attention.changed();
                     let terminal = committed.map_err(|error| HostError::failed(error.to_string()))?;
                     pending.disarm();
                     let mut published = self.timeline.watch();
@@ -492,12 +513,25 @@ impl Approval {
             }
             None => Err(ApprovalRespondError::Unknown),
         };
+        let changed = result != Err(ApprovalRespondError::Unknown);
         if let Some(waiter) = inner.responses.remove(&event.id) {
             let _ = waiter.send(result);
         }
         drop(inner);
+        if changed {
+            self.attention.changed();
+        }
         if cancelled {
             self.cancelled(&data.approval_id, CANCELLED);
+        }
+    }
+    fn cancel_pending(&self, approval_id: &str) {
+        let pending = take(&mut self.inner.lock().unwrap(), approval_id);
+        if let Some(request) = pending {
+            if request.sequence <= self.timeline.sequence() {
+                self.attention.changed();
+            }
+            self.cancelled(approval_id, CANCELLED);
         }
     }
     /// Ends a request. Call without the lock: Timeline registration callbacks
@@ -520,6 +554,10 @@ impl Approval {
             inner.responses.clear();
             std::mem::take(&mut inner.pending)
         };
+        let published = self.timeline.sequence();
+        if pending.iter().any(|request| request.sequence <= published) {
+            self.attention.changed();
+        }
         for item in pending {
             self.cancelled(&item.request.approval_id, CAPABILITY_RELOADING);
         }
@@ -540,12 +578,8 @@ impl PendingDrop<'_> {
 }
 impl Drop for PendingDrop<'_> {
     fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-        let taken = take(&mut self.approval.inner.lock().unwrap(), &self.approval_id);
-        if taken.is_some() {
-            self.approval.cancelled(&self.approval_id, CANCELLED);
+        if self.armed {
+            self.approval.cancel_pending(&self.approval_id);
         }
     }
 }
@@ -559,6 +593,7 @@ fn take(inner: &mut Inner, approval_id: &str) -> Option<Pending> {
 }
 
 pub struct ApprovalPlugin {
+    identity: Key<dim_agent_runtime::TimelineIdentity>,
     approval: Key<Approval>,
     timeline: Key<Timeline>,
     dispatcher: Key<Dispatcher>,
@@ -569,6 +604,7 @@ impl ApprovalPlugin {
     pub fn new(names: &Names<'_>) -> Result<Self, Error> {
         Ok(Self {
             approval: names.key()?,
+            identity: names.key()?,
             timeline: names.key()?,
             dispatcher: names.key()?,
             permission: names.key()?,
@@ -582,6 +618,7 @@ impl DynPlugin for ApprovalPlugin {
     }
     fn injects(&self) -> Vec<TypeKey> {
         vec![
+            self.identity.erase(),
             self.timeline.erase(),
             self.dispatcher.erase(),
             self.permission.erase(),
@@ -595,6 +632,7 @@ impl DynPlugin for ApprovalPlugin {
             let permission = ctx.require_at(&self.permission)?;
             let policy = ctx.require_at(&self.policy)?;
             let service = Arc::new(Approval {
+                attention: AttentionSource::new(ctx, &ctx.require_at(&self.identity)?.session_id),
                 timeline,
                 dispatcher: dispatcher.clone(),
                 permission,

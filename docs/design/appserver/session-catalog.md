@@ -189,7 +189,7 @@ takes no lease and loads nothing.
 
 When `hello.features` includes `session.summaries.attention`, each row of
 `session.summaries` and `session.catalog` includes two live counts across all
-branches. `pendingApprovalCount` counts unanswered approval requests and
+branches. `pendingApprovalCount` counts unanswered approvals whose request has been published, and
 `pendingQuestionCount` counts answerable `ask_user` calls whose tool-call batch is published. One call can ask
 several questions and takes one response. `lastAttentionAt` is the oldest
 start time among those requests, in Unix milliseconds. With no pending requests
@@ -199,6 +199,35 @@ A fresh read samples the live owners even if the client has never attached.
 Each page samples its own rows. Changes to the counts do not move a row, change
 its activity timestamp, or invalidate its pagination cursor. To inspect a
 request, open the Session and use the existing approval replay or question read.
+
+### 3.4.1 Watching attention and locating branches
+
+A v3 or later client can opt in once per control connection with
+`session.attention.watch {}`. Its empty reply acknowledges registration. The
+connection then receives `session.attention.changed` with `sessionId` and the
+three summary fields above, including a zero-count update when the last request
+settles. Each notice samples the current owners. Rapid changes can coalesce,
+and repeated snapshots are valid. Registration takes no Session lease. Each
+connection opts in independently and disconnecting ends its subscription.
+Approval and Questions emit the process bus signal `agent/session-attention-changed {sessionId}`
+when their live state changes. Agents reads their data faces for the snapshot.
+
+`session.attention.list {limit?, cursor?}` returns `{branches, nextCursor?}`.
+Each row names a `sessionId` and `branchId` and carries the same three fields
+for that branch. Only branches with pending requests are listed. Pages span
+all loaded Sessions visible to the negotiated protocol version, including
+background Sessions, matching the scope of unfiltered summaries. The default
+limit is 50 and the allowed range is 1–200. Rows are ordered by the pair of
+IDs. Pass the returned cursor back unchanged to continue strictly after that
+pair. Each page is a fresh owner read and the last page omits the cursor.
+
+Install the notice handler before calling watch. On registration or reconnect,
+page from the beginning to discover work already pending. Treat notices during
+a read as invalidations of the affected Sessions and refresh their displayed
+rows. A `session.attention.reset {}` requests a fresh read from the beginning
+when a change could not be delivered individually. There is no durable notice
+cursor. Clients can discover both methods by name in `hello.features`. A client
+opens the identified Session and branch when it needs the approval or question.
 
 ### 3.5 Catalog filters (#557)
 
