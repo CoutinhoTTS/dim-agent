@@ -344,23 +344,30 @@ async fn a_child_ask_user_waits_and_returns_the_answer() {
         .submit("ask".into(), InputMode::Queue, "main")
         .await
         .unwrap();
-    let mut asked = None;
-    for _ in 0..1000 {
-        let events = branch_events(&session, "main", ..).await.unwrap();
-        asked = events.iter().find_map(|event| match &event.kind {
-            EventKind::ToolCall(data) if event.parent_call_id.as_deref() == Some("c1") => data
-                .calls
-                .iter()
-                .find(|call| call.name == "ask_user")
-                .map(|call| (data.request_id.clone(), call.id.clone())),
-            _ => None,
-        });
-        if asked.is_some() {
-            break;
+    let (request_id, call_id) = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut published = session
+            .publication("main")
+            .expect("main is a published line")
+            .watch();
+        loop {
+            let events = branch_events(&session, "main", ..).await.unwrap();
+            if let Some(asked) = events.iter().find_map(|event| match &event.kind {
+                EventKind::ToolCall(data) if event.parent_call_id.as_deref() == Some("c1") => data
+                    .calls
+                    .iter()
+                    .find(|call| call.name == "ask_user")
+                    .map(|call| (data.request_id.clone(), call.id.clone())),
+                _ => None,
+            }) {
+                return asked;
+            }
+            if published.changed().await.is_err() {
+                panic!("the branch closed before the child ask_user batch");
+            }
         }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    let (request_id, call_id) = asked.expect("the child ask_user batch is committed");
+    })
+    .await
+    .expect("the child ask_user batch is committed");
     let pending = session
         .session_service::<SessionMethods>()
         .unwrap()
