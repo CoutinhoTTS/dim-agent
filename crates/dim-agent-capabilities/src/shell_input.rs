@@ -300,6 +300,47 @@ impl ShellInput {
         self.generation.is_cancelled() || self.lifecycle.phase() >= SessionPhase::Closing
     }
 
+    /// Removes the run from the registry, releasing its Session hold. The
+    /// caller cancels `ended` after the child is gone.
+    fn withdraw(&self, run_id: &str) {
+        let mut registry = self.registry.lock().unwrap();
+        if registry
+            .running
+            .as_ref()
+            .is_some_and(|running| running.info.run_id == run_id)
+        {
+            registry.running = None;
+        }
+    }
+
+    /// Stops a host task that started after its run could no longer be
+    /// tracked, and releases the run's state.
+    async fn abandon(&self, host_task_id: &str, run_id: &str) {
+        let _ = self
+            .platform
+            .kill(TaskRequest {
+                task_id: host_task_id.to_owned(),
+            })
+            .await;
+        let _ = self
+            .platform
+            .wait(
+                WaitRequest {
+                    task_id: host_task_id.to_owned(),
+                    timeout_ms: Some(1_000),
+                },
+                never_cancelled(),
+            )
+            .await;
+        let _ = self
+            .platform
+            .settle(TaskRequest {
+                task_id: host_task_id.to_owned(),
+            })
+            .await;
+        self.withdraw(run_id);
+    }
+
     async fn run(
         self: Arc<Self>,
         value: Value,
@@ -383,6 +424,11 @@ impl ShellInput {
             });
             info
         };
+        if self.ending() || self.runs.is_closed() {
+            self.withdraw(&info.run_id);
+            ended.cancel();
+            return Err(RpcError::interrupted());
+        }
         if let Err(error) = self.platform.spawn(request).await {
             {
                 let mut registry = self.registry.lock().unwrap();
@@ -398,10 +444,34 @@ impl ShellInput {
             ended.cancel();
             return Err(spawn_failed(error));
         }
-        self.runs.spawn(
-            self.clone()
-                .supervise(info, host_task_id, stop, ended, progress, send),
+        if self.ending() || self.runs.is_closed() {
+            self.abandon(&host_task_id, &info.run_id).await;
+            ended.cancel();
+            return Err(RpcError::interrupted());
+        }
+        let run_id = info.run_id.clone();
+        let task = self.clone().supervise(
+            info,
+            host_task_id.clone(),
+            stop,
+            ended.clone(),
+            progress,
+            send,
         );
+        let started = {
+            let _registry = self.registry.lock().unwrap();
+            if self.ending() || self.runs.is_closed() {
+                false
+            } else {
+                self.runs.spawn(task);
+                true
+            }
+        };
+        if !started {
+            self.abandon(&host_task_id, &run_id).await;
+            ended.cancel();
+            return Err(RpcError::interrupted());
+        }
         tokio::select! {
             reply = reply => reply.unwrap_or_else(|_| Err(RpcError::interrupted())),
             // An Rpc reload or this provider's unload ends only the wait; the

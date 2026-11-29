@@ -1282,20 +1282,37 @@ impl HostPlatform {
                 ));
             }
         };
+        let path_replaced = request.env.keys().any(|key| env_name_is_path(key))
+            || request
+                .remove_env_prefixes
+                .iter()
+                .any(|prefix| env_name_has_prefix(OsStr::new("PATH"), prefix));
         spec.env.retain(|(name, _)| {
-            let name_text = name.to_string_lossy();
-            !request.env.keys().any(|key| key == name_text.as_ref())
+            !request.env.keys().any(|key| env_name_eq(name, key))
                 && !request
                     .remove_env_prefixes
                     .iter()
                     .any(|prefix| env_name_has_prefix(name, prefix))
         });
-        spec.env.extend(
-            request
-                .env
+        spec.env
+            .extend(request.env.into_iter().filter_map(|(key, value)| {
+                value.map(|value| {
+                    let key = if cfg!(windows) && key.eq_ignore_ascii_case("PATH") {
+                        "PATH".to_owned()
+                    } else {
+                        key
+                    };
+                    (key.into(), value.into())
+                })
+            }));
+        if path_replaced {
+            let toolchain: Vec<PathBuf> = self
+                .installed_toolchains()
                 .into_iter()
-                .filter_map(|(key, value)| value.map(|value| (key.into(), value.into()))),
-        );
+                .map(|toolchain| toolchain.bin)
+                .collect();
+            append_toolchain_path(&mut spec.env, &toolchain, self.os == Os::Windows);
+        }
         let output_path = output_dir.join(format!("{}.log", request.task_id));
         self.start_command(command::StartCommand {
             task_id: &request.task_id,
@@ -2266,6 +2283,24 @@ fn build_env(platform: &HostPlatform) -> Vec<(OsString, OsString)> {
             .map(|(key, value)| (OsString::from(key), OsString::from(value))),
     );
     env
+}
+
+/// Whether an environment name is `name`; Windows names are case insensitive.
+fn env_name_eq(name: &OsStr, key: &str) -> bool {
+    if cfg!(windows) {
+        name.to_string_lossy().eq_ignore_ascii_case(key)
+    } else {
+        name == OsStr::new(key)
+    }
+}
+
+/// Whether a UTF-8 environment name from a request names `PATH`.
+fn env_name_is_path(key: &str) -> bool {
+    if cfg!(windows) {
+        key.eq_ignore_ascii_case("PATH")
+    } else {
+        key == "PATH"
+    }
 }
 
 /// Whether an environment name starts with `prefix`, comparing case

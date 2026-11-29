@@ -2452,3 +2452,20 @@ async fn a_run_settles_its_host_task_and_removes_its_log() {
     assert!(!directory.exists(), "the run's log directory is removed");
     shell.shutdown().await;
 }
+
+#[tokio::test]
+async fn reloading_shell_input_before_the_spawn_starts_nothing() {
+    let mut shell = Shell::launch().await;
+    let mut held = hold_start(&shell.work);
+    let call = shell
+        .send_run("reload-early", "echo ran > ran", "record")
+        .await;
+    held.arrived().await;
+    shell.restart_shell_input().await.unwrap();
+    let reply = shell.client.response(call).await;
+    assert_eq!(app_error(&reply), "operation_interrupted", "{reply}");
+    drop(held);
+    assert_eq!(shell.list().await, json!([]));
+    assert!(!shell.work.join("ran").exists());
+    shell.shutdown().await;
+}

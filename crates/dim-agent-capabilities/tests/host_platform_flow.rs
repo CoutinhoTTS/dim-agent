@@ -2792,6 +2792,12 @@ async fn stderr_file_keeps_the_task_output_to_stdout() {
     assert_eq!(reply.exit_code, Some(0));
     assert_eq!(reply.text.as_deref(), Some("out"));
     assert_eq!(std::fs::read_to_string(&stderr).unwrap(), "err");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&stderr).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "diagnostic storage is private");
+    }
     platform.settle(TaskRequest { task_id }).await.unwrap();
     std::fs::remove_dir_all(base).unwrap();
 }
@@ -3011,6 +3017,80 @@ async fn an_escaped_descendant_holding_stderr_does_not_block_the_terminal() {
     .unwrap();
     assert_eq!(reply.status, WaitStatus::Exited);
     assert!(started.elapsed() < Duration::from_secs(2));
+    platform.settle(TaskRequest { task_id }).await.unwrap();
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+#[tokio::test]
+async fn an_explicit_path_keeps_the_managed_runtime_fallback() {
+    use std::os::unix::fs::PermissionsExt;
+    let base = std::env::temp_dir().join(unique("dim-path-fallback"));
+    let shadow = base.join("shadow");
+    let runtime = base.join("runtimes/fallback/bin");
+    for (dir, tool, text) in [
+        (&shadow, "fixturetool", "shadow"),
+        (&shadow, "tool", "shadow-tool"),
+        (&runtime, "fixturetool", "runtime"),
+        (&runtime, "fallbackonly", "runtime-only"),
+    ] {
+        std::fs::create_dir_all(dir).unwrap();
+        let path = dir.join(tool);
+        std::fs::write(&path, format!("#!/bin/sh\necho {text}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let platform = toolchain_platform(
+        &[("PATH", "/usr/bin:/bin")],
+        vec![InstalledToolchain {
+            bin: runtime.clone(),
+            root: runtime.parent().unwrap().to_path_buf(),
+        }],
+    );
+    let task_id = "fallback".to_owned();
+    platform
+        .spawn(SpawnRequest {
+            task_id: task_id.clone(),
+            command: String::new(),
+            program: Some("/bin/sh".into()),
+            args: vec![
+                "-c".into(),
+                "command -v fixturetool; command -v fallbackonly".into(),
+            ],
+            cwd: path_string(&base),
+            workspace: path_string(&base),
+            roots: Vec::new(),
+            output_dir: path_string(&base),
+            timeout_ms: None,
+            confine: SpawnConfine::None,
+            stdin: SpawnStdin::Null,
+            stderr: SpawnStderr::Merge,
+            env: [(
+                "PATH".to_owned(),
+                Some(shadow.to_string_lossy().into_owned()),
+            )]
+            .into(),
+            remove_env_prefixes: Vec::new(),
+        })
+        .await
+        .unwrap();
+    let reply = platform
+        .wait(
+            WaitRequest {
+                task_id: task_id.clone(),
+                timeout_ms: None,
+            },
+            never_cancelled(),
+        )
+        .await
+        .unwrap();
+    let text = reply.text.as_deref().unwrap_or_default();
+    assert!(
+        text.contains(&shadow.join("fixturetool").to_string_lossy().into_owned()),
+        "the explicit PATH wins: {text}"
+    );
+    assert!(
+        text.contains(&runtime.join("fallbackonly").to_string_lossy().into_owned()),
+        "the managed runtime remains a fallback: {text}"
+    );
     platform.settle(TaskRequest { task_id }).await.unwrap();
     std::fs::remove_dir_all(base).unwrap();
 }

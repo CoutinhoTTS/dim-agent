@@ -121,17 +121,32 @@ impl Config {
         let platform = platform.ok_or(McpServerError::Configuration(
             "HostPlatform is not available for MCP stdio",
         ))?;
-        let work_dir = std::env::temp_dir().join(format!("dim-mcp-{}", uuid::Uuid::new_v4()));
-        tokio::fs::create_dir_all(&work_dir)
-            .await
-            .map_err(|error| McpServerError::StartFailed(error.to_string()))?;
         let cwd = match &self.cwd {
-            Some(cwd) => cwd.clone(),
+            Some(cwd) => {
+                let path = std::path::PathBuf::from(cwd);
+                if path.is_absolute() {
+                    path
+                } else {
+                    std::env::current_dir()
+                        .map_err(|error| McpServerError::StartFailed(error.to_string()))?
+                        .join(path)
+                }
+            }
             None => std::env::current_dir()
-                .map_err(|error| McpServerError::StartFailed(error.to_string()))?
-                .to_string_lossy()
-                .into_owned(),
+                .map_err(|error| McpServerError::StartFailed(error.to_string()))?,
         };
+        let cwd = cwd.to_string_lossy().into_owned();
+        let work_dir = std::env::temp_dir().join(format!("dim-mcp-{}", uuid::Uuid::new_v4()));
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder
+            .create(&work_dir)
+            .map_err(|error| McpServerError::StartFailed(error.to_string()))?;
         let stderr_path = work_dir.join("stderr.log");
         let task_id = format!("mcp-{}", uuid::Uuid::new_v4());
         let request = SpawnRequest {
@@ -156,10 +171,10 @@ impl Config {
                 .collect(),
             remove_env_prefixes: Vec::new(),
         };
-        platform
-            .spawn(request)
-            .await
-            .map_err(|error| McpServerError::StartFailed(error.to_string()))?;
+        if let Err(error) = platform.spawn(request).await {
+            let _ = tokio::fs::remove_dir_all(&work_dir).await;
+            return Err(McpServerError::StartFailed(error.to_string()));
+        }
         Ok(StdioTransport {
             platform,
             task_id,

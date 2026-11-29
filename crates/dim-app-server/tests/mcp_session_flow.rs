@@ -4192,3 +4192,21 @@ async fn mcp_session_face_answers_as_the_typed_service() {
 
     env.close().await;
 }
+
+#[tokio::test]
+async fn a_stdio_entry_with_a_relative_cwd_starts() {
+    let env = Env::with_config(
+        |_, _| {},
+        |_, _| {
+            json!({"mcpServers":{"docs":{
+                "command":"node",
+                "args":[PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mcp-reconnect.cjs"), "normal"],
+                "cwd":"."
+            }}})
+        },
+    )
+    .await;
+    let session = env.session(false, PermissionPreset::FullAccess).await;
+    ready(&session).await;
+    env.close().await;
+}

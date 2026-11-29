@@ -196,12 +196,27 @@ impl HostPlatform {
         };
         let stderr_file = match &stderr {
             SpawnStderr::Merge => None,
-            SpawnStderr::File { path } => Some(tokio::fs::File::create(path).await.map_err(
-                |error| ProcessSpecError {
+            SpawnStderr::File { path } => {
+                let mut options = tokio::fs::OpenOptions::new();
+                options.write(true).create(true).truncate(true);
+                #[cfg(unix)]
+                options.mode(0o600);
+                let file = options.open(path).await.map_err(|error| ProcessSpecError {
                     code: "invalid_request",
                     reason: format!("stderr file is not writable: {error}"),
-                },
-            )?),
+                })?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+                        .await
+                        .map_err(|error| ProcessSpecError {
+                            code: "invalid_request",
+                            reason: format!("stderr file is not private: {error}"),
+                        })?;
+                }
+                Some(file)
+            }
         };
         let path = output_dir.join(format!("{task_id}.log"));
         let output = Arc::new(Output {
