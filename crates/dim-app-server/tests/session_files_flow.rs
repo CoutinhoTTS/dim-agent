@@ -367,7 +367,7 @@ async fn a_put_without_active_file_storage_reports_node_unavailable() {
 async fn a_session_reads_its_own_file_without_an_approval_request() {
     use dim_agent_capabilities::{
         defaults,
-        host_platform::{HostPlatform, ShellStatus},
+        host_platform::{HostFacts, HostPlatform, ShellStatus, testing},
         permission::PermissionState,
         workspace_tools::WorkspaceToolsConfig,
     };
@@ -378,12 +378,14 @@ async fn a_session_reads_its_own_file_without_an_approval_request() {
     let work = home.0.join("work");
     std::fs::create_dir(&work).unwrap();
     let store = Store::mount(&home, true).await;
-    let mut platform = HostPlatform::current(ShellStatus::Unavailable {
-        code: "SESSION_FILES_TEST",
-        reason: "Reading a Session file runs no command".into(),
-    })
-    .unwrap();
-    platform.home = home.0.clone();
+    let platform = testing::platform_with(
+        HostFacts::from_process(ShellStatus::Unavailable {
+            code: "SESSION_FILES_TEST",
+            reason: "Reading a Session file runs no command".into(),
+        })
+        .unwrap()
+        .with_home(home.0.clone()),
+    );
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder.timeline_store(store.sessions.timeline_store());
     defaults::install(&mut builder);

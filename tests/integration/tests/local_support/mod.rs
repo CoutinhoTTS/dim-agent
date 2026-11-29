@@ -107,7 +107,7 @@ pub fn skill_file(name: &str, description: &str, body: &str) -> String {
     format!("---\nname: {name}\ndescription: {description}\n---\n{body}\n")
 }
 
-pub fn platform(home: &Path) -> HostPlatform {
+pub fn platform(home: &Path) -> HostFacts {
     let mut facts = HostFacts::from_process(ShellStatus::Available(ExecShellRuntime {
         executable_path: "/bin/zsh".into(),
         edition: ShellEdition::Zsh,
@@ -121,7 +121,7 @@ pub fn platform(home: &Path) -> HostPlatform {
     facts.timezone = Some("Asia/Shanghai".into());
     facts.env.clear();
     facts.execution = Some(ExecutionSettingsHost::fixed(ExecutionSettings::default()));
-    HostPlatform::from_facts(facts).unwrap()
+    facts
 }
 
 pub enum Step {
@@ -700,11 +700,12 @@ impl DynPlugin for EnvironmentPartsPlugin {
 }
 
 pub async fn env(dirs: &Dirs, options: Options) -> Env {
-    let mut host = platform(&dirs.home);
-    host.timezone = Some(options.timezone.into());
+    let mut facts = platform(&dirs.home);
+    facts.timezone = Some(options.timezone.into());
     if let Some(execution) = options.execution.clone() {
-        host = host.with_execution_settings((*execution).clone());
+        facts.execution = Some((*execution).clone());
     }
+    let host = HostPlatform::from_facts(facts).unwrap();
     let settings = options.settings.clone();
     let model = Arc::new(ScriptedModel::default());
     let gate = Arc::new(Gate::default());

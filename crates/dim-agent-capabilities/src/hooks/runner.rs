@@ -2826,17 +2826,20 @@ mod tests {
     #[cfg(unix)]
     fn test_runtime(dir: &Path, sources: Arc<dyn ReadHookSources>) -> Arc<HooksRuntime> {
         use crate::host_platform::{
-            ExecShellRuntime, HostPlatform, OutputEncoding, ShellEdition, ShellSource, ShellStatus,
+            ExecShellRuntime, HostFacts, OutputEncoding, ShellEdition, ShellSource, ShellStatus,
+            testing,
         };
         std::fs::create_dir_all(dir.join("home")).unwrap();
-        let mut platform = HostPlatform::current(ShellStatus::Available(ExecShellRuntime {
-            executable_path: "/bin/sh".into(),
-            edition: ShellEdition::Sh,
-            source: ShellSource::Fallback,
-            output_encoding: OutputEncoding::Utf8,
-        }))
-        .unwrap();
-        platform.home = dir.join("home");
+        let platform = testing::platform_with(
+            HostFacts::from_process(ShellStatus::Available(ExecShellRuntime {
+                executable_path: "/bin/sh".into(),
+                edition: ShellEdition::Sh,
+                source: ShellSource::Fallback,
+                output_encoding: OutputEncoding::Utf8,
+            }))
+            .unwrap()
+            .with_home(dir.join("home")),
+        );
         Arc::new(HooksRuntime {
             sources: Arc::new(HookSourcesHost(sources)),
             platform: Arc::new(platform),

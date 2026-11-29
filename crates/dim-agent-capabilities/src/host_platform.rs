@@ -5219,21 +5219,17 @@ mod tests {
         env: &[(&str, &str)],
         toolchains: Option<Vec<InstalledToolchain>>,
     ) -> HostPlatform {
-        let mut platform = HostPlatform::current(ShellStatus::Unavailable {
+        let mut facts = HostFacts::from_process(ShellStatus::Unavailable {
             code: "test",
             reason: String::new(),
         })
         .unwrap();
-        platform.env = env
+        facts.env = env
             .iter()
             .map(|(key, value)| (OsString::from(key), OsString::from(value)))
             .collect();
-        match toolchains {
-            Some(toolchains) => {
-                platform.with_toolchain_source(ToolchainSourceHost::fixed(toolchains))
-            }
-            None => platform,
-        }
+        facts.toolchain = toolchains.map(ToolchainSourceHost::fixed);
+        testing::platform_with(facts)
     }
 
     /// A toolchain whose archive directory is `bin`'s parent.
@@ -5356,12 +5352,12 @@ mod tests {
             "without the port the command is unchanged"
         );
 
-        let mut installed = HostPlatform::current(shell).unwrap();
-        installed.env = vec![];
-        let installed =
-            installed.with_toolchain_source(ToolchainSourceHost::fixed(vec![toolchain(
-                "/runtimes/node/bin",
-            )]));
+        let mut facts = HostFacts::from_process(shell).unwrap();
+        facts.env = vec![];
+        facts.toolchain = Some(ToolchainSourceHost::fixed(vec![toolchain(
+            "/runtimes/node/bin",
+        )]));
+        let installed = testing::platform_with(facts);
         let (spec, _) = installed
             .build_process_spec("true", Path::new("/"))
             .await
@@ -5392,23 +5388,23 @@ mod tests {
         std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
         let workspace = base.join("workspace");
         std::fs::create_dir_all(&workspace).unwrap();
-        let mut platform = HostPlatform::current(ShellStatus::Available(ExecShellRuntime {
+        let mut facts = HostFacts::from_process(ShellStatus::Available(ExecShellRuntime {
             executable_path: "/bin/sh".into(),
             edition: ShellEdition::Sh,
             source: ShellSource::Login,
             output_encoding: OutputEncoding::Utf8,
         }))
         .unwrap();
-        platform.env = vec![];
-        let platform = platform
-            .with_execution_settings(ExecutionSettingsHost::fixed(ExecutionSettings {
-                sandbox: true,
-                network: false,
-            }))
-            .with_toolchain_source(ToolchainSourceHost::fixed(vec![InstalledToolchain {
-                bin: bin.clone(),
-                root: archive.clone(),
-            }]));
+        facts.env = vec![];
+        facts.execution = Some(ExecutionSettingsHost::fixed(ExecutionSettings {
+            sandbox: true,
+            network: false,
+        }));
+        facts.toolchain = Some(ToolchainSourceHost::fixed(vec![InstalledToolchain {
+            bin: bin.clone(),
+            root: archive.clone(),
+        }]));
+        let platform = testing::platform_with(facts);
         let (spec, _) = platform
             .build_process_spec("fixturetool", &workspace)
             .await

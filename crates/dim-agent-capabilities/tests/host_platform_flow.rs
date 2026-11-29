@@ -276,11 +276,10 @@ fn path_string(path: impl AsRef<std::path::Path>) -> String {
 
 #[tokio::test]
 async fn spawn_isolates_the_environment_and_terminate_releases_the_tree() {
-    let platform = HostPlatform::current(ShellStatus::Unavailable {
+    let platform = testing::current(ShellStatus::Unavailable {
         code: EXEC_SHELL_UNAVAILABLE,
         reason: "spawn does not need a shell".into(),
-    })
-    .unwrap();
+    });
     let cwd = std::env::temp_dir();
 
     let mut tree = platform
@@ -467,11 +466,10 @@ async fn unchanged_shell_preferences_reuse_detection_and_edits_recover() {
 /// A start whose stdin carries the payload and then closes it.
 #[tokio::test]
 async fn spawn_with_stdin_delivers_the_bytes_and_closes_the_pipe() {
-    let platform = HostPlatform::current(ShellStatus::Unavailable {
+    let platform = testing::current(ShellStatus::Unavailable {
         code: EXEC_SHELL_UNAVAILABLE,
         reason: "spawn does not need a shell".into(),
-    })
-    .unwrap();
+    });
     let cwd = std::env::temp_dir();
     let payload = br#"{"hook_event_name":"Stop"}"#.to_vec();
     let mut tree = platform
@@ -516,12 +514,13 @@ async fn sandbox_backend_reports_the_bubblewrap_preparation_uses() {
         .unwrap()
         .join(format!("dim-backend-{}", uuid::Uuid::new_v4().simple()));
     std::fs::create_dir_all(&base).unwrap();
-    let mut platform = HostPlatform::current(ShellStatus::Unavailable {
+    let mut facts = HostFacts::from_process(ShellStatus::Unavailable {
         code: "test",
         reason: String::new(),
     })
     .unwrap();
-    platform.env = env(&[("PATH", base.to_str().unwrap())]);
+    facts.env = env(&[("PATH", base.to_str().unwrap())]);
+    let platform = testing::platform_with(facts);
     assert!(matches!(
         platform.sandbox_backend(),
         SandboxBackend::Unavailable { reason } if reason.contains("bubblewrap")
@@ -535,13 +534,17 @@ async fn sandbox_backend_reports_the_bubblewrap_preparation_uses() {
 
 /// The host-owned helper is always confined where the platform can confine,
 /// whatever the Process isolation switch says.
-fn confined_platform(settings: ExecutionSettings) -> HostPlatform {
-    HostPlatform::current(ShellStatus::Unavailable {
+fn confined_facts(settings: ExecutionSettings) -> HostFacts {
+    let mut facts = HostFacts::from_process(ShellStatus::Unavailable {
         code: "test",
         reason: String::new(),
     })
-    .unwrap()
-    .with_execution_settings(ExecutionSettingsHost::fixed(settings))
+    .unwrap();
+    facts.execution = Some(ExecutionSettingsHost::fixed(settings));
+    facts
+}
+fn confined_platform(settings: ExecutionSettings) -> HostPlatform {
+    testing::platform_with(confined_facts(settings))
 }
 
 /// The user's Process isolation switch, off.
@@ -945,8 +948,9 @@ async fn a_host_without_bubblewrap_runs_the_confined_helper_unconfined() {
     let bin = base.join("bin");
     std::fs::create_dir_all(&write).unwrap();
     std::fs::create_dir_all(&bin).unwrap();
-    let mut platform = confined_platform(switch_off());
-    platform.env = env(&[("PATH", bin.to_str().unwrap())]);
+    let mut facts = confined_facts(switch_off());
+    facts.env = env(&[("PATH", bin.to_str().unwrap())]);
+    let platform = testing::platform_with(facts);
     let output = platform
         .spawn_confined_process(
             ConfinedSpec {
@@ -1205,14 +1209,15 @@ async fn a_confined_helper_gets_the_allowlist_plus_its_own_environment() {
     let write = base.join("write");
     let temporary = write.join("tmp");
     std::fs::create_dir_all(&temporary).unwrap();
-    let mut platform = confined_platform(switch_off());
+    let mut facts = confined_facts(switch_off());
     let path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
-    platform.env = env(&[
+    facts.env = env(&[
         ("PATH", &path),
         ("HOME", "/service-home"),
         ("LANG", "C"),
         ("DIM_CONFINED_FIXTURE_SECRET", "service-only"),
     ]);
+    let platform = testing::platform_with(facts);
     let mktemp = write.join("mktemp.txt");
     let script = format!(
         "env\nmktemp \"$TMPDIR/dim-helper.XXXXXX\" > {}\n",
@@ -1298,15 +1303,16 @@ fn runtime_fixture(base: &std::path::Path, name: &str) -> PathBuf {
 /// A platform whose shell is `/bin/sh` and whose captured environment is
 /// `env`, with `toolchains` as the runtimes Dim downloaded.
 fn toolchain_platform(pairs: &[(&str, &str)], toolchains: Vec<InstalledToolchain>) -> HostPlatform {
-    let mut platform = HostPlatform::current(ShellStatus::Available(ExecShellRuntime {
+    let mut facts = HostFacts::from_process(ShellStatus::Available(ExecShellRuntime {
         executable_path: "/bin/sh".into(),
         edition: ShellEdition::Sh,
         source: ShellSource::Login,
         output_encoding: OutputEncoding::Utf8,
     }))
     .unwrap();
-    platform.env = env(pairs);
-    platform.with_toolchain_source(ToolchainSourceHost::fixed(toolchains))
+    facts.env = env(pairs);
+    facts.toolchain = Some(ToolchainSourceHost::fixed(toolchains));
+    testing::platform_with(facts)
 }
 
 /// An exec resolves a command only the toolchain source provides, and a
@@ -1366,11 +1372,10 @@ fn never_cancelled() -> dim_agent_capabilities::host::CancelledFn {
 
 #[tokio::test]
 async fn the_host_platform_service_answers_info() {
-    let platform = HostPlatform::current(ShellStatus::Unavailable {
+    let platform = testing::current(ShellStatus::Unavailable {
         code: "TEST",
         reason: "no shell".into(),
-    })
-    .unwrap();
+    });
     let root = rutis::Ctx::root_with(tokio::runtime::Handle::current());
     root.provide_as::<HostPlatform>(std::sync::Arc::new(platform.clone()))
         .unwrap();

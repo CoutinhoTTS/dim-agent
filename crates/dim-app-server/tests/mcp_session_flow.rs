@@ -8,7 +8,7 @@ use axum::{
 };
 use dim_agent_capabilities::host_platform::HostPlatform;
 #[cfg(unix)]
-use dim_agent_capabilities::host_platform::ShellStatus;
+use dim_agent_capabilities::host_platform::{HostFacts, ShellStatus, testing};
 #[cfg(unix)]
 use dim_agent_capabilities::toolchain::{InstalledToolchain, ToolchainSourceHost};
 use dim_agent_capabilities::{
@@ -579,15 +579,16 @@ impl Env {
     async fn with_stdio_toolchain(bin: PathBuf, root: PathBuf) -> Self {
         let fixture =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mcp-minimal.cjs");
-        let platform = HostPlatform::current(ShellStatus::Unavailable {
+        let mut facts = HostFacts::from_process(ShellStatus::Unavailable {
             code: "test",
             reason: "stdio does not need a shell".into(),
         })
-        .unwrap()
-        .with_toolchain_source(ToolchainSourceHost::fixed(vec![InstalledToolchain {
+        .unwrap();
+        facts.toolchain = Some(ToolchainSourceHost::fixed(vec![InstalledToolchain {
             bin,
             root,
         }]));
+        let platform = testing::platform_with(facts);
         Self::with_config_protected(
             |_, _| {},
             move |_, home| {

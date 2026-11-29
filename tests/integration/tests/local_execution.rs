@@ -11,9 +11,9 @@ use dim_agent_capabilities::{
     history::HistoryRenderer,
     host::*,
     host_platform::{
-        EXEC_SHELL_CONFIG_INVALID, EXEC_SHELL_UNAVAILABLE, ExecShellRuntime, HostPlatform,
-        HostPlatformConfig, HostPlatformPlugin, OutputEncoding, ShellEdition, ShellSource,
-        ShellStatus, resolve_shell,
+        EXEC_SHELL_CONFIG_INVALID, EXEC_SHELL_UNAVAILABLE, ExecShellRuntime, HostFacts,
+        HostPlatform, HostPlatformConfig, HostPlatformPlugin, OutputEncoding, ShellEdition,
+        ShellSource, ShellStatus, resolve_shell, testing as platform_testing,
     },
     timeline_tree::TreeCommands,
     wait,
@@ -303,36 +303,41 @@ fn scratch(name: &str) -> PathBuf {
     std::fs::canonicalize(path).unwrap()
 }
 
-async fn platform(extra: &[(&str, &str)]) -> HostPlatform {
+async fn platform(extra: &[(&str, &str)]) -> HostFacts {
     let mut env: Vec<_> = std::env::vars_os().collect();
     env.retain(|(key, _)| key != "SHELL");
     env.push(("SHELL".into(), "/bin/bash".into()));
-    let mut platform = HostPlatform::current(resolve_shell(Ok(None), &env).await)
-        .unwrap()
-        .with_execution_settings(ExecutionSettingsHost::fixed(ExecutionSettings::default()));
-    platform.env.extend(
+    let mut facts = HostFacts::from_process(resolve_shell(Ok(None), &env).await).unwrap();
+    facts.execution = Some(ExecutionSettingsHost::fixed(ExecutionSettings::default()));
+    facts.env.extend(
         extra
             .iter()
             .map(|(key, value)| (OsString::from(key), OsString::from(value))),
     );
-    platform
+    facts
 }
 
 impl Harness {
-    async fn new(platform: HostPlatform, hook: Hook) -> Self {
-        Self::with_context(platform, hook, false).await
+    async fn new(facts: HostFacts, hook: Hook) -> Self {
+        Self::with_context(facts, hook, false).await
     }
     /// The same assembly with a context model and a strategy bound, so a flow
     /// test can compact (`local_support/compaction.rs`).
-    async fn new_compacting(platform: HostPlatform, hook: Hook) -> Self {
-        Self::with_context(platform, hook, true).await
+    async fn new_compacting(facts: HostFacts, hook: Hook) -> Self {
+        Self::with_context(facts, hook, true).await
     }
-    async fn with_context(mut platform: HostPlatform, hook: Hook, compacting: bool) -> Self {
+    async fn with_context(mut facts: HostFacts, hook: Hook, compacting: bool) -> Self {
         let cwd = scratch("cwd");
-        platform.home = cwd.clone();
-        platform.env.retain(|(name, _)| name != "HOME");
-        platform.env.push(("HOME".into(), cwd.as_os_str().into()));
-        Self::with_platform_context(test_platform(platform), hook, cwd, compacting).await
+        facts.home = cwd.clone();
+        facts.env.retain(|(name, _)| name != "HOME");
+        facts.env.push(("HOME".into(), cwd.as_os_str().into()));
+        Self::with_platform_context(
+            test_platform(platform_testing::platform_with(facts)),
+            hook,
+            cwd,
+            compacting,
+        )
+        .await
     }
     async fn with_platform(
         platform: impl FnOnce(&mut AgentBuilder),
@@ -939,7 +944,7 @@ fn exit_drains_output_even_when_offload_is_slow() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_unavailable_shell_or_a_missing_execution_port_refuses_the_payload() {
-    let unavailable = HostPlatform::current(ShellStatus::Unavailable {
+    let unavailable = HostFacts::from_process(ShellStatus::Unavailable {
         code: EXEC_SHELL_UNAVAILABLE,
         reason: "Selected command shell is unavailable: /opt/zsh".into(),
     })
@@ -965,7 +970,7 @@ async fn an_unavailable_shell_or_a_missing_execution_port_refuses_the_payload() 
     session.close().await.unwrap();
     harness.shutdown().await;
 
-    let without_port = HostPlatform::current(ShellStatus::Available(ExecShellRuntime {
+    let without_port = HostFacts::from_process(ShellStatus::Available(ExecShellRuntime {
         executable_path: "/bin/sh".into(),
         edition: ShellEdition::Sh,
         source: ShellSource::Fallback,

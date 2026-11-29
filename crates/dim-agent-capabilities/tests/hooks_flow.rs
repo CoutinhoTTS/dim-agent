@@ -11,7 +11,8 @@ use dim_agent_capabilities::{
     },
     host::*,
     host_platform::{
-        ExecShellRuntime, HostPlatform, OutputEncoding, ShellEdition, ShellSource, ShellStatus,
+        ExecShellRuntime, HostFacts, HostPlatform, OutputEncoding, ShellEdition, ShellSource,
+        ShellStatus, testing,
     },
     methods::{RpcError, SessionMethods},
     model_provider::ModelProviderPlugin,
@@ -545,15 +546,16 @@ impl Env {
         std::fs::create_dir_all(dir.join("work")).unwrap();
         std::fs::create_dir_all(dir.join("home")).unwrap();
         let dir = dir.canonicalize().unwrap();
-        let mut platform = HostPlatform::current(ShellStatus::Available(ExecShellRuntime {
+        let mut facts = HostFacts::from_process(ShellStatus::Available(ExecShellRuntime {
             executable_path: "/bin/sh".into(),
             edition: ShellEdition::Sh,
             source: ShellSource::Fallback,
             output_encoding: OutputEncoding::Utf8,
         }))
-        .unwrap()
-        .with_execution_settings(ExecutionSettingsHost::fixed(Default::default()));
-        platform.home = dir.join("home");
+        .unwrap();
+        facts.home = dir.join("home");
+        facts.execution = Some(ExecutionSettingsHost::fixed(Default::default()));
+        let platform = testing::platform_with(facts);
         let sources = Arc::new(Sources::default());
         *sources.home.lock().unwrap() = Some(dir.join("home"));
         let rules = Arc::new(TestRules::default());
