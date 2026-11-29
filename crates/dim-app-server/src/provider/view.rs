@@ -251,7 +251,7 @@ impl ProviderService {
             &record,
             available,
             entries.clone(),
-            &bundled_chat_unavailable(&self.bundled, &provider_id, &record),
+            &bundled_chat_unavailable(&self.bundled, &provider_id, &record, false),
         );
         let models = entries
             .into_iter()

@@ -1256,23 +1256,24 @@ fn static_models(
     provider_id: &str,
     record: &StaticProviderRecord,
     account_available: bool,
+    chat_route: bool,
 ) -> Vec<ProviderModel> {
     let entries = static_entries(bundled, provider_id, record);
-    let chat_unavailable = bundled_chat_unavailable(bundled, provider_id, record);
+    let chat_unavailable = bundled_chat_unavailable(bundled, provider_id, record, chat_route);
     static_models_from_entries(record, account_available, entries, &chat_unavailable)
 }
 
-/// The bundled route's chat statement, for a builtin record only, and only
-/// while that record still points at the bundled destination. A record the
-/// user created or re-pointed is its own route, with its own discovered
-/// models, so it has no such statement even when it reuses a bundled provider
-/// id or a bundled model id.
+/// The bundled route's chat statement. It is absent for a record the user
+/// created, for one re-pointed at another destination, and for a selection
+/// made on the connection's own temporary route: all three are routes whose
+/// catalog the bundled statement does not describe.
 fn bundled_chat_unavailable(
     bundled: &BundledCatalog,
     provider_id: &str,
     record: &StaticProviderRecord,
+    chat_route: bool,
 ) -> BTreeSet<String> {
-    if record.kind == StaticRecordKind::Builtin {
+    if record.kind == StaticRecordKind::Builtin && !chat_route {
         bundled.chat_unavailable(provider_id, &record.base_url)
     } else {
         BTreeSet::new()
@@ -1425,10 +1426,11 @@ fn static_catalog(
     provider_id: &str,
     record: &StaticProviderRecord,
     account_available: bool,
+    chat_route: bool,
 ) -> ProviderCatalog {
     ProviderCatalog {
         account: None,
-        models: static_models(bundled, provider_id, record, account_available),
+        models: static_models(bundled, provider_id, record, account_available, chat_route),
         disabled_model_ids: record.disabled_model_ids.clone(),
         version: record.version,
     }
@@ -1446,7 +1448,7 @@ pub fn stored_selection(
     if record.credential_authority != CredentialAuthority::Static {
         return Err(StoredSelectionError::AccountOwned);
     }
-    let catalog = static_catalog(bundled, provider_id, record, true);
+    let catalog = static_catalog(bundled, provider_id, record, true, false);
     let model = catalog
         .models
         .iter()
@@ -1986,8 +1988,9 @@ impl ProviderService {
         self.owned(cancel, move |_| {
             Box::pin(async move {
                 db.run_read(move |connection| {
-                    Ok(read_stored_static(connection, &provider_id)?
-                        .map(|record| static_catalog(&bundled, &provider_id, &record, available)))
+                    Ok(read_stored_static(connection, &provider_id)?.map(|record| {
+                        static_catalog(&bundled, &provider_id, &record, available, false)
+                    }))
                 })
                 .await
                 .map_err(failure)
@@ -1999,6 +2002,7 @@ impl ProviderService {
         self: &Arc<Self>,
         provider_id: String,
         model_id: String,
+        chat_route: bool,
         cancel: &CancellationToken,
     ) -> Result<Option<ProviderCatalog>, HostError> {
         self.adopt_provider(&provider_id, cancel).await?;
@@ -2028,9 +2032,13 @@ impl ProviderService {
                         return Ok(None);
                     };
                     let mut catalog = match record {
-                        PersistedProviderRecord::Static(record) => {
-                            Some(static_catalog(&bundled, &provider_id, &record, available))
-                        }
+                        PersistedProviderRecord::Static(record) => Some(static_catalog(
+                            &bundled,
+                            &provider_id,
+                            &record,
+                            available,
+                            chat_route,
+                        )),
                         PersistedProviderRecord::Managed(record) => account
                             .filter(|a| a.account.is_some() && same_account(&record.account, a))
                             .map(|_| record.catalog(&bundled)),
@@ -2159,7 +2167,7 @@ impl ProviderService {
         for target in candidates {
             let provider_id = target.provider_id;
             let catalog = match self
-                .catalog_target(provider_id.clone(), target.model_id, cancel)
+                .catalog_target(provider_id.clone(), target.model_id, false, cancel)
                 .await
             {
                 Ok(Some(catalog)) => catalog,
@@ -2202,7 +2210,7 @@ impl ProviderService {
         for target in candidates {
             let provider_id = target.provider_id;
             let catalog = match self
-                .catalog_target(provider_id.clone(), target.model_id, cancel)
+                .catalog_target(provider_id.clone(), target.model_id, false, cancel)
                 .await
             {
                 Ok(Some(catalog)) => catalog,
@@ -2509,7 +2517,12 @@ impl ProviderService {
     ) -> Result<ProviderSelection, ProviderError> {
         let scope = selection_scope(cwd)?;
         let catalog = self
-            .catalog_target(target.provider_id.clone(), target.model_id.clone(), cancel)
+            .catalog_target(
+                target.provider_id.clone(),
+                target.model_id.clone(),
+                false,
+                cancel,
+            )
             .await?
             .ok_or(ProviderError::NotFound)?;
         if !catalog
@@ -2546,7 +2559,7 @@ impl ProviderService {
         preferences: ModelPreferences,
         cancel: &CancellationToken,
     ) -> Result<ModelSelection, HostError> {
-        self.configuration_with_preference_update(explicit, cwd, preferences.into(), cancel)
+        self.configuration_with_preference_update(explicit, cwd, preferences.into(), None, cancel)
             .await
     }
 
@@ -2555,6 +2568,7 @@ impl ProviderService {
         explicit: Option<ModelId>,
         cwd: Option<&Path>,
         preferences: crate::protocol::ModelPreferenceUpdate,
+        chat_route_provider: Option<&str>,
         cancel: &CancellationToken,
     ) -> Result<ModelSelection, HostError> {
         self.configuration_with_limits(
@@ -2566,6 +2580,7 @@ impl ProviderService {
                 clear_service_tier: preferences.clears_service_tier(),
             },
             (None, None),
+            chat_route_provider,
             cancel,
         )
         .await
@@ -2590,6 +2605,7 @@ impl ProviderService {
             ModelPreferences::default(),
             Saved::Withhold,
             (None, None),
+            None,
             cancel,
         )
         .await
@@ -2676,6 +2692,10 @@ impl ProviderService {
         .await
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one selection carries its target, saved policy, limits and route together"
+    )]
     async fn configuration_with_limits(
         self: &Arc<Self>,
         explicit: Option<ModelId>,
@@ -2683,6 +2703,7 @@ impl ProviderService {
         preferences: ModelPreferences,
         saved: Saved,
         limits: (Option<u64>, Option<u64>),
+        chat_route_provider: Option<&str>,
         cancel: &CancellationToken,
     ) -> Result<ModelSelection, HostError> {
         self.check(cancel)?;
@@ -2704,6 +2725,7 @@ impl ProviderService {
                         preferences.clone(),
                         saved,
                         limits,
+                        chat_route_provider,
                         cancel,
                     ))
                     .await
@@ -2763,8 +2785,9 @@ impl ProviderService {
             };
             let id = target.provider_id;
             let model_id = target.model_id;
+            let chat_route = chat_route_provider == Some(id.as_str());
             let read = self
-                .catalog_target(id.clone(), model_id.clone(), cancel)
+                .catalog_target(id.clone(), model_id.clone(), chat_route, cancel)
                 .await;
             let mut catalog = match read {
                 Ok(Some(c)) => c,
@@ -2862,6 +2885,7 @@ impl ProviderService {
                 .catalog_target(
                     current.provider_id.clone(),
                     current.model_id.clone(),
+                    false,
                     cancel,
                 )
                 .await?
@@ -3081,7 +3105,7 @@ impl ProviderService {
                 .await?
                 .ok_or_else(|| failure("Provider not found"))?;
             self.check(cancel)?;
-            let mut catalog = static_catalog(&self.bundled, provider_id, &record, true);
+            let mut catalog = static_catalog(&self.bundled, provider_id, &record, true, false);
             if let Some((window, output)) = use_.startup_limits() {
                 catalog.apply_startup_limits(Some(window), Some(output));
             }
@@ -3251,7 +3275,7 @@ impl ProviderService {
             }
         }
         let mut catalog = self
-            .catalog_target(provider_id.to_owned(), model_id.to_owned(), cancel)
+            .catalog_target(provider_id.to_owned(), model_id.to_owned(), false, cancel)
             .await?
             .ok_or_else(|| failure("No current managed catalog"))?;
         if let Some((window, output)) = use_.startup_limits() {
@@ -3323,25 +3347,13 @@ impl ResolveModelConnection for ProductResolver {
                         "Temporary model connection identity does not match request",
                     ));
                 }
-                // A stored binding keeps its own destination, but it cannot
-                // carry a model the bundled route refuses when that binding is
-                // still the bundled destination. A binding to another
-                // destination is the route the user configured, so it is
-                // allowed.
-                let connection = self.0.startup_connection(source)?;
-                if let Some(logical) = scoped_routes::logical_provider(request.metadata.as_ref())
-                    && self
-                        .0
-                        .bundled
-                        .chat_unavailable(logical, &source.base_url)
-                        .contains(&request.model_id)
-                {
-                    return Err(failure(
-                        "Model is unavailable on this route; select a supported model or configure the destination as its own Provider",
-                    ));
-                }
+                // A stored binding is the route the user configured, whatever
+                // its base URL: it may be a dedicated deployment on the
+                // vendor's official URL. The bundled statement applies to the
+                // provider record's own route, which selection has already
+                // judged; resolution carries the configured route.
                 return Ok(ResolvedModelConnection {
-                    connection: ModelConnection::Http(connection),
+                    connection: ModelConnection::Http(self.0.startup_connection(source)?),
                     recovery: None,
                     failure_policy: None,
                 });

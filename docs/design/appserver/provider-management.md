@@ -1163,11 +1163,12 @@ as the catalog sync policy states them ([Build](../../architecture/build.md#bund
 The row stays in the catalog with its descriptor, so discovery is unchanged;
 only conversational selection refuses it, as `provider_unavailable`. The
 statement belongs to the bundled destination: a builtin record re-pointed at
-another base URL, or a route the user configures as a separate Provider, has no
-such statement and can select the same model id there. A stored temporary
-binding to the bundled destination is refused when it carries a marked id,
-while a binding to another destination is that route. Availability follows the
-configured route, never the id alone.
+another base URL, a route the user configures as a separate Provider, or a
+connection's configured temporary route has no such statement for its own
+selection. Session selection reads the connection's route and resolves that
+route's model; a stored binding carries the same destination. A normal startup
+with no such route keeps the bundled statement, so the unsupported target stays
+unavailable. Availability follows the configured route, never the id alone.
 
 **Rules the configured profile applies.** Its candidates are every provider and
 model entry of the model file, ordered by provider and then model id. The file

@@ -193,6 +193,19 @@ impl ProviderService {
         Ok(sets_route || before.is_none_or(|previous| previous.is_some()))
     }
 
+    /// Whether this connection has an enabled temporary route for the
+    /// provider. Selection reads it so a model the bundled destination does
+    /// not serve stays selectable on the route the user configured.
+    pub(crate) fn has_scoped_route(&self, scope: &str, provider_id: &str) -> bool {
+        self.startup
+            .lock()
+            .unwrap()
+            .routes
+            .get(scope)
+            .and_then(|routes| routes.get(provider_id))
+            .is_some_and(Option::is_some)
+    }
+
     pub(crate) fn scoped_connection_owner(
         &self,
         scope: &str,

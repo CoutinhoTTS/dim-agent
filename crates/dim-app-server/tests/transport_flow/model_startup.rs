@@ -2076,3 +2076,154 @@ async fn the_startup_replies_share_one_elevation_spelling() {
     fixture.abort();
     std::fs::remove_dir_all(home).unwrap();
 }
+
+/// A configured Fireworks route on the vendor's official URL is a capable
+/// alternative even though the saved Provider record still points at its
+/// bundled URL. Selection (create and model change) and startup use that
+/// destination; a normal startup with no route keeps the bundled statement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn chat_availability_follows_the_configured_fireworks_route() {
+    const MODEL: &str = "accounts/fireworks/models/nemotron-3-ultra-nvfp4";
+    const DEFAULT: &str = "accounts/fireworks/routers/deepseek-v4p1-flash-1017-flex";
+    const OFFICIAL: &str = "https://api.fireworks.ai/inference/v1";
+    let home = std::env::temp_dir().join(format!("dim-chat-route-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&home).unwrap();
+    let server = start(&home).await;
+    let mut client = Client::new_version(&server, false, 4).await;
+
+    let management = client
+        .rpc("provider.management", json!({"providerId":"fireworks"}))
+        .await;
+    assert_ok(&management);
+    let version = management["result"]["providers"][0]["version"].clone();
+    assert_ok(
+        &client
+            .rpc(
+                "provider.update",
+                json!({"providerId":"fireworks","expectedVersion":version,
+                    "patch":{"enabled":true,"credential":{"action":"set","value":"fireworks-key"}}}),
+            )
+            .await,
+    );
+
+    // The supported default is selectable on the bundled route.
+    let ordinary = client
+        .rpc(
+            "session.create",
+            json!({"cwd":home,"model":{"provider":"fireworks","modelId":DEFAULT}}),
+        )
+        .await;
+    assert_ok(&ordinary);
+    let ordinary_id = ordinary["result"]["sessionId"].as_str().unwrap().to_owned();
+    let ordinary_session = server.agent().unwrap().get_session(&ordinary_id).unwrap();
+    let ordinary_state = ordinary_session
+        .get::<PromptSnapshot>("main")
+        .unwrap()
+        .unwrap();
+    assert!(
+        ordinary_state
+            .configuration
+            .as_ref()
+            .unwrap()
+            .metadata
+            .as_ref()
+            .and_then(|metadata| metadata.startup.as_ref())
+            .is_none(),
+        "an ordinary selection has no temporary route"
+    );
+
+    // No route: the marked deployment id stays unavailable.
+    let refused = client
+        .rpc(
+            "session.create",
+            json!({"cwd":home,"model":{"provider":"fireworks","modelId":MODEL}}),
+        )
+        .await;
+    assert!(refused.get("error").is_some(), "{refused}");
+
+    // A route on the official URL is the configured deployment: create binds
+    // it.
+    assert_ok(
+        &client
+            .rpc(
+                "provider.routes.set",
+                json!({"providerId":"fireworks","connection":{"baseUrl":OFFICIAL,
+                    "apiFormat":"openai-compatible","apiKey":"fireworks-key"}}),
+            )
+            .await,
+    );
+    let created = client
+        .rpc(
+            "session.create",
+            json!({"cwd":home,"model":{"provider":"fireworks","modelId":MODEL}}),
+        )
+        .await;
+    assert_ok(&created);
+    let created_id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let bound = |id: &str| {
+        let session = server.agent().unwrap().get_session(id).unwrap();
+        let state = session.get::<PromptSnapshot>("main").unwrap().unwrap();
+        let model = &state.configuration.as_ref().unwrap();
+        assert_eq!(model.model_id, MODEL);
+        assert_ne!(model.provider_id, "fireworks");
+        let metadata = model.metadata.as_ref().unwrap();
+        assert_eq!(metadata.extensions["scopedRouteProvider"], "fireworks");
+        assert_eq!(
+            metadata
+                .startup
+                .as_ref()
+                .unwrap()
+                .connection
+                .as_ref()
+                .unwrap()
+                .base_url,
+            OFFICIAL
+        );
+    };
+    bound(&created_id);
+
+    // Model change on an ordinary Session uses the same route.
+    assert_ok(
+        &client
+            .rpc(
+                "session.model.update",
+                json!({"sessionId":ordinary_id,"branchId":"main",
+                    "providerId":"fireworks","modelId":MODEL}),
+            )
+            .await,
+    );
+    bound(&ordinary_id);
+
+    // Startup selection carries its own configured deployment on the same
+    // official URL, with no provider record route.
+    let startup = client
+        .rpc(
+            "session.create",
+            json!({"cwd":home,"model":{"modelId":MODEL},"startup":{"connection":{
+                "baseUrl":OFFICIAL,"apiFormat":"openai-compatible","apiKey":"startup-key"}}}),
+        )
+        .await;
+    assert_ok(&startup);
+    let startup_id = startup["result"]["sessionId"].as_str().unwrap().to_owned();
+    let session = server.agent().unwrap().get_session(&startup_id).unwrap();
+    let state = session.get::<PromptSnapshot>("main").unwrap().unwrap();
+    let model = state.configuration.as_ref().unwrap();
+    assert_eq!(model.model_id, MODEL);
+    assert_eq!(
+        model
+            .metadata
+            .as_ref()
+            .unwrap()
+            .startup
+            .as_ref()
+            .unwrap()
+            .connection
+            .as_ref()
+            .unwrap()
+            .base_url,
+        OFFICIAL
+    );
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}

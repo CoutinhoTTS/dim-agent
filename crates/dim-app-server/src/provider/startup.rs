@@ -251,12 +251,17 @@ impl StartupConnectionInput {
 impl ProviderService {
     /// Resolves a startup model and validates its Session-only declarations.
     /// No Provider, preference or credential record is written.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a startup call carries its target, limits, current configuration and route together"
+    )]
     pub async fn startup_configuration(
         self: &Arc<Self>,
         target: crate::protocol::ModelSelection,
         cwd: &Path,
         preferences: ModelPreferences,
         input: StartupInput,
+        chat_route_provider: Option<&str>,
         current: Option<&ModelConfiguration>,
         cancel: &CancellationToken,
     ) -> Result<StartupSelection, HostError> {
@@ -421,6 +426,7 @@ impl ProviderService {
                         &model_id,
                         cwd,
                         (input.context_window, input.max_output_tokens),
+                        chat_route_provider,
                         cancel,
                     )
                     .await?,
@@ -434,6 +440,7 @@ impl ProviderService {
                 preferences,
                 Saved::ALL,
                 (input.context_window, input.max_output_tokens),
+                chat_route_provider,
                 cancel,
             )
             .await?
@@ -553,6 +560,7 @@ impl ProviderService {
         model_id: &str,
         cwd: &Path,
         limits: (Option<u64>, Option<u64>),
+        chat_route_provider: Option<&str>,
         cancel: &CancellationToken,
     ) -> Result<ModelId, HostError> {
         let effective = self
@@ -562,6 +570,7 @@ impl ProviderService {
                 ModelPreferences::default(),
                 Saved::Withhold,
                 limits,
+                chat_route_provider,
                 cancel,
             )
             .await;
@@ -572,7 +581,12 @@ impl ProviderService {
         }
         if let Ok(effective) = effective {
             let catalog = self
-                .catalog_target(effective.provider_id.clone(), model_id.to_owned(), cancel)
+                .catalog_target(
+                    effective.provider_id.clone(),
+                    model_id.to_owned(),
+                    chat_route_provider == Some(effective.provider_id.as_str()),
+                    cancel,
+                )
                 .await;
             self.check(cancel)?;
             match catalog {
@@ -596,7 +610,12 @@ impl ProviderService {
             .await?;
         for provider_id in providers {
             let catalog = self
-                .catalog_target(provider_id.clone(), model_id.to_owned(), cancel)
+                .catalog_target(
+                    provider_id.clone(),
+                    model_id.to_owned(),
+                    chat_route_provider == Some(provider_id.as_str()),
+                    cancel,
+                )
                 .await;
             self.check(cancel)?;
             let mut catalog = match catalog {

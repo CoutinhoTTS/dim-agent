@@ -2368,6 +2368,40 @@ async fn bundled_chat_unavailability_marks_the_route_without_ruling_out_another_
     // reads accept the id there.
     const FIREWORKS: &str = "fireworks";
     const NEMOTRON: &str = "accounts/fireworks/models/nemotron-3-ultra-nvfp4";
+    let normal_startup = provider
+        .startup_configuration(
+            dim_app_server::protocol::ModelSelection {
+                provider: Some(FIREWORKS.into()),
+                model_id: Some(NEMOTRON.into()),
+            },
+            &home,
+            ModelPreferences::default(),
+            serde_json::from_value(json!({})).unwrap(),
+            None,
+            None,
+            &cancel,
+        )
+        .await;
+    assert!(
+        normal_startup.is_err(),
+        "normal startup refuses the bundled destination"
+    );
+    let routed_startup = provider
+        .startup_configuration(
+            dim_app_server::protocol::ModelSelection {
+                provider: Some(FIREWORKS.into()),
+                model_id: Some(NEMOTRON.into()),
+            },
+            &home,
+            ModelPreferences::default(),
+            serde_json::from_value(json!({})).unwrap(),
+            Some(FIREWORKS),
+            None,
+            &cancel,
+        )
+        .await
+        .unwrap();
+    assert_eq!(routed_startup.model.model_id, NEMOTRON);
     let original = stored_record(&home, FIREWORKS);
     assert!(
         matches!(
@@ -2460,9 +2494,10 @@ async fn bundled_chat_unavailability_marks_the_route_without_ruling_out_another_
         "offline selection accepts a re-pointed route"
     );
 
-    // A stored temporary binding keeps its own destination: one bound to the
-    // bundled destination is the unsupported route, one bound elsewhere is the
-    // route the user configured.
+    // A stored temporary binding is the route the user configured, whatever
+    // its base URL: the official URL may serve a dedicated deployment. Both
+    // resolve; the bundled destination is refused at selection and normal
+    // startup instead.
     let bundled_fireworks = bundled
         .provider(FIREWORKS)
         .unwrap()
@@ -2485,6 +2520,7 @@ async fn bundled_chat_unavailability_marks_the_route_without_ruling_out_another_
             }))
             .unwrap(),
             None,
+            None,
             &cancel,
         )
     };
@@ -2502,16 +2538,7 @@ async fn bundled_chat_unavailability_marks_the_route_without_ruling_out_another_
             vec![Message::text(Role::User, "hello")],
         )
     });
-    let error = resolver
-        .0
-        .resolve(request, cancel.clone())
-        .await
-        .err()
-        .unwrap();
-    assert!(
-        error.to_string().contains("unavailable on this route"),
-        "{error}"
-    );
+    resolver.0.resolve(request, cancel.clone()).await.unwrap();
     let alternative_binding = binding("http://127.0.0.1:1/v1").await.unwrap();
     let mut metadata = alternative_binding.model.metadata.clone().unwrap();
     metadata
