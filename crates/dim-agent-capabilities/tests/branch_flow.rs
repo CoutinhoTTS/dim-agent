@@ -50,6 +50,13 @@ async fn patient<T>(future: impl std::future::Future<Output = T>) -> T {
         .expect("branch flow completed")
 }
 
+/// [`patient`] for a wait whose timeout must name what it waited for.
+async fn patient_for<T>(what: &str, future: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(30), future)
+        .await
+        .unwrap_or_else(|_| panic!("branch flow did not complete: {what}"))
+}
+
 struct FlowModel;
 impl ModelDriver for FlowModel {
     fn invoke(
@@ -6698,7 +6705,11 @@ async fn a_nested_line_whose_opening_read_fails_is_a_failed_create() {
     );
     store.arm(&outer);
     let at = session.sequence(&outer).unwrap();
-    let created = patient(session.branch(outer.clone(), at, options("inner line"))).await;
+    let created = patient_for(
+        "the failed read must not leave the outer create waiting",
+        session.branch(outer.clone(), at, options("inner line")),
+    )
+    .await;
     assert!(
         created.is_err(),
         "the create reports the failed read: {created:?}"
@@ -8980,10 +8991,13 @@ async fn an_ancestors_end_closes_a_pending_end_whose_delivery_was_held() {
     // the child runs on a task spawned from that commit's delivery.
     tokio::time::sleep(Duration::from_millis(300)).await;
     gate.release.notify_one();
-    patient(ender)
-        .await
-        .expect("the ancestor's end waited for the line's own turn")
-        .unwrap();
+    patient_for(
+        "the ancestor's end must wait for the line's own turn",
+        ender,
+    )
+    .await
+    .expect("the ancestor's end waited for the line's own turn")
+    .unwrap();
     assert!(
         session.ended_head(&child).is_some(),
         "the line is recorded as ended"
