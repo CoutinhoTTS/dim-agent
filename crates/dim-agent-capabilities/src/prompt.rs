@@ -980,7 +980,6 @@ impl DynPlugin for PromptPlugin {
             let projection = recovery::Projection::restore(&service, projected_through).await?;
             state.set(projection.snapshot.clone());
             *service.projection.lock().unwrap() = projection;
-            service.recover_sources(projected_through).await?;
             *projecting = projected_through;
             drop(projecting);
             let owner = service.clone();
