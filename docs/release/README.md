@@ -111,10 +111,9 @@ The `sessionScope.describe()` data face returns the owner's identity and configu
 The exported `AgentConfigReply` type is removed without a compatibility alias.
 Rust plugins use `AgentConfig`. TypeScript plugins replace imports of
 `AgentConfigReply` with
-`Awaited<ReturnType<Services['sessionScope']['describe']>>`, importing `Services` from
-the same generated service declarations. The generator currently calls the data
-record `AgentConfig2` because `AgentConfig` names the service interface; the
-return-type expression avoids depending on that generated collision name.
+`Awaited<ReturnType<Services['sessionScope']['describe']>>['agent']`, importing
+`Services` from the same generated service declarations. The `agent` member is
+the `AgentConfig` shape the retired reply carried.
 
 The JSON fields remain `name`, `systemPrompt` and
 `model: {providerId, modelId}`. Deserializing the Rust reply now uses
