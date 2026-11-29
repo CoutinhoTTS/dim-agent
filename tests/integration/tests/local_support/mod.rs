@@ -434,28 +434,42 @@ impl DynPlugin for LifecycleProbePlugin {
     }
 }
 
-/// A required Session part that reports a component fault the way a native
-/// part does when it cannot continue, either while it assembles or once its
-/// Session is published. Both forms return from `apply` as a success (#1955).
+/// A required Session part that records faults the way a native part does when
+/// it cannot continue, and returns from `apply` as a success (#1955).
 pub struct StartupFault {
+    faults: Vec<FaultKind>,
     after_publication: bool,
     session: Mutex<Option<String>>,
+    lifecycle: Mutex<Option<Arc<SessionLifecycle>>>,
     pub reported: Arc<Notify>,
 }
 impl StartupFault {
-    /// Reports during `apply`, before the Session publishes.
+    /// Records a component fault during `apply`, before the Session publishes.
     pub fn while_assembling() -> Self {
-        Self {
-            after_publication: false,
-            session: Mutex::default(),
-            reported: Arc::default(),
-        }
+        Self::recorded(vec![FaultKind::Component])
     }
-    /// Reports from its own task once the Session is published.
+    /// Records a component fault and then a storage fault during `apply`.
+    pub fn storage_after_component() -> Self {
+        Self::recorded(vec![FaultKind::Component, FaultKind::Storage])
+    }
+    /// Records nothing itself: the test reports through [`Self::lifecycle`].
+    pub fn reported_by_hand() -> Self {
+        Self::recorded(vec![])
+    }
+    /// Records its component fault from its own task once the Session publishes.
     pub fn after_publication() -> Self {
         Self {
             after_publication: true,
             ..Self::while_assembling()
+        }
+    }
+    fn recorded(faults: Vec<FaultKind>) -> Self {
+        Self {
+            faults,
+            after_publication: false,
+            session: Mutex::default(),
+            lifecycle: Mutex::default(),
+            reported: Arc::default(),
         }
     }
     /// The Session the part applied in, read through its Session identity.
@@ -465,6 +479,30 @@ impl StartupFault {
             .unwrap()
             .clone()
             .expect("the fault part applied")
+    }
+    /// The lifecycle the part injects in that Session.
+    pub fn lifecycle(&self) -> Arc<SessionLifecycle> {
+        self.lifecycle
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("the fault part applied")
+    }
+}
+#[derive(Clone, Copy)]
+enum FaultKind {
+    Component,
+    Storage,
+}
+impl FaultKind {
+    fn fault(self) -> SessionFault {
+        match self {
+            Self::Component => SessionFault::Fault {
+                component: "StartupFault".into(),
+                message: "the part reported a fault".into(),
+            },
+            Self::Storage => SessionFault::Storage("the probe store failed".into()),
+        }
     }
 }
 struct StartupFaultPlugin {
@@ -480,12 +518,6 @@ impl StartupFaultPlugin {
             identity: names.key()?,
         })
     }
-    fn fault() -> SessionFault {
-        SessionFault::Fault {
-            component: "StartupFault".into(),
-            message: "the part reported a fault".into(),
-        }
-    }
 }
 impl DynPlugin for StartupFaultPlugin {
     fn name(&self) -> &str {
@@ -499,17 +531,23 @@ impl DynPlugin for StartupFaultPlugin {
             let lifecycle = ctx.require_at(&self.lifecycle)?;
             let id = ctx.require_at(&self.identity)?.session_id.clone();
             *self.fault.session.lock().unwrap() = Some(id);
+            *self.fault.lifecycle.lock().unwrap() = Some(lifecycle.clone());
             if self.fault.after_publication {
                 let reported = self.fault.reported.clone();
+                let faults = self.fault.faults.clone();
                 tokio::spawn(async move {
                     if lifecycle.activated().await {
-                        lifecycle.report_fault(StartupFaultPlugin::fault());
+                        for fault in faults {
+                            lifecycle.report_fault(fault.fault());
+                        }
                         reported.notify_one();
                     }
                 });
             } else {
+                for fault in &self.fault.faults {
+                    lifecycle.report_fault(fault.fault());
+                }
                 self.fault.reported.notify_one();
-                lifecycle.report_fault(StartupFaultPlugin::fault());
             }
             Ok(Effect::Done)
         })
