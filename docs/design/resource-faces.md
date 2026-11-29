@@ -569,7 +569,7 @@ resolve paths, decide permission or create a second Session lifecycle.
 | `hasRecords` | `{sessionId}` | `{exists}` |
 | `createOwnedSession` | `{sessionId,config,agentId,protocolVersion,leaderSessionId,origin,worktree}` | `{}` |
 | `sessionScope` | `{sessionId}` | `{config}` |
-| `sessionScopeText` | `{sessionId}` | `{configText}` |
+| `sessionConfigText` | `{sessionId}` | `{configText}` |
 | `fork` | `{sourceSessionId,sessionId,at,configText}` | `{}` |
 | `delete` | `{sessionId}` | `{removed}` |
 | `worktreeDirectories` | `{}` | `{directories:[{repository,root,lastUsedAtMs}]}` |

@@ -592,7 +592,7 @@ from rutis import define_plugin
 
 async def apply_branch(ctx, config):
     dispatcher = ctx.use("dispatcher")
-    identity = await ctx.use("timelineContext").get()
+    identity = await ctx.use("timelineContext").identity()
     ...
 
 branch = define_plugin(apply_branch, inject=["dispatcher", "timelineContext", "treeCommands"])

@@ -317,8 +317,7 @@ A Session row reads its Session from the Session services every language has
 
 | Service | Contract |
 | --- | --- |
-| `sessionScope` | `get()` returns `{sessionId, restored}`. |
-| `sessionScope` | `get()` returns the creation-time SessionConfig in the serde form ToolCall uses. |
+| `sessionScope` | `describe()` returns `{sessionId, restored, config, agent}`: the identity, whether it was restored, the creation-time configuration in the serde form `ToolCall` uses, and the owning Agent. |
 | `sessionLifecycle` | `activated()`, `closing()`, `hold()` and `release(id)`, the phases and activity holds of the Rust `SessionLifecycle`; `hold()` returns the id of a hold the calling row owns, which lasts until `release(id)` or that row's unload. `reportFault` reports a fault, `failure` reads it and `observeFault` subscribes. The calling row releases its subscription with `release(id)` or on unload. |
 
 There is no setup call and no `sessionEvents:<part>` entry: the row registers

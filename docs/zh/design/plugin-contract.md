@@ -102,10 +102,8 @@ process (root)                 process parts: storage, catalogs, connections, Ag
 | `eventHub` | 进程 | EventHub | 已设计，未实现 | 生产方声明来源并发布事件；EventHub 经 Agents 的 `sessions` 把它投递给订阅了的 Session ([EventHub](plugins/EventHub.md)) |
 | `collaborationMembers:<kind>` | 进程 | 成员提供者 | 已设计，未实现 | [ExternalAgent](plugins/ExternalAgent.md)；实现时向 Collaboration 登记（rutis 使用 R6） |
 | `treeCommands` | `session` | TimelineTree | 是 | 按分支 id 的 `input`、`create`、`list`、`info` |
-| `sessionScope` | `session` | SessionScope | 是 | `get()`：`{sessionId, restored}` |
-| `sessionLifecycle` | `session` | SessionScope | 是 | `activated`、`closing`、`hold`、`release`：hold 是调用方的行拥有的 id，由 `release(id)` 或该行卸载结束。`reportFault` 上报故障，`failure` 读取当前故障，`observeFault` 订阅。调用 `release(id)` 或卸载该行会结束订阅。 |
-| `sessionScope` | `session` | SessionScope | 是 | `get()`：创建时的配置，即工具调用携带的快照 |
-| `sessionScope` | `session` | SessionScope | 是 | `get()`：Agent 的身份与默认模型 |
+| `sessionScope` | `session` | SessionScope | 是 | `describe()`：`{sessionId, restored, config, agent}`（身份、是否恢复、创建配置、所属 Agent） |
+| `sessionLifecycle` | `session` | SessionScope | 是 | `activated`、`closing`、`unloading`、`hold`、`release`：hold 是调用方的行拥有的 id，由 `release(id)` 或该行卸载结束。`reportFault` 上报故障，`failure` 读取当前故障，`observeFault` 订阅。调用 `release(id)` 或卸载该行会结束订阅。 |
 | `timeline` | `branch` | BranchScope | 是，`before` 除外 | `append`、已发布序号与事件查询（§5.4）；查询随其声明到达其他语言 |
 | `dispatcher` | `branch` | BranchScope | 是，`consume`、`listen` 和读取；它们的 Rust 形式就是同一个 `consume`，以及仅限 Rust 的 `subscribe` | 有序消费（§5.2） |
 | `branchLifecycle` | `branch` | BranchScope | 是 | `activated`、`closing`。开场回执仅限 Rust：分支私有的 `BranchOpening` 键不是服务名。 |
