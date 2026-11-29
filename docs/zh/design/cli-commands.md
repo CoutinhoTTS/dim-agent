@@ -701,7 +701,11 @@ schema 默认值填充——与服务端自己的填充同一条规则——所�
 
 `edit` 要求标准输入与输出都是终端；不满足时在读取任何东西之前拒绝，脚本应当用 `set`。用户已键入
 的内容在拒绝后存续：编辑的草稿，或 `set` 标准输入的草稿，留在错误指名的文件里；文件输入则无需
-副本。写入成功的草稿会被删除。
+副本。写入成功的草稿会被删除。对 `set` 的标准输入，草稿是输入遇到的第一件事：先本地再在
+`settings.sources` 里检查源，然后在读取一个字节之前以命令生成的名字在私有的 `<home>/edit` 里打开
+草稿，字节按原样先落进草稿再做解码。这之前的拒绝——名字不合法的源、未声明的源、建不出来的
+草稿——一个字节都不读；这之后的一切——不是 UTF-8 或 JSON 的输入、`settings.read` 失败、写入
+被拒或冲突——都报出输入逐字节所在的文件。
 
 首次导入的死文件：native 用户范围导入只读取一次 `<home>/<source>.json`，之后再也不同步该文件
 （[settings 服务](appserver/settings-service.md)），所以导入之后文件说的东西存储里都有了。
@@ -713,8 +717,9 @@ schema 默认值填充——与服务端自己的填充同一条规则——所�
 不 serving `settings.sources`、`settings.read` 与 `settings.update` 的守护进程在任何输入被读取或
 编辑器打开之前拒绝每个 settings 命令：`This daemon does not provide settings management`。`edit`、
 `set` 与 `reset` 在读取存储文档之前先查 `settings.sources`，因为写入需要源的 schema：守护进程没有
-声明的源是 `unknown settings source: SOURCE`。`get` 则直接调 `settings.read`，报的是服务自己的
-`settings_unknown_source`。
+声明的源是 `unknown settings source: SOURCE`；不合法的源——小写字母、数字、`-` 与 `_` 以外的字符，
+存储对 namespace 的同一条规则——在查询之前就是 `invalid settings source: SOURCE`。`get` 则直接调
+`settings.read`，报的是服务自己的 `settings_unknown_source`。
 
 ## 管理界面
 

@@ -1181,7 +1181,14 @@ that only omits defaults is no change. A reset whose document already is the def
 `edit` needs a terminal on both standard input and output; without one the command is refused
 before anything is read, and `set` is the scripting answer. Whatever the user typed survives a
 refusal: a draft of the edit, or of `set`'s standard input, is kept in a file the error names,
-while a file input needs no copy. A draft of a successful write is removed.
+while a file input needs no copy. A draft of a successful write is removed. For `set`'s
+standard input the draft is the first thing the input meets: the source is checked locally and
+in `settings.sources` before the draft opens, the draft opens under the private `<home>/edit`
+with a name the command makes before a byte is read, and the bytes land in it as piped before
+any decoding. A refusal before that point — the malformed source, the undeclared source or a
+draft that cannot be created — reads no input at all; everything after it — input that is not
+UTF-8 or JSON, `settings.read` failing, the write's refusal or conflict — reports the file the
+input is in, byte for byte.
 
 The dead file of a first import: a native user-scope import reads `<home>/<source>.json` once
 and never syncs the file again ([settings
@@ -1197,7 +1204,9 @@ A daemon that does not serve `settings.sources`, `settings.read` and `settings.u
 every settings command before any input is read or any editor opens: `This daemon does not
 provide settings management`. `edit`, `set` and `reset` look the source up in `settings.sources`
 before touching the stored document, because the write needs the source's schema: an undeclared
-source is `unknown settings source: SOURCE`. `get` instead calls `settings.read` directly, and
+source is `unknown settings source: SOURCE`, and a malformed one — anything but lowercase
+letters, digits, `-` and `_`, the namespace rule the store applies — is `invalid settings
+source: SOURCE` before the lookup. `get` instead calls `settings.read` directly, and
 the service answers its own `settings_unknown_source`.
 
 ## Management surfaces

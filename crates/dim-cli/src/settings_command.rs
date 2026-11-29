@@ -11,7 +11,7 @@
 use crate::{Result, args::Options, client::Client, management::editor};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::io::{IsTerminal, Read};
+use std::io::IsTerminal;
 
 #[derive(Clone, Debug)]
 pub enum Command {
@@ -119,10 +119,7 @@ fn warn_dead_file(options: &Options, source: &str, snapshot: &SettingsDocument) 
     if options.endpoint.is_some() || !snapshot.revision.starts_with("native:user/") {
         return;
     }
-    if !source
-        .bytes()
-        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-' || c == b'_')
-    {
+    if !valid_name(source) {
         return;
     }
     let file = options.home.join(format!("{source}.json"));
@@ -133,6 +130,17 @@ fn warn_dead_file(options: &Options, source: &str, snapshot: &SettingsDocument) 
             file.display()
         );
     }
+}
+
+/// A source name the store can hold: the same `[a-z0-9_-]` rule the server
+/// applies to the document namespace a declaration registers. A source that
+/// fails it cannot be declared, so the command refuses it locally instead
+/// of asking, and no value of it ever reaches a file name.
+fn valid_name(source: &str) -> bool {
+    !source.is_empty()
+        && source
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-' || c == b'_')
 }
 
 /// Fills missing members that have a `default`, through `properties` only:
@@ -180,9 +188,13 @@ async fn declarations(client: &mut Client) -> Result<Vec<SourceListing>> {
     Ok(reply.sources)
 }
 
-/// The one source `name` declares, or the unknown-source refusal before the
-/// document is read.
+/// The one source `name` declares, or the refusal before the document is
+/// read. A malformed name is refused locally: it cannot be a declared source,
+/// and the preflight the writes share must end before any input is consumed.
 async fn declaration(client: &mut Client, source: &str) -> Result<SourceListing> {
+    if !valid_name(source) {
+        return Err(format!("invalid settings source: {source}").into());
+    }
     declarations(client)
         .await?
         .into_iter()
@@ -246,43 +258,62 @@ async fn write(
     Ok(0)
 }
 
-/// The user's text from `path` or stdin, parsed as one JSON document. Stdin
-/// text is kept in a draft from the start: whatever the write then decides,
-/// nothing the user piped is lost. Returns the document and the draft the
-/// caller removes once the write is done.
-fn input(options: &Options, source: &str, path: &str) -> Result<(Value, Option<editor::Draft>)> {
-    let mut text = String::new();
-    let (draft, kept) = if path == "-" {
-        std::io::stdin().read_to_string(&mut text)?;
-        let draft = editor::Draft::open_text(&options.home, source, "json", &text)
-            .map_err(|error| error.to_string())?;
-        let kept = draft.path().display().to_string();
-        (Some(draft), Some(kept))
-    } else {
-        text = std::fs::read_to_string(path).map_err(|error| format!("{path}: {error}"))?;
-        (None, None)
-    };
-    let document: Value = match serde_json::from_str(&text) {
-        Ok(document) => document,
-        Err(error) => match kept {
-            Some(kept) => {
-                return Err(format!("{error} Your text is kept in {kept}.").into());
-            }
-            None => return Err(error.to_string().into()),
-        },
-    };
-    Ok((document, draft))
+/// `error` with the draft's recovery location: once the input is staged,
+/// every refusal names the file that keeps it.
+fn kept(error: crate::Error, draft: &editor::Draft) -> crate::Error {
+    format!("{error} Your text is kept in {}.", draft.path().display()).into()
+}
+
+/// Standard input, staged before it is consumed. The draft is already open
+/// when the first byte is read, its file keeps the bytes exactly as piped,
+/// and decoding happens only once every byte is safe: any refusal after this
+/// point names the draft, and a refusal before any byte was staged — the
+/// preflight or the draft itself — leaves the input unread.
+fn stdin_text(draft: &editor::Draft) -> Result<String> {
+    (|| -> Result<String> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(draft.path())
+            .map_err(|error| format!("{}: {error}", draft.path().display()))?;
+        std::io::copy(&mut std::io::stdin().lock(), &mut file)?;
+        drop(file);
+        let bytes = std::fs::read(draft.path())
+            .map_err(|error| format!("{}: {error}", draft.path().display()))?;
+        String::from_utf8(bytes).map_err(|error| error.to_string().into())
+    })()
+    .map_err(|error| kept(error, draft))
 }
 
 async fn set(client: &mut Client, options: &Options, source: &str, path: &str) -> Result<i32> {
-    let (document, draft) = input(options, source, path)?;
-    let listing = declaration(client, source).await?;
-    let snapshot = read(client, options, source).await?;
+    // The input decides the order. Standard input is staged first: the
+    // declaration preflights before the draft opens, the draft opens before
+    // the first byte is read, and the bytes are safe in it before any
+    // decoding, so nothing the user piped is lost to a refusal. A file input
+    // is its own copy and needs neither, so it keeps its read order: read,
+    // parse, and only then the daemon.
+    let (document, listing, draft) = if path == "-" {
+        let listing = declaration(client, source).await?;
+        let draft = editor::Draft::open_text(&options.home, "stdin", "json", "")
+            .map_err(|error| error.to_string())?;
+        let text = stdin_text(&draft)?;
+        let document: Value =
+            serde_json::from_str(&text).map_err(|error| kept(error.into(), &draft))?;
+        (document, listing, Some(draft))
+    } else {
+        let text = std::fs::read_to_string(path).map_err(|error| format!("{path}: {error}"))?;
+        let document: Value = serde_json::from_str(&text).map_err(|error| error.to_string())?;
+        (document, declaration(client, source).await?, None)
+    };
+    let snapshot = match read(client, options, source).await {
+        Ok(snapshot) => snapshot,
+        Err(error) => match &draft {
+            Some(draft) => return Err(kept(error, draft)),
+            None => return Err(error),
+        },
+    };
     let outcome = write(client, &listing, &snapshot, document, "saved").await;
     match (outcome, draft) {
-        (Err(error), Some(draft)) => {
-            Err(format!("{error} Your text is kept in {}.", draft.path().display()).into())
-        }
+        (Err(error), Some(draft)) => Err(kept(error, &draft)),
         (outcome, draft) => {
             if let Some(draft) = draft {
                 draft.remove();
