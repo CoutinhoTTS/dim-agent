@@ -2595,6 +2595,9 @@ impl App {
 
     /// [`Self::tick`] at `now`, so a test crosses a poll without waiting.
     fn tick_at(&mut self, now: Instant) -> bool {
+        if self.pending_menu_return.is_some() && self.draft_started_during_update() {
+            self.abandon_pending_menu_return();
+        }
         self.sync_sessions();
         self.sync_task_details();
         let mut changed = false;
@@ -3672,6 +3675,9 @@ impl App {
                 }
                 match checked {
                     Ok(Some(offer)) => {
+                        if self.draft_started_during_update() {
+                            self.abandon_pending_menu_return();
+                        }
                         self.upgrade = Some(UpgradeDialog::new(offer));
                         if let Some(menu) = self.pending_menu_return.take() {
                             self.palette_return = Some(menu);
@@ -3679,8 +3685,12 @@ impl App {
                         self.reopen_upgrade();
                     }
                     Ok(None) => {
-                        self.pending_menu_return = None;
-                        self.restore_stashed_draft();
+                        if self.draft_started_during_update() {
+                            self.abandon_pending_menu_return();
+                        } else {
+                            self.pending_menu_return = None;
+                            self.restore_stashed_draft();
+                        }
                         self.reports.push(Block::Status {
                             text: tf(
                                 "DimCode {version} is up to date.",
@@ -3690,8 +3700,12 @@ impl App {
                         });
                     }
                     Err(reason) => {
-                        self.pending_menu_return = None;
-                        self.restore_stashed_draft();
+                        if self.draft_started_during_update() {
+                            self.abandon_pending_menu_return();
+                        } else {
+                            self.pending_menu_return = None;
+                            self.restore_stashed_draft();
+                        }
                         self.reports.push(Block::Status {
                             text: reason,
                             tone: Tone::Warning,
@@ -3853,9 +3867,8 @@ impl App {
         let escape = matches!(&event, InputEvent::Key(key) if key.code == KeyCode::Esc);
         let outcome = self.handle_input(event);
         self.restore_question();
-        if self.pending_menu_return.is_some() && !self.composer.is_empty() {
-            self.pending_menu_return = None;
-            self.palette_stash = None;
+        if self.pending_menu_return.is_some() && self.draft_started_during_update() {
+            self.abandon_pending_menu_return();
         }
         if self.palette_return.is_some() {
             let back_to_menu = escape
@@ -3884,6 +3897,17 @@ impl App {
         {
             self.composer.put_draft(draft);
         }
+    }
+
+    /// The operator started a draft while an update check waited: the old
+    /// list return no longer applies and the replaced draft is superseded.
+    fn abandon_pending_menu_return(&mut self) {
+        self.pending_menu_return = None;
+        self.palette_stash = None;
+    }
+
+    fn draft_started_during_update(&self) -> bool {
+        !self.composer.is_empty() || self.clipboard.is_some() || self.image_read.is_some()
     }
 
     fn handle_input(&mut self, event: InputEvent) -> Outcome {
@@ -22146,6 +22170,49 @@ mod tests {
                 draft,
                 "the draft and token typed while waiting stay put"
             );
+        }
+    }
+
+    /// A clipboard attachment that lands while an update check waits is kept,
+    /// and deleting it does not bring back the old Ctrl+O draft.
+    #[test]
+    fn a_clipboard_attachment_during_an_update_check_is_kept() {
+        for fullscreen in [false, true] {
+            for delete in [false, true] {
+                let (mut app, sent, _home) = session_with_queue(false, &[]);
+                app.fullscreen = fullscreen;
+                typed(&mut app, "old");
+                let ctrl_o =
+                    crate::ui::terminal::KeyEvent::new(KeyCode::Char('o'), Modifiers::CTRL);
+                app.handle(InputEvent::Key(ctrl_o));
+                typed(&mut app, "upd");
+                press(&mut app, KeyCode::Enter);
+                assert!(matches!(sent.borrow().last(), Some(Command::CheckUpdate)));
+
+                let (send, receive) = std::sync::mpsc::channel();
+                app.clipboard = Some(ClipboardRead::Native(receive));
+                send.send(Ok(crate::clipboard::Source::Text("attached".into())))
+                    .unwrap();
+                app.tick();
+                assert_eq!(app.composer.text(), "attached");
+                if delete {
+                    for _ in 0.."attached".len() {
+                        press(&mut app, KeyCode::Backspace);
+                    }
+                    assert!(app.composer.is_empty());
+                }
+
+                app.apply(Update::UpgradeChecked(Ok(Some(update_offer()))));
+                assert!(matches!(app.prompt, Some(Prompt::Upgrade(_))));
+                press(&mut app, KeyCode::Esc);
+                assert!(app.prompt.is_none());
+                assert!(!app.composer.palette_open());
+                assert_eq!(
+                    app.composer.text(),
+                    if delete { "" } else { "attached" },
+                    "the clipboard attachment survives; a deleted one does not reveal the old draft"
+                );
+            }
         }
     }
 
