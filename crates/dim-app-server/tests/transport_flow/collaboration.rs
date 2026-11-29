@@ -4468,18 +4468,23 @@ async fn covered_request(session: &Session, member: &str, needle: &str) -> Strin
     .await
 }
 
-/// The outcome of `request`'s result on the leader's ended main line.
-async fn closed_outcome(lead_session: &Session, request: &str) -> Option<CollaborationOutcome> {
+/// `(request, outcome)` of every result on the leader's ended main line for
+/// one of `requests`, in history order.
+async fn closed_outcomes(
+    lead_session: &Session,
+    requests: &[String],
+) -> Vec<(String, CollaborationOutcome)> {
     branch_events(lead_session, "main", ..)
         .await
         .unwrap()
         .iter()
-        .find_map(|event| match &event.kind {
-            EventKind::CollaborationResult(data) if data.request_event_id == request => {
-                Some(data.outcome.clone())
+        .filter_map(|event| match &event.kind {
+            EventKind::CollaborationResult(data) if requests.contains(&data.request_event_id) => {
+                Some((data.request_event_id.clone(), data.outcome.clone()))
             }
             _ => None,
         })
+        .collect()
 }
 
 /// The member's input and its sequence for the request whose prompt contains
@@ -5783,10 +5788,7 @@ async fn a_leader_branch_close_starts_every_covered_carry_out() {
             "the leader's close leaves the members open"
         );
 
-        for (member, session, covered) in [
-            (&first, &first_session, &covered_first),
-            (&second, &second_session, &covered_second),
-        ] {
+        for (member, session) in [(&first, &first_session), (&second, &second_session)] {
             turn_cancelled(session, "interrupted by leader").await;
             assert_eq!(
                 stop_reasons(session).await,
@@ -5794,18 +5796,31 @@ async fn a_leader_branch_close_starts_every_covered_carry_out() {
                 "each covered request is stopped once: {}",
                 member
             );
-            let outcome = poll(
-                &format!("the covered request's result for {member}"),
-                async || closed_outcome(&lead_session, covered).await,
-            )
-            .await;
-            assert_eq!(
-                outcome,
-                CollaborationOutcome::Cancelled {
-                    reason: "leader closed".into()
-                }
-            );
         }
+        let covered = [covered_first, covered_second];
+        let mut expected = covered
+            .iter()
+            .cloned()
+            .map(|request| {
+                (
+                    request,
+                    CollaborationOutcome::Cancelled {
+                        reason: "leader closed".into(),
+                    },
+                )
+            })
+            .collect::<Vec<_>>();
+        expected.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut results = poll("the covered requests' results", async || {
+            let results = closed_outcomes(&lead_session, &covered).await;
+            (results.len() >= covered.len()).then_some(results)
+        })
+        .await;
+        results.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            results, expected,
+            "the closed branch holds exactly one `leader closed` result per covered request"
+        );
 
         server.shutdown();
         server.join().await.unwrap();
