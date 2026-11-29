@@ -4,7 +4,7 @@
 //! provides. Each Session's parts see their own Session's copies.
 use super::session_typescript::{fixture, new_session, setup};
 use super::*;
-use dim_agent_runtime::{SESSION_GROUP, SessionScope, TimelineContext};
+use dim_agent_runtime::{BranchLifecycle, SESSION_GROUP, SessionScope, TimelineContext};
 use rutis::host::{CtxHost, Key};
 use rutis_bridge::session::{HostDispatch, Reply, Value as RpcValue};
 use std::sync::Mutex;
@@ -55,7 +55,7 @@ impl rutis::host::DynPlugin for GreeterPart {
 struct MethodsReader {
     log: Log,
     methods: Key<dyn HostDispatch>,
-    branch: Key<TimelineContext>,
+    branch: Key<BranchLifecycle>,
 }
 impl MethodsReader {
     fn new(names: &dim_agent_runtime::Names<'_>, log: Log) -> rutis::Result<Self> {

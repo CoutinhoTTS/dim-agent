@@ -4,7 +4,7 @@ use dim_agent_capabilities::{
     host::*,
     tool_registry::{ToolContribution, ToolRegistry, definition},
 };
-use dim_agent_runtime::{testing::branch_events, *};
+use dim_agent_runtime::{BranchLifecycle, testing::branch_events, *};
 use dim_agent_types::*;
 use dim_app_server::{RunningServer, ServerConfig, methods::ManagementMethods, serve};
 use futures_util::stream;
@@ -218,7 +218,7 @@ type Tools = Arc<Mutex<HashMap<String, Arc<ToolRegistry>>>>;
 type Histories = Arc<Mutex<HashMap<(String, String), Arc<Timeline>>>>;
 struct CaptureHistory {
     timeline: Key<Timeline>,
-    identity: Key<TimelineContext>,
+    identity: Key<BranchLifecycle>,
     histories: Histories,
 }
 impl DynPlugin for CaptureHistory {
