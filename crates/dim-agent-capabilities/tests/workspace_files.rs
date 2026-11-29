@@ -1949,6 +1949,22 @@ async fn glob_matches_the_ripgrep_runner() {
         "Matched at least 2 files. Showing 2 files. More files may remain; narrow path or pattern and retry.\n\n"
     ));
 
+    let at_limit = workspace
+        .call(&reads, "glob", json!({ "pattern": "*.ts", "limit": 3 }))
+        .await;
+    assert_eq!(structured(&at_limit)["truncated"], true);
+    assert!(ok(&at_limit).starts_with(
+        "Matched at least 3 files. Showing 3 files. More files may remain; narrow path or pattern and retry.\n\n"
+    ));
+
+    let clamped = workspace
+        .call(&reads, "glob", json!({ "pattern": "*.ts", "limit": 500 }))
+        .await;
+    assert_eq!(structured(&clamped)["truncated"], false);
+    assert!(ok(&clamped).starts_with(
+        "Requested limit 500 is outside 1 to 100; using 100.\n\nMatched 8 files. Showing 8 files. Not truncated.\n\n"
+    ));
+
     let file = workspace
         .call(
             &reads,
@@ -2105,6 +2121,30 @@ async fn grep_matches_the_ripgrep_runner() {
     );
     assert_eq!(structured(&context)["matches"][0]["column"], 5);
 
+    let at_limit = workspace
+        .call(
+            &reads,
+            "grep",
+            json!({ "pattern": "target", "path": "ctx", "limit": 2 }),
+        )
+        .await;
+    assert_eq!(structured(&at_limit)["truncated"], true);
+    assert!(ok(&at_limit).starts_with(
+        "Matched at least 2 records in 1 shown files. More matches may remain; narrow path or include and retry.\n\n"
+    ));
+
+    let clamped = workspace
+        .call(
+            &reads,
+            "grep",
+            json!({ "pattern": "target", "path": "ctx", "limit": 400 }),
+        )
+        .await;
+    assert_eq!(structured(&clamped)["truncated"], false);
+    assert!(ok(&clamped).starts_with(
+        "Requested limit 400 is outside 1 to 100; using 100.\n\nMatched 2 records in 1 shown files. Not truncated.\n\n"
+    ));
+
     let files_mode = workspace
         .call(
             &reads,
@@ -2155,8 +2195,8 @@ async fn grep_matches_the_ripgrep_runner() {
             "ignoreCase is no longer supported",
         ),
         (
-            json!({ "pattern": "x", "limit": 101 }),
-            "limit must be an integer from 1 to 100",
+            json!({ "pattern": "x", "limit": 1.5 }),
+            "limit must be an integer",
         ),
         (
             json!({ "pattern": "x", "-A": 11 }),
