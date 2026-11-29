@@ -4,7 +4,7 @@ use dim_agent_capabilities::execution_settings::{ExecutionSettings, ExecutionSet
 use dim_agent_capabilities::host_platform::*;
 use dim_agent_capabilities::toolchain::{InstalledToolchain, ToolchainSourceHost};
 use rutis::host::CtxHost;
-use std::{ffi::OsString, path::PathBuf, time::Duration};
+use std::{ffi::OsString, io::Read, os::unix::ffi::OsStrExt, path::PathBuf, time::Duration};
 use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 
@@ -20,32 +20,81 @@ fn alive(pid: i32) -> bool {
     unsafe { libc::kill(pid, 0) == 0 }
 }
 
-async fn gone(pid: i32) -> bool {
-    for _ in 0..100 {
-        if !alive(pid) {
-            return true;
+/// A FIFO every confined script opens and every descendant inherits: its pid
+/// line proves the grandchild was forked, and EOF proves the last writer ended.
+struct Health {
+    fifo: PathBuf,
+    pid: tokio::sync::oneshot::Receiver<i32>,
+    ended: tokio::task::JoinHandle<()>,
+}
+impl Health {
+    fn start(directory: &std::path::Path) -> Self {
+        let fifo = directory.join("alive.fifo");
+        let name = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: mkfifo only creates the named node.
+        let created = unsafe { libc::mkfifo(name.as_ptr(), 0o600) };
+        assert_eq!(
+            created,
+            0,
+            "mkfifo {}: {}",
+            fifo.display(),
+            std::io::Error::last_os_error()
+        );
+        let (pid, received) = tokio::sync::oneshot::channel();
+        let reading = fifo.clone();
+        let ended = tokio::task::spawn_blocking(move || {
+            let mut file = std::fs::File::open(&reading).expect("the script opens the channel");
+            let mut line = Vec::new();
+            let mut byte = [0u8; 1];
+            while file.read(&mut byte).unwrap() == 1 && byte[0] != b'\n' {
+                line.push(byte[0]);
+            }
+            let _ = pid.send(String::from_utf8(line).unwrap().trim().parse().unwrap());
+            let mut rest = Vec::new();
+            file.read_to_end(&mut rest).unwrap();
+        });
+        Self {
+            fifo,
+            pid: received,
+            ended,
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    false
+    fn path(&self) -> &std::path::Path {
+        &self.fifo
+    }
+    /// The grandchild's pid, once the script wrote it.
+    async fn spawned(&mut self) -> i32 {
+        tokio::time::timeout(Duration::from_secs(5), &mut self.pid)
+            .await
+            .unwrap_or_else(|_| panic!("the script never opened {}", self.fifo.display()))
+            .unwrap()
+    }
+    /// EOF: every writer of the channel ended.
+    async fn ended(self) {
+        let Self { fifo, ended, .. } = self;
+        let started = std::time::Instant::now();
+        tokio::time::timeout(Duration::from_secs(5), ended)
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "a process still held {} after {:?}",
+                    fifo.display(),
+                    started.elapsed()
+                )
+            })
+            .unwrap();
+    }
 }
 
-/// The grandchild's pid, once the script has written it. A pid file the
-/// redirect has created but `echo` has not filled in yet does not count:
-/// `echo` writes the digits and then one newline, so only the newline says
-/// the write completed.
-async fn recorded_pid(pid_file: &std::path::Path) -> i32 {
-    let until = tokio::time::Instant::now() + Duration::from_secs(5);
-    while tokio::time::Instant::now() < until {
-        if let Ok(text) = std::fs::read_to_string(pid_file)
-            && let Some(line) = text.strip_suffix('\n')
-            && let Ok(pid) = line.parse()
-        {
-            return pid;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    panic!("the script never recorded its grandchild");
+/// Waits for the pipe's EOF, which arrives only when its last writer ended.
+async fn drained(stdout: &mut (impl tokio::io::AsyncRead + Unpin), pid: i32) {
+    let started = std::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut rest = Vec::new();
+        stdout.read_to_end(&mut rest).await.unwrap();
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{pid} still wrote to stdout after {:?}", started.elapsed()));
 }
 
 #[tokio::test]
@@ -143,19 +192,22 @@ async fn spawn_isolates_the_environment_and_terminate_releases_the_tree() {
             while stdout.read(&mut byte).await.unwrap() == 1 && byte[0] != b'\n' {
                 line.push(byte[0]);
             }
-            String::from_utf8(line).unwrap().parse::<i32>().unwrap()
+            (
+                String::from_utf8(line).unwrap().parse::<i32>().unwrap(),
+                stdout,
+            )
         }
     };
     let mut tree = spawn_tree();
-    let pid = grandchild(&mut tree).await;
+    let (pid, mut stdout) = grandchild(&mut tree).await;
     assert!(alive(pid));
     tree.terminate().await.unwrap();
-    assert!(gone(pid).await, "terminate left the grandchild");
+    drained(&mut stdout, pid).await;
 
     let mut tree = spawn_tree();
-    let pid = grandchild(&mut tree).await;
+    let (pid, mut stdout) = grandchild(&mut tree).await;
     drop(tree);
-    assert!(gone(pid).await, "drop left the grandchild");
+    drained(&mut stdout, pid).await;
 
     assert!(
         platform
@@ -598,8 +650,11 @@ async fn a_confined_helper_timeout_kills_its_grandchild() {
     let base = std::env::temp_dir().join(unique("dim-confined-timeout"));
     let write = base.join("write");
     std::fs::create_dir_all(&write).unwrap();
-    let pid_file = write.join("grandchild.pid");
-    let script = format!("sleep 100 &\necho $! > {}\nwait\n", quote(&pid_file));
+    let health = Health::start(&write);
+    let script = format!(
+        "exec 9>{}\nsleep 100 &\necho $! >&9\nwait\n",
+        quote(health.path())
+    );
     let platform = confined_platform(switch_off());
     let result = confined(&platform, &script, &write, Duration::from_millis(300)).await;
     assert!(
@@ -607,12 +662,7 @@ async fn a_confined_helper_timeout_kills_its_grandchild() {
         "{:?}",
         result.err()
     );
-    let pid: i32 = std::fs::read_to_string(&pid_file)
-        .expect("the script records its grandchild")
-        .trim()
-        .parse()
-        .unwrap();
-    assert!(gone(pid).await, "the timeout left the grandchild {pid}");
+    health.ended().await;
     std::fs::remove_dir_all(&base).unwrap();
 }
 
@@ -621,10 +671,10 @@ async fn a_confined_helper_stdout_cap_kills_the_tree() {
     let base = std::env::temp_dir().join(unique("dim-confined-cap"));
     let write = base.join("write");
     std::fs::create_dir_all(&write).unwrap();
-    let pid_file = write.join("grandchild.pid");
+    let health = Health::start(&write);
     let script = format!(
-        "sleep 100 &\necho $! > {}\nwhile :; do echo 0123456789abcdef; done\n",
-        quote(&pid_file)
+        "exec 9>{}\nsleep 100 &\necho $! >&9\nwhile :; do echo 0123456789abcdef; done\n",
+        quote(health.path())
     );
     let platform = confined_platform(switch_off());
     let result = platform
@@ -655,12 +705,7 @@ async fn a_confined_helper_stdout_cap_kills_the_tree() {
         "{:?}",
         result.err()
     );
-    let pid: i32 = std::fs::read_to_string(&pid_file)
-        .expect("the script records its grandchild")
-        .trim()
-        .parse()
-        .unwrap();
-    assert!(gone(pid).await, "the output cap left the grandchild {pid}");
+    health.ended().await;
     std::fs::remove_dir_all(&base).unwrap();
 }
 
@@ -669,11 +714,14 @@ async fn a_confined_helper_cancel_kills_the_tree() {
     let base = std::env::temp_dir().join(unique("dim-confined-cancel"));
     let write = base.join("write");
     std::fs::create_dir_all(&write).unwrap();
-    let pid_file = write.join("grandchild.pid");
-    let script = format!("sleep 100 &\necho $! > {}\nwait\n", quote(&pid_file));
+    let mut health = Health::start(&write);
+    let script = format!(
+        "exec 9>{}\nsleep 100 &\necho $! >&9\nwait\n",
+        quote(health.path())
+    );
     let platform = confined_platform(switch_off());
     let cancel = CancellationToken::new();
-    let (result, (pid, cancelled_at)) = tokio::join!(
+    let (result, cancelled_at) = tokio::join!(
         platform.spawn_confined_process(
             ConfinedSpec {
                 executable: "/bin/sh".into(),
@@ -691,10 +739,10 @@ async fn a_confined_helper_cancel_kills_the_tree() {
             cancel.clone(),
         ),
         async {
-            let pid = recorded_pid(&pid_file).await;
+            health.spawned().await;
             let cancelled_at = std::time::Instant::now();
             cancel.cancel();
-            (pid, cancelled_at)
+            cancelled_at
         },
     );
     assert!(
@@ -706,7 +754,7 @@ async fn a_confined_helper_cancel_kills_the_tree() {
         cancelled_at.elapsed() < Duration::from_secs(10),
         "cancel waited for the helper"
     );
-    assert!(gone(pid).await, "cancel left the grandchild {pid}");
+    health.ended().await;
     std::fs::remove_dir_all(&base).unwrap();
 }
 
@@ -862,10 +910,10 @@ async fn a_confined_helper_leaves_no_process_after_it_exits() {
     let base = std::env::temp_dir().join(unique("dim-confined-exit"));
     let write = base.join("write");
     std::fs::create_dir_all(&write).unwrap();
-    let pid_file = write.join("grandchild.pid");
+    let health = Health::start(&write);
     let script = format!(
-        "sleep 100 >/dev/null 2>&1 &\necho $! > {}\nexit 0\n",
-        quote(&pid_file)
+        "exec 9>{}\nsleep 100 >/dev/null 2>&1 &\necho $! >&9\nexit 0\n",
+        quote(health.path())
     );
     let platform = confined_platform(switch_off());
     let output = confined(&platform, &script, &write, Duration::from_secs(30))
@@ -876,12 +924,7 @@ async fn a_confined_helper_leaves_no_process_after_it_exits() {
         "{:?}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let pid: i32 = std::fs::read_to_string(&pid_file)
-        .expect("the script records its grandchild")
-        .trim()
-        .parse()
-        .unwrap();
-    assert!(gone(pid).await, "a finished helper left {pid} running");
+    health.ended().await;
     std::fs::remove_dir_all(&base).unwrap();
 }
 
@@ -892,10 +935,10 @@ async fn a_confined_helper_returns_when_its_root_exits_with_a_descendant_on_its_
     let base = std::env::temp_dir().join(unique("dim-confined-drain"));
     let write = base.join("write");
     std::fs::create_dir_all(&write).unwrap();
-    let pid_file = write.join("grandchild.pid");
+    let health = Health::start(&write);
     let script = format!(
-        "sleep 100 &\necho $! > {}\necho done\nexit 0\n",
-        quote(&pid_file)
+        "exec 9>{}\nsleep 100 &\necho $! >&9\necho done\nexit 0\n",
+        quote(health.path())
     );
     let platform = confined_platform(switch_off());
     let started = std::time::Instant::now();
@@ -914,12 +957,7 @@ async fn a_confined_helper_returns_when_its_root_exits_with_a_descendant_on_its_
         elapsed < Duration::from_secs(5),
         "the call took {elapsed:?} for a root that exited at once"
     );
-    let pid: i32 = std::fs::read_to_string(&pid_file)
-        .expect("the script records its grandchild")
-        .trim()
-        .parse()
-        .unwrap();
-    assert!(gone(pid).await, "the finished helper left {pid} running");
+    health.ended().await;
     std::fs::remove_dir_all(&base).unwrap();
 }
 
@@ -983,7 +1021,15 @@ async fn a_confined_helper_returns_when_an_escaped_descendant_holds_its_pipes() 
     // kill ends that escaped process.
     let killed = unsafe { libc::kill(pid, libc::SIGKILL) };
     assert_eq!(killed, 0, "the escaped process {pid} could not be killed");
-    assert!(gone(pid).await, "the escaped process {pid} survived a kill");
+    let released = std::fs::File::open(&pid_file).unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::task::spawn_blocking(move || released.lock()),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("the escaped process {pid} kept its file lock"))
+    .unwrap()
+    .expect("the escapee must release its file lock when it dies");
     std::fs::remove_dir_all(&base).unwrap();
 }
 
@@ -992,10 +1038,10 @@ async fn a_confined_helper_stderr_cap_kills_the_tree() {
     let base = std::env::temp_dir().join(unique("dim-confined-stderr"));
     let write = base.join("write");
     std::fs::create_dir_all(&write).unwrap();
-    let pid_file = write.join("grandchild.pid");
+    let health = Health::start(&write);
     let script = format!(
-        "sleep 100 &\necho $! > {}\nwhile :; do echo 0123456789abcdef >&2; done\n",
-        quote(&pid_file)
+        "exec 9>{}\nsleep 100 &\necho $! >&9\nwhile :; do echo 0123456789abcdef >&2; done\n",
+        quote(health.path())
     );
     let platform = confined_platform(switch_off());
     let result = platform
@@ -1026,12 +1072,7 @@ async fn a_confined_helper_stderr_cap_kills_the_tree() {
         "{:?}",
         result.err()
     );
-    let pid: i32 = std::fs::read_to_string(&pid_file)
-        .expect("the script records its grandchild")
-        .trim()
-        .parse()
-        .unwrap();
-    assert!(gone(pid).await, "the stderr cap left the grandchild {pid}");
+    health.ended().await;
     std::fs::remove_dir_all(&base).unwrap();
 }
 
