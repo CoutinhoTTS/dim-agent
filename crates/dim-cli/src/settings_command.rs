@@ -268,15 +268,23 @@ fn kept(error: crate::Error, draft: &editor::Draft) -> crate::Error {
 /// when the first byte is read, its file keeps the bytes exactly as piped,
 /// and decoding happens only once every byte is safe: any refusal after this
 /// point names the draft, and a refusal before any byte was staged — the
-/// preflight or the draft itself — leaves the input unread.
+/// preflight or the draft itself — leaves the input unread. A draft that
+/// never became the whole input is not the text the user piped, so a failure
+/// opening it or copying into it removes it instead of naming it.
 fn stdin_text(draft: &editor::Draft) -> Result<String> {
-    (|| -> Result<String> {
+    let staged = (|| -> Result<()> {
         let mut file = std::fs::OpenOptions::new()
             .write(true)
             .open(draft.path())
             .map_err(|error| format!("{}: {error}", draft.path().display()))?;
         std::io::copy(&mut std::io::stdin().lock(), &mut file)?;
-        drop(file);
+        Ok(())
+    })();
+    if let Err(error) = staged {
+        let _ = std::fs::remove_file(draft.path());
+        return Err(error);
+    }
+    (|| -> Result<String> {
         let bytes = std::fs::read(draft.path())
             .map_err(|error| format!("{}: {error}", draft.path().display()))?;
         String::from_utf8(bytes).map_err(|error| error.to_string().into())
