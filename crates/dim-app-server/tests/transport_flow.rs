@@ -106,6 +106,9 @@ mod collaboration;
 #[path = "transport_flow/catalog.rs"]
 mod catalog;
 
+#[path = "transport_flow/workspace_summaries.rs"]
+mod workspace_summaries;
+
 #[path = "transport_flow/branch_context.rs"]
 mod branch_context;
 #[path = "transport_flow/configured_auxiliary.rs"]
@@ -115,6 +118,9 @@ mod native_storage;
 
 #[path = "transport_flow/compaction.rs"]
 mod compaction;
+
+#[path = "transport_flow/compaction_settings.rs"]
+mod compaction_settings;
 
 #[path = "transport_flow/default_effort.rs"]
 mod default_effort;
@@ -1848,7 +1854,16 @@ async fn attach_replies_the_record_the_listing_shows_for_that_session() {
             entry.get("defaultBranch").is_none(),
             "a listing item is a directory row and carries no default branch cursor (design §14)"
         );
-        for field in ["preview", "updatedAt", "closed"] {
+        assert_eq!(entry["pendingApprovalCount"], 0);
+        assert_eq!(entry["pendingQuestionCount"], 0);
+        assert!(entry.get("lastAttentionAt").is_none());
+        for field in [
+            "preview",
+            "updatedAt",
+            "closed",
+            "pendingApprovalCount",
+            "pendingQuestionCount",
+        ] {
             entry.as_object_mut().unwrap().remove(field);
         }
         let mut attached_info = attached["result"].clone();
