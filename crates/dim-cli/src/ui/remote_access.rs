@@ -202,7 +202,12 @@ impl RemoteAccess {
                 t("Addresses"),
                 self.status
                     .as_ref()
-                    .map(|s| s.addresses.clone())
+                    .map(|s| {
+                        s.addresses
+                            .iter()
+                            .flat_map(|address| wrap(address, wrap_width))
+                            .collect()
+                    })
                     .unwrap_or_default(),
                 t("Esc back"),
             ),
@@ -291,5 +296,23 @@ mod tests {
         let drawn = drawn(&panel, 80);
         assert!(drawn.contains("192.168.1.42:7443"), "{drawn}");
         assert!(drawn.contains("100.64.0.7:7443"), "{drawn}");
+    }
+
+    /// A bracketed IPv6 endpoint is wider than a narrow panel, so the page
+    /// wraps it instead of clipping the port away.
+    #[test]
+    fn a_narrow_panel_keeps_the_whole_endpoint_readable() {
+        let endpoint = "[fd7a:115c:a1e0:ab12:4843:cd96:6260:1]:7443";
+        let mut panel = RemoteAccess::fixture(Status {
+            addresses: vec![endpoint.into()],
+            ..status()
+        });
+        panel.page = Page::Addresses;
+        let drawn = drawn(&panel, 40);
+        let recoverable: String = drawn
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | ':' | '[' | ']'))
+            .collect();
+        assert!(recoverable.contains(endpoint), "{drawn}");
     }
 }

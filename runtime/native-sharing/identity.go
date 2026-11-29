@@ -48,10 +48,15 @@ func fingerprint(key ed25519.PublicKey) []byte {
 
 func (i identity) token() string {
 	key := ed25519.NewKeyFromSeed(i.Seed)
-	return "DIM1-" + encoding.EncodeToString(fingerprint(key.Public().(ed25519.PublicKey))) + "-" + encoding.EncodeToString(i.Secret)
+	return credential{pin: fingerprint(key.Public().(ed25519.PublicKey)), secret: i.Secret}.token()
 }
 
 type credential struct{ pin, secret []byte }
+
+// token is the compact token previous versions write and read.
+func (c credential) token() string {
+	return "DIM1-" + encoding.EncodeToString(c.pin) + "-" + encoding.EncodeToString(c.secret)
+}
 
 // parseCredential reads a token typed by hand: the separators the settings
 // page inserts every four characters are optional, so the grouped form on
