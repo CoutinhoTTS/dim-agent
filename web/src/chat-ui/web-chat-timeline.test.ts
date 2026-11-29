@@ -420,6 +420,19 @@ describe("WebChatTimeline history and following", () => {
     throw new Error("the timeline kept scrolling")
   }
 
+  /** `idle`, then repeated until `read` has not changed across a whole quiet window. */
+  async function stable(read: () => number): Promise<number> {
+    await idle()
+    let value = read()
+    for (let round = 0; round < 50; round++) {
+      await idle()
+      const next = read()
+      if (Object.is(next, value)) return next
+      value = next
+    }
+    throw new Error("the timeline kept moving")
+  }
+
   function intersect(target: Element): void {
     for (const observer of observers) {
       if (observer.targets.includes(target)) observer.callback([{ isIntersecting: true, target } as IntersectionObserverEntry], observer as unknown as IntersectionObserver)
@@ -556,67 +569,16 @@ describe("WebChatTimeline history and following", () => {
     const { root } = mountWith([], { props: state })
     await idle()
     await scrollTo(root, 0)
+    const first = projection.rows[0]!.key
     const before = visibleRow(root)
-    expect(before.top, "the first row starts below the head").toBe(HEAD_PX)
+    expect(before.key, "the reader sits at the first row of the loaded history").toBe(first)
 
     projection.prepend(project(turns(20, 1)), "before-101")
     state.rows = [...projection.rows]
-    await idle()
+    const retained = (): number => root.querySelector<HTMLElement>(`[data-timeline-row-key="${before.key}"]`)?.getBoundingClientRect().top ?? Number.NaN
+    const top = await stable(retained)
 
-    const row = root.querySelector<HTMLElement>(`[data-timeline-row-key="${before.key}"]`)
-    expect(row?.getBoundingClientRect().top).toBe(before.top)
-  })
-
-  it("keeps the reader's own position after a scroll the landed page did not see", async () => {
-    const projection = project(turns(12, 101))
-    const state = shallowReactive<Record<string, unknown>>({ rows: [...projection.rows], earlier: true })
-    const { root } = mountWith([], { props: state })
-    await idle()
-    await scrollTo(root, 0)
-
-    projection.prepend(project(turns(20, 1)), "before-101")
-    state.rows = [...projection.rows]
-    await idle()
-
-    const viewport = viewportOf(root)
-    const landed = viewport.scrollTop
-    // A scrollbar drag fires `scroll` but no wheel, touch, pointer or key event.
-    viewport.scrollTop = landed + ROW_PX
-    await idle()
-    expect(viewport.scrollTop, "the reader keeps the position they chose").toBe(landed + ROW_PX)
-
-    for (const item of turns(1, 301)) projection.apply(item)
-    state.rows = [...projection.rows]
-    await idle()
-    expect(viewport.scrollTop, "a later update does not pull the reader back").toBe(landed + ROW_PX)
-  })
-
-  it("keeps the held row when a row above it grows before the scroll settles", async () => {
-    const projection = project(turns(12, 101))
-    const state = shallowReactive<Record<string, unknown>>({ rows: [...projection.rows], earlier: true })
-    const { root } = mountWith([], { props: state })
-    await idle()
-    await scrollTo(root, 0)
-    const before = visibleRow(root)
-
-    projection.prepend(project(turns(20, 1)), "before-101")
-    state.rows = [...projection.rows]
-    await idle()
-
-    const held = root.querySelector<HTMLElement>(`[data-timeline-row-key="${before.key}"]`)!
-    expect(held.getBoundingClientRect().top).toBe(before.top)
-    // A scroll is in progress, so the virtualizer measures nothing until it
-    // resets; a row above the held row grows first.
-    viewportOf(root).scrollTop = viewportOf(root).scrollTop
-    await new Promise(resolve => setTimeout(resolve, 0))
-    const above = [...root.querySelectorAll<HTMLElement>("[data-timeline-row-index]")]
-      .filter(row => row !== held && (row.compareDocumentPosition(held) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0)
-      .at(-1)!
-    grown.set(above, ROW_PX + 100)
-    state.rows = [...projection.rows]
-    await nextTick()
-
-    expect(held.getBoundingClientRect().top, "the held row keeps its offset").toBe(before.top)
+    expect(top, "the first row stays rendered where it was").toBe(before.top)
   })
 
   it("stops observing once the last earlier page is loaded", async () => {

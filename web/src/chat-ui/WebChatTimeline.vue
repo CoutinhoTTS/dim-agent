@@ -142,14 +142,11 @@ const virtualizer = useVirtualizer(computed(() => ({
 // every row above the held row moves the view, measured or partly visible.
 // During Return to latest none does: its smooth scroll aims at the end, and an
 // adjustment would be an instant scroll that ends it.
-// `contentTop` is the held row's position in the scroll content, which ignores
-// the scroll offset; a view that moves while it stays put was scrolled by the
-// reader, who keeps that position.
-let held: { index: number; key: string; viewTop: number; contentTop?: number } | undefined
+let heldIndex: number | undefined
 virtualizer.value.shouldAdjustScrollPositionOnItemSizeChange = (item, _delta, instance) => {
   const element = viewport.value
   if (element === null || jumpResumed) return false
-  if (held !== undefined && item.index < held.index) return true
+  if (heldIndex !== undefined && item.index < heldIndex) return true
   instance.getTotalSize()
   const start = instance.measurementsCache[item.index]?.start ?? item.start
   return start + item.size <= element.scrollTop
@@ -178,24 +175,7 @@ function measureRows(): void {
   if (element === null || content == null) return
   const margin = content.getBoundingClientRect().top - element.getBoundingClientRect().top + element.scrollTop
   if (Math.abs(margin - scrollMargin.value) > 0.5) scrollMargin.value = margin
-  let heldRow: HTMLElement | undefined
-  for (const row of content.querySelectorAll<HTMLElement>(":scope > [data-timeline-row-index]")) {
-    virtualizer.value.measureElement(row)
-    if (held !== undefined && row.dataset.timelineRowKey === held.key) heldRow = row
-  }
-  // The virtualizer skips its own measurement while a scroll is in progress, so
-  // the held row is re-seated from the layout it actually has.
-  if (held === undefined || heldRow === undefined) return
-  const contentTop = heldRow.getBoundingClientRect().top - content.getBoundingClientRect().top
-  const viewTop = heldRow.getBoundingClientRect().top - element.getBoundingClientRect().top
-  const contentMoved = held.contentTop === undefined || Math.abs(contentTop - held.contentTop) > 0.5
-  const viewMoved = Math.abs(viewTop - held.viewTop) > 0.5
-  if (!contentMoved && viewMoved) {
-    held = undefined
-    return
-  }
-  held.contentTop = contentTop
-  if (viewMoved) element.scrollTop += viewTop - held.viewTop
+  for (const row of content.querySelectorAll<HTMLElement>(":scope > [data-timeline-row-index]")) virtualizer.value.measureElement(row)
 }
 
 const quoteTarget = ref<{ text: string; top: number; left: number }>()
@@ -221,7 +201,7 @@ function onScrollEnd(): void {
 
 function onReaderScroll(): void {
   jumpResumed = false
-  held = undefined
+  heldIndex = undefined
 }
 
 const READER_SCROLL_EVENTS = ["wheel", "touchstart", "pointerdown", "keydown"] as const
@@ -247,7 +227,7 @@ const unseen = ref(false)
 watch(following, (value) => {
   if (value) {
     unseen.value = false
-    held = undefined
+    heldIndex = undefined
   } else jumpResumed = false
 })
 
@@ -318,7 +298,7 @@ watch(() => rows.value[0]?.key, async (first, previous) => {
   virtualizer.value.getTotalSize()
   const start = virtualizer.value.measurementsCache[index]?.start
   if (start === undefined) return
-  held = { index, key: anchor.key, viewTop: anchor.top }
+  heldIndex = index
   element.scrollTop = start - anchor.top
 }, { flush: "pre" })
 
@@ -329,13 +309,13 @@ function jumpTo(marker: ChatUiTimelineUserMessageMarker): void {
   const index = rows.value.findIndex(row => row.key === marker.rowKey)
   if (index < 0) return
   following.value = false
-  held = undefined
+  heldIndex = undefined
   virtualizer.value.scrollToIndex(index, { align: "start" })
 }
 
 function onRailWheel(event: WheelEvent): void {
   jumpResumed = false
-  held = undefined
+  heldIndex = undefined
   viewport.value?.scrollBy({ top: event.deltaY })
 }
 
