@@ -1070,6 +1070,41 @@ export interface BranchLine {
   resolved(): Promise<[LineRole, string | null] | null>
 }
 
+/**
+ * One installed runtime in the `list` reply. The two directories are UTF-8
+ * paths, as every path that crosses is
+ * ([service faces §1](../../../docs/design/service-faces.md#1-规则)).
+ */
+export type ToolchainView = {
+  bin: string
+  root: string
+}
+
+/**
+ * The `list` reply of `toolchainSourceHost`: the installed runtimes, in the
+ * fixed order node, python, then uv. An entry whose directory is not a UTF-8
+ * path cannot cross: it is left out, so the others still reach a child.
+ */
+export type ToolchainSourceReply = {
+  toolchains: ToolchainView[]
+}
+
+/** What `toolchainSourceHost` fails with: `{code, message}`. */
+export type ToolchainSourceError = { code: "failed"; message: string }
+
+/**
+ * The `toolchainSourceHost` face: `list` is the one operation, served under
+ * the name for any language and called directly by a Rust reader through the
+ * binding that holds it.
+ */
+export interface ToolchainSourceHost {
+  /**
+   * The installed runtimes, in order.
+   * @throws {ToolchainSourceErrorThrown}
+   */
+  list(): Promise<ToolchainSourceReply>
+}
+
 export type WaitResult =
   | { reason: "notification"; taskIds: string[]; waitedMs: number | bigint }
   | { reason: "user_steer"; waitedMs: number | bigint }
@@ -1939,6 +1974,9 @@ export type SessionsErrorThrown = RustError<"SessionsError", "rejected" | "no_se
 /** What a method returning `Err(TaskError)` throws. */
 export type TaskErrorThrown = RustError<"TaskError", "read" | "unknown" | "closed" | "running", TaskError>
 
+/** What a method returning `Err(ToolchainSourceError)` throws. */
+export type ToolchainSourceErrorThrown = RustError<"ToolchainSourceError", "failed", ToolchainSourceError>
+
 /** What a method returning `Err(WaitCallError)` throws. */
 export type WaitCallErrorThrown = RustError<"WaitCallError", "AlreadyWaiting" | "Reloading", undefined>
 
@@ -1967,6 +2005,7 @@ export interface Services {
   skillsConfig: SkillsConfig
   treeCommands: TreeCommands
   branchLine: BranchLine
+  toolchainSourceHost: ToolchainSourceHost
   wait: Wait
   backgroundExec: BackgroundExec
   questions: Questions
