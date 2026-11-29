@@ -6543,6 +6543,8 @@ async fn new_api_metadata_routes_and_builtin_routes_survive_restart() {
                 json!({"supportedEndpointTypes":["future-kind"]}),
                 None,
             ),
+            ("combined-endpoint", json!({"supportedEndpointTypes":["openai","openai-response"]}), Some("/v1/responses")),
+            ("combined-alias", json!({"endpointType":"openai"}), Some("/v1/chat/completions")),
             ("video", json!({"endpointType":"video-generation"}), None),
             (
                 "compact",
@@ -6564,7 +6566,18 @@ async fn new_api_metadata_routes_and_builtin_routes_survive_restart() {
                 );
                 input.connection.driver_kind = "new-api-router".into();
                 input.models = vec![entry];
-                provider.create(input, &cancel).await.unwrap();
+                let saved = provider.create(input, &cancel).await.unwrap();
+                let edit = match model_id {
+                    "combined-endpoint" => Some(json!({"endpoint":{"action":"set","value":"openai-response"},"inputLimits":{"maxImages":3}})),
+                    "combined-alias" => Some(json!({"alias":{"action":"set","value":"openai/gpt-5-nano"},"inputLimits":{"maxImages":3}})),
+                    _ => None,
+                };
+                if let Some(edit) = edit {
+                    provider.update_model_config(
+                        id.clone(), saved.info.version.unwrap(), model_id.into(),
+                        Some(serde_json::from_value(edit).unwrap()), &cancel,
+                    ).await.unwrap();
+                }
             }
             let target = ModelId {
                 provider_id: id.clone(),
@@ -6588,6 +6601,20 @@ async fn new_api_metadata_routes_and_builtin_routes_survive_restart() {
             };
             assert!(catalog.models[0].unavailable_reason.is_none(), "{model_id}");
             let selection = selection.unwrap();
+            if model_id.starts_with("combined-") {
+                let capabilities = &selection.capability_snapshot.as_ref().unwrap().capabilities;
+                let limits = capabilities.input_limits.unwrap();
+                assert_eq!(limits.max_images.unwrap().get(), 3);
+                assert_eq!(catalog.models[0].capabilities.input_limits, Some(limits));
+                if model_id == "combined-alias" {
+                    let mut management = provider.management(id.clone(), None, &cancel)
+                        .await.unwrap();
+                    let row = management.providers.remove(0);
+                    assert_eq!(
+                        row.models.as_ref().unwrap()[0].alias.as_deref(), Some("openai/gpt-5-nano")
+                    );
+                }
+            }
             let stored = stored.unwrap();
             assert_eq!(
                 Some(&stored.snapshot),
@@ -9357,7 +9384,19 @@ async fn auxiliary_model_calls_the_given_model_once_without_tools_or_fallback() 
     let address = listener.local_addr().unwrap();
     let app = Router::new()
         .route("/hang/{*path}", post(hang))
-        .route("/{*path}", post(completion))
+        .route(
+            "/{*path}",
+            post(|state, uri, headers, Json(body): Json<Value>| async move {
+                use axum::response::IntoResponse;
+                let limited = body["messages"][0]["content"] == "reject this batch";
+                let response = completion(state, uri, headers, Json(body)).await;
+                if limited {
+                    axum::http::StatusCode::PAYLOAD_TOO_LARGE.into_response()
+                } else {
+                    response.into_response()
+                }
+            }),
+        )
         .with_state(seen.clone())
         .layer(Extension(hang_entered));
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -9383,20 +9422,20 @@ async fn auxiliary_model_calls_the_given_model_once_without_tools_or_fallback() 
     let provider = root.get::<ProviderService>().unwrap();
     let auxiliary = root.get::<AuxiliaryModel>().unwrap();
     let cancel = CancellationToken::new();
-    let saved = provider
-        .create(
-            input(
-                AUX,
-                &base,
-                StaticAuth::Bearer,
-                Some("aux-secret"),
-                AUX,
-                4096,
-            ),
-            &cancel,
-        )
-        .await
-        .unwrap();
+    let mut spec = input(
+        AUX,
+        &base,
+        StaticAuth::Bearer,
+        Some("aux-secret"),
+        AUX,
+        4096,
+    );
+    spec.models[0].capabilities.vision = true;
+    spec.models[0].capabilities.input_limits = Some(dim_agent_types::ModelInputLimits {
+        max_images: std::num::NonZeroU32::new(2),
+        ..Default::default()
+    });
+    let saved = provider.create(spec, &cancel).await.unwrap();
     provider
         .create(
             input(
@@ -9492,6 +9531,43 @@ async fn auxiliary_model_calls_the_given_model_once_without_tools_or_fallback() 
         Some(4096)
     );
 
+    let mut explicit = request("images", None);
+    let image_message: Message = serde_json::from_value(json!({"role":"user","content":[{"type":"image","source":{"type":"base64","mediaType":"image/png","data":"aW1hZ2U="}}]})).unwrap();
+    explicit.messages = vec![image_message.clone(), image_message.clone()];
+    auxiliary
+        .0
+        .complete(target(AUX), explicit.clone(), cancel.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        seen.lock()
+            .unwrap()
+            .pop()
+            .unwrap()
+            .body
+            .to_string()
+            .matches("aW1hZ2U=")
+            .count(),
+        2
+    );
+    let mut limited = explicit.clone();
+    limited.system = Some("reject this batch".into());
+    auxiliary
+        .0
+        .complete(target(AUX), limited, cancel.clone())
+        .await
+        .unwrap_err();
+    let refused = std::mem::take(&mut *seen.lock().unwrap());
+    assert_eq!(refused.len(), 1);
+    assert_eq!(refused[0].body.to_string().matches("aW1hZ2U=").count(), 2);
+    explicit.messages.push(image_message);
+    let refused = auxiliary
+        .0
+        .complete(target(AUX), explicit, cancel.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, AuxiliaryErrorCode::InvalidRequest);
+    assert!(refused.message.contains("at most 2"));
     let mut empty = request("hello", None);
     empty.messages.clear();
     for invalid in [empty, request("hello", Some(0))] {

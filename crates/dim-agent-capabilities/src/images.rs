@@ -34,6 +34,14 @@ const XAI_IMAGE_FORMATS: [&str; 2] = ["image/png", "image/jpeg"];
 pub(crate) const REQUEST_IMAGE_FORMATS: [&str; 4] =
     ["image/png", "image/jpeg", "image/webp", "image/gif"];
 
+/// The destination a request's images are judged by: the protocol it serves,
+/// and the vendor package a compatible destination builds by name.
+#[derive(Clone, Copy, Default)]
+pub struct ImageDestination<'a> {
+    pub protocol: Option<ModelProtocol>,
+    pub preset: Option<&'a str>,
+}
+
 /// Whether a destination takes this image format as pixels: one whitelist per
 /// protocol, and the four a request may carry for a destination whose protocol
 /// is unknown or lists no narrower rule (Attachments A.1). `preset` names the
@@ -105,23 +113,18 @@ impl RequestImageBudget {
         }
     }
 
-    /// Charges an owned submission file when its format is known to reach the destination as pixels.
-    pub fn include_submission(
-        &mut self,
-        raw_bytes: u64,
-        media_type: &str,
-        protocol: Option<ModelProtocol>,
-        vision: bool,
+    /// Checks the encoded sizes of owned submission files that this destination sends as pixels.
+    pub fn check_submission(
+        mut self,
+        files: &[(&str, u64)],
+        destination: ImageDestination<'_>,
     ) -> Result<(), crate::host::HostError> {
-        let accepted = match protocol {
-            None | Some(ModelProtocol::OpenaiCompatible) => XAI_IMAGE_FORMATS.contains(&media_type),
-            Some(_) => {
-                REQUEST_IMAGE_FORMATS.contains(&media_type)
-                    && takes_image_format(protocol, None, media_type)
+        for &(media_type, raw_bytes) in files {
+            if raw_bytes > 0
+                && takes_image_format(destination.protocol, destination.preset, media_type)
+            {
+                self.include(base64_len(raw_bytes) as usize)?;
             }
-        };
-        if vision && accepted && raw_bytes > 0 {
-            self.include(base64_len(raw_bytes) as usize)?;
         }
         Ok(())
     }

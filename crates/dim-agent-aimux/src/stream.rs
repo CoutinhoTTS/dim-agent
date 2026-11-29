@@ -532,6 +532,7 @@ fn reply_failure(kind: ModelFailureKind, reason: &str) -> HostError {
         budget: None,
         kind: HostErrorKind::Other,
         model: Some(Box::new(ModelFailureFacts {
+            http_rejection: false,
             kind,
             reason: Some(reason.to_owned()),
             status: None,
@@ -568,6 +569,7 @@ pub(crate) fn idle_failure(reason: String) -> HostError {
         budget: None,
         kind: HostErrorKind::Transport,
         model: Some(Box::new(ModelFailureFacts {
+            http_rejection: false,
             kind: ModelFailureKind::Network,
             reason: Some(reason),
             status: None,
@@ -702,6 +704,10 @@ fn classify(failure: &AiMuxError, locally_refused: bool) -> (HostErrorKind, Mode
                     .and_then(|id| one_line(id, FAILURE_CAUSE_CHARS))
             });
             let facts = ModelFailureFacts {
+                http_rejection: origin == ApiCallErrorOrigin::HttpResponse
+                    && detail
+                        .status_code
+                        .is_some_and(|status| (400..600).contains(&status)),
                 kind,
                 reason,
                 status: detail.status_code,
@@ -753,6 +759,7 @@ fn classify(failure: &AiMuxError, locally_refused: bool) -> (HostErrorKind, Mode
                 _ => (ModelFailureKind::Unknown, HostErrorKind::Other),
             };
             let facts = ModelFailureFacts {
+                http_rejection: false,
                 kind,
                 reason: reason_of(failure),
                 status: None,

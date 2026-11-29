@@ -5858,7 +5858,7 @@ async fn the_http_body_budget_counts_wire_bytes_and_retries_only_with_smaller_hi
         invoke_with_recovery(
             &host,
             &request,
-            None,
+            dim_agent_capabilities::model_provider::RecoveryContext::Conversation(None),
             ResolvedModelConnection {
                 connection: ModelConnection::Http(HttpModelConnection {
                     protocol: ModelProtocol::OpenaiCompatible,
@@ -5982,6 +5982,29 @@ async fn the_http_body_budget_counts_wire_bytes_and_retries_only_with_smaller_hi
         let reduced = std::str::from_utf8(&received.last().unwrap().body).unwrap();
         assert!(reduced.contains(&prompt) && reduced.contains("img:") && !reduced.contains(IMAGE));
     }
+    Mock::given(method("POST"))
+        .and(|request: &wiremock::Request| {
+            std::str::from_utf8(&request.body).is_ok_and(|body| body.contains("accepted stream"))
+        })
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(sse(vec![
+                    json!({"error":{"code":"too_many_images","message":"image limit in stream"}}),
+                ])),
+        )
+        .with_priority(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    let mut accepted = (*request).clone();
+    accepted
+        .messages
+        .push(Arc::new(Message::text(Role::User, "accepted stream")));
+    let error = send(Arc::new(accepted), None).await.unwrap_err();
+    assert!(
+        matches!(error, HostError::Failed {model: Some(facts), ..} if facts.attempts == 1 && facts.kind == ModelFailureKind::InvalidRequest)
+    );
     root.shutdown().await.unwrap();
     proxy.join.abort();
 }

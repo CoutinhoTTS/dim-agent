@@ -4,7 +4,7 @@
 //! when the destination takes its format. The adopted input and the history
 //! are never changed.
 use crate::host::{HostError, SessionFiles};
-use crate::images::RequestImageBudget;
+use crate::images::{ImageDestination, RequestImageBudget};
 use crate::images::{
     REQUEST_IMAGE_FORMATS, image_reference, image_reference_or_placeholder, takes_image_format,
 };
@@ -23,14 +23,6 @@ enum Routed {
     Resolved(ImageSource),
     /// The reference or placeholder that replaces the image.
     Text(String),
-}
-
-/// The destination a request's images are judged by: the protocol it serves,
-/// and the vendor package a compatible destination builds by name.
-#[derive(Clone, Copy, Default)]
-pub(super) struct ImageDestination<'a> {
-    pub(super) protocol: Option<ModelProtocol>,
-    pub(super) preset: Option<&'a str>,
 }
 
 /// Fits the newest user input first, followed by newer history, within the destination's limits.
@@ -83,9 +75,9 @@ impl ImageRoute<'_> {
         mut budget: Option<&mut RequestImageBudget>,
     ) -> Result<Arc<ModelRequest>, HostError> {
         let messages = &self.request.messages;
-        let latest = messages
-            .iter()
-            .rposition(|message| message.role == Role::User);
+        let latest = messages.iter().rposition(|message| {
+            message.role == Role::User && !crate::context_block::is_runtime_message(message)
+        });
         let order = latest.filter(|_| budget.is_some()).into_iter().chain(
             (0..messages.len())
                 .rev()

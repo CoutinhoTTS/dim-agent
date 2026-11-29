@@ -60,6 +60,12 @@ pub type Consume<S, T> = for<'a> fn(
     &'a mut bool,
 ) -> futures_util::future::BoxFuture<'a, Result<T, HostError>>;
 
+/// Session history may be reduced after a rejected request. Standalone callers supply every image explicitly.
+pub enum RecoveryContext<'a> {
+    Conversation(Option<&'a FailureChain>),
+    Standalone,
+}
+
 /// Runs one request over its resolved connection under the product's failure
 /// policy: a retried kind backs off, a rejected credential is recovered
 /// once, and a terminal rejection is settled with its credential owner. A
@@ -70,7 +76,7 @@ pub type Consume<S, T> = for<'a> fn(
 pub async fn invoke<S: Send + RetryObserver, T>(
     host: &ModelHost,
     request: &Arc<ModelRequest>,
-    chain: Option<&FailureChain>,
+    context: RecoveryContext<'_>,
     resolved: ResolvedModelConnection,
     cancel: &CancellationToken,
     state: &mut S,
@@ -82,7 +88,7 @@ pub async fn invoke<S: Send + RetryObserver, T>(
         mut recovery,
     } = resolved;
     let mut recovery_state = RecoveryState::default();
-    if let Some(chain) = chain {
+    if let RecoveryContext::Conversation(Some(chain)) = context {
         recovery_state.attempts = chain.attempts;
         recovery_state.waited = Duration::from_millis(chain.waited_ms);
     }
@@ -118,7 +124,8 @@ pub async fn invoke<S: Send + RetryObserver, T>(
                 .map_or(CredentialRejection::Unrelated, |recovery| {
                     recovery.rejection(error, recovery_state.phase)
                 });
-            if rejection == CredentialRejection::Unrelated
+            if matches!(context, RecoveryContext::Conversation(_))
+                && rejection == CredentialRejection::Unrelated
                 && !forbidden
                 && replay_safe
                 && recovery_state.attempts < MAX_ATTEMPTS
@@ -238,7 +245,7 @@ fn may_exceed_image_limits(kind: &HostErrorKind, model: Option<&ModelFailureFact
     let (HostErrorKind::Http { status, code }, Some(model)) = (kind, model) else {
         return false;
     };
-    if model.kind != ModelFailureKind::InvalidRequest {
+    if !model.http_rejection || model.kind != ModelFailureKind::InvalidRequest {
         return false;
     }
     let codes = [code.as_deref(), model.provider_code.as_deref()];

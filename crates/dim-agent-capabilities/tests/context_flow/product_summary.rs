@@ -1335,6 +1335,7 @@ impl ModelDriver for FailingBeforeStream {
                         budget: None,
                         kind: HostErrorKind::Transport,
                         model: Some(Box::new(ModelFailureFacts {
+                            http_rejection: false,
                             kind: ModelFailureKind::Network,
                             reason: Some("The summarizer is unavailable".into()),
                             status: None,

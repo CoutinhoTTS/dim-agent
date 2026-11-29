@@ -167,6 +167,7 @@ fn malformed_call() -> HostError {
         budget: None,
         kind: HostErrorKind::Other,
         model: Some(Box::new(ModelFailureFacts {
+            http_rejection: false,
             kind: ModelFailureKind::MalformedResponse,
             reason: Some("invalid arguments for tool 'echo'".into()),
             status: None,
@@ -558,6 +559,7 @@ impl ModelDriver for AnnouncingFailure {
             budget: None,
             kind: HostErrorKind::Other,
             model: Some(Box::new(ModelFailureFacts {
+                http_rejection: false,
                 kind: self.failure,
                 reason: Some("fixture rejection".into()),
                 status: None,
@@ -747,6 +749,7 @@ impl QuietThenAnnounced {
                 code: None,
             },
             model: Some(Box::new(ModelFailureFacts {
+                http_rejection: false,
                 kind: ModelFailureKind::ServerError,
                 reason: Some("fixture rejection".into()),
                 status: Some(503),
@@ -1198,12 +1201,12 @@ impl ToolDriver for BoundaryTools {
         vec![definition(
             "boundary",
             "Hold the tool-result boundary",
-            serde_json::json!({"type":"object"}),
+            serde_json::json!({"type":"object","properties":{"image":{"type":"boolean"}}}),
         )]
     }
     fn execute(
         &self,
-        _: ToolCall,
+        call: ToolCall,
         _: ToolExecutionContext,
         cancel: CancellationToken,
     ) -> HostFuture<'_, ToolResult> {
@@ -1211,7 +1214,13 @@ impl ToolDriver for BoundaryTools {
             self.entered.notify_one();
             tokio::select! {
                 _ = cancel.cancelled() => Err(HostError::Cancelled("boundary cancelled".into())),
-                _ = self.release.notified() => Ok(ToolResult::text("boundary completed")),
+                _ = self.release.notified() => {
+                    let mut result = ToolResult::text("boundary completed");
+                    if call.input.get("image") == Some(&serde_json::Value::Bool(true)) {
+                        result.content = ToolContent::Blocks(vec![image("image/png", Some(TOOL_IMAGE), None)]);
+                    }
+                    Ok(result)
+                },
             }
         })
     }
@@ -1608,6 +1617,7 @@ impl RecoveryProbe {
                 None => HostErrorKind::Transport,
             },
             model: Some(Box::new(ModelFailureFacts {
+                http_rejection: false,
                 kind,
                 reason: Some("fixture rejection".into()),
                 status,
@@ -5193,6 +5203,113 @@ async fn a_compatible_xai_request_turns_an_unsupported_image_into_its_reference(
             "the WebP and the GIF become references: {sent:?}"
         );
     }
+    agent.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_environment_append_keeps_the_operator_image_required_at_the_tool_boundary() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let agent = MinimalHost::start(&builder(
+        Arc::new(RecordingModel(requests.clone())),
+        Arc::new(BoundaryTools {
+            entered: entered.clone(),
+            release: release.clone(),
+        }),
+    ))
+    .await
+    .unwrap();
+    let mut model = model_with_vision("vision", true);
+    model
+        .capability_snapshot
+        .as_mut()
+        .unwrap()
+        .capabilities
+        .input_limits = Some(ModelInputLimits {
+        max_images: std::num::NonZeroU32::new(1),
+        ..Default::default()
+    });
+    let session = agent
+        .create_session(
+            SessionConfig {
+                model,
+                tools: Some(vec!["boundary".into()]),
+                permission_policy: dim_agent_runtime::PermissionPolicy {
+                    preset: dim_agent_runtime::PermissionPreset::FullAccess,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    for (text, pixels) in [
+        ("earlier", "b2xk"),
+        (r#"tool:boundary {"image":true}"#, "bmV3"),
+    ] {
+        session
+            .input(
+                InputMessageData {
+                    user: Some(UserInput {
+                        content: vec![
+                            ContentBlock::Text { text: text.into() },
+                            image("image/png", Some(pixels), None),
+                        ],
+                    }),
+                    ..Default::default()
+                },
+                "main",
+            )
+            .await
+            .unwrap();
+        if text == "earlier" {
+            session.idle("main").await.unwrap();
+        }
+    }
+    tokio::time::timeout(FLOW_GUARD, entered.notified())
+        .await
+        .unwrap();
+    let state = r#"<dim-state source="environment">changed</dim-state>"#;
+    session
+        .input(
+            InputMessageData {
+                mode: Some(InputMode::Append),
+                blocks: vec![dim_agent_capabilities::context_block::raw(
+                    state.into(),
+                    None,
+                )],
+                ..Default::default()
+            },
+            "main",
+        )
+        .await
+        .unwrap();
+    release.notify_one();
+    session.idle("main").await.unwrap();
+    let follow_up = requests.lock().unwrap().last().unwrap().clone();
+    assert!(
+        sent_parts(&follow_up).iter().any(|text| text == state),
+        "{:?}",
+        sent_parts(&follow_up)
+    );
+    assert!(
+        follow_up
+            .messages
+            .iter()
+            .any(|m| m.role == Role::ToolResult)
+    );
+    assert!(
+        sent_texts(&follow_up)
+            .iter()
+            .any(|text| text == TOOL_IMAGE_REFERENCE),
+        "{:?}",
+        sent_texts(&follow_up)
+    );
+    let images = sent_image_sources(&follow_up);
+    assert_eq!(images.len(), 1);
+    assert_eq!(images[0].data.as_deref(), Some("bmV3"));
     agent.close().await.unwrap();
 }
 

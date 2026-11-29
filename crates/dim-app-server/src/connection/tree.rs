@@ -1,5 +1,6 @@
 use super::*;
 use crate::tree_protocol as wire;
+use dim_agent_capabilities::images::{ImageDestination, RequestImageBudget};
 use dim_agent_capabilities::input_queue::{
     CheckInterrupted, SubmitCheckRequest, SubmitChecks, SubmitDecision, SubmitEntry, append_blocks,
 };
@@ -11,6 +12,14 @@ use dim_agent_runtime::{
     TimelineQuery,
 };
 use dim_agent_types::{BranchSource, InputBlock, InputMode, TimelinePosition};
+
+fn publication_unknown() -> RpcError {
+    RpcError::app(
+        -32000,
+        "submission_unknown",
+        "Input was queued but publication could not be confirmed",
+    )
+}
 
 impl Connection {
     /// Runs the Session's submit checks before writing operator input (Hooks
@@ -49,11 +58,19 @@ impl Connection {
         let adopted = session
             .get::<dim_agent_capabilities::prompt_state::PromptSnapshot>(&branch)?
             .and_then(|state| state.configuration);
-        let (metadata, snapshot) = match &adopted {
-            Some(model) => (model.metadata.as_ref(), model.capability_snapshot.as_ref()),
+        let selected = &session.config().model;
+        let (provider_id, model_id, metadata, snapshot) = match &adopted {
+            Some(model) => (
+                &model.provider_id,
+                &model.model_id,
+                model.metadata.as_ref(),
+                model.capability_snapshot.as_ref(),
+            ),
             None => (
-                session.config().model.metadata.as_ref(),
-                session.config().model.capability_snapshot.as_ref(),
+                &selected.provider_id,
+                &selected.model_id,
+                selected.metadata.as_ref(),
+                selected.capability_snapshot.as_ref(),
             ),
         };
         if let Some(provider) = rpc.ctx.get::<crate::provider::ProviderService>() {
@@ -90,9 +107,8 @@ impl Connection {
                 .map(|c| c.api_format)
                 .or_else(|| crate::provider::provider_protocol(metadata));
             let vision = snapshot.is_none_or(|snapshot| snapshot.capabilities.vision);
-            let mut budget = dim_agent_capabilities::images::RequestImageBudget::new(
-                snapshot.and_then(|snapshot| snapshot.capabilities.input_limits),
-            );
+            let limits = snapshot.and_then(|snapshot| snapshot.capabilities.input_limits);
+            let mut images = Vec::with_capacity(count);
             for block in &user.content {
                 if let ContentBlock::Image { source } = block {
                     if source.source_type != dim_agent_types::ImageSourceType::File {
@@ -122,23 +138,60 @@ impl Connection {
                         )
                         .await
                         .map_err(|e| RpcError::invalid(e.to_string()))?;
-                    if let Err(error) =
-                        budget.include_submission(bytes, &source.media_type, protocol, vision)
-                    {
-                        if let Some(id) = &data.submission_id
-                            && let Some(event) = self
-                                .line_ended_aware(&session, &branch)?
-                                .context()
-                                .lookup(id.clone())
-                                .await?
-                        {
-                            return Ok(Reply::Submit(SubmitResult {
-                                event,
-                                warnings: Vec::new(),
-                            }));
-                        }
-                        return Err(RpcError::invalid(error.to_string()));
+                    if vision {
+                        images.push((source.media_type.as_str(), bytes));
                     }
+                }
+            }
+            let budget = || RequestImageBudget::new(limits);
+            let destination = ImageDestination {
+                protocol,
+                preset: None,
+            };
+            if let Err(error) = budget().check_submission(&images, destination) {
+                if let Some(id) = &data.submission_id {
+                    let line = self.line_ended_aware(&session, &branch)?;
+                    let context = line.context();
+                    let event = tokio::select! {
+                        biased;
+                        _ = self.closed.cancelled() => return Err(publication_unknown()),
+                        _ = rpc.unloading.cancelled() => return Err(publication_unknown()),
+                        result = context.lookup(id.clone()) => result?,
+                    };
+                    if let Some(event) = event {
+                        return Ok(Reply::Submit(SubmitResult {
+                            event,
+                            warnings: Vec::new(),
+                        }));
+                    }
+                }
+                if matches!(
+                    protocol,
+                    None | Some(dim_agent_types::ModelProtocol::OpenaiCompatible)
+                ) && images
+                    .iter()
+                    .any(|(format, _)| matches!(*format, "image/webp" | "image/gif"))
+                    && let Some(resolver) =
+                        rpc.ctx
+                            .get::<dim_agent_capabilities::host::ProviderConnectionResolver>()
+                {
+                    let mut request =
+                        dim_agent_types::ModelRequest::new(provider_id, model_id, Vec::new());
+                    request.capability_snapshot = snapshot.cloned();
+                    let mut meta = metadata.cloned().unwrap_or_default();
+                    meta.session_id = Some(params.session_id.clone());
+                    request.metadata = Some(meta);
+                    let resolved = resolver
+                        .0
+                        .resolve(Arc::new(request), rpc.unloading.child_token())
+                        .await
+                        .map_err(|error| RpcError::invalid(error.to_string()))?;
+                    let destination = resolved.connection.image_destination();
+                    budget()
+                        .check_submission(&images, destination)
+                        .map_err(|error| RpcError::invalid(error.to_string()))?;
+                } else {
+                    return Err(RpcError::invalid(error.to_string()));
                 }
             }
         }
@@ -207,11 +260,7 @@ impl Connection {
                 if let Some(error) = failure {
                     return Err(RpcError::from(error));
                 }
-                return Err(RpcError::app(
-                    -32000,
-                    "submission_unknown",
-                    "Input was queued but publication could not be confirmed",
-                ));
+                return Err(publication_unknown());
             }
         }
         Ok(Reply::Submit(SubmitResult { event, warnings }))

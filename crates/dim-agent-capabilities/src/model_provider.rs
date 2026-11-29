@@ -1,7 +1,8 @@
 mod images;
 mod recovery;
 pub use recovery::{
-    Consume, MAX_ATTEMPTS, RetryObserver, RetryWaiting, WAIT_BUDGET, invoke as invoke_with_recovery,
+    Consume, MAX_ATTEMPTS, RecoveryContext, RetryObserver, RetryWaiting, WAIT_BUDGET,
+    invoke as invoke_with_recovery,
 };
 
 use crate::{
@@ -524,17 +525,7 @@ impl ModelProvider {
                         recovery: None,
                     },
                 };
-                let destination = match &resolved.connection {
-                    ModelConnection::Http(connection) => images::ImageDestination {
-                        protocol: Some(connection.protocol),
-                        preset: connection.preset.as_deref(),
-                    },
-                    ModelConnection::Bedrock(_) => images::ImageDestination {
-                        protocol: Some(ModelProtocol::Bedrock),
-                        preset: None,
-                    },
-                    ModelConnection::Local => images::ImageDestination::default(),
-                };
+                let destination = resolved.connection.image_destination();
                 let request =
                     images::adapt(&call.request, self.files.as_deref(), destination, &cancel)
                         .await?;
@@ -544,7 +535,7 @@ impl ModelProvider {
                 recovery::invoke(
                     &self.host,
                     &request,
-                    call.failure_chain.as_ref(),
+                    RecoveryContext::Conversation(call.failure_chain.as_ref()),
                     resolved,
                     &cancel,
                     &mut output,

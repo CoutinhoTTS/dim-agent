@@ -26,10 +26,11 @@ never matches message text.
 | `output_limit` | the `max_tokens` stop | no | the model stopped at its output limit | increase the output token limit and retry |
 | `unknown` | anything else, including a provider generation error and an unrecognized finish reason | no | the model request failed | see the details |
 
-A size refusal before send, HTTP 413, or an image or payload limit code permits
-one new attempt with historical pixels replaced by their references. A generic
-HTTP 400 can also mean an undisclosed image limit and permits the same recovery.
-The newest user message is preserved. Recovery requires a changed request, a
+A local size refusal or an HTTP rejection (413, generic 400, or an explicit
+image or payload limit code) permits one new attempt with historical pixels
+replaced by their references. An error inside an accepted stream cannot trigger
+this recovery. The newest operator message keeps its images across state and
+rule updates. Recovery requires a changed request, a
 replay-safe failure and room in the normal attempt budget. Explicit context
 window errors retain their existing compaction behavior.
 
