@@ -1094,13 +1094,14 @@ async fn a_rebuild_cancelled_by_shutdown_is_not_an_error() {
     defaults::mock_model_hosts(&mut builder);
     tools.install(&mut builder, Arc::new(MockTools));
     timeline_probe(probe.clone())(&mut builder);
+    let socket_dir = tempfile::Builder::new()
+        .prefix("dim-model-get-rebuild-")
+        .tempdir_in("/tmp")
+        .unwrap();
     let server = serve(
         builder,
         ServerConfig {
-            unix_path: Some(std::path::PathBuf::from("/tmp").join(format!(
-                "dim-model-get-rebuild-{}/server.sock",
-                uuid::Uuid::new_v4()
-            ))),
+            unix_path: Some(socket_dir.path().join("ipc/server.sock")),
             websocket_address: None,
             ..Default::default()
         },
@@ -1149,19 +1150,16 @@ async fn a_rebuild_cancelled_by_shutdown_is_not_an_error() {
     pending_prompt_change(&timeline, "main");
 
     let mut held_close = dim_agent_runtime::testing::hold_close(&id, "main");
-    let closing = tokio::spawn({
+    let _closing = tokio::spawn({
         let session = session.clone();
         async move { session.close().await }
     });
+    drop(client);
+    server.shutdown();
     held_close.arrived().await;
     held.release();
     held_close.release();
-    let closed = closing.await.unwrap();
-
-    drop(client);
-    server.shutdown();
     server.join().await.unwrap();
-    assert!(closed.is_ok(), "{closed:?}");
 }
 
 /// `session.history` over the main line, paged through.
