@@ -1630,10 +1630,15 @@ async fn closing_the_session_terminates_the_run() {
     let sid = shell.sid.clone();
     let held = shell.send_run("held", HELD, "record").await;
     started(&mut shell.client, held).await;
+    let (pid, child) = (read(&shell.work, "pid"), read(&shell.work, "child"));
     let mut other = Client::new_version(&shell.server, false, 3).await;
     assert_ok(&other.rpc("session.close", json!({"sessionId": sid})).await);
     let reply = shell.client.response(held).await;
     assert_eq!(app_error(&reply), "operation_interrupted", "{reply}");
+    assert!(
+        !alive(&pid) && !alive(&child),
+        "close left the run's tree running: {pid}, {child}"
+    );
     drop(other);
     shell.shutdown().await;
 }
