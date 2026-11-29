@@ -947,8 +947,11 @@ impl ModelDriver for AimuxDriver {
                                 return Err(error);
                             }
                             match result.map_err(|error| {
-                                let mut error = stream::error(name_redirect_target(error), &cancel);
-                                if transport.body_limit_hit.load(Ordering::Relaxed) && let HostError::Failed { kind, .. } = &mut error {
+                                let error = name_redirect_target(error);
+                                let mut error = stream::error(error, &cancel);
+                                if transport.body_limit_hit.load(Ordering::Relaxed)
+                                    && let HostError::Failed { kind, .. } = &mut error
+                                {
                                     *kind = HostErrorKind::RequestTooLarge;
                                 }
                                 error
