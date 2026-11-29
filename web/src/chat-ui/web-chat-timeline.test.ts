@@ -567,6 +567,30 @@ describe("WebChatTimeline history and following", () => {
     expect(row?.getBoundingClientRect().top).toBe(before.top)
   })
 
+  it("keeps the reader's own position after a scroll the landed page did not see", async () => {
+    const projection = project(turns(12, 101))
+    const state = shallowReactive<Record<string, unknown>>({ rows: [...projection.rows], earlier: true })
+    const { root } = mountWith([], { props: state })
+    await idle()
+    await scrollTo(root, 0)
+
+    projection.prepend(project(turns(20, 1)), "before-101")
+    state.rows = [...projection.rows]
+    await idle()
+
+    const viewport = viewportOf(root)
+    const landed = viewport.scrollTop
+    // A scrollbar drag fires `scroll` but no wheel, touch, pointer or key event.
+    viewport.scrollTop = landed + ROW_PX
+    await idle()
+    expect(viewport.scrollTop, "the reader keeps the position they chose").toBe(landed + ROW_PX)
+
+    for (const item of turns(1, 301)) projection.apply(item)
+    state.rows = [...projection.rows]
+    await idle()
+    expect(viewport.scrollTop, "a later update does not pull the reader back").toBe(landed + ROW_PX)
+  })
+
   it("keeps the held row when a row above it grows before the scroll settles", async () => {
     const projection = project(turns(12, 101))
     const state = shallowReactive<Record<string, unknown>>({ rows: [...projection.rows], earlier: true })

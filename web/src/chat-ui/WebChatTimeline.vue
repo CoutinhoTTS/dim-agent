@@ -142,7 +142,10 @@ const virtualizer = useVirtualizer(computed(() => ({
 // every row above the held row moves the view, measured or partly visible.
 // During Return to latest none does: its smooth scroll aims at the end, and an
 // adjustment would be an instant scroll that ends it.
-let held: { index: number; key: string; top: number } | undefined
+// `contentTop` is the held row's position in the scroll content, which ignores
+// the scroll offset; a view that moves while it stays put was scrolled by the
+// reader, who keeps that position.
+let held: { index: number; key: string; viewTop: number; contentTop?: number } | undefined
 virtualizer.value.shouldAdjustScrollPositionOnItemSizeChange = (item, _delta, instance) => {
   const element = viewport.value
   if (element === null || jumpResumed) return false
@@ -183,8 +186,16 @@ function measureRows(): void {
   // The virtualizer skips its own measurement while a scroll is in progress, so
   // the held row is re-seated from the layout it actually has.
   if (held === undefined || heldRow === undefined) return
-  const offset = heldRow.getBoundingClientRect().top - element.getBoundingClientRect().top
-  if (Math.abs(offset - held.top) > 0.5) element.scrollTop += offset - held.top
+  const contentTop = heldRow.getBoundingClientRect().top - content.getBoundingClientRect().top
+  const viewTop = heldRow.getBoundingClientRect().top - element.getBoundingClientRect().top
+  const contentMoved = held.contentTop === undefined || Math.abs(contentTop - held.contentTop) > 0.5
+  const viewMoved = Math.abs(viewTop - held.viewTop) > 0.5
+  if (!contentMoved && viewMoved) {
+    held = undefined
+    return
+  }
+  held.contentTop = contentTop
+  if (viewMoved) element.scrollTop += viewTop - held.viewTop
 }
 
 const quoteTarget = ref<{ text: string; top: number; left: number }>()
@@ -307,7 +318,7 @@ watch(() => rows.value[0]?.key, async (first, previous) => {
   virtualizer.value.getTotalSize()
   const start = virtualizer.value.measurementsCache[index]?.start
   if (start === undefined) return
-  held = { index, key: anchor.key, top: anchor.top }
+  held = { index, key: anchor.key, viewTop: anchor.top }
   element.scrollTop = start - anchor.top
 }, { flush: "pre" })
 
