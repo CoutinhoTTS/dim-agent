@@ -13,10 +13,9 @@ export function observer(namespace: string, declaration: Record<string, Record<s
       const generation = crypto.randomUUID()
       const records: any[] = []
       const changed = new Set<() => void>()
-      const identity = await ctx.use<Services['sessionScope']>('sessionScope').get()
-      const config = await ctx.use<Services['sessionScope']>('sessionScope').get()
+      const description = await ctx.use<Services['sessionScope']>('sessionScope').describe()
       const lifecycle = ctx.use<Services['sessionLifecycle']>('sessionLifecycle')
-      const binding = { ...identity, config }
+      const binding = description
       let closed = false
       let hold = false
       let entered = false

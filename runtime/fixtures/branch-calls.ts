@@ -73,7 +73,7 @@ export async function readByCalls(
   // @ts-expect-error `lineCall` takes no `sessionId`: it reaches its own Session only.
   void scope.lineCall({ sessionId, lineId: 'main', service: 'timeline', method: 'sequence', args: [] })
   // @ts-expect-error `SessionScope.call` takes neither `lineId` nor `sessionId`.
-  void scope.call({ sessionId, lineId: 'main', service: 'sessionScope', method: 'get', args: [] })
+  void scope.call({ sessionId, lineId: 'main', service: 'sessionLoader', method: 'remove', args: [{ instanceId: 0 }] })
 
   await sessions.call({
     sessionId,
