@@ -45,7 +45,9 @@ pub(crate) type ExecutionTask = TaskKind;
 pub use confined::{
     ConfinedError, ConfinedOutput, ConfinedSpec, ConfinedStream, Confinement, SystemServices,
 };
-pub use exec_shell_settings::{ExecShellSettings, ExecShellSettingsError, ShellChoice};
+pub use exec_shell_settings::{
+    ExecShellSettings, ExecShellSettingsError, ExecShellSettingsHost, ShellChoice,
+};
 
 pub const EXEC_SHELL_CONFIG_INVALID: &str = "EXEC_SHELL_CONFIG_INVALID";
 pub const EXEC_SHELL_UNAVAILABLE: &str = "EXEC_SHELL_UNAVAILABLE";
@@ -2696,6 +2698,10 @@ impl DynPlugin for HostPlatformPlugin {
             };
             let env: Vec<_> = std::env::vars_os().collect();
             let shell = resolve_shell(config.clone(), &env).await;
+            ctx.provide_at(
+                Key::<ExecShellSettingsHost>::of(),
+                Arc::new(ExecShellSettingsHost::new(shell_file.clone(), env.clone())),
+            )?;
             let mut platform = HostPlatform::current(shell)
                 .map_err(|error| rutis::Error::from(ErrorKind::PluginFailed(error.into())))?;
             if let Some(home) = &self.config.home {

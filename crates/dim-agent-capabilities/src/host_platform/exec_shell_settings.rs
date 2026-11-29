@@ -1,7 +1,8 @@
-use super::{HostPlatform, ShellStatus, native, parse_preference, resolve_shell};
-use crate::file_storage::FileStorageError;
+use super::{ShellStatus, native, parse_preference, resolve_shell};
+use crate::file_storage::{FileStorage, FileStorageError};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use std::{ffi::OsString, path::PathBuf, sync::Arc};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, thiserror::Error)]
@@ -51,7 +52,23 @@ fn optional_bytes(
     }
 }
 
-impl HostPlatform {
+/// The owner of `exec-shell.json`: it reads the detected shells and the
+/// persisted preference, and writes the preference atomically. The App Server's
+/// `host.exec_shell.*` management methods serve it.
+#[derive(Clone)]
+pub struct ExecShellSettingsHost {
+    pub(crate) storage: Option<(Arc<FileStorage>, usize, PathBuf)>,
+    pub(crate) env: Vec<(OsString, OsString)>,
+}
+
+impl ExecShellSettingsHost {
+    pub fn new(
+        storage: Option<(Arc<FileStorage>, usize, PathBuf)>,
+        env: Vec<(OsString, OsString)>,
+    ) -> Self {
+        Self { storage, env }
+    }
+
     async fn shell_settings_snapshot(
         &self,
         bytes: Option<&[u8]>,
@@ -82,13 +99,14 @@ impl HostPlatform {
         })
     }
 
-    /// Reads the persisted preference and detected choices without changing running shells.
-    pub async fn read_exec_shell_settings(
+    /// Reads the persisted preference and detected choices without changing
+    /// running shells.
+    pub async fn read(
         &self,
         cancel: &CancellationToken,
     ) -> Result<ExecShellSettings, ExecShellSettingsError> {
         let (storage, root, relative) = self
-            .shell_file
+            .storage
             .as_ref()
             .ok_or(ExecShellSettingsError::Unavailable)?;
         let file = storage.path(*root, relative)?;
@@ -96,16 +114,17 @@ impl HostPlatform {
         self.shell_settings_snapshot(bytes.as_deref()).await
     }
 
-    /// Atomically selects an available shell, or automatic detection when the path is absent.
-    /// New invocations read this preference; existing processes keep their shell.
-    pub async fn update_exec_shell_settings(
+    /// Atomically selects an available shell, or automatic detection when the
+    /// path is absent. New invocations read this preference; existing processes
+    /// keep their shell.
+    pub async fn update(
         &self,
         expected_revision: &str,
         executable_path: Option<String>,
         cancel: &CancellationToken,
     ) -> Result<ExecShellSettings, ExecShellSettingsError> {
         let (storage, root, relative) = self
-            .shell_file
+            .storage
             .as_ref()
             .ok_or(ExecShellSettingsError::Unavailable)?;
         let document = match executable_path {

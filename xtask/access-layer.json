@@ -66,16 +66,6 @@
       "item": "HostPlatform::spawn_confined_process"
     },
     {
-      "kind": "rust-only-method",
-      "file": "crates/dim-agent-capabilities/src/host_platform/exec_shell_settings.rs",
-      "item": "HostPlatform::read_exec_shell_settings"
-    },
-    {
-      "kind": "rust-only-method",
-      "file": "crates/dim-agent-capabilities/src/host_platform/exec_shell_settings.rs",
-      "item": "HostPlatform::update_exec_shell_settings"
-    },
-    {
       "kind": "service-skip",
       "file": "crates/dim-agent-capabilities/src/input_queue.rs",
       "item": "InputQueue::pending"

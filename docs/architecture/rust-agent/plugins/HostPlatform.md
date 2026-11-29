@@ -110,16 +110,17 @@ parent on Unix; it never reads ownership rows. SessionStore calls it during a
 delete after deciding with `session_output_owners` that no Session still needs
 the directory (ADR 013 D4). An absent directory counts as removed.
 
-`read_exec_shell_settings(cancel)` reads the current version-1 preference and
-detected shell choices, returning the byte revision, optional explicit executable
-and any parse error. `update_exec_shell_settings(expected_revision, executable_path,
-cancel)` validates the selection with the same resolver used by execution, then
-replaces the preference atomically under a FileStorage lease if its byte revision
-still matches. An absent executable selects automatic detection; a malformed
-preference can be repaired using its current revision. Missing files have revision
-`absent`. App Server exposes these operations as trusted local management methods
-`host.exec_shell.get` and `host.exec_shell.update`, never model tools. No service,
-dependency or assembly changes are needed for these owner operations.
+`ExecShellSettingsHost`, provided by the HostPlatform part, owns the preference
+file: `read(cancel)` reads the current version-1 preference and detected shell
+choices, returning the byte revision, optional explicit executable and any parse
+error; `update(expected_revision, executable_path, cancel)` validates the
+selection with the same resolver used by execution, then replaces the preference
+atomically under a FileStorage lease if its byte revision still matches. An
+absent executable selects automatic detection; a malformed preference can be
+repaired using its current revision. Missing files have revision `absent`.
+HostPlatform itself reads the same file only to resolve the shell it starts. The
+App Server exposes the owner's operations as trusted local management methods
+`host.exec_shell.get` and `host.exec_shell.update`, never model tools.
 
 The [process isolation design](../../../design/host-platform-isolation.md) owns the boundary
 contract: the two switches, their defaults, each platform's roots, the temporary
