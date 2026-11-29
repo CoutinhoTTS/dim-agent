@@ -557,6 +557,21 @@ options, not those choices. Descriptor edits, route changes and refresh never
 automatically delete unsupported saved fields. Explicit adoption reports the
 rejected saved preferences; the user can set or clear each field explicitly.
 
+A service-tier declaration is a capability, not a hint: `supported: true` states
+a usable set, so `options` is non-empty and a `default` is one of them when the
+declaration names one. A declaration whose options neither the descriptor nor
+the row it is identified with enumerates is `supported: false` with no
+`default` and no `options`, and the preference patch then refuses every tier.
+An option is a tier name, so an empty one is no option. A declaration that
+states its own options keeps them and names a default only when it named one
+itself; a default the options do not offer is not stated, and an adoption of
+such a model sends no tier until a preference names one. A route whose protocol
+cannot send a service tier, or a model that declares no limits and so cannot be
+adopted, states no capability either, so every option a reply advertises is one
+that route accepts. A probe is a preview of that capability: the declaration it
+hides is still the source's, so saving it keeps the declaration and a later
+route that can send tiers serves it without a refresh.
+
 Existing `delete` keeps its builtin-disable/custom-delete behavior. `models.edit`
 keeps `ModelEdit` and adds `endpoint: {action:"set",value:NewApiEndpoint} |
 {action:"clear"}` for static New API models only, restricted to §6's executable subset.
