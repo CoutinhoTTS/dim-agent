@@ -354,7 +354,8 @@ fork would then be a Session whose `main` is not its whole history, and every la
 numbering spaces.
 
 **A fork's default branch is its root.** Every `branch/default` the copy inherits was written on the source's `main`
-before the cut, so it names a line that is absent from F (§6.3). F therefore records its default branch as `main`: its
+before the cut, so it names a line the fork does not continue: a direct child is copied and listed as an ended line
+(§6.3), and a line below one is not copied at all. F therefore records its default branch as `main`: its
 `session/forked` at `at + 1` is later than every copied `branch/default`, and the one lookup that decides a Session's
 default branch (timeline branches §5) reads the newest of the two kinds. A cut of `0` records no `session/forked`, and
 its default branch is `main` for the same reason: no copied fact names another.
