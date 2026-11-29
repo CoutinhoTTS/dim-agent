@@ -290,27 +290,30 @@ async function syncProvider(provider, policy: ProviderPolicy, reasoningOff, patc
   }
   const models = new Map(upstream.map((model) => [model.id.trim(), model]))
   for (const modelId of policy.localModels ?? []) models.set(modelId, local(modelId))
+  for (const modelId of policy.mediaModels ?? []) {
+    models.set(modelId, mediaOverlay(id, local(modelId), models.get(modelId)))
+  }
+  const rows = carryCanonicalIds(id, [...models.values()], previous, kept)
+  const chatUnavailable = chatUnavailableIds(id, policy.chatUnavailable, rows.map((model) => model.id.trim()))
+  const supported = rows.filter((model) => !chatUnavailable.includes(model.id.trim()))
   let defaultModelId = provider.metadata.defaultModelId
   if (policy.keepDefaultModel) {
     if (!models.has(defaultModelId)) {
       throw new Error(`Provider ${id}: local defaultModelId ${defaultModelId} is missing from merged models`)
     }
+    if (chatUnavailable.includes(defaultModelId)) {
+      throw new Error(`Provider ${id}: chatUnavailable marks the kept default model ${defaultModelId}`)
+    }
   } else {
-    defaultModelId = resolveDefaultModelId([...models.values()]) || undefined
+    defaultModelId = resolveDefaultModelId(supported) || undefined
     if (defaultModelId === undefined) delete raw.defaultModelId
     else raw.defaultModelId = defaultModelId
   }
-
-  for (const modelId of policy.mediaModels ?? []) {
-    models.set(modelId, mediaOverlay(id, local(modelId), models.get(modelId)))
-  }
-  const rows = carryCanonicalIds(id, [...models.values()], previous, kept)
   const metadata = { ...provider.metadata, defaultModelId, raw }
   if (defaultModelId === undefined) delete metadata.defaultModelId
   const vendorNamespace = normalizeString(policy.vendorNamespace)
   if (vendorNamespace === undefined) delete metadata.vendorNamespace
   else metadata.vendorNamespace = vendorNamespace
-  const chatUnavailable = chatUnavailableIds(id, policy.chatUnavailable, rows.map((model) => model.id.trim()))
   if (chatUnavailable.length === 0) delete metadata.chatUnavailable
   else metadata.chatUnavailable = chatUnavailable
   const result = { ...provider, models: applyReasoningOffOverrides(id, rows, reasoningOff).map(toCatalogModel), metadata }
@@ -969,6 +972,9 @@ function validateChatUnavailableMarker(id, metadata, models) {
     if (!models.some((model) => model.modelId === modelId)) {
       throw new Error(`Provider ${id}: chatUnavailable names missing model ${modelId}`)
     }
+  }
+  if (metadata.defaultModelId !== undefined && ids.includes(metadata.defaultModelId)) {
+    throw new Error(`Provider ${id}: defaultModelId ${metadata.defaultModelId} is chat-unavailable`)
   }
 }
 

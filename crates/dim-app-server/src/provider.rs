@@ -1262,16 +1262,18 @@ fn static_models(
     static_models_from_entries(record, account_available, entries, &chat_unavailable)
 }
 
-/// The bundled route's chat statement, for a builtin record only. A record the
-/// user created is its own route, with its own discovered models, so it has no
-/// such statement even when it reuses a bundled provider id.
+/// The bundled route's chat statement, for a builtin record only, and only
+/// while that record still points at the bundled destination. A record the
+/// user created or re-pointed is its own route, with its own discovered
+/// models, so it has no such statement even when it reuses a bundled provider
+/// id or a bundled model id.
 fn bundled_chat_unavailable(
     bundled: &BundledCatalog,
     provider_id: &str,
     record: &StaticProviderRecord,
 ) -> BTreeSet<String> {
     if record.kind == StaticRecordKind::Builtin {
-        bundled.chat_unavailable(provider_id)
+        bundled.chat_unavailable(provider_id, &record.base_url)
     } else {
         BTreeSet::new()
     }
@@ -3321,8 +3323,25 @@ impl ResolveModelConnection for ProductResolver {
                         "Temporary model connection identity does not match request",
                     ));
                 }
+                // A stored binding keeps its own destination, but it cannot
+                // carry a model the bundled route refuses when that binding is
+                // still the bundled destination. A binding to another
+                // destination is the route the user configured, so it is
+                // allowed.
+                let connection = self.0.startup_connection(source)?;
+                if let Some(logical) = scoped_routes::logical_provider(request.metadata.as_ref())
+                    && self
+                        .0
+                        .bundled
+                        .chat_unavailable(logical, &source.base_url)
+                        .contains(&request.model_id)
+                {
+                    return Err(failure(
+                        "Model is unavailable on this route; select a supported model or configure the destination as its own Provider",
+                    ));
+                }
                 return Ok(ResolvedModelConnection {
-                    connection: ModelConnection::Http(self.0.startup_connection(source)?),
+                    connection: ModelConnection::Http(connection),
                     recovery: None,
                     failure_policy: None,
                 });

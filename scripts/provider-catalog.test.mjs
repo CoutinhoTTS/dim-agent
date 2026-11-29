@@ -1016,3 +1016,82 @@ test("a sync emits a rule added after the committed marker", async (t) => {
   // The offline run now accepts the catalog and the policy as one statement.
   execFileSync(process.execPath, [script], { cwd, env });
 });
+
+test("a chat-unavailable rule moves the generated default to a supported row", async (t) => {
+  const { cwd, env, upstream } = await checkout(t);
+  const path = join(cwd, bundled);
+  const previous = JSON.parse(await readFile(path, "utf8"));
+  const openrouter = previous.providers.find((provider) => provider.providerId === "openrouter");
+  const defaultId = openrouter.metadata.defaultModelId;
+  const counterpart = "mistralai/mistral-small-2603";
+  const declared = await policies(cwd);
+  declared.openrouter.chatUnavailable = [{ ids: [defaultId], reason: "the would-be default is not served" }];
+  await writeFile(join(cwd, policy), JSON.stringify({ providers: declared }, null, 2));
+  const model = (id) => openrouter.models.find((entry) => entry.modelId === id).metadata.raw;
+  await writeFile(join(upstream, "openrouter.json"), JSON.stringify({
+    api: openrouter.metadata.raw.api,
+    models: [model(defaultId), model(counterpart)],
+  }));
+  execFileSync(process.execPath, [script, "--sync", "openrouter"], { cwd, env });
+
+  const synced = JSON.parse(await readFile(path, "utf8"))
+    .providers.find((provider) => provider.providerId === "openrouter");
+  assert.deepEqual(synced.metadata.chatUnavailable, [defaultId]);
+  assert.equal(synced.metadata.defaultModelId, counterpart);
+  assert.equal(synced.metadata.chatUnavailable.includes(synced.metadata.defaultModelId), false);
+  execFileSync(process.execPath, [script], { cwd, env });
+});
+
+test("a route with no supported row leaves the generated default unset", async (t) => {
+  const { cwd, env, upstream } = await checkout(t);
+  const path = join(cwd, bundled);
+  const previous = JSON.parse(await readFile(path, "utf8"));
+  const huggingface = previous.providers.find((provider) => provider.providerId === "huggingface");
+  const declared = await policies(cwd);
+  declared.huggingface.chatUnavailable = [{ patterns: [".*"], reason: "the fixture route serves no row" }];
+  await writeFile(join(cwd, policy), JSON.stringify({ providers: declared }, null, 2));
+  await writeFile(join(upstream, "huggingface.json"), JSON.stringify({
+    api: huggingface.metadata.raw.api,
+    models: huggingface.models.map((model) => model.metadata.raw),
+  }));
+  execFileSync(process.execPath, [script, "--sync", "huggingface"], { cwd, env });
+
+  const synced = JSON.parse(await readFile(path, "utf8"))
+    .providers.find((provider) => provider.providerId === "huggingface");
+  assert.equal(synced.metadata.defaultModelId, undefined);
+  assert.equal(synced.metadata.chatUnavailable.length, synced.models.length);
+  execFileSync(process.execPath, [script], { cwd, env });
+});
+
+test("a kept default the policy marks fails the run by name", async (t) => {
+  const { cwd, env, upstream } = await checkout(t);
+  const path = join(cwd, bundled);
+  const original = await readFile(path, "utf8");
+  const previous = JSON.parse(original);
+  const deepseek = previous.providers.find((provider) => provider.providerId === "deepseek");
+  const defaultId = deepseek.metadata.defaultModelId;
+  const declared = await policies(cwd);
+  assert.equal(declared.deepseek.keepDefaultModel, true);
+  declared.deepseek.chatUnavailable = [{ ids: [defaultId], reason: "the kept default is not served" }];
+  await writeFile(join(cwd, policy), JSON.stringify({ providers: declared }, null, 2));
+  await writeFile(join(upstream, "deepseek.json"), JSON.stringify({
+    api: deepseek.metadata.raw.api,
+    models: deepseek.models.map((model) => model.metadata.raw),
+  }));
+  const failed = spawnSync(process.execPath, [script, "--sync", "deepseek"], { cwd, env, encoding: "utf8" });
+  assert.equal(failed.status, 1);
+  assert.match(failed.stderr, /Provider deepseek: chatUnavailable marks the kept default model deepseek-flash/);
+  assert.equal(await readFile(path, "utf8"), original);
+});
+
+test("an offline catalog whose default is chat-unavailable fails", async (t) => {
+  const { cwd, env } = await checkout(t);
+  const path = join(cwd, bundled);
+  const catalog = JSON.parse(await readFile(path, "utf8"));
+  const openrouter = catalog.providers.find((provider) => provider.providerId === "openrouter");
+  openrouter.metadata.defaultModelId = openrouter.metadata.chatUnavailable[0];
+  await writeFile(path, JSON.stringify(catalog, null, 2));
+  const failed = spawnSync(process.execPath, [script], { cwd, env, encoding: "utf8" });
+  assert.equal(failed.status, 1);
+  assert.match(failed.stderr, /Provider openrouter: defaultModelId .* is chat-unavailable/);
+});

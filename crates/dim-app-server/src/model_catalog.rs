@@ -286,10 +286,11 @@ pub(crate) struct CatalogMetadata {
     /// sync policy so the rows of a vendor provider can be told apart.
     vendor_namespace: Option<String>,
     pub(crate) raw: Option<CatalogRawMetadata>,
-    /// Model ids this provider's bundled route does not serve for chat. The
-    /// bundled catalog still discovers them; this statement is what its chat
-    /// selection refuses. A route the user configures as its own provider
-    /// record has no such statement.
+    /// Model ids this provider's bundled destination does not serve for chat.
+    /// The bundled catalog still discovers them; this statement is what its
+    /// chat selection refuses. It applies only while a builtin record points at
+    /// the bundled destination: a re-pointed record or a separately configured
+    /// Provider follows its own route.
     #[serde(default)]
     chat_unavailable: BTreeSet<String>,
 }
@@ -384,6 +385,13 @@ pub struct BundledCatalog {
     providers: Vec<CatalogProvider>,
     by_provider: HashMap<String, usize>,
     ids: id::IdIndex,
+}
+
+/// Whether a configured or bound base URL names the bundled route. A trailing
+/// slash is the spelling difference between the catalog and a stored value,
+/// not another route.
+fn same_destination(configured: &str, bundled: Option<&str>) -> bool {
+    bundled.is_some_and(|bundled| configured.trim_end_matches('/') == bundled.trim_end_matches('/'))
 }
 
 impl BundledCatalog {
@@ -548,11 +556,22 @@ impl BundledCatalog {
     }
 
     /// The model ids this provider's bundled route does not serve for chat,
-    /// as its provider metadata states them. Empty when it states none, which
-    /// every provider a user configured separately does.
-    pub(crate) fn chat_unavailable(&self, provider_id: &str) -> BTreeSet<String> {
-        self.provider_header(provider_id)
-            .and_then(|provider| provider.metadata)
+    /// as its provider metadata states them. Empty when it states none or when
+    /// `destination` is not the bundled route: a record pointed at another
+    /// destination follows that route's own catalog.
+    pub(crate) fn chat_unavailable(
+        &self,
+        provider_id: &str,
+        destination: &str,
+    ) -> BTreeSet<String> {
+        let Some(provider) = self.provider_header(provider_id) else {
+            return BTreeSet::new();
+        };
+        if !same_destination(destination, provider.default_base_url.as_deref()) {
+            return BTreeSet::new();
+        }
+        provider
+            .metadata
             .map(|metadata| metadata.chat_unavailable)
             .unwrap_or_default()
     }
