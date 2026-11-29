@@ -1132,7 +1132,7 @@ export type TaskError =
   | /** Required task facts could not be read. */ { read: [] }
   | /** No matching task or live output on this branch. */ "unknown"
   | /** This instance was unloaded. */ "closed"
-  | /** The stop is pending: the owner has not confirmed the task's release, so the task is still running and its terminal will follow. */ "running"
+  | /** The stop is pending: the owner has not confirmed the task's release, so the task is still running; a later stop reads its result. */ "running"
 
 /**
  * One page of a task's registered output file, as
