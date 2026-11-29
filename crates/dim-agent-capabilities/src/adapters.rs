@@ -15,12 +15,24 @@ pub struct EchoModel;
 impl EchoModel {
     /// Selects the latest mock command or tool result, skipping runtime state and rules.
     pub fn last_message(request: &ModelRequest) -> Option<&Message> {
+        let operator = request
+            .metadata
+            .as_ref()
+            .and_then(|metadata| metadata.operator_message);
         request
             .messages
             .iter()
+            .enumerate()
             .rev()
-            .map(AsRef::as_ref)
-            .find(|message| !crate::context_block::is_runtime_message(message))
+            .find_map(|(index, message)| {
+                let runtime = match &message.content {
+                    MessageContent::Text(text) => crate::context_block::is_state_or_rule(text),
+                    MessageContent::Parts(parts) => matches!(parts.as_slice(),
+                    [MessagePart::Text {text,..}] if crate::context_block::is_state_or_rule(text)),
+                };
+                (Some(index) == operator || message.role != Role::User || !runtime)
+                    .then_some(message.as_ref())
+            })
     }
 }
 impl ModelDriver for EchoModel {

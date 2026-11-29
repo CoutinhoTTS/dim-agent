@@ -161,7 +161,8 @@ message, and a failed result's text starts with
 carries no field which reports the outcome.
 
 The newest operator message has first claim on the selected model's image count
-and encoded-byte budget, including across later state and rule updates. Earlier messages and tool results use the remaining space,
+and encoded-byte budget, including across later state, rule and branch updates. History projection identifies
+the operator from the adopted input, even when their text quotes a runtime update. Earlier messages and tool results use the remaining space,
 newest message first. Each sendable image that fits travels as pixels. Excess
 history travels as its content reference in the same position. The Timeline
 retains the original blocks, including images from a failed turn.
@@ -169,8 +170,8 @@ retains the original blocks, including images from a failed turn.
 On submission, the App Server checks the owned file lengths before adopting
 a batch whose images alone would exceed a known limit. This counts base64
 padding and repeated occurrences of formats the selected destination sends as
-pixels. When a compatible route's preset changes that decision, submission
-checks the resolved destination before refusing the batch. The final HTTP encoder measures the entire
+pixels. Submission reads the protocol and compatible preset from the selected route's
+configuration. Credential acquisition belongs to the later model call. The final HTTP encoder measures the entire
 body, including framing, text and tools. See [ModelProvider](../../architecture/rust-agent/plugins/ModelProvider.md).
 
 ### File import and read

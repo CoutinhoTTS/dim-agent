@@ -1277,8 +1277,12 @@ impl AgentLoop {
                         settings
                     }
                 };
-                settings.metadata.get_or_insert_default().session_id =
-                    Some(owner.session_id.clone());
+                let metadata = settings.metadata.get_or_insert_default();
+                metadata.session_id = Some(owner.session_id.clone());
+                metadata.operator_message = match entries.iter().rposition(|entry| entry.operator) {
+                    Some(index) => Some(history.len() - entries.len() + index),
+                    None => streamed.pinned_operator(&owner.timeline, through).await?,
+                };
                 Ok((ContextPrepareData {
                     turn_id: turn_id.clone(),
                     request_id: request_id.clone(),

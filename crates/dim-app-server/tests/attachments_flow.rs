@@ -106,7 +106,7 @@ async fn launch(home: &Home, native: bool) -> RunningServer {
                 "defaultModel": {"providerId": "local", "modelId": "scripted"},
                 "providers": [
                     {"id": "local", "kind": "openai-compatible", "baseUrl": "http://127.0.0.1:1/v1", "models": [model]},
-                    {"id": "restricted", "kind": "openai-compatible", "compatible": {"preset": "xai"}, "baseUrl": "http://127.0.0.1:1/v1", "models": [model]}
+                    {"id": "restricted", "kind": "openai-compatible", "apiKeyEnv": "DIM_TEST_MISSING_IMAGE_CREDENTIAL", "compatible": {"preset": "xai"}, "baseUrl": "http://127.0.0.1:1/v1", "models": [model]}
                 ]
             }))
             .unwrap(),

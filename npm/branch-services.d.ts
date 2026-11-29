@@ -775,6 +775,8 @@ export type ModelStartup = {
 }
 
 export type RequestMetadata = {
+  /** Zero-based position of the newest operator input in the projected messages. */
+  operatorMessage?: number | bigint | null
   sessionId?: string | null
   runId?: string | null
   traceId?: string | null

@@ -1928,6 +1928,19 @@ fn project(
     kept: &[HistoryEntry],
 ) -> Arc<ModelRequest> {
     let mut result = (**request).clone();
+    if let Some(metadata) = &mut result.metadata {
+        let prior = metadata
+            .operator_message
+            .and_then(|index| request.messages.get(index));
+        metadata.operator_message = kept
+            .iter()
+            .rposition(|entry| entry.operator)
+            .map(|index| replacement.len() + baseline.len() + index)
+            .or_else(|| {
+                prior
+                    .and_then(|message| replacement.iter().rposition(|pin| pin == message.as_ref()))
+            });
+    }
     result.messages = replacement
         .iter()
         .cloned()

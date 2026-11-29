@@ -1030,6 +1030,9 @@ pub enum SystemPrompt {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct RequestMetadata {
+    /// Zero-based position of the newest operator input in the projected messages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operator_message: Option<usize>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",

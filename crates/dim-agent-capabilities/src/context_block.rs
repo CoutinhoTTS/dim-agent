@@ -13,17 +13,6 @@ pub fn is_state_or_rule(text: &str) -> bool {
     .any(|(start, end)| text.starts_with(start) && text.ends_with(end))
 }
 
-pub(crate) fn is_runtime_message(message: &Message) -> bool {
-    message.role == Role::User
-        && match &message.content {
-            MessageContent::Text(text) => is_state_or_rule(text),
-            MessageContent::Parts(parts) => !parts.is_empty()
-                && parts.iter().all(
-                    |part| matches!(part, MessagePart::Text {text, ..} if is_state_or_rule(text)),
-                ),
-        }
-}
-
 /// A raw input block carrying `text`, optionally in effect under `key`.
 pub fn raw(text: String, key: Option<String>) -> InputBlock {
     InputBlock::Raw {

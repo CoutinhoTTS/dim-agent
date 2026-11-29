@@ -1,6 +1,6 @@
 use super::*;
 use crate::tree_protocol as wire;
-use dim_agent_capabilities::images::{ImageDestination, RequestImageBudget};
+use dim_agent_capabilities::images::RequestImageBudget;
 use dim_agent_capabilities::input_queue::{
     CheckInterrupted, SubmitCheckRequest, SubmitChecks, SubmitDecision, SubmitEntry, append_blocks,
 };
@@ -102,10 +102,12 @@ impl Connection {
             if count > 20 {
                 return Err(RpcError::invalid("At most 20 images may be submitted"));
             }
-            let protocol = metadata
-                .and_then(|m| m.startup.as_ref()?.connection.as_ref())
-                .map(|c| c.api_format)
-                .or_else(|| crate::provider::provider_protocol(metadata));
+            let destination = rpc
+                .config
+                .model_catalog
+                .as_ref()
+                .and_then(|models| models.image_destination(provider_id, model_id))
+                .unwrap_or_else(|| crate::provider::image_destination(provider_id, metadata));
             let vision = snapshot.is_none_or(|snapshot| snapshot.capabilities.vision);
             let limits = snapshot.and_then(|snapshot| snapshot.capabilities.input_limits);
             let mut images = Vec::with_capacity(count);
@@ -143,12 +145,9 @@ impl Connection {
                     }
                 }
             }
-            let budget = || RequestImageBudget::new(limits);
-            let destination = ImageDestination {
-                protocol,
-                preset: None,
-            };
-            if let Err(error) = budget().check_submission(&images, destination) {
+            if let Err(error) =
+                RequestImageBudget::new(limits).check_submission(&images, destination)
+            {
                 if let Some(id) = &data.submission_id {
                     let line = self.line_ended_aware(&session, &branch)?;
                     let context = line.context();
@@ -165,34 +164,7 @@ impl Connection {
                         }));
                     }
                 }
-                if matches!(
-                    protocol,
-                    None | Some(dim_agent_types::ModelProtocol::OpenaiCompatible)
-                ) && images
-                    .iter()
-                    .any(|(format, _)| matches!(*format, "image/webp" | "image/gif"))
-                    && let Some(resolver) =
-                        rpc.ctx
-                            .get::<dim_agent_capabilities::host::ProviderConnectionResolver>()
-                {
-                    let mut request =
-                        dim_agent_types::ModelRequest::new(provider_id, model_id, Vec::new());
-                    request.capability_snapshot = snapshot.cloned();
-                    let mut meta = metadata.cloned().unwrap_or_default();
-                    meta.session_id = Some(params.session_id.clone());
-                    request.metadata = Some(meta);
-                    let resolved = resolver
-                        .0
-                        .resolve(Arc::new(request), rpc.unloading.child_token())
-                        .await
-                        .map_err(|error| RpcError::invalid(error.to_string()))?;
-                    let destination = resolved.connection.image_destination();
-                    budget()
-                        .check_submission(&images, destination)
-                        .map_err(|error| RpcError::invalid(error.to_string()))?;
-                } else {
-                    return Err(RpcError::invalid(error.to_string()));
-                }
+                return Err(RpcError::invalid(error.to_string()));
             }
         }
         let checked = self

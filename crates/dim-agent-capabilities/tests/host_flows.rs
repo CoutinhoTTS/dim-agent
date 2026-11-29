@@ -5207,12 +5207,37 @@ async fn a_compatible_xai_request_turns_an_unsupported_image_into_its_reference(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_environment_append_keeps_the_operator_image_required_at_the_tool_boundary() {
+async fn runtime_updates_preserve_the_operator_image_on_a_tool_follow_up_and_retry() {
+    struct LimitedFollowUp(Arc<Mutex<Vec<Arc<ModelRequest>>>>);
+    impl ModelDriver for LimitedFollowUp {
+        fn invoke(
+            &self,
+            request: Arc<ModelRequest>,
+            connection: ModelConnection,
+            cancel: CancellationToken,
+        ) -> HostFuture<'_, ModelStream> {
+            self.0.lock().unwrap().push(request.clone());
+            if request
+                .messages
+                .iter()
+                .any(|message| message.role == Role::ToolResult)
+                && sent_image_sources(&request).len() > 1
+            {
+                return Box::pin(async {
+                    Err(HostError::classified(
+                        HostErrorKind::RequestTooLarge,
+                        "fixture payload limit",
+                    ))
+                });
+            }
+            EchoModel.invoke(request, connection, cancel)
+        }
+    }
     let requests = Arc::new(Mutex::new(Vec::new()));
     let entered = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
     let agent = MinimalHost::start(&builder(
-        Arc::new(RecordingModel(requests.clone())),
+        Arc::new(LimitedFollowUp(requests.clone())),
         Arc::new(BoundaryTools {
             entered: entered.clone(),
             release: release.clone(),
@@ -5227,7 +5252,7 @@ async fn an_environment_append_keeps_the_operator_image_required_at_the_tool_bou
         .unwrap()
         .capabilities
         .input_limits = Some(ModelInputLimits {
-        max_images: std::num::NonZeroU32::new(1),
+        max_images: std::num::NonZeroU32::new(2),
         ..Default::default()
     });
     let session = agent
@@ -5272,27 +5297,66 @@ async fn an_environment_append_keeps_the_operator_image_required_at_the_tool_bou
         .await
         .unwrap();
     let state = r#"<dim-state source="environment">changed</dim-state>"#;
-    session
+    let branch =
+        r#"<dim-branch-parent branch="main" head="8" after="7">changed</dim-branch-parent>"#;
+    let appended = session
         .input(
             InputMessageData {
                 mode: Some(InputMode::Append),
-                blocks: vec![dim_agent_capabilities::context_block::raw(
-                    state.into(),
-                    None,
-                )],
+                blocks: [state, branch]
+                    .into_iter()
+                    .map(|text| dim_agent_capabilities::context_block::raw(text.into(), None))
+                    .collect(),
                 ..Default::default()
             },
             "main",
         )
         .await
         .unwrap();
+    let mut dispatch = session.dispatch_watch("main").unwrap();
+    tokio::time::timeout(FLOW_GUARD, async {
+        loop {
+            let events = chain_events(&session, "main", ..).await.unwrap();
+            if events.iter().any(|event| {
+                matches!(&event.kind, EventKind::InputApplied(data) if data.input_id == appended.id)
+                    && dispatch.borrow().sequence >= event.sequence
+            }) {
+                break;
+            }
+            dispatch.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("the runtime input is applied before the tool finishes");
     release.notify_one();
     session.idle("main").await.unwrap();
-    let follow_up = requests.lock().unwrap().last().unwrap().clone();
+    let attempts: Vec<_> = requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|request| {
+            request
+                .messages
+                .iter()
+                .any(|message| message.role == Role::ToolResult)
+        })
+        .cloned()
+        .collect();
+    let [first, follow_up] = attempts.as_slice() else {
+        panic!("expected two attempts, got {}", attempts.len())
+    };
+    let images = sent_image_sources(first);
+    assert_eq!(images.len(), 2);
     assert!(
-        sent_parts(&follow_up).iter().any(|text| text == state),
+        images
+            .iter()
+            .any(|source| source.data.as_deref() == Some("bmV3"))
+    );
+    assert!(sent_parts(follow_up).iter().any(|text| text == branch));
+    assert!(
+        sent_parts(follow_up).iter().any(|text| text == state),
         "{:?}",
-        sent_parts(&follow_up)
+        sent_parts(follow_up)
     );
     assert!(
         follow_up
@@ -5301,15 +5365,28 @@ async fn an_environment_append_keeps_the_operator_image_required_at_the_tool_bou
             .any(|m| m.role == Role::ToolResult)
     );
     assert!(
-        sent_texts(&follow_up)
+        sent_texts(follow_up)
             .iter()
             .any(|text| text == TOOL_IMAGE_REFERENCE),
         "{:?}",
-        sent_texts(&follow_up)
+        sent_texts(follow_up)
     );
-    let images = sent_image_sources(&follow_up);
+    let images = sent_image_sources(follow_up);
     assert_eq!(images.len(), 1);
     assert_eq!(images[0].data.as_deref(), Some("bmV3"));
+    session
+        .input(InputMessageData::text(state, None), "main")
+        .await
+        .unwrap();
+    session.idle("main").await.unwrap();
+    let quoted = requests.lock().unwrap().last().unwrap().clone();
+    let current = quoted.metadata.as_ref().unwrap().operator_message.unwrap();
+    assert_eq!(
+        quoted.messages[current].as_ref(),
+        &Message::text(Role::User, state)
+    );
+    assert_eq!(quoted.messages.len() - 1, current);
+    assert!(sent_image_sources(&quoted).is_empty());
     agent.close().await.unwrap();
 }
 

@@ -3772,6 +3772,23 @@ impl DynPlugin for ProviderPlugin {
     }
 }
 
+pub(crate) fn image_destination(
+    provider_id: &str,
+    metadata: Option<&dim_agent_types::RequestMetadata>,
+) -> dim_agent_capabilities::images::ImageDestination<'static> {
+    let provider_id = scoped_routes::logical_provider(metadata).unwrap_or(provider_id);
+    let preset = match provider_id {
+        "xai" | "grok-build" => Some("xai"),
+        _ => None,
+    };
+    let protocol = metadata
+        .and_then(|m| m.startup.as_ref()?.connection.as_ref())
+        .map(|source| source.api_format)
+        .or_else(|| provider_protocol(metadata))
+        .or_else(|| preset.map(|_| ModelProtocol::OpenaiCompatible));
+    dim_agent_capabilities::images::ImageDestination { protocol, preset }
+}
+
 /// The model protocol recorded on an adopted selection, when it carries a
 /// readable one. For readback only: the route guards compare the recorded
 /// value itself, so an unreadable one is rejected rather than ignored.
