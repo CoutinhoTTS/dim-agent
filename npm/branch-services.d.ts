@@ -459,9 +459,6 @@ export type OutputTail = {
 /** Process facts and the source of the exec shell preference. */
 export interface HostPlatform {
   /**
-   * [`Self::spawn`] with `stdin` written to the child's standard input,
-   * which then closes. A child that exits before reading it does not fail
-   * the start.
    * Runs one confined helper and returns its bounded result.
    * @throws {HostPlatformErrorThrown}
    */
@@ -571,6 +568,55 @@ export interface HostPlatform {
    * Other shells fall back per the platform rules.
    */
   persistentShell(): Promise<ShellStatus>
+}
+
+export type ShellChoice = {
+  executablePath: string
+  name: string
+}
+
+export type ExecShellSettings = {
+  revision: string
+  executablePath?: string | null
+  shells: ShellChoice[]
+  configError?: string | null
+}
+
+export type ExecShellSettingsError =
+  | { code: "invalid"; message: string }
+  | { code: "conflict" }
+  | { code: "unavailable" }
+  | { code: "storage"; message: string }
+
+/**
+ * What `execShellSettingsHost.update` selects. An absent `executablePath`
+ * restores automatic detection.
+ */
+export type UpdateExecShellSettings = {
+  expectedRevision: string
+  executablePath?: string | null
+}
+
+/**
+ * The `execShellSettingsHost` face: `read` and `update` are its operations,
+ * served under the name for any language and called directly by a Rust reader
+ * through the binding that holds it. It owns the persisted shell preference
+ * and no process.
+ */
+export interface ExecShellSettingsHost {
+  /**
+   * Reads the persisted preference and detected choices without changing
+   * running shells.
+   * @throws {ExecShellSettingsErrorThrown}
+   */
+  read(cancelled: () => void | Promise<void>): Promise<ExecShellSettings>
+  /**
+   * Atomically selects an available shell, or automatic detection when the
+   * path is absent. New invocations read this preference; existing processes
+   * keep their shell.
+   * @throws {ExecShellSettingsErrorThrown}
+   */
+  update(request: UpdateExecShellSettings, cancelled: () => void | Promise<void>): Promise<ExecShellSettings>
 }
 
 export type ImageSourceType = "base64" | "url" | "file"
@@ -1992,6 +2038,9 @@ export type ApprovalRespondErrorThrown = RustError<"ApprovalRespondError", "Unkn
 /** What a method returning `Err(Error)` throws. */
 export type ErrorThrown = RustError<"Error", string, undefined>
 
+/** What a method returning `Err(ExecShellSettingsError)` throws. */
+export type ExecShellSettingsErrorThrown = RustError<"ExecShellSettingsError", "invalid" | "conflict" | "unavailable" | "storage", ExecShellSettingsError>
+
 /** What a method returning `Err(HostError)` throws. */
 export type HostErrorThrown = RustError<"HostError", "Failed" | "Cancelled", undefined>
 
@@ -2051,6 +2100,7 @@ export interface Services {
   credentialVariablesHost: CredentialVariablesHost
   toolHost: ToolHost
   hostPlatform: HostPlatform
+  execShellSettingsHost: ExecShellSettingsHost
   inputQueue: InputQueue
   reservedMethods: ReservedMethods
   permission: Permission

@@ -1,25 +1,28 @@
 use crate::{methods::ManagementMethods, protocol::Empty};
 use dim_agent_capabilities::{
-    host_platform::{ExecShellSettingsError, ExecShellSettingsHost},
+    host_platform::{ExecShellSettingsError, ExecShellSettingsHost, UpdateExecShellSettings},
     methods::{Interruption, MethodCall, MethodDecl, RpcError, params, reply},
 };
 use dim_agent_runtime::Names;
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
-use serde::Deserialize;
 use std::sync::Arc;
+use tokio_util::sync::CancellationToken;
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct UpdateShell {
-    expected_revision: String,
-    #[serde(default, deserialize_with = "crate::protocol::optional_non_null")]
-    executable_path: Option<String>,
+fn cancelled_fn(token: &CancellationToken) -> dim_agent_capabilities::host::CancelledFn {
+    let token = token.clone();
+    Arc::new(move || {
+        let token = token.clone();
+        Box::pin(async move {
+            token.cancelled().await;
+            Ok(())
+        })
+    })
 }
 
 fn shell_failed(error: ExecShellSettingsError) -> RpcError {
     match error {
-        ExecShellSettingsError::Invalid(reason) => RpcError::invalid(reason),
+        ExecShellSettingsError::Invalid { message } => RpcError::invalid(message),
         ExecShellSettingsError::Conflict => {
             RpcError::app(-32000, "exec_shell_conflict", error.to_string())
         }
@@ -72,13 +75,18 @@ impl DynPlugin for ExecShellSettingsPlugin {
                         match method.as_str() {
                             "host.exec_shell.get" => {
                                 let _: Empty = params(value)?;
-                                reply(settings.read(&stopping).await.map_err(shell_failed)?)
-                            }
-                            "host.exec_shell.update" => {
-                                let p: UpdateShell = params(value)?;
                                 reply(
                                     settings
-                                        .update(&p.expected_revision, p.executable_path, &stopping)
+                                        .read(cancelled_fn(&stopping))
+                                        .await
+                                        .map_err(shell_failed)?,
+                                )
+                            }
+                            "host.exec_shell.update" => {
+                                let p: UpdateExecShellSettings = params(value)?;
+                                reply(
+                                    settings
+                                        .update(p, cancelled_fn(&stopping))
                                         .await
                                         .map_err(shell_failed)?,
                                 )

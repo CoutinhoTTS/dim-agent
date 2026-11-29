@@ -280,7 +280,7 @@ reply and recorded input: the last 2000 lines within 50 KiB, from all output
 | Item | Rule |
 | --- | --- |
 | Host | `P:HostPlatform`, the one WorkspaceTools uses |
-| Command | The S7 builder's `ProcessSpec` for `command` in the Session's `cwd`: shell, flags, forced environment and runtime `PATH` prefix exactly as `exec` builds them (A2) |
+| Command | `HostPlatform::spawn` with the shell command and the Session's `cwd`; the host builds shell, flags, forced environment and runtime `PATH` prefix exactly as `exec` does (A2) |
 | Process | A fresh process per run (A3); stdin is null, so interactive programs see EOF |
 | Environment | The service's, with `exec`'s forced variables; never the client's |
 | Timeout | None; the run ends on its own, on `shell.stop`, or with the Session part |
@@ -332,12 +332,12 @@ One input written with `Branch::input` on `branchId`:
 | Start | Parse the params (`invalid_params`); admit (below); resolve the branch through `S:TreeCommands`; wait out the preparation hook until the call's token fires; then, under the registry lock in one step, admit again, take the Session hold and register the run with its hold, and start its task in the generation's task tracker, not in the call. The task starts the host process (`spawn`; `spawn_failed`) after the lock is released; a failed start withdraws the entry. A `runId` counts as used once its process has spawned or a stop that came first ended it, so a refused start leaves it free |
 | Admission | Refuses, in this order: an interrupted call (`operation_interrupted`), an unloading generation (`service_reloading`), a closing Session (`session_closed`), a registered run (`shell_busy`), a used `runId` (`duplicate_run`). The second admission then consumes a stop remembered for the `runId`: nothing starts and the reply is `{runId, status: "stopped", output: "", truncated: false, durationMs: 0}`, with nothing recorded and no span. Otherwise it takes the Session hold: `None` once the Session is closing or an idle release has been decided, which refuses the run `session_closed` and leaves its `runId` unused |
 | Hold | One `SessionLifecycle::take_hold()` per run, kept in its registry entry. The task drops it as it removes the run from the registry, after the run's last fact (Write below, the exit for `private`, or termination) and before `shell.stop` or the reply sees the end. While it is held, `Session::unload_if_idle()` refuses; a Session close ignores it (idle unload §5.1) |
-| Run | The task owns the process tree. It reads both pipes, sends capped progress (A.1), keeps the bounded tail, and waits for the exit, `shell.stop`, `SessionLifecycle::closing()` or the generation's cancellation |
+| Run | The task owns a host task id. It reads the paged output from a cursor, sends capped progress (A.1), and waits for the host task to end, `shell.stop`, `SessionLifecycle::closing()` or the generation's cancellation; it then settles the host task |
 | Call | The `shell.run` handler waits for the run's result or the call's cancellation token, whichever comes first. On the token it returns at once and the run is left untouched (Two cancellations below) |
-| Stop | `terminate` the tree, then status `stopped` with the output read so far. A stop that finds neither a running run nor a used run with its `runId` is remembered for this generation, for that run's second admission |
+| Stop | `kill` the host task, wait for its terminal, then status `stopped` with the bounded preview. A stop that finds neither a running run nor a used run with its `runId` is remembered for this generation, for that run's second admission |
 | Write (`record`) | Once, after the process has ended and its output has been read, unless the Session part is ending: `Branch::input` validates at the boundary and appends. The committed sequence is `recorded.sequence`; a rejection is `recorded.error`. Never retried; the command never runs again. The ending check is the decision, and no await follows it before the write: a run the Session part ended never writes, while a Session that starts closing right after the check gets the input like any input sent just before its close, which the branch refuses once its own close has started (`recorded.error`) |
 | Consumption | InputQueue `input/applied {mode: append}`; Loop `input/consumed` with the next model request |
-| Session part ends | Terminate the tree, write nothing, reply `operation_interrupted`; the `ctx.effect` disposer waits for the run task |
+| Session part ends | Kill and settle the host task, write nothing, reply `operation_interrupted`; the `ctx.effect` disposer waits for the run task |
 
 **Two cancellations.** They differ in what they end:
 

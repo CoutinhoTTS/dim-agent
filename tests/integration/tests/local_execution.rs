@@ -11,16 +11,16 @@ use dim_agent_capabilities::{
     history::HistoryRenderer,
     host::*,
     host_platform::{
-        EXEC_SHELL_CONFIG_INVALID, EXEC_SHELL_UNAVAILABLE, ExecShellRuntime, HostFacts,
-        HostPlatform, HostPlatformConfig, HostPlatformPlugin, OutputEncoding, ShellEdition,
-        ShellSource, ShellStatus, resolve_shell, testing as platform_testing,
+        Decoder, EXEC_SHELL_CONFIG_INVALID, EXEC_SHELL_UNAVAILABLE, ExecShellRuntime, HostFacts,
+        HostPlatform, HostPlatformConfig, HostPlatformPlugin, OutputEncoding, OutputPageError,
+        ShellEdition, ShellSource, ShellStatus, resolve_shell, testing as platform_testing,
+        truncate_preview,
     },
     timeline_tree::TreeCommands,
     wait,
     workspace_tools::{
         self, WorkspaceToolsConfig,
         background::{BackgroundExec, WAKE_RESULT_TAG, WAKE_TASK_TAG, testing},
-        exec::{Decoder, truncate_preview},
     },
 };
 use dim_agent_runtime::testing::MinimalHost;
@@ -2092,7 +2092,7 @@ async fn idle_unload_waits_for_tasks_and_a_restart_wakes_for_every_unreported_en
             .unwrap()
             .output_page("exec-lost".into(), 0, 64)
             .await,
-        Err(workspace_tools::background::OutputPageError::Unavailable)
+        Err(OutputPageError::Unavailable)
     ));
     restored.idle("main").await.unwrap();
     let mut woken: Vec<_> = notifications(&local_events(&restored).await)
@@ -3117,7 +3117,7 @@ async fn background_exec_face_answers_as_the_typed_service() {
 
     assert!(matches!(
         background.output_page(task.clone(), 0, 0).await,
-        Err(workspace_tools::background::OutputPageError::InvalidLimit)
+        Err(OutputPageError::InvalidLimit)
     ));
     let error = face_error(
         &ctx,
@@ -3216,7 +3216,7 @@ async fn background_exec_face_answers_as_the_typed_service() {
 
     assert!(matches!(
         background.output_page("no-such-task".into(), 0, 64).await,
-        Err(workspace_tools::background::OutputPageError::Unknown)
+        Err(OutputPageError::Unknown)
     ));
     let error = face_error(
         &ctx,

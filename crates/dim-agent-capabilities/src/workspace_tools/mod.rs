@@ -540,21 +540,21 @@ impl DynPlugin for WorkspaceToolsPlugin {
                                 .output_page(task_id, cursor.unwrap_or(0), limit)
                                 .await
                                 .map_err(|error| match error {
-                                    background::OutputPageError::Unknown => RpcError::app(
+                                    crate::host_platform::OutputPageError::Unknown => RpcError::app(
                                         -32000,
                                         "exec_task_unknown",
                                         "No such task is known on this branch",
                                     ),
-                                    background::OutputPageError::Unavailable => RpcError::app(
+                                    crate::host_platform::OutputPageError::Unavailable => RpcError::app(
                                         -32000,
                                         "exec_output_unavailable",
                                         "The task's output file is no longer available; it was removed or its Session was deleted",
                                     ),
-                                    background::OutputPageError::Closed => RpcError::reloading(),
-                                    background::OutputPageError::InvalidLimit => {
+                                    crate::host_platform::OutputPageError::Closed => RpcError::reloading(),
+                                    crate::host_platform::OutputPageError::InvalidLimit => {
                                         RpcError::invalid("limit must be at least 1")
                                     }
-                                    background::OutputPageError::Read(error) => error.into(),
+                                    crate::host_platform::OutputPageError::Read(error) => error.into(),
                                 })?;
                             return reply(page);
                         }

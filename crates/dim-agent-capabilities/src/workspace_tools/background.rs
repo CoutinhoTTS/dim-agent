@@ -68,7 +68,7 @@ pub enum TaskError {
     Running,
 }
 
-pub use crate::host_platform::output::{OutputPage, OutputPageError};
+use crate::host_platform::{OutputPage, OutputPageError};
 
 /// Why waiting for a task's end answered nothing.
 #[derive(Debug, Clone, thiserror::Error, serde::Serialize)]

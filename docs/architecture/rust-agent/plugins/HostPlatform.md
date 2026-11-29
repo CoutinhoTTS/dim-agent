@@ -110,8 +110,8 @@ parent on Unix; it never reads ownership rows. SessionStore calls it during a
 delete after deciding with `session_output_owners` that no Session still needs
 the directory (ADR 013 D4). An absent directory counts as removed.
 
-`ExecShellSettingsHost`, provided by the HostPlatform part, owns the preference
-file: `read(cancel)` reads the current version-1 preference and detected shell
+`execShellSettingsHost` is a separate data face provided by the HostPlatform
+part; it owns the preference file: `read(cancel)` reads the current version-1 preference and detected shell
 choices, returning the byte revision, optional explicit executable and any parse
 error; `update(expected_revision, executable_path, cancel)` validates the
 selection with the same resolver used by execution, then replaces the preference

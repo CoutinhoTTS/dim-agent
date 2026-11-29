@@ -1,23 +1,49 @@
 use super::{ShellStatus, native, parse_preference, resolve_shell};
 use crate::file_storage::{FileStorage, FileStorageError};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{ffi::OsString, path::PathBuf, sync::Arc};
 use tokio_util::sync::CancellationToken;
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, serde::Serialize, thiserror::Error)]
+#[serde(tag = "code", rename_all = "snake_case")]
 pub enum ExecShellSettingsError {
-    #[error("{0}")]
-    Invalid(String),
+    #[error("{message}")]
+    Invalid { message: String },
     #[error("Execution shell preference changed; reload before saving")]
     Conflict,
     #[error("Execution shell settings are unavailable on this host")]
     Unavailable,
-    #[error(transparent)]
-    Storage(#[from] FileStorageError),
+    #[error("{message}")]
+    Storage { message: String },
 }
 
-#[derive(Clone, Debug, Serialize)]
+impl From<FileStorageError> for ExecShellSettingsError {
+    fn from(error: FileStorageError) -> Self {
+        Self::Storage {
+            message: error.to_string(),
+        }
+    }
+}
+
+/// What `execShellSettingsHost.update` selects. An absent `executablePath`
+/// restores automatic detection.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UpdateExecShellSettings {
+    pub expected_revision: String,
+    #[serde(default, deserialize_with = "optional_string_present")]
+    pub executable_path: Option<String>,
+}
+
+fn optional_string_present<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    String::deserialize(deserializer).map(Some)
+}
+
+#[derive(Clone, Debug, Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExecShellSettings {
     pub revision: String,
@@ -26,7 +52,7 @@ pub struct ExecShellSettings {
     pub config_error: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ShellChoice {
     pub executable_path: String,
@@ -52,13 +78,14 @@ fn optional_bytes(
     }
 }
 
-/// The owner of `exec-shell.json`: it reads the detected shells and the
-/// persisted preference, and writes the preference atomically. The App Server's
-/// `host.exec_shell.*` management methods serve it.
+/// The `execShellSettingsHost` face: `read` and `update` are its operations,
+/// served under the name for any language and called directly by a Rust reader
+/// through the binding that holds it. It owns the persisted shell preference
+/// and no process.
 #[derive(Clone)]
 pub struct ExecShellSettingsHost {
-    pub(crate) storage: Option<(Arc<FileStorage>, usize, PathBuf)>,
-    pub(crate) env: Vec<(OsString, OsString)>,
+    storage: Option<(Arc<FileStorage>, usize, PathBuf)>,
+    env: Vec<(OsString, OsString)>,
 }
 
 impl ExecShellSettingsHost {
@@ -99,19 +126,40 @@ impl ExecShellSettingsHost {
         })
     }
 
+    fn cancelled(
+        cancelled: crate::host::CancelledFn,
+    ) -> (CancellationToken, tokio::task::JoinHandle<()>) {
+        let token = CancellationToken::new();
+        let waiter = token.clone();
+        let handle = tokio::spawn(async move {
+            let _ = cancelled().await;
+            waiter.cancel();
+        });
+        (token, handle)
+    }
+}
+
+#[rutis::service]
+impl ExecShellSettingsHost {
     /// Reads the persisted preference and detected choices without changing
     /// running shells.
     pub async fn read(
         &self,
-        cancel: &CancellationToken,
+        cancelled: crate::host::CancelledFn,
     ) -> Result<ExecShellSettings, ExecShellSettingsError> {
         let (storage, root, relative) = self
             .storage
             .as_ref()
             .ok_or(ExecShellSettingsError::Unavailable)?;
+        let (cancel, waiter) = Self::cancelled(cancelled);
         let file = storage.path(*root, relative)?;
-        let bytes = optional_bytes(storage.read(&file, cancel).await)?;
-        self.shell_settings_snapshot(bytes.as_deref()).await
+        let bytes = optional_bytes(storage.read(&file, &cancel).await);
+        let result = match bytes {
+            Ok(bytes) => self.shell_settings_snapshot(bytes.as_deref()).await,
+            Err(error) => Err(error),
+        };
+        waiter.abort();
+        result
     }
 
     /// Atomically selects an available shell, or automatic detection when the
@@ -119,35 +167,39 @@ impl ExecShellSettingsHost {
     /// keep their shell.
     pub async fn update(
         &self,
-        expected_revision: &str,
-        executable_path: Option<String>,
-        cancel: &CancellationToken,
+        request: UpdateExecShellSettings,
+        cancelled: crate::host::CancelledFn,
     ) -> Result<ExecShellSettings, ExecShellSettingsError> {
         let (storage, root, relative) = self
             .storage
             .as_ref()
             .ok_or(ExecShellSettingsError::Unavailable)?;
-        let document = match executable_path {
+        let document = match request.executable_path {
             Some(path) => serde_json::json!({"version": 1, "executablePath": path}),
             None => serde_json::json!({"version": 1}),
         };
-        let bytes = serde_json::to_vec_pretty(&document).map_err(|_| {
-            ExecShellSettingsError::Invalid("Invalid execution shell preference".into())
-        })?;
+        let bytes =
+            serde_json::to_vec_pretty(&document).map_err(|_| ExecShellSettingsError::Invalid {
+                message: "Invalid execution shell preference".into(),
+            })?;
         match resolve_shell(Ok(Some(bytes.clone())), &self.env).await {
             ShellStatus::Available(_) => {}
             ShellStatus::Unavailable { reason, .. } => {
-                return Err(ExecShellSettingsError::Invalid(reason));
+                return Err(ExecShellSettingsError::Invalid { message: reason });
             }
         }
+        let (cancel, waiter) = Self::cancelled(cancelled);
         let file = storage.path(*root, relative)?;
-        let mut lease = storage.lock(&file, cancel).await?;
-        let current = optional_bytes(lease.read(cancel).await)?;
-        if revision(current.as_deref()) != expected_revision {
-            return Err(ExecShellSettingsError::Conflict);
-        }
-        let snapshot = self.shell_settings_snapshot(Some(&bytes)).await?;
-        lease.replace(bytes, None, cancel).await?;
-        Ok(snapshot)
+        let mut lease = storage.lock(&file, &cancel).await?;
+        let current = optional_bytes(lease.read(&cancel).await)?;
+        let result = if revision(current.as_deref()) != request.expected_revision {
+            Err(ExecShellSettingsError::Conflict)
+        } else {
+            let snapshot = self.shell_settings_snapshot(Some(&bytes)).await?;
+            lease.replace(bytes, None, &cancel).await?;
+            Ok(snapshot)
+        };
+        waiter.abort();
+        result
     }
 }

@@ -27,11 +27,7 @@ use std::{
 use tokio_util::sync::CancellationToken;
 
 use crate::host_platform::command::{CommandExit, Settled};
-pub use crate::host_platform::output::{
-    Decoder, EXIT_STDIO_GRACE, OUTPUT_FILE_BYTE_LIMIT, OutputSink, bounded_preview,
-    capture_preview, pump, sanitize, tail_bytes, truncate_preview,
-};
-
+use crate::host_platform::output::OUTPUT_FILE_BYTE_LIMIT;
 /// Default foreground wait before a command moves to the background.
 const DEFAULT_WAIT_TIME: Duration = Duration::from_millis(30_000);
 const DEFAULT_EXEC_TIMEOUT_MS: u64 = 300_000;

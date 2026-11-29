@@ -9,10 +9,12 @@
 use dim_agent_capabilities::execution_settings::{
     ExecutionSettings, ExecutionSettingsError, ExecutionSettingsHost,
 };
+use dim_agent_capabilities::file_storage::{FileStorage, FileStoragePlugin};
 use dim_agent_capabilities::host::{
     HostError, ModalityModelsReply, ModelPortError, ModelSelectionHost, ModelSelectionRequest,
     SelectableModelsHost, SelectableModelsReply,
 };
+use dim_agent_capabilities::host_platform::ExecShellSettingsHost;
 use dim_agent_capabilities::prompt_suggestion::{
     PromptSuggestionSettings, PromptSuggestionSettingsError, PromptSuggestionSettingsHost,
 };
@@ -22,7 +24,7 @@ use dim_agent_capabilities::toolchain::{
 use dim_agent_types::{ModalityModelSnapshot, ModelId, ModelSelection};
 use futures_util::FutureExt;
 use rutis::Ctx;
-use rutis::host::CtxHost;
+use rutis::host::{CtxHost, FiberState, Key};
 use rutis_bridge::session::{Error, HostDispatch, Value as RpcValue, host_key};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -627,4 +629,85 @@ async fn abandoning_each_prompt_override_face_cancels_its_owner_read() {
             .await
             .expect("dropping the wire wait cancels the owner read");
     }
+}
+
+#[tokio::test]
+async fn the_exec_shell_preference_answers_through_the_face() {
+    let dir = std::env::temp_dir().join(format!("dim-exec-shell-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = Ctx::root().unwrap();
+    let plugin = root.plugin(FileStoragePlugin::new(vec![dir.clone()]));
+    let mut status = plugin.watch();
+    while status.borrow().state != FiberState::Active {
+        assert_ne!(
+            status.borrow().state,
+            FiberState::Failed,
+            "{:?}",
+            *status.borrow()
+        );
+        status.changed().await.unwrap();
+    }
+    let storage = root.get::<FileStorage>().unwrap();
+    let host = ExecShellSettingsHost::new(
+        Some((storage, 0, "exec-shell.json".into())),
+        std::env::vars_os().collect(),
+    );
+    let binding = host.clone();
+    root.provide_at(Key::<ExecShellSettingsHost>::of(), Arc::new(host))
+        .unwrap();
+
+    let methods = face(&root, "execShellSettingsHost")
+        .methods()
+        .expect("a data face");
+    assert_eq!(methods["read"], "async");
+    assert_eq!(methods["update"], "async");
+
+    let never = || -> dim_agent_capabilities::host::CancelledFn {
+        let token = CancellationToken::new();
+        Arc::new(move || {
+            let token = token.clone();
+            Box::pin(async move {
+                token.cancelled().await;
+                Ok(())
+            }) as rutis::host::BoxFuture<'static, Result<(), rutis::Error>>
+        })
+    };
+    let read = binding.read(never()).await.unwrap();
+    assert_eq!(read.revision, "absent");
+    assert!(read.config_error.is_none());
+    let shell = read
+        .shells
+        .first()
+        .expect("a detected shell")
+        .executable_path
+        .clone();
+
+    let updated = binding
+        .update(
+            dim_agent_capabilities::host_platform::UpdateExecShellSettings {
+                expected_revision: "absent".into(),
+                executable_path: Some(shell.clone()),
+            },
+            never(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated.executable_path.as_deref(), Some(shell.as_str()));
+    assert_ne!(updated.revision, "absent");
+
+    let conflict = binding
+        .update(
+            dim_agent_capabilities::host_platform::UpdateExecShellSettings {
+                expected_revision: "absent".into(),
+                executable_path: Some(shell),
+            },
+            never(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        conflict,
+        dim_agent_capabilities::host_platform::ExecShellSettingsError::Conflict
+    ));
+    std::fs::remove_dir_all(dir).unwrap();
 }

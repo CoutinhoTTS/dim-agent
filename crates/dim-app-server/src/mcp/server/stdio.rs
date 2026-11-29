@@ -354,8 +354,29 @@ impl Transport<RoleClient> for StdioTransport {
             .await
             .is_ok_and(|reply| reply.status != WaitStatus::Running);
         if !exited {
-            let _ = self.platform.kill(TaskRequest { task_id }).await;
+            let _ = self
+                .platform
+                .kill(TaskRequest {
+                    task_id: task_id.clone(),
+                })
+                .await;
+            let _ = self
+                .platform
+                .wait(
+                    WaitRequest {
+                        task_id: task_id.clone(),
+                        timeout_ms: Some(1_000),
+                    },
+                    never_cancelled(),
+                )
+                .await;
         }
+        let _ = self
+            .platform
+            .settle(TaskRequest {
+                task_id: task_id.clone(),
+            })
+            .await;
         let _ = tokio::fs::remove_dir_all(&self.work_dir).await;
         Ok(())
     }
@@ -385,7 +406,21 @@ impl Drop for StdioTransport {
                     never_cancelled(),
                 )
                 .await;
-            let _ = platform.kill(TaskRequest { task_id }).await;
+            let _ = platform
+                .kill(TaskRequest {
+                    task_id: task_id.clone(),
+                })
+                .await;
+            let _ = platform
+                .wait(
+                    WaitRequest {
+                        task_id: task_id.clone(),
+                        timeout_ms: Some(1_000),
+                    },
+                    never_cancelled(),
+                )
+                .await;
+            let _ = platform.settle(TaskRequest { task_id }).await;
             let _ = tokio::fs::remove_dir_all(work_dir).await;
         });
     }

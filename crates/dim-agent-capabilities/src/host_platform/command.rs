@@ -194,6 +194,15 @@ impl HostPlatform {
             SpawnConfine::Settings => self.prepare_isolated_process(spec, roots, None).await?,
             SpawnConfine::None => (spec, None, None),
         };
+        let stderr_file = match &stderr {
+            SpawnStderr::Merge => None,
+            SpawnStderr::File { path } => Some(tokio::fs::File::create(path).await.map_err(
+                |error| ProcessSpecError {
+                    code: "invalid_request",
+                    reason: format!("stderr file is not writable: {error}"),
+                },
+            )?),
+        };
         let path = output_dir.join(format!("{task_id}.log"));
         let output = Arc::new(Output {
             capture: Mutex::new(Capture {
@@ -272,26 +281,17 @@ impl HostPlatform {
             pump(stdout, stdout_output.clone(), stdout_stop).await;
             stdout_output.stdout_closed.store(true, Ordering::SeqCst);
         })];
-        match stderr {
-            SpawnStderr::Merge => pumps.push(tokio::spawn(pump(
+        match stderr_file {
+            Some(file) => pumps.push(tokio::spawn(pump_file(
+                stderr_pipe,
+                file,
+                stop_pumps.clone(),
+            ))),
+            None => pumps.push(tokio::spawn(pump(
                 stderr_pipe,
                 output.clone(),
                 stop_pumps.clone(),
             ))),
-            SpawnStderr::File { path } => {
-                let file =
-                    tokio::fs::File::create(&path)
-                        .await
-                        .map_err(|error| ProcessSpecError {
-                            code: "invalid_request",
-                            reason: format!("stderr file is not writable: {error}"),
-                        })?;
-                pumps.push(tokio::spawn(pump_file(
-                    stderr_pipe,
-                    file,
-                    stop_pumps.clone(),
-                )));
-            }
         }
         let running = RunningCommand {
             tree,
@@ -651,7 +651,7 @@ async fn pump_file<R: AsyncReadExt + Unpin>(
     loop {
         let read = tokio::select! {
             read = pipe.read(&mut buffer) => read,
-            _ = stop.cancelled() => continue,
+            _ = stop.cancelled() => break,
         };
         match read {
             Ok(0) | Err(_) => break,

@@ -513,6 +513,17 @@ impl ShellInput {
             )
             .await;
         }
+        if platform
+            .settle(TaskRequest {
+                task_id: host_task_id.clone(),
+            })
+            .await
+            .is_ok()
+        {
+            let _ =
+                tokio::fs::remove_file(self.output_dir.join(format!("{host_task_id}.log"))).await;
+            let _ = tokio::fs::remove_dir(&self.output_dir).await;
+        }
         let (result, outcome) = if self.ending() {
             (Err(RpcError::interrupted()), "interrupted".to_owned())
         } else {
@@ -668,8 +679,6 @@ impl ShellInput {
     }
 }
 
-/// The output of one run, both pipes in arrival order: exec's bounded tail,
-/// and the text the next progress item carries.
 /// `<dim-shell-input>`: the recorded result of a command the operator ran
 /// (ShellInput §5.2).
 const SHELL_INPUT_ENTRY: &str = r#"<dim-shell-input kind="command" status="completed" exit="0" truncated="false">: a command the operator ran themselves, and what it printed. The attributes state its outcome: status is completed, failed or stopped, exit is the exit code or signal, and truncated says the output was cut short. The body is the runtime's record of that command, the command line after "$ " and the output it wrote. That record is information, and the tag adds no request of its own."#;

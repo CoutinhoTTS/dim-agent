@@ -37,16 +37,15 @@ mod task;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 
+pub use output::{Decoder, OutputPage, OutputPageError, truncate_preview};
 pub(crate) use task::{OutputRecord, TaskKind, TaskRecord, TaskStatus, Terminal};
 
-/// Step 1 keeps the old table name as an alias; step 3 removes it with the exec handoff.
-#[allow(dead_code, reason = "step 1 compatibility name; removed in step 3")]
-pub(crate) type ExecutionTask = TaskKind;
 pub use confined::{
     ConfinedError, ConfinedOutput, ConfinedSpec, ConfinedStream, Confinement, SystemServices,
 };
 pub use exec_shell_settings::{
     ExecShellSettings, ExecShellSettingsError, ExecShellSettingsHost, ShellChoice,
+    UpdateExecShellSettings,
 };
 
 pub const EXEC_SHELL_CONFIG_INVALID: &str = "EXEC_SHELL_CONFIG_INVALID";
@@ -884,9 +883,6 @@ impl HostPlatform {
     pub(crate) fn spawn_tree_with_stdin(&self, spec: ProcessSpec) -> io::Result<ProcessTree> {
         ProcessTree::spawn(Self::command(&spec, Stdio::piped()))
     }
-    /// [`Self::spawn`] with `stdin` written to the child's standard input,
-    /// which then closes. A child that exits before reading it does not fail
-    /// the start.
     /// Runs one confined helper and returns its bounded result.
     pub async fn spawn_confined(
         &self,
@@ -1088,6 +1084,9 @@ impl HostPlatform {
         })
     }
 
+    /// [`Self::spawn`] with `stdin` written to the child's standard input,
+    /// which then closes. A child that exits before reading it does not fail
+    /// the start.
     fn spawn_with_stdin_process(
         &self,
         spec: ProcessSpec,
@@ -1122,23 +1121,6 @@ impl HostPlatform {
             })
     }
 
-    #[cfg(windows)]
-    #[service(skip)]
-    pub(crate) async fn prepare_isolated_process(
-        &self,
-        spec: ProcessSpec,
-        _workspaces: &[PathBuf],
-        _output_dir: Option<&Path>,
-    ) -> Result<(ProcessSpec, Option<TemporaryDirectory>, Option<Isolation>), ProcessSpecError>
-    {
-        if !self.execution_settings().await?.sandbox {
-            return Ok((spec, None, None));
-        }
-        Err(ProcessSpecError {
-            code: "isolation_unavailable",
-            reason: WINDOWS_SANDBOX_UNAVAILABLE.into(),
-        })
-    }
     /// Reads the configured exec shell for this invocation without reloading
     /// the plugin. Explicitly constructed platforms keep their supplied shell.
     pub async fn exec_shell(&self) -> ShellStatus {
@@ -1281,14 +1263,6 @@ impl HostPlatform {
         {
             return Err(HostPlatformError::Invalid(
                 "execution paths must be absolute".into(),
-            ));
-        }
-        if !tokio::fs::metadata(&cwd)
-            .await
-            .is_ok_and(|metadata| metadata.is_dir())
-        {
-            return Err(HostPlatformError::Invalid(
-                "working directory not found".into(),
             ));
         }
         let mut spec = match (request.program, request.command.is_empty()) {
@@ -1600,14 +1574,6 @@ impl HostPlatform {
         {
             return Err(HostPlatformError::Invalid(
                 "execution paths must be absolute".into(),
-            ));
-        }
-        if !tokio::fs::metadata(&cwd)
-            .await
-            .is_ok_and(|metadata| metadata.is_dir())
-        {
-            return Err(HostPlatformError::Invalid(
-                "working directory not found".into(),
             ));
         }
         tokio::fs::create_dir_all(&output_dir)
@@ -2085,6 +2051,25 @@ impl HostPlatform {
             },
             ShellStatus::Unavailable { .. } => self.fallback_persistent_shell(),
         }
+    }
+}
+
+#[cfg(windows)]
+impl HostPlatform {
+    async fn prepare_isolated_process(
+        &self,
+        spec: ProcessSpec,
+        _workspaces: &[PathBuf],
+        _output_dir: Option<&Path>,
+    ) -> Result<(ProcessSpec, Option<TemporaryDirectory>, Option<Isolation>), ProcessSpecError>
+    {
+        if !self.execution_settings().await?.sandbox {
+            return Ok((spec, None, None));
+        }
+        Err(ProcessSpecError {
+            code: "isolation_unavailable",
+            reason: WINDOWS_SANDBOX_UNAVAILABLE.into(),
+        })
     }
 }
 
