@@ -1134,18 +1134,21 @@ async fn a_name_freed_in_the_same_refresh_admits_the_rejected_set() {
         set("mcp:a", "a1", &["lookup"], &log, None),
         set("mcp:z", "z1", &["lookup"], &log, None),
     ]);
-    session
+    let mut rejected = session
         .session_service::<ToolSourcesView>()
         .unwrap()
-        .subscribe()
-        .wait_for(|state| {
+        .subscribe();
+    settled(
+        "the named source was rejected",
+        rejected.wait_for(|state| {
             state
                 .0
                 .get("mcp:a")
                 .is_some_and(|status| status.rejected.is_some())
-        })
-        .await
-        .expect("a rejected");
+        }),
+    )
+    .await
+    .unwrap();
     source.offer(vec![
         set("mcp:a", "a1", &["lookup"], &log, None),
         set("mcp:z", "z2", &["other"], &log, None),
@@ -1380,7 +1383,7 @@ async fn tool_updates_wait_for_branch_activation_and_do_not_run_after_failed_ass
             .unwrap()
             .unwrap();
         let before = timeline.sequence();
-        let published = timeline.watch();
+        let mut published = timeline.watch();
         let mut sources = registry.sources_state();
         source.offer(vec![set("mcp:a", "v2", &["lookup"], &log, None)]);
         tokio::time::timeout(
@@ -1390,7 +1393,9 @@ async fn tool_updates_wait_for_branch_activation_and_do_not_run_after_failed_ass
         .await
         .unwrap()
         .unwrap();
-        let premature = published.has_changed().unwrap();
+        let premature = tokio::time::timeout(Duration::from_millis(150), published.changed())
+            .await
+            .is_ok();
         gate.release.notify_one();
         let created = tokio::time::timeout(FLOW_GUARD, creating)
             .await
