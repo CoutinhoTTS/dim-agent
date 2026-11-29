@@ -758,6 +758,12 @@ fn exit_drains_output_even_when_offload_is_slow() {
         let session = harness.session().await;
         let mut sizes = Vec::new();
         for attempt in 0..8 {
+            // 40,000 bytes exceed the 30,000-character inline limit, so the
+            // pump offloads to a file and blocks on the occupied pool after the
+            // first 30,000. The rest stays in the pipe until the release; on
+            // macOS the smaller pipe makes `done` proof that the pump read
+            // while the pool was occupied, while Linux's larger pipe can hold
+            // the remainder, so the post-release size is the drain check there.
             harness.run(&session, &[("exec", json!({"command": format!(
                 "printf start > started-{attempt}; while [ ! -f go-{attempt} ]; do sleep 0.01; done; awk 'BEGIN {{ for (i=0; i<40000; i++) printf \"x\" }}'; printf done > done-{attempt}"
             )}))]).await;
@@ -787,7 +793,10 @@ fn exit_drains_output_even_when_offload_is_slow() {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
             }).await;
-            produced.expect("all output must reach the pipe before releasing offload");
+            // On macOS the child can only write this much once the pump read
+            // part of it; on Linux the pipe holds the rest. Either way the
+            // output below must survive the release in full.
+            produced.expect("the command finishes while the offload is blocked");
             *released.0.lock().unwrap() = true;
             released.1.notify_one();
             occupied.await.unwrap();
@@ -798,6 +807,11 @@ fn exit_drains_output_even_when_offload_is_slow() {
             let path = result.structured_content.as_ref().unwrap()["outputPath"].as_str().unwrap();
             let bytes = std::fs::read(path).unwrap();
             assert!(bytes.iter().all(|byte| *byte == b'x'));
+            assert_eq!(
+                bytes.len(),
+                DRAIN_BYTES,
+                "the whole output survives the release"
+            );
             sizes.push(bytes.len());
         }
         harness.run(&session, &[("exec", json!({"command": "/bin/sh -c 'sleep 30 & printf inherited'"}))]).await;
@@ -815,7 +829,7 @@ fn exit_drains_output_even_when_offload_is_slow() {
         harness.run(&session, &[("exec", json!({"command": "/bin/sh -c 'yes x & printf inherited'"}))]).await;
         until(&session, "writing descendant", |events| tool_results(events) == 10).await;
         harness.shutdown().await;
-        assert_eq!(sizes, vec![40_000; 8]);
+        assert_eq!(sizes, vec![DRAIN_BYTES; 8]);
     });
 }
 
@@ -1163,6 +1177,10 @@ async fn timeout_and_cancellation_release_the_whole_tree_before_the_result() {
     session.close().await.unwrap();
     harness.shutdown().await;
 }
+
+/// The drain fixture's payload: past the inline limit, so the offload runs and
+/// the runtime must drain what the pipe still holds after the child exits.
+const DRAIN_BYTES: usize = 40_000;
 
 /// A command cancelled after it started is declared with no exit status, and
 /// the digest of a later compaction lists it (ContextCompaction §5.10,
@@ -2493,7 +2511,9 @@ async fn wait_ends_on_a_steer_or_a_stop_and_refuses_a_second_wait() {
         count(events, "step/tool-call") == 1
     })
     .await;
-    waiter.subscribed().await;
+    tokio::time::timeout(FLOW_GUARD, waiter.subscribed())
+        .await
+        .unwrap_or_else(|_| panic!("the wait tool never registered its subscription"));
     session
         .submit("steer".into(), InputMode::Steer, "main")
         .await
@@ -2519,7 +2539,9 @@ async fn wait_ends_on_a_steer_or_a_stop_and_refuses_a_second_wait() {
         count(events, "step/tool-call") == 2
     })
     .await;
-    waiter.subscribed().await;
+    tokio::time::timeout(FLOW_GUARD, waiter.subscribed())
+        .await
+        .unwrap_or_else(|_| panic!("the wait tool never registered its second subscription"));
     session.stop("main", "user stop".into()).await.unwrap();
     let events = until(&session, "stop", |events| wait_texts(events).len() == 3).await;
     let mut texts = wait_texts(&events)[1..].to_vec();
@@ -2710,7 +2732,9 @@ async fn wait_reload_settles_the_tool_call_without_a_user_stop() {
         count(events, "step/tool-call") == 1
     })
     .await;
-    waiter.subscribed().await;
+    tokio::time::timeout(FLOW_GUARD, waiter.subscribed())
+        .await
+        .unwrap_or_else(|_| panic!("the wait tool never registered before the reload"));
     assert_eq!(
         old.wait(None, 0, Arc::new(|| Box::pin(std::future::pending())))
             .await,
