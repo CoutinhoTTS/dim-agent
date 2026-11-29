@@ -15,8 +15,8 @@ test('compiled Rust targets forward arguments, failures and reject missing or am
   writeFileSync(artifacts, [JSON.stringify({ reason: 'build-finished', success: true }), JSON.stringify(record)].join('\n')+'\n');
   const result = run('--eval', 'console.log(JSON.stringify({args:process.argv.slice(1),cwd:process.cwd()}))', '--', 'node_', '--ignored');
   assert.equal(result.status, 0, result.stderr);
-  assert.deepEqual(JSON.parse(result.stdout), {args:['node_', '--ignored'],cwd:realpathSync(temporary)});
-  assert.equal(run('--eval', 'process.exit(7)').status, 7);
+  assert.deepEqual(JSON.parse(result.stdout), {args:['node_', '--ignored', '--nocapture'],cwd:realpathSync(temporary)});
+  assert.equal(run('--eval', 'process.exit(7)', '--').status, 7);
   for (const records of [[], [{ ...record, profile: { test: false } }], [record, record]]) {
     writeFileSync(artifacts, records.map(value => JSON.stringify(value)).join('\n'));
     const rejected = run();
@@ -43,7 +43,7 @@ test('long workspace targets start first, overlap and drain the queue after a fa
     const path = require('node:path');
     const name = path.basename(process.cwd());
     const root = path.dirname(process.cwd());
-    fs.writeFileSync('started', '');
+    fs.writeFileSync('started', JSON.stringify(process.argv.slice(1)));
     const initial = ${JSON.stringify(initial)};
     if (name === 'queued') {
       fs.writeFileSync('done', '');
@@ -61,7 +61,7 @@ test('long workspace targets start first, overlap and drain the queue after a fa
       }, 10);
     }
   `;
-  const result = spawnSync(process.execPath, [path.join(import.meta.dirname, 'run-rust-test.mjs'), artifacts, '--workspace', '--eval', fixture], {
+  const result = spawnSync(process.execPath, [path.join(import.meta.dirname, 'run-rust-test.mjs'), artifacts, '--workspace', '--eval', fixture, '--'], {
     encoding: 'utf8',
     env: { ...process.env, DIM_TEST_JOBS: '3' },
     timeout: 10_000,
@@ -71,6 +71,7 @@ test('long workspace targets start first, overlap and drain the queue after a fa
   assert.match(result.stderr, /\[test\] END .*\n\[test\] START fourth /);
   for (const record of records) {
     assert(existsSync(path.join(path.dirname(record.manifest_path), 'done')), result.stdout);
+    assert.equal(readFileSync(path.join(path.dirname(record.manifest_path), 'started'), 'utf8'), '["--nocapture"]', record.target.name);
     assert.match(result.stderr, new RegExp(`START ${record.target.name}`));
     assert.match(result.stderr, new RegExp(`END ${record.target.name}`));
   }
@@ -94,7 +95,7 @@ test('long workspace targets start first, overlap and drain the queue after a fa
       }
     }, 10);
   `;
-  const parallel = spawnSync(process.execPath, [path.join(import.meta.dirname, 'run-rust-test.mjs'), artifacts, '--workspace', '--eval', raised], {
+  const parallel = spawnSync(process.execPath, [path.join(import.meta.dirname, 'run-rust-test.mjs'), artifacts, '--workspace', '--eval', raised, '--'], {
     encoding: 'utf8',
     env: { ...process.env, DIM_TEST_JOBS: '4' },
     timeout: 10_000,
@@ -127,7 +128,7 @@ test('compiled targets stream output and stop descendants on timeout or cancella
       console.log('ready');
       setInterval(()=>{},1000);
     `;
-    const child = spawn(process.execPath, [path.join(import.meta.dirname, 'run-rust-test.mjs'), artifacts, 'held', '--eval', fixture], {
+    const child = spawn(process.execPath, [path.join(import.meta.dirname, 'run-rust-test.mjs'), artifacts, 'held', '--eval', fixture, '--'], {
       env: { ...process.env, DIM_TEST_TIMEOUT_MS: cancel ? '10000' : '2000' }, stdio: ['ignore', 'pipe', 'pipe'],
     });
     t.after(() => {

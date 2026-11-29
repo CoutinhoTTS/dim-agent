@@ -74,7 +74,7 @@ await Promise.all(Array.from({length:Math.min(jobs,matches.length)},async()=>{
     const started=performance.now();
     const label=`${record.target.name} (${dirname(record.manifest_path)})`;
     console.error(`[test] START ${label}`);
-    const child=spawn(record.executable,args,{cwd:dirname(record.manifest_path),stdio:workspace?['ignore','inherit','inherit']:'inherit',detached:process.platform!=='win32'});
+    const child=spawn(record.executable,[...args,'--nocapture'],{cwd:dirname(record.manifest_path),stdio:workspace?['ignore','inherit','inherit']:'inherit',detached:process.platform!=='win32'});
     active.add(child);
     let timedOut=false;
     const timer=setTimeout(()=>{
