@@ -3073,16 +3073,14 @@ impl TimelineTreeControl for TimelineTree {
                 .into_iter()
                 .map(|branch| (branch.info.id.clone(), branch))
                 .collect();
-            // The newest fork fact on the root: copied lines whose creation is older
-            // were open at the cut, and this fork ends them (S5c §6.3).
-            let forked = self
-                .forked_at(
-                    remaining
-                        .get(ROOT_BRANCH_ID)
-                        .map_or(0, |root| root.sequence),
-                )
-                .await?;
-            self.step_finished().await;
+            let root_head = remaining
+                .get(ROOT_BRANCH_ID)
+                .map_or(0, |root| root.sequence);
+            // The newest fork fact on the root, read only for a copied line the
+            // restore finds without events: such a line was open at the cut when
+            // its creation is older than the fact, and this fork ends it
+            // (S5c §6.3). A restore that meets no such line reads nothing extra.
+            let mut forked: Option<Option<u64>> = None;
             let mut children: BTreeMap<String, Vec<String>> = BTreeMap::new();
             let mut pending = VecDeque::new();
             for branch in remaining.values() {
@@ -3207,6 +3205,14 @@ impl TimelineTreeControl for TimelineTree {
                     let created = self.created(&next.id, stored.sequence).await?;
                     self.step_finished().await;
                     if !created {
+                        let forked = match forked {
+                            Some(forked) => forked,
+                            None => {
+                                let read = self.forked_at(root_head).await?;
+                                self.step_finished().await;
+                                *forked.insert(read)
+                            }
+                        };
                         // A line the fork copied from one still open at its cut is
                         // over in the fork; anything else is a creation a restart
                         // interrupted (S5c §6.3).
