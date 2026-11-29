@@ -10,6 +10,7 @@ use dim_agent_types::{
 };
 use rutis::Ctx;
 use rutis::host::{BoxFuture, DynPlugin, Effect, Key, TypeKey};
+use std::num::NonZeroU64;
 
 fn create() -> Value {
     json!({
@@ -1078,10 +1079,11 @@ async fn a_reloading_active_line_keeps_its_error() {
 
 /// A rebuild cancelled because its line is closing is not a build failure:
 /// the close supersedes the remount, so the shutdown must join without an
-/// error. The reload's remount is held before it restores, so the change
-/// committed in the window is the one its restore replays into a recovery
-/// write; the close is then held past its Closing phase, so the publish wait
-/// of that write is already racing the closing line when the close moves on.
+/// error. The remount captures its restore cutoff before it reaches the
+/// rebuild hold, so the change it replays into a recovery write is committed
+/// before the reload is released; the close is then held past its Closing
+/// phase while the remount is parked, so the write and its publication land
+/// in a line that is already closing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_rebuild_cancelled_by_shutdown_is_not_an_error() {
     let tools = ToolReload::default();
@@ -1135,27 +1137,108 @@ async fn a_rebuild_cancelled_by_shutdown_is_not_an_error() {
         "{reloading}"
     );
     let mut held = dim_agent_capabilities::prompt::testing::hold_rebuild(&id, "main");
-    gate.notify_one();
-    restart.await.unwrap();
-    held.arrived().await;
-
-    // The remount is parked before its restore: this change is the one the
-    // restore replays, so the mount takes the recovery-write path.
+    let mut held_close = dim_agent_runtime::testing::hold_close(&id, "main");
     let timeline = probe
         .lock()
         .unwrap()
         .get("main")
         .cloned()
         .expect("the line's Timeline");
-    pending_prompt_change(&timeline, "main");
+    // The change the remount's restore replays. Capture happens after the
+    // provider start the gate holds, so the fact must be durable before the
+    // gate opens; publication is what the restore's replay reads.
+    let change = pending_prompt_change(&timeline, "main");
+    let mut publication = timeline.watch();
+    while publication.borrow_and_update().0 < change.sequence {
+        publication
+            .changed()
+            .await
+            .expect("the line's publication feed");
+    }
 
-    let mut held_close = dim_agent_runtime::testing::hold_close(&id, "main");
+    gate.notify_one();
+    restart.await.unwrap();
+    if tokio::time::timeout(FLOW_GUARD, held.arrived())
+        .await
+        .is_err()
+    {
+        held.release();
+        held_close.release();
+        panic!("the remount never reached its rebuild hold");
+    }
+
     drop(client);
     server.shutdown();
-    held_close.arrived().await;
+    if tokio::time::timeout(FLOW_GUARD, held_close.arrived())
+        .await
+        .is_err()
+    {
+        held.release();
+        held_close.release();
+        panic!("the close never reached its post-Closing hold");
+    }
     held.release();
     held_close.release();
     server.join().await.unwrap();
+
+    // The replayed change wrote one recovery record whose publication the
+    // mount waited on; the line's published facts carry it past the close.
+    let recovered = recovered_records(&timeline).await;
+    let record = recovered
+        .iter()
+        .find(|data| {
+            data["state"]["entries"]
+                .as_array()
+                .is_some_and(|entries| entries.iter().any(|entry| entry["source"] == "pending"))
+        })
+        .unwrap_or_else(|| {
+            panic!("no published recovery record carries the replayed change: {recovered:?}")
+        });
+    assert_eq!(record["schema"], "prompt-state/v2");
+}
+
+/// The `prompt-state/recovered` records published on the line's own branch,
+/// in commit order.
+async fn recovered_records(timeline: &Timeline) -> Vec<Value> {
+    let mut records = Vec::new();
+    let through = timeline.sequence();
+    let mut after = None;
+    loop {
+        let reply = timeline
+            .query(dim_agent_runtime::TimelineQuery {
+                scope: dim_agent_runtime::TimelineQueryScope::Branch,
+                include_publishing: false,
+                from: None,
+                through: Some(through),
+                query: dim_agent_runtime::QuerySpec {
+                    filter: None,
+                    select: dim_agent_runtime::QuerySelect::Events,
+                    group_by: vec![],
+                    pick: None,
+                    order_by: vec![],
+                },
+                page: Some(dim_agent_runtime::QueryPage {
+                    limit: NonZeroU64::new(64).unwrap(),
+                    after,
+                }),
+            })
+            .await
+            .unwrap();
+        let dim_agent_runtime::QueryOutput::Events { events } = reply.result else {
+            unreachable!("event selection returns events")
+        };
+        for row in events {
+            if let EventKind::Extension(extension) = &row.event.kind
+                && extension.key() == "prompt-state/recovered"
+            {
+                records.push(extension.data().clone());
+            }
+        }
+        match reply.next {
+            Some(next) => after = Some(next),
+            None => return records,
+        }
+    }
 }
 
 /// `session.history` over the main line, paged through.
