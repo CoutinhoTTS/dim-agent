@@ -8397,10 +8397,7 @@ impl ToolDriver for MemberApprovalTools {
     }
 }
 
-async fn approval_team(
-    runs: Arc<AtomicUsize>,
-    session_typescript: Option<dim_app_server::session_typescript::SessionTypeScriptConfig>,
-) -> (RunningServer, Agent) {
+async fn approval_team(runs: Arc<AtomicUsize>, config: ServerConfig) -> (RunningServer, Agent) {
     let mut builder = AgentBuilder::new(AgentConfig::default());
     defaults::install(&mut builder);
     defaults::mock_model_hosts_with_model(
@@ -8413,7 +8410,6 @@ async fn approval_team(
     let server = serve(
         builder,
         ServerConfig {
-            session_typescript,
             unix_path: Some(std::path::PathBuf::from(format!(
                 "/tmp/dim-member-approval-{}/s",
                 uuid::Uuid::new_v4()
@@ -8429,7 +8425,7 @@ async fn approval_team(
                 ]),
                 ..Default::default()
             },
-            ..Default::default()
+            ..config
         },
     )
     .await
@@ -8664,7 +8660,7 @@ async fn a_restart_restores_a_delegation_and_keeps_it_private() {
 async fn member_tool_approval_reviews_the_original_action_and_settles_cancelled_work() {
     tokio::time::timeout(Duration::from_secs(30), async {
         let runs = Arc::new(AtomicUsize::new(0));
-        let (server, agent) = approval_team(runs.clone(), None).await;
+        let (server, agent) = approval_team(runs.clone(), ServerConfig::default()).await;
         let mut client = Client::new_version(&server, false, 4).await;
         let created = client.rpc("session.create", json!({"cwd":std::env::temp_dir(),"tools":["agent","echo","danger","member_approval_allow","member_approval_reject"],"permissionPolicy":{"preset":"workspace-write","allowedTools":["agent"]}})).await;
         assert_ok(&created);
@@ -8781,15 +8777,17 @@ async fn member_tool_approval_reviews_the_original_action_and_settles_cancelled_
             let ended = client.rpc("session.collaboration.approval.get", json!({"sessionId":lead,"branchId":"main","requestId":pending_id})).await;
             (ended["result"]["state"] == "ended").then_some(())
         }).await;
-        // The approval the reload ended is retired on the leader's line: the
-        // reload unload writes its terminal input, as an ended member's does.
-        poll("the reloaded approval's terminal reaches the leader", async || {
-            events(&leader).await.into_iter().any(|event| matches!(&event.kind,
-                EventKind::InputMessage(data) if data.submission_id.as_deref() == Some(format!("collaboration-approval-ended:{pending_route}").as_str())
-            )).then_some(())
+        let submission = format!("collaboration-approval-ended:{pending_route}");
+        let terminal_count = |history: &[Arc<AgentEvent>]| history.iter().filter(|event| {
+            matches!(&event.kind, EventKind::InputMessage(data) if data.submission_id.as_deref() == Some(submission.as_str()))
+        }).count();
+        fact(&leader, "the reloaded approval's terminal reaches the leader", |history| {
+            (terminal_count(history) > 0).then_some(())
         }).await;
         let _ = client.rpc("approval.respond", json!({"sessionId":lead,"branchId":"main","requestId":pending_id,"decision":"allow"})).await;
         idle(&mut client, lead).await;
+        server.restart("Agents").await.unwrap();
+        assert_eq!(terminal_count(&events(&leader).await), 1, "a further reload preserves exactly one terminal on the original line");
         assert_eq!(runs.load(Ordering::SeqCst), 3);
         let unattended = client.rpc("session.create", json!({"cwd":std::env::temp_dir(),"interactive":false,"tools":["agent","echo","member_approval_allow","member_approval_reject"],"permissionPolicy":{"preset":"workspace-write","allowedTools":["agent"]}})).await;
         assert_ok(&unattended);
@@ -8803,6 +8801,55 @@ async fn member_tool_approval_reviews_the_original_action_and_settles_cancelled_
         server.shutdown(); server.join().await.unwrap();
         tokio::fs::remove_dir_all(socket.parent().unwrap()).await.unwrap();
     }).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deleting_a_leader_with_a_pending_member_approval_removes_the_team() {
+    let store = super::deletion::Store::new();
+    let runs = Arc::new(AtomicUsize::new(0));
+    let (server, _agent) = approval_team(runs.clone(), store.config()).await;
+    let mut client = Client::new_version(&server, false, 4).await;
+    let created = client.rpc("session.create", json!({
+        "cwd": store.0, "permissionPolicy": {"preset": "workspace-write", "allowedTools": ["agent"]}
+    })).await;
+    assert_ok(&created);
+    let lead = created["result"]["sessionId"].as_str().unwrap();
+    assert_ok(
+        &client
+            .rpc("session.attach", json!({"sessionId": lead}))
+            .await,
+    );
+    say(&mut client, lead, tool(json!({
+        "action": "request", "profile": {"name": "worker", "description": "approval fixture", "systemPrompt": "work", "tools": ["agent", "danger"]},
+        "prompt": "tool:danger {}"
+    })), "queue").await;
+    let ask = client.notice("approval.request").await;
+    let detail = client
+        .rpc(
+            "session.collaboration.approval.get",
+            json!({
+                "sessionId": lead, "branchId": "main", "requestId": ask["params"]["requestId"]
+            }),
+        )
+        .await;
+    assert_eq!(detail["result"]["state"], "pending", "{detail}");
+    let member = detail["result"]["descriptor"]["member"]["sessionId"]
+        .as_str()
+        .unwrap();
+    assert!(!store.rows(member).is_empty());
+    assert_ok(
+        &client
+            .rpc("session.delete", json!({"sessionId": lead}))
+            .await,
+    );
+    assert!(store.rows(lead).is_empty() && store.rows(member).is_empty());
+    assert_eq!(runs.load(Ordering::SeqCst), 0);
+    let socket = server.unix_path.clone().unwrap();
+    server.shutdown();
+    server.join().await.unwrap();
+    tokio::fs::remove_dir_all(socket.parent().unwrap())
+        .await
+        .unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -8861,7 +8908,7 @@ async fn new_members_sample_requesting_branch_policy_and_reused_members_keep_the
 async fn member_approval_cancellation_and_policy_tightening_never_execute_a_late_allow() {
     tokio::time::timeout(Duration::from_secs(30), async {
         let runs = Arc::new(AtomicUsize::new(0));
-        let (server, agent) = approval_team(runs.clone(), None).await;
+        let (server, agent) = approval_team(runs.clone(), ServerConfig::default()).await;
         let mut client = Client::new_version(&server, false, 4).await;
         let created = client.rpc("session.create", json!({"cwd":std::env::temp_dir(),"tools":["agent","echo","member_approval_allow","member_approval_reject"],"permissionPolicy":{"preset":"workspace-write","allowedTools":["agent"]}})).await;
         assert_ok(&created);
@@ -8958,7 +9005,7 @@ async fn member_approval_cancellation_and_policy_tightening_never_execute_a_late
 async fn a_stopped_turn_keeps_a_delivered_members_later_approval_reachable() {
     tokio::time::timeout(Duration::from_secs(30), async {
         let runs = Arc::new(AtomicUsize::new(0));
-        let (server, agent) = approval_team(runs.clone(), None).await;
+        let (server, agent) = approval_team(runs.clone(), ServerConfig::default()).await;
         let mut client = Client::new_version(&server, false, 4).await;
         let created = client.rpc("session.create", json!({"cwd":std::env::temp_dir(),"tools":["agent","echo","wait","danger","member_approval_allow","member_approval_reject"],"permissionPolicy":{"preset":"workspace-write","allowedTools":["agent","wait"]}})).await;
         assert_ok(&created);
@@ -9235,7 +9282,14 @@ async fn node_approval_destination_matches_the_native_owner_during_a_delegation(
         "provides":{}, "config":{}
     })];
     let runs = Arc::new(AtomicUsize::new(0));
-    let (server, agent) = approval_team(runs.clone(), Some(parts)).await;
+    let (server, agent) = approval_team(
+        runs.clone(),
+        ServerConfig {
+            session_typescript: Some(parts),
+            ..Default::default()
+        },
+    )
+    .await;
     let mut client = Client::new_version(&server, false, 4).await;
     let created = client
         .rpc(

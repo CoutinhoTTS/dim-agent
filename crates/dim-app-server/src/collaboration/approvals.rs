@@ -83,6 +83,23 @@ impl Source {
     }
 }
 
+impl Collaboration {
+    fn queue_approval_end(self: &Arc<Self>, session_id: &str, line: String, source: Source) {
+        let write = LeaderWrite {
+            session_id: session_id.to_owned(),
+            line,
+            input: source.input(true),
+        };
+        let key = source.approval_id;
+        self.directory
+            .leader_writes
+            .lock()
+            .unwrap()
+            .insert(key.clone(), write);
+        self.tasks.spawn(self.clone().carry_out_leader_write(key));
+    }
+}
+
 impl dim_agent_runtime::PublicService for CollaborationSession {}
 
 /// The active delegation destination and its immutable approval capability flags.
@@ -319,12 +336,9 @@ impl CollaborationSession {
                 _ = ended.cancelled() => {},
                 _ = abort.cancelled() => {},
             }
-            // An unload for an Agents reload wakes this task, so the write is
-            // carried across the reload.
             owner
                 .collaboration
-                .write_across_reloads(&leader, &leader_branch, source.input(true))
-                .await;
+                .queue_approval_end(leader.id(), leader_branch, source);
         });
     }
 

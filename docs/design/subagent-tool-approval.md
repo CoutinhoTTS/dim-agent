@@ -170,8 +170,10 @@ Original termination, assignment cancellation and destination closure settle thr
 own facts; the member runs no wait on the leader. For a delivered request the terminal
 `input/message` uses `submission_id = "collaboration-approval-ended:<approvalId>"`, Append mode,
 and a raw `dim-agent-approval-ended` element containing the same `{approvalId, descriptor}`.
-One member-owned task submits the request before its terminal input, even if the member's ask
-ends during request submission. If request submission fails, it sends no terminal input.
+When the ask ends or the member branch unloads, the member records the terminal for process-level
+Collaboration. If the ask ended during submission, the member records the terminal only after the
+request commits. Collaboration writes it on the original leader line and retries a reload refusal
+with the same submission id. Member teardown can finish while that write awaits the leader.
 The owning leader consumes this committed terminal input to retire its route. Terminal inputs
 carry no authority and do not start a model turn. A request input the leader withdraws while
 still unconsumed is denied on the member branch from that same fold. Existing decision-tool

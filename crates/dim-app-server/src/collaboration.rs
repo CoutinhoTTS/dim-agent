@@ -179,7 +179,7 @@ pub(crate) struct CollaborationDirectory {
     ///
     /// [#2227]: https://github.com/arcships/dim/pull/2227
     member_stops: Mutex<BTreeMap<String, MemberStop>>,
-    /// Leader inputs still to write, by submission id. An approval's
+    /// Leader terminal inputs still to write, by approval id. An approval's
     /// terminal input written while Agents reloads is refused, so it is
     /// recorded here and the next generation writes it on load.
     leader_writes: Mutex<BTreeMap<String, LeaderWrite>>,
@@ -204,8 +204,6 @@ struct MemberStop {
     reason: String,
 }
 
-/// One input to write on a leader's line. Its submission id keys the record,
-/// so a write that reached the line before a reload is not written twice.
 #[derive(Clone)]
 struct LeaderWrite {
     session_id: String,
@@ -486,39 +484,15 @@ impl Collaboration {
         });
     }
 
-    /// Writes `input` on a leader's line. A write refused because Agents
-    /// reloads is recorded, and the next generation writes it on load
-    /// ([`Self::carry_out_leader_write`]).
-    async fn write_across_reloads(
-        &self,
-        session: &Session,
-        line: &str,
-        input: dim_agent_types::InputMessageData,
-    ) {
-        let Some(key) = input.submission_id.clone() else {
-            let _ = line_input(self.sessions.as_ref(), session, line, input).await;
-            return;
-        };
-        self.directory.leader_writes.lock().unwrap().insert(
-            key.clone(),
-            LeaderWrite {
-                session_id: session.id().to_owned(),
-                line: line.to_owned(),
-                input,
-            },
-        );
-        self.carry_out_leader_write(&key).await;
-    }
-
     /// Writes one recorded leader input. The record ends unless Agents
     /// reloads under the write.
-    async fn carry_out_leader_write(&self, key: &str) {
+    async fn carry_out_leader_write(self: Arc<Self>, key: String) {
         let Some(write) = self
             .directory
             .leader_writes
             .lock()
             .unwrap()
-            .get(key)
+            .get(&key)
             .cloned()
         else {
             return;
@@ -532,7 +506,7 @@ impl Collaboration {
         match result {
             Err(AgentError::Reloading(_)) => {}
             outcome => {
-                self.directory.leader_writes.lock().unwrap().remove(key);
+                self.directory.leader_writes.lock().unwrap().remove(&key);
                 // A leader that closed has no line to write on.
                 if let Err(error) = outcome
                     && !matches!(error, AgentError::Closed(_))
@@ -1145,10 +1119,9 @@ impl DynPlugin for CollaborationPlugin {
                 .cloned()
                 .collect();
             for key in writes {
-                let resumed = service.clone();
                 service
                     .tasks
-                    .spawn(async move { resumed.carry_out_leader_write(&key).await });
+                    .spawn(service.clone().carry_out_leader_write(key));
             }
             ctx.provide_as::<Collaboration>(service)?;
             use dim_agent_runtime::PartScope;
