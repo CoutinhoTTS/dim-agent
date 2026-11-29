@@ -29,6 +29,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Allow connections to this computer" => "Izinkan koneksi ke komputer ini",
         "Computer name" => "Nama komputer",
         "Sharing token" => "Token berbagi",
+        "Addresses" => "Alamat",
         "Reset sharing token" => "Atur ulang token berbagi",
         "Disconnect all shared terminals and issue a new token?" => {
             "Putuskan semua terminal jarak jauh dan buat token baru?"
