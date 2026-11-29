@@ -41,7 +41,8 @@ watch(pageTitle, (title) => { document.title = `${title} — Dim` }, { immediate
 function onKey(event: KeyboardEvent): void {
   if (event.key === "Escape" && detailOpen.value && ui.detailFocused && ui.extension === undefined) {
     event.preventDefault()
-    ui.closeDetail()
+    if (sessionId.value === undefined) ui.closeDetail()
+    else ui.leaveLines(sessionId.value)
     return
   }
   // ⌘B / Ctrl+B toggles the sidebar: the drawer in compact mode, the inline rail otherwise.

@@ -177,7 +177,7 @@ function noModel(): void {
           :select-model="noModel"
           :placeholder="t('lines.placeholder')"
           :create-branch="connection.supports('session.branch_create') ? createBranch : undefined"
-          :open-lines="() => ui.openLines(sessionId)"
+          :open-lines="() => ui.openLines(sessionId, branchId)"
           :lines-open="linePanelOpen"
           variant="panel"
         >
