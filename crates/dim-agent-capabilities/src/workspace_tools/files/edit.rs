@@ -1,6 +1,6 @@
 //! `edit` (TS `edit.ts`): exact replacement with EOL and Unicode fallbacks.
 
-use super::super::file_reads::{Eol, FileReads, TextFileBinding};
+use super::super::file_reads::{Eol, Reads, TextFileBinding};
 use super::codec;
 use super::write::write_target;
 use super::{
@@ -133,14 +133,14 @@ fn replacement(fields: &JsonObject) -> Result<Replacement, ToolResult> {
 pub(super) async fn run(
     tools: &FileTools,
     input: &JsonObject,
-    reads: &FileReads,
+    reads: &Reads<'_>,
     cancel: CancellationToken,
 ) -> Result<ToolResult, HostError> {
     let input = match parse(input) {
         Ok(input) => input,
         Err(result) => return Ok(result),
     };
-    let established = reads.established();
+    let established = reads.established().await?;
     let chars = input
         .edits
         .iter()
@@ -187,7 +187,7 @@ pub(super) async fn run(
         hook(&path);
     }
     let _lock = tools.locks.lock(&path, &cancel).await?;
-    let binding = reads.get(&path);
+    let binding = reads.get(&path).await?;
     let (target, bounded) = (path.clone(), tools.boundary.is_some());
     #[cfg(test)]
     let hook = tools.before_commit.clone();
@@ -206,7 +206,7 @@ pub(super) async fn run(
     .await?;
     let (result, binding) = written.map_err(|Cancelled| cancelled())?;
     if let Some(binding) = binding {
-        reads.set(path, binding, established);
+        reads.set(path, binding, established).await?;
     }
     Ok(result)
 }

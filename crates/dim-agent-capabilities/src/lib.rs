@@ -134,6 +134,7 @@ fn register_names_in(catalog: &mut dim_agent_runtime::names::ServiceCatalog) {
     register::<wait::Wait>(catalog, branch);
     catalog.register_shared_instance("wait", BRANCH_GROUP);
     register::<workspace_tools::file_reads::FileReads>(catalog, branch);
+    catalog.register_shared_instance("fileReads", BRANCH_GROUP);
     catalog.register_shared_instance("branchLine", BRANCH_GROUP);
     register::<host_platform::HostPlatform>(catalog, None);
     catalog.register_shared("hostPlatform");

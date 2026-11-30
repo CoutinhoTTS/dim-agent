@@ -33,14 +33,60 @@ pub enum TextEncoding {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+impl serde::Serialize for TextEncoding {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.label())
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for TextEncoding {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let label = String::deserialize(deserializer)?;
+        match label.as_str() {
+            "utf8" => Ok(Self::Utf8),
+            "utf16Le" => Ok(Self::Utf16Le),
+            "utf16Be" => Ok(Self::Utf16Be),
+            other => match other.strip_prefix("legacy:") {
+                Some(name) => match encoding_rs::Encoding::for_label(name.as_bytes()) {
+                    Some(encoding) => Ok(Self::Legacy {
+                        name: name.to_owned(),
+                        encoding,
+                    }),
+                    None => Err(serde::de::Error::custom(format!(
+                        "unknown legacy encoding {name}"
+                    ))),
+                },
+                None => Err(serde::de::Error::custom(format!(
+                    "unknown text encoding {label}"
+                ))),
+            },
+        }
+    }
+}
+
+impl TextEncoding {
+    /// The wire label a binding carries: the static encoding a legacy name
+    /// resolves to stays with this owner.
+    fn label(&self) -> String {
+        match self {
+            Self::Utf8 => "utf8".into(),
+            Self::Utf16Le => "utf16Le".into(),
+            Self::Utf16Be => "utf16Be".into(),
+            Self::Legacy { name, .. } => format!("legacy:{name}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum EncodingSource {
     Bom,
     User,
     Utf8Policy,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum Bom {
     None,
     Utf8,
@@ -48,7 +94,8 @@ pub enum Bom {
     Utf16Be,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum Eol {
     None,
     Lf,
@@ -56,7 +103,8 @@ pub enum Eol {
     Mixed,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TextFileBinding {
     /// SHA-256 of the raw file bytes.
     pub raw_revision: [u8; 32],
@@ -75,8 +123,9 @@ struct Binding {
 }
 
 /// What `write` may replace an existing file with.
-#[derive(Debug)]
-pub(crate) enum WriteBinding {
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WriteBinding {
     /// No operation on this branch bound the file.
     None,
     /// The operation that bound the file was compacted out of the context.
@@ -100,7 +149,7 @@ impl FileReads {
     }
     /// The binding `edit` may use: it checks the model's `oldText` against the
     /// file itself, so a compaction does not take it away (#524).
-    pub(crate) fn get(&self, path: &Path) -> Option<TextFileBinding> {
+    fn get(&self, path: &Path) -> Option<TextFileBinding> {
         self.bindings
             .lock()
             .unwrap()
@@ -109,12 +158,12 @@ impl FileReads {
     }
     /// The branch's last sequence: the operation starting now is cut out by
     /// every later compaction whose `retain_from` is a later event.
-    pub(crate) fn established(&self) -> u64 {
+    fn established(&self) -> u64 {
         self.timeline.committed()
     }
     /// The binding `write` may use: only while the operation that established
     /// it is still in the model's context.
-    pub(crate) async fn write_binding(&self, path: &Path) -> Result<WriteBinding, HostError> {
+    async fn write_binding(&self, path: &Path) -> Result<WriteBinding, HostError> {
         let Some(binding) = self.bindings.lock().unwrap().get(path).cloned() else {
             return Ok(WriteBinding::None);
         };
@@ -124,7 +173,7 @@ impl FileReads {
             WriteBinding::Compacted
         })
     }
-    pub(crate) fn set(&self, path: PathBuf, text: TextFileBinding, established: u64) {
+    fn set(&self, path: PathBuf, text: TextFileBinding, established: u64) {
         self.bindings
             .lock()
             .unwrap()
@@ -238,6 +287,154 @@ impl FileReads {
         };
         Ok(!exists)
     }
+}
+
+/// The read state of one line, reached by id: the binding the file tools hold
+/// and the four operations they call on it, at the async boundary they run in.
+#[derive(Clone)]
+pub struct Reads<'a>(Source<'a>);
+
+#[derive(Clone)]
+enum Source<'a> {
+    /// The line's own owner, reached by id.
+    Routed {
+        scope: &'a dim_agent_runtime::SessionScope,
+        line: String,
+    },
+    /// The owner itself, for the unit tests that run a tool without a Session.
+    #[allow(dead_code, reason = "unit tests construct it directly")]
+    Local(&'a FileReads),
+}
+
+/// One line's bound text read state.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReadBindingRequest {
+    pub path: String,
+    #[serde(default)]
+    pub binding: Option<TextFileBinding>,
+    #[serde(default)]
+    pub established: u64,
+}
+
+impl<'a> Reads<'a> {
+    pub(crate) fn new(scope: &'a dim_agent_runtime::SessionScope, line: &str) -> Self {
+        Self(Source::Routed {
+            scope,
+            line: line.to_owned(),
+        })
+    }
+    /// The owner's own state, for a test that runs a tool without a Session.
+    pub fn local(reads: &'a FileReads) -> Self {
+        Self(Source::Local(reads))
+    }
+    async fn call<T: serde::de::DeserializeOwned>(
+        &self,
+        method: &str,
+        args: Vec<serde_json::Value>,
+    ) -> Result<T, HostError> {
+        let Source::Routed { scope, line } = &self.0 else {
+            return Err(HostError::failed("a local read owner is called directly"));
+        };
+        let reply = scope
+            .line_call(dim_agent_runtime::LineCall::new(
+                line.clone(),
+                "fileReads",
+                method,
+                args,
+            ))
+            .await
+            .map_err(|error| HostError::failed(error.to_string()))?;
+        serde_json::from_value(reply.unwrap_or_default())
+            .map_err(|error| HostError::failed(error.to_string()))
+    }
+    /// The line's last committed sequence when the operation started.
+    pub(crate) async fn established(&self) -> Result<u64, HostError> {
+        let Source::Local(reads) = &self.0 else {
+            return self.call("establishedAt", vec![]).await;
+        };
+        Ok(reads.established())
+    }
+    /// The binding `edit` may use, checked against the file itself.
+    pub(crate) async fn get(&self, path: &Path) -> Result<Option<TextFileBinding>, HostError> {
+        let Source::Local(reads) = &self.0 else {
+            return self.call("binding", vec![path_arg(path)?]).await;
+        };
+        Ok(reads.get(path))
+    }
+    /// Records the binding `read` established.
+    pub(crate) async fn set(
+        &self,
+        path: PathBuf,
+        binding: TextFileBinding,
+        established: u64,
+    ) -> Result<(), HostError> {
+        if let Source::Local(reads) = &self.0 {
+            reads.set(path, binding, established);
+            return Ok(());
+        }
+        self.call::<()>(
+            "setBinding",
+            vec![
+                path_arg(&path)?,
+                serde_json::to_value(binding).map_err(|error| HostError::failed(error.to_string()))?,
+                serde_json::json!(established),
+            ],
+        )
+        .await
+    }
+    /// The binding `write` may use, only while its establishing operation is in
+    /// the model's context.
+    pub(crate) async fn write_binding(&self, path: &Path) -> Result<WriteBinding, HostError> {
+        let Source::Local(reads) = &self.0 else {
+            return self.call("writeBinding", vec![path_arg(path)?]).await;
+        };
+        reads.write_binding(path).await
+    }
+}
+
+fn path_arg(path: &Path) -> Result<serde_json::Value, HostError> {
+    let text = path
+        .to_str()
+        .ok_or_else(|| HostError::failed(format!("not a UTF-8 path: {}", path.display())))?;
+    Ok(serde_json::json!(text))
+}
+
+#[rutis::service]
+impl FileReads {
+    /// The line's last committed sequence: the operation starting now is cut
+    /// out by every later compaction whose `retain_from` is a later event.
+    pub fn established_at(&self) -> u64 {
+        self.established()
+    }
+    /// The binding `edit` may use for `path`.
+    pub fn binding(&self, path: String) -> Option<TextFileBinding> {
+        self.get(Path::new(&path))
+    }
+    /// Records `request.binding` for `request.path`.
+    pub fn set_binding(&self, request: ReadBindingRequest) -> std::result::Result<(), ReadError> {
+        let Some(binding) = request.binding else {
+            return Ok(());
+        };
+        self.set(PathBuf::from(request.path), binding, request.established);
+        Ok(())
+    }
+    /// The binding `write` may use for `path`.
+    pub async fn write_binding_at(&self, path: String) -> std::result::Result<WriteBinding, ReadError> {
+        self.write_binding(Path::new(&path))
+            .await
+            .map_err(|error| ReadError {
+                message: error.to_string(),
+            })
+    }
+}
+
+/// Why a line's read state could not answer.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, thiserror::Error)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[error("{message}")]
+pub struct ReadError {
+    pub message: String,
 }
 
 pub struct FileReadsPlugin {
