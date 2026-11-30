@@ -20,7 +20,7 @@ pub use pending::call_positions;
 
 use crate::{
     host::{HostError, HostFuture, SessionFiles, ToolDriver, ToolExecutionContext, ToolHost},
-    host_platform::{HostInfo, HostPlatform, OutputPageError},
+    host_platform::{HostInfo, HostPlatform, OutputPage},
     methods::{Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, params, reply},
     timeline_tree::TimelineTree,
     tool_registry::ToolConcurrency,
@@ -28,7 +28,7 @@ use crate::{
 use background::BackgroundExecPlugin;
 use dim_agent_runtime::{
     AgentBuilder, CAPABILITY_RELOADING, CollaborationRole, Names, PartRegistry, PartScope,
-    SessionScope, line_face,
+    SessionScope,
 };
 use dim_agent_types::*;
 use file_reads::{FileReadsPlugin, Reads};
@@ -195,21 +195,9 @@ impl WorkspaceTools {
         };
         let work = async {
             if call.name == "exec" {
-                let background = line_face::<background::BackgroundExec>(
-                    &self.scope,
-                    &context.branch_id,
-                )
-                
-                    .map_err(|error| HostError::from_agent(error.into()))?;
-                exec::execute(self, &background, &call, &context, combined.clone()).await
+                exec::execute(self, &self.scope, &call, &context, combined.clone()).await
             } else if call.name == "exec_stop" {
-                let background = line_face::<background::BackgroundExec>(
-                    &self.scope,
-                    &context.branch_id,
-                )
-                
-                    .map_err(|error| HostError::from_agent(error.into()))?;
-                exec::stop(&background, &call, &combined).await
+                exec::stop(&self.scope, &call, &context, &combined).await
             } else if FileTools::handles(&call.name) {
                 let reads = Reads::new(&self.scope, &context.branch_id);
                 self.files.execute(&call, &reads, combined.clone()).await
@@ -362,6 +350,39 @@ impl WorkspaceToolsPlugin {
         })
     }
 }
+/// A task operation's refusal, as the RPC error the App Server answered
+/// before the face carried it.
+fn task_failure(error: dim_agent_runtime::RouteError) -> crate::methods::RpcError {
+    use background::TaskOpFailureKind;
+    let dim_agent_runtime::RouteError::Owner {
+        data: Some(value), ..
+    } = error.clone()
+    else {
+        return crate::methods::RpcError::from(error);
+    };
+    let Ok(failure) = serde_json::from_value::<background::TaskOpFailure>(*value) else {
+        return crate::methods::RpcError::app(-32000, "exec_task_unknown", error.to_string());
+    };
+    match failure.kind {
+        TaskOpFailureKind::Unknown => crate::methods::RpcError::app(
+            -32000,
+            "exec_task_unknown",
+            "No such task is known on this branch",
+        ),
+        TaskOpFailureKind::Unavailable => crate::methods::RpcError::app(
+            -32000,
+            "exec_output_unavailable",
+            failure.message,
+        ),
+        TaskOpFailureKind::Closed => crate::methods::RpcError::reloading(),
+        TaskOpFailureKind::InvalidLimit => crate::methods::RpcError::invalid("limit must be at least 1"),
+        TaskOpFailureKind::Running => {
+            crate::methods::RpcError::app(-32000, "exec_task_running", failure.message)
+        }
+        TaskOpFailureKind::Read => crate::methods::RpcError::app(-32000, "exec_task_unknown", failure.message),
+    }
+}
+
 impl DynPlugin for WorkspaceToolsPlugin {
     fn name(&self) -> &str {
         "WorkspaceTools"
@@ -542,29 +563,21 @@ impl DynPlugin for WorkspaceToolsPlugin {
                                 ));
                             }
                             let limit = limit.unwrap_or(OUTPUT_PAGE_BYTES);
-                            let page = line_face::<background::BackgroundExec>(
-                                &identity,
-                                &branch_id,
-                            )?
-                            .output_page(task_id, cursor.unwrap_or(0), limit)
+                            let page = identity
+                                .line_call(dim_agent_runtime::LineCall::new(
+                                    branch_id,
+                                    "backgroundExec",
+                                    "pageOutput",
+                                    vec![
+                                        serde_json::json!(task_id),
+                                        serde_json::json!(cursor.unwrap_or(0)),
+                                        serde_json::json!(limit),
+                                    ],
+                                ))
                                 .await
-                                .map_err(|error| match error {
-                                    OutputPageError::Unknown => RpcError::app(
-                                        -32000,
-                                        "exec_task_unknown",
-                                        "No such task is known on this branch",
-                                    ),
-                                    OutputPageError::Unavailable => RpcError::app(
-                                        -32000,
-                                        "exec_output_unavailable",
-                                        "The task's output file is no longer available; it was removed or its Session was deleted",
-                                    ),
-                                    OutputPageError::Closed => RpcError::reloading(),
-                                    OutputPageError::InvalidLimit => {
-                                        RpcError::invalid("limit must be at least 1")
-                                    }
-                                    OutputPageError::Read(error) => error.into(),
-                                })?;
+                                .map_err(task_failure)?;
+                            let page: OutputPage = serde_json::from_value(page.unwrap_or_default())
+                                .map_err(|error| RpcError::app(-32000, "exec_output_invalid", error.to_string()))?;
                             return reply(page);
                         }
                         #[derive(serde::Deserialize)]
@@ -584,23 +597,19 @@ impl DynPlugin for WorkspaceToolsPlugin {
                                 "sessionId, branchId and taskId must not be empty",
                             ));
                         }
-                        let text = line_face::<background::BackgroundExec>(&identity, &branch_id)?
-                            .output(task_id)
-                            .await
-                            .map_err(|error| match error {
-                                background::TaskError::Unknown => RpcError::app(
-                                    -32000,
-                                    "exec_task_unknown",
-                                    "No live output is available for this task",
-                                ),
-                                background::TaskError::Closed => RpcError::reloading(),
-                                background::TaskError::Read(error) => error.into(),
-                                background::TaskError::Running => RpcError::app(
-                                    -32000,
-                                    "exec_task_running",
-                                    "The task is still running",
-                                ),
-                            })?;
+                        let text: String = serde_json::from_value(
+                            identity
+                                .line_call(dim_agent_runtime::LineCall::new(
+                                    branch_id,
+                                    "backgroundExec",
+                                    "outputText",
+                                    vec![serde_json::json!(task_id)],
+                                ))
+                                .await
+                                .map_err(task_failure)?
+                                .unwrap_or_default(),
+                        )
+                        .map_err(|error| RpcError::app(-32000, "exec_output_invalid", error.to_string()))?;
                         Ok(serde_json::json!({"text":text}))
                     })
                 }),

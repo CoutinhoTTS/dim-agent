@@ -245,8 +245,8 @@ pub(crate) const PAGE_CHAR_TRAILING_BYTES: usize = 3;
 
 /// One page of a task's registered output file, as
 /// `session.exec.output.page` answers it.
-#[derive(serde::Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct OutputPage {
     /// The page's text, sanitized like the tail preview.
     pub text: String,

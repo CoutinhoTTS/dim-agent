@@ -2213,7 +2213,7 @@ mod mutation_tests {
         );
         assert_eq!(result.effects, None, "the old path was not written");
         assert!(
-            reads.get(&parent.join("new")).is_none(),
+            reads.binding(parent.join("new").to_string_lossy().into_owned()).is_none(),
             "the old path gained no text binding"
         );
         assert_eq!(std::fs::read(moved.join("new")).unwrap(), b"text\n");
@@ -2270,7 +2270,7 @@ mod mutation_tests {
         );
         assert_eq!(result.effects, None, "the admitted path was not written");
         assert!(
-            reads.get(&parent.join("new")).is_none(),
+            reads.binding(parent.join("new").to_string_lossy().into_owned()).is_none(),
             "the admitted path gained no text binding"
         );
         assert_eq!(std::fs::read(moved.join("new")).unwrap(), b"text\n");
@@ -2329,7 +2329,9 @@ mod mutation_tests {
                 "sync_fails={sync_fails}: the old path was not written"
             );
             assert!(
-                reads.get(&self.parent.join("new")).is_none(),
+                reads
+                    .binding(self.parent.join("new").to_string_lossy().into_owned())
+                    .is_none(),
                 "sync_fails={sync_fails}: the old path gained no text binding"
             );
             assert_eq!(std::fs::read(self.moved.join("new")).unwrap(), b"text\n");

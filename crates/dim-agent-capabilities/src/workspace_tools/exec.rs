@@ -3,10 +3,8 @@
 //! differences in `docs/architecture/rust-agent/plugins/WorkspaceTools.md` apply:
 //! processes start through `HostPlatform::spawn`, and a command that moves to
 //! the background is handed to this branch's `BackgroundExec`.
-use super::{
-    WorkspaceTools,
-    background::{BackgroundExec, StartError, StartRequest},
-};
+use super::{WorkspaceTools, background::StartRequest};
+use dim_agent_runtime::SessionScope;
 use crate::{
     host::{HostError, ToolExecutionContext},
     host_platform::{
@@ -16,7 +14,6 @@ use crate::{
     },
     tool_registry::definition,
 };
-use std::sync::Arc;
 use dim_agent_types::*;
 use rutis::host::CtxHost;
 use serde_json::{Value, json};
@@ -83,8 +80,9 @@ pub(super) fn stop_definition() -> ToolDefinition {
 }
 
 pub(super) async fn stop(
-    background: &Arc<BackgroundExec>,
+    scope: &SessionScope,
     call: &ToolCall,
+    context: &ToolExecutionContext,
     cancel: &CancellationToken,
 ) -> Result<ToolResult, HostError> {
     #[derive(serde::Deserialize)]
@@ -108,26 +106,117 @@ pub(super) async fn stop(
         ));
     }
     crate::context_policy::check_cancel(cancel)?;
-    let owner = background.clone();
-    match owner.stop(input.task_id).await {
+    let owner = background_owner(scope, &context.branch_id);
+    match owner.stop_task(input.task_id).await {
         Ok(ended) => Ok(ToolResult {
             is_error: (ended.status == ExecStatus::Failed).then_some(true),
             ..ToolResult::text(
                 serde_json::to_string(&ended).expect("exec terminal contains JSON data"),
             )
         }),
-        Err(super::background::TaskError::Read(error)) => Err(HostError::from_agent(error)),
-        Err(super::background::TaskError::Unknown) => Ok(failed(
+        Err(super::background::TaskOpFailure {
+            kind: super::background::TaskOpFailureKind::Read,
+            message,
+        }) => Err(HostError::failed(message)),
+        Err(super::background::TaskOpFailure {
+            kind: super::background::TaskOpFailureKind::Unknown,
+            ..
+        }) => Ok(failed(
             "Command is not a task of this branch. Use the Task ID returned by exec on this branch; use agent for Collaboration members. No command was stopped.",
             "exec_task_unknown",
         )),
-        Err(super::background::TaskError::Closed) => Err(HostError::Cancelled(
+        Err(super::background::TaskOpFailure {
+            kind: super::background::TaskOpFailureKind::Closed,
+            ..
+        }) => Err(HostError::Cancelled(
             dim_agent_runtime::CAPABILITY_RELOADING.into(),
         )),
-        Err(super::background::TaskError::Running) => Ok(failed(
+        Err(super::background::TaskOpFailure {
+            kind: super::background::TaskOpFailureKind::Running,
+            ..
+        }) => Ok(failed(
             "The stop was requested; the command is still running because the owner has not confirmed its release. It is not stopped yet. Call exec_stop again to read its result once it has ended; if the shell cleans it up first, you receive a failure notice.",
             "exec_task_running",
         )),
+        Err(super::background::TaskOpFailure { message, .. }) => Ok(failed(message, "exec_failed")),
+    }
+}
+
+/// The line's own background owner, reached by id.
+fn background_owner<'a>(scope: &'a SessionScope, line: &str) -> BackgroundOwner<'a> {
+    BackgroundOwner {
+        scope,
+        line: line.to_owned(),
+    }
+}
+
+/// One line's background tasks, reached by id: the operations exec calls.
+struct BackgroundOwner<'a> {
+    scope: &'a SessionScope,
+    line: String,
+}
+
+impl BackgroundOwner<'_> {
+    async fn call<T: serde::de::DeserializeOwned>(
+        &self,
+        method: &str,
+        args: Vec<serde_json::Value>,
+    ) -> Result<T, super::background::TaskOpFailure> {
+        let reply = self
+            .scope
+            .line_call(dim_agent_runtime::LineCall::new(
+                self.line.clone(),
+                "backgroundExec",
+                method,
+                args,
+            ))
+            .await
+            .map_err(|error| super::background::TaskOpFailure {
+                kind: super::background::TaskOpFailureKind::Unknown,
+                message: error.to_string(),
+            })?;
+        serde_json::from_value(reply.unwrap_or_default()).map_err(|error| {
+            super::background::TaskOpFailure {
+                kind: super::background::TaskOpFailureKind::Unknown,
+                message: error.to_string(),
+            }
+        })
+    }
+    async fn start(
+        &self,
+        request: StartRequest,
+    ) -> Result<String, super::background::StartFailure> {
+        let value = serde_json::to_value(request).map_err(|error| {
+            super::background::StartFailure {
+                kind: super::background::StartFailureKind::Timeline,
+                message: error.to_string(),
+            }
+        })?;
+        let reply = self
+            .scope
+            .line_call(dim_agent_runtime::LineCall::new(
+                self.line.clone(),
+                "backgroundExec",
+                "start",
+                vec![value],
+            ))
+            .await
+            .map_err(|error| super::background::StartFailure {
+                kind: super::background::StartFailureKind::Timeline,
+                message: error.to_string(),
+            })?;
+        serde_json::from_value(reply.unwrap_or_default()).map_err(|error| {
+            super::background::StartFailure {
+                kind: super::background::StartFailureKind::Timeline,
+                message: error.to_string(),
+            }
+        })
+    }
+    async fn stop_task(
+        &self,
+        task_id: String,
+    ) -> Result<ExecEndedData, super::background::TaskOpFailure> {
+        self.call("stopTask", vec![serde_json::json!(task_id)]).await
     }
 }
 
@@ -1879,7 +1968,7 @@ impl Call<'_> {
 /// call and the unloading of WorkspaceTools.
 pub(super) async fn execute(
     tools: &WorkspaceTools,
-    background: &Arc<BackgroundExec>,
+    scope: &SessionScope,
     call: &ToolCall,
     context: &ToolExecutionContext,
     cancel: CancellationToken,
@@ -1968,7 +2057,7 @@ pub(super) async fn execute(
         Err(error) => return Ok(spawn_failed(error)),
     };
     let (result, exit) = run_process(
-        tools, background, call, context, &request, spawn, run_in_background, cancel,
+        tools, scope, call, context, &request, spawn, run_in_background, cancel,
     )
     .await?;
     Ok(ran(result, request.command, exit))
@@ -1984,7 +2073,7 @@ pub(super) async fn execute(
 )]
 async fn run_process(
     tools: &WorkspaceTools,
-    background: &Arc<BackgroundExec>,
+    scope: &SessionScope,
     call: &ToolCall,
     context: &ToolExecutionContext,
     request: &Call<'_>,
@@ -1998,7 +2087,7 @@ async fn run_process(
     if run_in_background {
         return hand_off(
             platform,
-            background,
+            scope,
             call,
             context,
             request,
@@ -2024,7 +2113,7 @@ async fn run_process(
         Ok(reply) if reply.status == WaitStatus::Running => {
             return hand_off(
                 platform,
-                background,
+                scope,
                 call,
                 context,
                 request,
@@ -2182,7 +2271,7 @@ async fn cancel_foreground(
 )]
 async fn hand_off(
     platform: &HostPlatform,
-    background: &Arc<BackgroundExec>,
+    scope: &SessionScope,
     call: &ToolCall,
     context: &ToolExecutionContext,
     request: &Call<'_>,
@@ -2208,7 +2297,7 @@ async fn hand_off(
         stop_and_settle(platform, host_task_id).await;
         return Ok((cancelled_result(), None));
     }
-    let started = background
+    let started = background_owner(scope, &context.branch_id)
         .start(StartRequest {
             turn_id: context.turn_id.clone(),
             request_id: context.request_id.clone(),
@@ -2229,12 +2318,7 @@ async fn hand_off(
         .await;
     let task_id = match started {
         Ok(task_id) => task_id,
-        Err(StartError::Closing) => {
-            return Ok((start_failed("the branch is closing"), None));
-        }
-        Err(StartError::Timeline(error)) => {
-            return Ok((start_failed(&error.to_string()), None));
-        }
+        Err(error) => return Ok((start_failed(&error.message), None)),
     };
     let preview = match platform
         .tail(TaskRequest {
