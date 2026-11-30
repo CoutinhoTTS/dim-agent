@@ -28,7 +28,7 @@ use crate::{
 use background::BackgroundExecPlugin;
 use dim_agent_runtime::{
     AgentBuilder, CAPABILITY_RELOADING, CollaborationRole, Names, PartRegistry, PartScope,
-    SessionScope, line_face,
+    SessionScope, line_owner,
 };
 use dim_agent_types::*;
 use file_reads::{FileReads, FileReadsPlugin};
@@ -195,7 +195,7 @@ impl WorkspaceTools {
         };
         let work = async {
             if call.name == "exec" {
-                let background = line_face::<background::BackgroundExec>(
+                let background = line_owner::<background::BackgroundExec>(
                     &self.scope,
                     &context.branch_id,
                 )
@@ -203,7 +203,7 @@ impl WorkspaceTools {
                     .map_err(|error| HostError::from_agent(error.into()))?;
                 exec::execute(self, &background, &call, &context, combined.clone()).await
             } else if call.name == "exec_stop" {
-                let background = line_face::<background::BackgroundExec>(
+                let background = line_owner::<background::BackgroundExec>(
                     &self.scope,
                     &context.branch_id,
                 )
@@ -211,7 +211,7 @@ impl WorkspaceTools {
                     .map_err(|error| HostError::from_agent(error.into()))?;
                 exec::stop(&background, &call, &combined).await
             } else if FileTools::handles(&call.name) {
-                let reads = line_face::<FileReads>(&self.scope, &context.branch_id)
+                let reads = line_owner::<FileReads>(&self.scope, &context.branch_id)
                     
                     .map_err(|error| HostError::from_agent(error.into()))?;
                 self.files.execute(&call, &reads, combined.clone()).await
@@ -544,7 +544,7 @@ impl DynPlugin for WorkspaceToolsPlugin {
                                 ));
                             }
                             let limit = limit.unwrap_or(OUTPUT_PAGE_BYTES);
-                            let page = line_face::<background::BackgroundExec>(
+                            let page = line_owner::<background::BackgroundExec>(
                                 &identity,
                                 &branch_id,
                             )?
@@ -586,7 +586,7 @@ impl DynPlugin for WorkspaceToolsPlugin {
                                 "sessionId, branchId and taskId must not be empty",
                             ));
                         }
-                        let text = line_face::<background::BackgroundExec>(&identity, &branch_id)?
+                        let text = line_owner::<background::BackgroundExec>(&identity, &branch_id)?
                             .output(task_id)
                             .await
                             .map_err(|error| match error {

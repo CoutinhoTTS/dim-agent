@@ -184,7 +184,7 @@ async fn change(
 /// PromptSources has none, which is an explicit unavailable result and never a
 /// default language.
 fn cell(scope: &SessionScope) -> Result<Arc<PromptSourcesBranch>, RpcError> {
-    match dim_agent_runtime::line_face::<PromptSourcesBranch>(scope, ROOT_BRANCH_ID) {
+    match dim_agent_runtime::line_owner::<PromptSourcesBranch>(scope, ROOT_BRANCH_ID) {
         Ok(service) => Ok(service),
         Err(RouteError::SessionClosing(_)) => Err(RpcError::closed()),
         Err(_) => Err(RpcError::app(

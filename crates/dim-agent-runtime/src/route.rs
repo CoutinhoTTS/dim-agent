@@ -135,31 +135,25 @@ impl RouteError {
     }
 }
 
-/// One of this Session's lines' data face `T`, selected by id for a part of the
-/// same Session (ADR 027 D1, D2). The selection belongs to the holder of the
-/// Session's lines; the caller then calls that owner's own operations
-/// in-process, as a routed call reaches the same operations by name. A line
-/// that is not live answers [`RouteError::NoLine`].
-pub fn line_face<T: ?Sized + Send + Sync + 'static>(
+/// One of this Session's lines' owner `T`, selected by id for a part of the
+/// same Session (ADR 027 D1, D2).
+///
+/// Temporary: the only callers are the file tools' bound reads, the exec
+/// tool's background tasks and the reply language's cell. Each of those owners
+/// takes over its own reach — a data face, or a part in the branch scope — when
+/// its board lands ([#2026-B], [#2025], [#2027-B]), and this function goes with
+/// them. Do not add callers. A line that is not live answers
+/// [`RouteError::NoLine`].
+///
+/// [#2026-B]: https://github.com/arcships/dim/issues/2026
+/// [#2025]: https://github.com/arcships/dim/issues/2025
+/// [#2027-B]: https://github.com/arcships/dim/issues/2027
+pub fn line_owner<T: ?Sized + Send + Sync + 'static>(
     scope: &SessionScope,
     line_id: &str,
 ) -> Routed<Arc<T>> {
     let line = scope.line_context(line_id)?;
     line.public::<T>().map_err(owner)
-}
-
-/// One of a Session's lines' data face `T`, selected by id for a caller that
-/// holds the Session: the in-process binding of the routed call that reaches
-/// `(session, line)` by name (ADR 027 D1, D2, [`SessionScope::line_call`]). A
-/// line that is gone answers [`RouteError::NoLine`].
-pub fn session_line_face<T: ?Sized + Send + Sync + 'static>(
-    session: &Session,
-    line_id: &str,
-) -> Routed<Arc<T>> {
-    let routed = session
-        .routed()
-        .ok_or_else(|| RouteError::SessionClosing(session.id().to_owned()))?;
-    routed.line(line_id)?.face::<T>()
 }
 
 /// What a caller acts on when a routed call or selection fails: a line that is
