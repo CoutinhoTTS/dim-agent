@@ -231,28 +231,28 @@ async fn usage(
     branch_id: &str,
     cancel: CancellationToken,
 ) -> Result<Value, RpcError> {
-    let cancel = cancel;
-    let _ = &cancel;
-    match scope
-        .line_call(LineCall::new(
-            branch_id,
-            "contextPreparation",
-            "usageNow",
-            vec![],
-        ))
-        .await
-        .and_then(|reply| {
-            serde_json::from_value::<crate::context_preparation::ContextUsage>(
-                reply.unwrap_or_default(),
-            )
-            .map_err(|error| dim_agent_runtime::RouteError::Owner {
-                name: "contextUsage".into(),
-                code: None,
-                message: error.to_string(),
-                data: None,
-                reloading: false,
-            })
-        }) {
+    let call = scope.line_call(LineCall::new(
+        branch_id,
+        "contextPreparation",
+        "usageNow",
+        vec![],
+    ));
+    let reply_or_cancel = tokio::select! {
+        reply = call => reply,
+        _ = cancel.cancelled() => return Err(RpcError::interrupted()),
+    };
+    match reply_or_cancel.and_then(|reply| {
+        serde_json::from_value::<crate::context_preparation::ContextUsage>(
+            reply.unwrap_or_default(),
+        )
+        .map_err(|error| dim_agent_runtime::RouteError::Owner {
+            name: "contextUsage".into(),
+            code: None,
+            message: error.to_string(),
+            data: None,
+            reloading: false,
+        })
+    }) {
         Ok(usage) => reply(usage),
         Err(RouteError::Owner {
             data: Some(data), ..
