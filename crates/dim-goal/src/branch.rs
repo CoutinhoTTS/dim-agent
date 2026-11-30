@@ -213,6 +213,7 @@ impl DynPlugin for GoalBranch {
             self.settings.erase(),
             self.phase.erase(),
             self.session.erase(),
+            self.scope.erase(),
         ]
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
