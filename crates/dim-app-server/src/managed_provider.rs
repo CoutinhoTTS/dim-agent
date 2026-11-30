@@ -48,6 +48,10 @@ pub struct AccountSnapshot {
 pub struct AccountView {
     pub issuer: String,
     pub subject: String,
+    /// The issuer's canonical account identifier, when it reports one.
+    /// Identity checks keep comparing `issuer` and `subject`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub email: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

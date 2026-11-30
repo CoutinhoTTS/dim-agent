@@ -81,12 +81,16 @@ impl Tokens {
 struct Identity {
     issuer: String,
     subject: String,
+    uid: Option<String>,
     email: Option<String>,
     name: Option<String>,
 }
 impl Identity {
     fn value(&self) -> Value {
         let mut value = json!({"issuer": self.issuer, "subject": self.subject});
+        if let Some(uid) = &self.uid {
+            value["uid"] = json!(uid);
+        }
         if let Some(email) = &self.email {
             value["email"] = json!(email);
         }

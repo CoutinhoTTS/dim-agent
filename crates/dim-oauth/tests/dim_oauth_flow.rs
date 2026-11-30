@@ -422,6 +422,11 @@ async fn device_login_publishes_identity_catalog_usage_and_leases() {
     );
     let view = account.account.as_ref().unwrap();
     assert_eq!(view.subject, "fixture-subject");
+    assert_eq!(view.uid.as_deref(), Some("u_fixture"));
+    assert_eq!(
+        auth(&home)["dimAccountState"]["identity"]["uid"],
+        "u_fixture"
+    );
     assert_eq!(view.email.as_deref(), Some("fixture@example.com"));
     assert_eq!(view.name.as_deref(), Some("Fixture"));
     assert_eq!(view.granted_scopes.len(), 4);
@@ -1634,9 +1639,11 @@ async fn typescript_account_files_load_and_other_owners_fields_survive() {
         "0b6f9a52-7e4b-4a59-9d0c-9a0c1c2f7e11"
     );
     assert_eq!(account.generation, 3);
+    let legacy = account.account.unwrap();
+    assert_eq!(legacy.email.as_deref(), Some("legacy@example.com"));
     assert_eq!(
-        account.account.unwrap().email.as_deref(),
-        Some("legacy@example.com")
+        legacy.uid, None,
+        "an identity stored without uid stays valid"
     );
     // Another owner's field beside the Dim record is kept on the next write.
     let mut doc = auth(&home);
@@ -1667,7 +1674,9 @@ async fn typescript_account_files_load_and_other_owners_fields_survive() {
         .unwrap();
     assert_eq!(recovered.generation, 1);
     assert_ne!(recovered.credential_epoch, account.credential_epoch);
-    assert_eq!(recovered.account.unwrap().subject, "fixture-subject");
+    let recovered_view = recovered.account.unwrap();
+    assert_eq!(recovered_view.subject, "fixture-subject");
+    assert_eq!(recovered_view.uid.as_deref(), Some("u_fixture"));
     assert_eq!(fixture.service.calls("GET /oauth/userinfo"), 1);
     root.shutdown().await.unwrap();
     std::fs::remove_dir_all(home).unwrap();
