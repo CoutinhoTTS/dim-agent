@@ -464,8 +464,9 @@ async fn launch_inner(
         // assembly slower than the product's 10 s default.
         config.startup_timeout = Duration::from_secs(30);
     }
-    // The bind only unlinks the socket file itself, so the directory
-    // follows the server's shutdown signal and is removed with it (#2380).
+    // The bind only unlinks the socket file itself, so the harness owns
+    // the directory: it stays until the test runtime ends, keeping the
+    // assertions after a graceful join honest (#2380).
     let socket_dir = tempfile::Builder::new()
         .prefix("dim-server-test-")
         .permissions(std::fs::Permissions::from_mode(0o700))
@@ -487,10 +488,9 @@ async fn launch_inner(
     }
     extra(&mut builder);
     let server = serve(builder, config).await?;
-    let shutdown = server.shutdown_signal();
     tokio::spawn(async move {
-        shutdown.cancelled().await;
-        drop(socket_dir);
+        let _socket_dir = socket_dir;
+        std::future::pending::<()>().await;
     });
     Ok(server)
 }
