@@ -259,6 +259,10 @@ pub fn panel_row_caret(
 }
 
 /// The paint half of a row, shared by the plain and the edited path.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each painted part keeps its own style; the caller assembles them"
+)]
 fn finish_row(
     row: &Row,
     selected: bool,
