@@ -389,7 +389,7 @@ async fn a_closing_session_answers_session_closing_for_its_lines_too() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_closed_line_answers_no_line_and_the_sessions_other_calls_still_arrive() {
+async fn a_closed_line_answers_line_ended_and_the_sessions_other_calls_still_arrive() {
     let rig = Rig::start().await;
     let session = rig.open().await;
     let id = session.id().to_owned();
@@ -421,7 +421,7 @@ async fn a_closed_line_answers_no_line_and_the_sessions_other_calls_still_arrive
         let answer = scope
             .line_call(LineCall::new(&line_id, "timeline", "sequence", vec![]))
             .await;
-        if matches!(answer, Err(RouteError::NoLine { .. })) {
+        if matches!(answer, Err(RouteError::LineEnded { .. })) {
             break;
         }
         assert!(
@@ -970,7 +970,7 @@ async fn an_input_racing_a_close_is_refused_by_the_line() {
             scope
                 .line_call(LineCall::new(&line_id, "timeline", "sequence", vec![]))
                 .await,
-            Err(RouteError::NoLine { .. })
+            Err(RouteError::LineEnded { .. })
         ),
         "the route does not select a closing line"
     );

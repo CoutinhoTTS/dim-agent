@@ -1165,9 +1165,12 @@ impl SessionAssembly {
     /// published, has ended, or is already closing. The tree's own view decides
     /// publication, so the process path and a Session part see the same state
     /// (ADR 027 D2).
-    pub(crate) fn line(&self, id: &str) -> Option<Arc<BranchRuntime>> {
-        let line = self.published_line(id)?;
-        (!line.is_closing()).then_some(line)
+    pub(crate) fn line(&self, id: &str) -> crate::Result<Arc<BranchRuntime>> {
+        let line = self.published_result(id)?;
+        if line.is_closing() {
+            return Err(crate::AgentError::BranchEnded(id.to_owned()));
+        }
+        Ok(line)
     }
 
     /// The published line `id` of this Session, closing or not: the holder
@@ -1176,15 +1179,19 @@ impl SessionAssembly {
     /// the tree, or when the Session's loaded scope is gone.
     ///
     /// [#2227]: https://github.com/arcships/dim/pull/2227
-    pub(crate) fn published_line(&self, id: &str) -> Option<Arc<BranchRuntime>> {
+    /// The line `id` as its holder selects it, keeping why a line the Session
+    /// knows is not selectable: an ended line and a line this Session does not
+    /// hold are different answers.
+    pub(crate) fn published_result(&self, id: &str) -> crate::Result<Arc<BranchRuntime>> {
         // The one tree lookup a selection makes, where a flow test holds it.
         #[cfg(feature = "testing")]
         crate::testing::lifecycle(&self.id, id);
-        let loaded = self.loaded().ok()?;
+        let loaded = self.loaded()?;
         let tree = loaded
             .ctx
-            .get_at::<dyn TimelineLifecycle>(&loaded.scope.key::<dyn TimelineLifecycle>())?;
-        Some(tree.published(id).ok()?.0)
+            .get_at::<dyn TimelineLifecycle>(&loaded.scope.key::<dyn TimelineLifecycle>())
+            .ok_or_else(|| crate::AgentError::Closed(self.id.clone()))?;
+        tree.published(id).map(|branch| branch.0)
     }
 
     /// What a route reads of this Session's assembly to decide whether it may

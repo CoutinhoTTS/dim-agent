@@ -83,6 +83,10 @@ pub enum RouteError {
     /// lines. Final for that line: no hold and no retry.
     #[error("no line {line} in Session {session}")]
     NoLine { session: String, line: String },
+    /// The Session holds the line, and the line ended: its operations answer
+    /// `branch_ended`, which is what its callers handle.
+    #[error("line {line} of Session {session} has ended")]
+    LineEnded { session: String, line: String },
     /// The Session or line was selected, but no provider of `service` is
     /// installed there, for example when its profile leaves the service out.
     /// The holder answers it, not an owner; final, no retry.
@@ -127,6 +131,7 @@ impl RouteError {
             Self::SessionReloading(_) => "session_reloading",
             Self::SessionUnavailable { .. } => "session_unavailable",
             Self::NoLine { .. } => "no_line",
+            Self::LineEnded { .. } => "line_ended",
             Self::NoService { .. } => "no_service",
             Self::NotDataFace { .. } => "not_data_face",
             Self::MethodNotRoutable { .. } => "method_not_routable",
@@ -163,7 +168,9 @@ pub fn line_owner<T: ?Sized + Send + Sync + 'static>(
 impl From<RouteError> for crate::AgentError {
     fn from(error: RouteError) -> Self {
         match error {
-            RouteError::NoLine { line, .. } => crate::AgentError::BranchEnded(line),
+            RouteError::LineEnded { line, .. } => crate::AgentError::BranchEnded(line),
+            // A line the Session does not hold is not a line that ended.
+            RouteError::NoLine { line, .. } => crate::AgentError::UnknownBranch(line),
             RouteError::NoSession(session) | RouteError::SessionClosing(session) => {
                 crate::AgentError::Closed(session)
             }
@@ -336,12 +343,17 @@ impl SessionScope {
         if session.loaded().is_err() {
             return Err(RouteError::SessionClosing(self.session_id.clone()));
         }
-        session
-            .published_line(line_id)
-            .ok_or_else(|| RouteError::NoLine {
+        match session.published_result(line_id) {
+            Ok(line) => Ok(line),
+            Err(crate::AgentError::BranchEnded(_)) => Err(RouteError::LineEnded {
                 session: self.session_id.clone(),
                 line: line_id.to_owned(),
-            })
+            }),
+            Err(_) => Err(RouteError::NoLine {
+                session: self.session_id.clone(),
+                line: line_id.to_owned(),
+            }),
+        }
     }
 
     /// The live line `line_id` of this Session. A Session that started closing
@@ -349,7 +361,16 @@ impl SessionScope {
     /// `NoLine`: closing the Session closes its lines.
     fn line_context(&self, line_id: &str) -> Routed<Arc<BranchRuntime>> {
         let session = self.live()?;
-        let line = session.line(line_id);
+        let line = session.line(line_id).map_err(|error| match error {
+            crate::AgentError::BranchEnded(_) => RouteError::LineEnded {
+                session: self.session_id.clone(),
+                line: line_id.to_owned(),
+            },
+            _ => RouteError::NoLine {
+                session: self.session_id.clone(),
+                line: line_id.to_owned(),
+            },
+        });
         // A Session that started closing while the line was being selected —
         // or whose loaded scope went with that close — answers `SessionClosing`:
         // its lines close with it.
@@ -357,11 +378,7 @@ impl SessionScope {
             Ok(_) => {}
             Err(closing) => return Err(closing),
         }
-        line.ok_or_else(|| RouteError::NoLine {
-            session: self.session_id.clone(),
-            line: line_id.to_owned(),
-        })
-        .and_then(|line| match self.live() {
+        line.and_then(|line| match self.live() {
             Err(closing @ RouteError::SessionClosing(_)) => Err(closing),
             _ => Ok(line),
         })

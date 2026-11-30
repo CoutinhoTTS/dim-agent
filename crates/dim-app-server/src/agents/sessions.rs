@@ -768,7 +768,9 @@ fn routed_error(error: dim_agent_runtime::RouteError) -> SessionsError {
         RouteError::SessionUnavailable { reason, .. } => {
             SessionsError::SessionUnavailable { message, reason }
         }
-        RouteError::NoLine { line, .. } => SessionsError::NoLine { message, line },
+        RouteError::NoLine { line, .. } | RouteError::LineEnded { line, .. } => {
+            SessionsError::NoLine { message, line }
+        }
         RouteError::NoService { service } => SessionsError::NoService { message, service },
         RouteError::Owner {
             name,

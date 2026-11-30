@@ -5330,7 +5330,9 @@ impl BranchLine {
 /// ended, and anything else keeps its own error.
 fn input_refusal(error: RouteError) -> AgentError {
     match &error {
-        RouteError::NoLine { line, .. } => AgentError::BranchEnded(line.clone()),
+        RouteError::NoLine { line, .. } | RouteError::LineEnded { line, .. } => {
+            AgentError::BranchEnded(line.clone())
+        }
         RouteError::Owner {
             code: Some(code),
             message,
@@ -5748,6 +5750,11 @@ impl BranchTool {
         };
         let target = self.line(&to);
         let Some(target) = target else {
+            // A line the tree knows ended answers its ended row; one this
+            // Session never had is not kin.
+            if self.tree.line(to.clone()).is_err() && self.tree.ended_head(&to).is_some() {
+                return Ok(self.ended(&to));
+            }
             return Ok(self.not_kin());
         };
         // A plugin line's protocol is its creator's: it sends the line it was
