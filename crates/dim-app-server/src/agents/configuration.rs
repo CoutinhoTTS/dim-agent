@@ -212,6 +212,16 @@ async fn configured_agent(tree: &TimelineTree, value: Value) -> Result<Value, Rp
         agent_id: Option<String>,
     }
     let Params { branch_id, .. } = params(value)?;
+    // An ended line keeps its adopted configuration in history, but this RPC
+    // has always answered it as ended, and its callers handle that.
+    if tree
+        .line(branch_id.clone())
+        .is_ok_and(|entry| entry.state == dim_agent_runtime::BranchDirectoryState::Ended)
+    {
+        return Err(RpcError::from(dim_agent_runtime::AgentError::BranchEnded(
+            branch_id,
+        )));
+    }
     let agent_id = tree
         .adopted_configuration(branch_id.clone(), None)
         .await?

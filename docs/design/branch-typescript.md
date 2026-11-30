@@ -46,7 +46,8 @@ every instance of that group; a row gets the nearest enclosing instance. Its met
 
 | Name | Group | Rust type | Methods used by parts |
 | --- | --- | --- | --- |
-| `timelineTree` | `session` | `TimelineTree` | `list()`, `info(id)`, `input(id, input)`, `inputIfHead(id, input, head)`, `create(parent, at, options, cancelled)`, `end(id, source)`, `page(id, after, limit)` |
+| `timelineTree` | `session` | `TimelineTree` | `directory()`, `line(id)`, `read(line, query)`, `create({parent, at, options, open}, cancelled)`, `end(id, source, finalMessage)`, `setDefault(id, source)`, `pageEnd(id, after, limit, through)`, `batchEnd(id, sequence)`, `display(id)`, `endCommitted(id)`, `adoptedConfiguration(id, through)` |
+| `branchLine` | `branch` | `BranchLine` | `view()` → `{role, parent, ending, cursors}` |
 | `dispatcher` | `branch` | `Dispatcher` | `consume(name, keys, rebuild, handler)`, `listen(name, keys, handler)`, `committed()`, `notify()`, `sequence()`, `changed()` |
 | `branchLifecycle` | `branch` | `BranchLifecycle` | `activated()`, `closing()` |
 | `timeline` | `branch` | `Timeline` | `append({type, name, data, tags?})` → the committed event; `query(query)` (the one bounded read, `include_publishing` for the branch's not-yet-published facts), `ancestors()`, `sequence()`, `committed()`, `hasPending()` |
@@ -55,14 +56,12 @@ every instance of that group; a row gets the nearest enclosing instance. Its met
 The data methods were added for this purpose; the existing ones that return handles or take Rust
 closures stay as they are for Rust callers:
 
-- `TimelineTree::info`, `input`, `input_if_head`, `create`, `end` and `page` address branches by
-  id and return data: `TimelineInfo` (with `source`, and answered for an ended line as well), the
-  committed `AgentEvent`, `null` when a fact committed behind `input_if_head`'s `head` (an
-  already committed submission id included), the new branch's id, and one page of an open or
-  ended line's committed batches. At its head `input_if_head` answers the committed event, or the
-  input already committed with its submission id. `create` takes the caller's cancellation
-  explicitly (§Cancellation); `end` is
-  [timeline branches](timeline-branches.md#10-ending-a-line).
+- `TimelineTree::line` answers one line's record (`{info, head, state, endEvent}`) and is answered
+  for an ended line as well; `directory()` returns the default line and those records;
+  `read(line, query)` is one bounded read at a cutoff that cannot move under the caller, and an
+  event page ends on an atomic batch boundary so the next one can start there. A line's own input
+  is `timelineContext.input`, not the tree's. `create` takes the caller's cancellation explicitly
+  (§Cancellation); `end` is [timeline branches](timeline-branches.md#10-ending-a-line).
 - `Dispatcher::listen` is `subscribe` in data form. Its `&Ctx` parameter is the calling row's
   context, so the subscription belongs to that row and ends when it unloads or restarts. The
   handler receives the committed event by value; its throw or rejection is the subscriber's handler

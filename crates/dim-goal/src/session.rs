@@ -118,6 +118,14 @@ impl DynPlugin for GoalSession {
                             return tokio::select! {
                                 result = async {
                                     match owner.tree.line(id.clone()) {
+                                        // A line that ended keeps no live owner: its
+                                        // committed Goal is read from history.
+                                        Ok(entry)
+                                            if entry.state
+                                                != dim_agent_runtime::BranchDirectoryState::Open =>
+                                        {
+                                            crate::read::current(&owner.tree, &id, &cancel).await
+                                        }
                                         Ok(_) => {
                                             let key = TimelineKey {
                                                 session_id: owner.identity.session_id().clone(),
@@ -155,18 +163,7 @@ impl Owner {
     fn branch_of(&self, params: &Value) -> Result<String, RpcError> {
         match named_branch(params)? {
             Some(branch) => Ok(branch),
-            None => {
-                let directory = self.tree.directory();
-                let live = directory.lines.iter().any(|entry| {
-                    entry.info.id == directory.default
-                        && entry.state != dim_agent_runtime::BranchDirectoryState::Ended
-                });
-                if live {
-                    Ok(directory.default)
-                } else {
-                    Err(RpcError::app(-32000, "branch_ended", "the line has ended"))
-                }
-            }
+            None => Ok(self.tree.directory().default),
         }
     }
 
@@ -175,6 +172,18 @@ impl Owner {
     /// parameters and never reads the fold.
     async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
         let branch = self.branch_of(&params)?;
+        // A change goes to a line that still takes one.
+        if self
+            .tree
+            .line(branch.clone())
+            .is_ok_and(|entry| entry.state != dim_agent_runtime::BranchDirectoryState::Open)
+        {
+            return Err(RpcError::app(
+                -32000,
+                "branch_ended",
+                format!("Line {branch} has ended. Read it to see what it did."),
+            ));
+        }
         let op = method
             .strip_prefix("session.goal.")
             .ok_or_else(|| RpcError::invalid(format!("unknown method {method}")))?;
