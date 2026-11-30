@@ -42,7 +42,7 @@ func main() {
 }
 func run(ctx context.Context, args []string) error {
 	if len(args) > 0 && args[0] != "--home" {
-		return advanced.ServeArgs(args, mdns.Plugin, tcp.Dial, tcp.Listen, terminalSessionRow)
+		return advanced.ServeArgs(args, mdns.Plugin, tcp.Dial, tcp.Listen, terminalSessionRow, registrationRow)
 	}
 	if len(args) < 3 {
 		return errors.New("usage: dim-sharing --home DIR status|enable|disable|rename NAME|reset|discover|connect ADDRESS [--pair] [--no-remember] [-- CLI_ARGS...]")

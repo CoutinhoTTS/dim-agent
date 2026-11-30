@@ -16,11 +16,16 @@ type route struct {
 	Endpoint string `json:"endpoint"`
 }
 
+type lanPairing struct {
+	Token       credential      `json:"token"`
+	Certificate *lanCertificate `json:"certificate,omitempty"`
+}
+
 type savedComputer struct {
-	Name      string     `json:"name"`
-	Token     credential `json:"token"`
-	Routes    []route    `json:"routes"`
-	Preferred string     `json:"preferred,omitempty"`
+	lanPairing
+	Name      string  `json:"name"`
+	Routes    []route `json:"routes"`
+	Preferred string  `json:"preferred,omitempty"`
 }
 
 type manualRoute struct {
@@ -111,7 +116,7 @@ func (k known) destinations(target string) (string, []string, error) {
 	return pin, endpoints, nil
 }
 
-func remember(dir, address, name string, cred credential) error {
+func remember(dir, address, name string, pair lanPairing) error {
 	lock := flock.New(filepath.Join(dir, "known.lock"))
 	if err := lock.Lock(); err != nil {
 		return err
@@ -122,7 +127,7 @@ func remember(dir, address, name string, cred credential) error {
 		return err
 	}
 	r := route{"lan", address}
-	pin := encoding.EncodeToString(cred.pin)
+	pin := encoding.EncodeToString(pair.Token.pin)
 	if previous := k.owner(r); previous != "" && previous != pin {
 		c := k.Devices[previous]
 		c.Routes = slices.DeleteFunc(c.Routes, func(other route) bool { return other == r })
@@ -133,7 +138,7 @@ func remember(dir, address, name string, cred credential) error {
 		}
 	}
 	c := k.Devices[pin]
-	c.Name, c.Token, c.Preferred = name, cred, r.Type
+	c.Name, c.Preferred, c.lanPairing = name, r.Type, pair
 	c.Routes = append([]route{r}, slices.DeleteFunc(c.Routes, func(other route) bool { return other == r })...)
 	k.Devices[pin] = c
 	return save(filepath.Join(dir, "devices.json"), k)

@@ -27,11 +27,16 @@ type status struct {
 	Types     []linkTypeStatus `json:"types"`
 }
 
+type lanPorts struct {
+	Port         int `json:"port"`
+	TerminalPort int `json:"terminalPort"`
+}
 type linkTypeStatus struct {
-	ID     string   `json:"id"`
-	State  string   `json:"state"`
-	Routes []string `json:"routes"`
-	Error  string   `json:"error,omitempty"`
+	Config *lanPorts `json:"config,omitempty"`
+	ID     string    `json:"id"`
+	State  string    `json:"state"`
+	Routes []string  `json:"routes"`
+	Error  string    `json:"error,omitempty"`
 }
 
 func addresses(bound *net.TCPAddr) []string {
@@ -84,7 +89,7 @@ func sharing(ctx context.Context, dir, endpoint string) error {
 	}
 	var stopAnnouncing func()
 	var announcements sync.WaitGroup
-	var listener *linkHost
+	var listener *lanListener
 	stopAnnouncement := func() {
 		if stopAnnouncing != nil {
 			stopAnnouncing()
@@ -113,8 +118,10 @@ func sharing(ctx context.Context, dir, endpoint string) error {
 		if listen == "" {
 			listen = ":7443"
 		}
+		terminalPort := 0
 		if listener != nil {
-			listen = listener.bound
+			terminalPort = listener.terminalPort
+			listen = listener.entry.bound
 		}
 		if !s.Enabled || !bytes.Equal(applied.Identity.Secret, s.Identity.Secret) {
 			stop()
@@ -124,17 +131,18 @@ func sharing(ctx context.Context, dir, endpoint string) error {
 			if err != nil {
 				return err
 			}
-			listener, err = startLAN(ctx, ctx, runtimeDir, listen, terminalSessionConfig{Endpoint: endpoint, SettingsDir: dir, WorkingDirectory: cwd}, &s.Identity, credential{})
+			listener, err = listenLAN(ctx, runtimeDir, listen, terminalPort, terminalSessionConfig{Endpoint: endpoint, SettingsDir: dir, WorkingDirectory: cwd}, s.Identity)
 			if err != nil {
 				st.Error = err.Error()
 			}
 		}
 		if listener != nil {
-			bound, err := net.ResolveTCPAddr("tcp", listener.bound)
+			bound, err := net.ResolveTCPAddr("tcp", listener.entry.bound)
 			if err != nil {
 				return err
 			}
 			st.Addresses = addresses(bound)
+			st.Types = []linkTypeStatus{{ID: "lan", State: "ready", Routes: st.Addresses, Config: &lanPorts{bound.Port, listener.terminalPort}}}
 			if stopAnnouncing == nil || applied.Name != s.Name || !slices.Equal(st.Addresses, previous.Addresses) {
 				stopAnnouncement()
 				generation, cancel := context.WithCancel(ctx)
@@ -149,9 +157,9 @@ func sharing(ctx context.Context, dir, endpoint string) error {
 		}
 		applied = s
 		previous = st
-		var exited <-chan struct{}
+		var exited, businessExited <-chan struct{}
 		if listener != nil {
-			exited = listener.done
+			exited, businessExited = listener.entry.done, listener.terminal.done
 		}
 	waiting:
 		for {
@@ -159,25 +167,29 @@ func sharing(ctx context.Context, dir, endpoint string) error {
 			case <-ctx.Done():
 				return nil
 			case <-exited:
-				st.Addresses = []string{}
-				st.Error = "LAN listener stopped"
-				if err := save(statusFile, st); err != nil {
-					return err
-				}
-				previous = st
-				stop()
-				break waiting
+			case <-businessExited:
 			case err := <-watcher.Errors:
 				return err
 			case event := <-watcher.Events:
 				if filepath.Base(event.Name) == "sharing.json" {
 					break waiting
 				}
+				continue
 			case <-refresh.C:
 				if s.Enabled {
 					break waiting
 				}
+				continue
 			}
+			st.Addresses = []string{}
+			st.Error = "LAN listener stopped"
+			st.Types = nil
+			if err := save(statusFile, st); err != nil {
+				return err
+			}
+			previous = st
+			stop()
+			break waiting
 		}
 	}
 
@@ -216,8 +228,10 @@ func localStatus(dir string, s settings, wait bool) (status, error) {
 	if s.Enabled && len(s.Identity.Secret) > 0 {
 		st.Token = s.Identity.token()
 	}
-	st.Types = []linkTypeStatus{}
-	if s.Enabled {
+	if st.Types == nil {
+		st.Types = []linkTypeStatus{}
+	}
+	if s.Enabled && len(st.Types) == 0 {
 		state := "ready"
 		if st.Error != "" {
 			state = "unavailable"

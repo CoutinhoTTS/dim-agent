@@ -2,6 +2,9 @@ package main
 
 import (
 	"bytes"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/x509"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -25,7 +28,7 @@ func TestPairingSurvivesRouteAndNameChangesButNotTokenReset(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, route := range []string{"office.local:7443", "office.test:7443"} {
-		if err = remember(client, route, "Office", proof); err != nil {
+		if err = remember(client, route, "Office", lanPairing{Token: proof}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -63,7 +66,7 @@ func TestReassignedAddressResolvesToItsCurrentComputer(t *testing.T) {
 			t.Fatal(err)
 		}
 		current = encoding.EncodeToString(token.pin)
-		if err := remember(dir, "desk:7443", "Desk", token); err != nil {
+		if err := remember(dir, "desk:7443", "Desk", lanPairing{Token: token}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -104,7 +107,7 @@ func TestAmbiguousOrUnrecognizedRememberedDevicesCannotBeUsedOrOverwritten(t *te
 			if err := run(t.Context(), []string{"--home", home, "known"}); err == nil {
 				t.Fatal("invalid stored identities became available")
 			}
-			if err := remember(dir, "desk:7443", "Desk", c); err == nil {
+			if err := remember(dir, "desk:7443", "Desk", lanPairing{Token: c}); err == nil {
 				t.Fatal("a new pairing overwrote an unreadable store")
 			}
 			after, err := os.ReadFile(path)
@@ -154,7 +157,7 @@ func TestRememberedTokensStayInTheCompactFormat(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%q: %v", entered, err)
 		}
-		if err = remember(dir, "192.0.2.10:7443", "office-pc", cred); err != nil {
+		if err = remember(dir, "192.0.2.10:7443", "office-pc", lanPairing{Token: cred}); err != nil {
 			t.Fatal(err)
 		}
 		var disk struct {
@@ -187,4 +190,64 @@ func groupToken(compact string) string {
 		}
 	}
 	return grouped.String()
+}
+
+func TestLANEnrollmentChecksProofKeyIssuerAndReset(t *testing.T) {
+	server := t.TempDir()
+	s, err := mutate(server, "enable", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ca, err := s.Identity.lanIssuer()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	csr, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{}, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := enrollmentRequest{Operation: "enroll", Secret: s.Identity.Secret, CSR: csr}
+	issue := func(r enrollmentRequest) enrollmentReply {
+		t.Helper()
+		reply, err := s.Identity.enroll(r, ca.cert.Raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return reply
+	}
+	reply := issue(request)
+	client := lanCertificate{Issuer: reply.Issuer, Leaf: reply.Certificate, Seed: key.Seed()}
+	if err := client.validate(); err != nil {
+		t.Fatal(err)
+	}
+	other := client
+	other.Seed = make([]byte, ed25519.SeedSize)
+	if other.validate() == nil {
+		t.Fatal("client accepted a certificate for another key")
+	}
+	damaged := request
+	damaged.CSR = bytes.Clone(csr)
+	damaged.CSR[len(csr)-1] ^= 1
+	if issue(damaged).Error != "admission-malformed" {
+		t.Fatal("invalid CSR was accepted")
+	}
+	s, err = mutate(server, "reset", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ca, err = s.Identity.lanIssuer()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if issue(request).Error != "admission-denied" {
+		t.Fatal("old credential could still enroll")
+	}
+	client.Issuer = ca.cert.Raw
+	if client.validate() == nil {
+		t.Fatal("new issuer accepted an old certificate")
+	}
 }

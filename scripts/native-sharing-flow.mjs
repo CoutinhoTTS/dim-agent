@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { randomUUID, X509Certificate } from 'node:crypto';
+import tls from 'node:tls';
 import { once } from 'node:events';
 import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { rpc } from './tui-tmux/native-rpc.mjs';
@@ -94,7 +95,18 @@ test('a remembered shared link carries independent native streams, large frames 
   await waitForDiagnostic('starting repaired helper');
   assert.equal((await share('status')).enabled, false);
   const { token, name, addresses: [address], types } = await share('enable');
-  assert.deepEqual(types, [{id: 'lan', state: 'ready', routes: [address]}]);
+  const {port, terminalPort} = types[0].config;
+  assert.equal(port, Number(address.split(':').at(-1)));
+  assert.ok(terminalPort > 0 && terminalPort !== port);
+  assert.deepEqual(types, [{id: 'lan', state: 'ready', routes: [address], config: {port, terminalPort}}]);
+  const runtime = path.join(b, 'rust', 'sharing', 'lan-runtime');
+  const listener = (await readdir(runtime)).find(name => name.startsWith('listener-'));
+  const ca = await readFile(path.join(runtime, listener, 'cert.pem'));
+  const anonymous = tls.connect({host: '127.0.0.1', port: terminalPort, ca,
+    servername: new X509Certificate(ca).subjectAltName.slice(4), ALPNProtocols: ['rutis-admit/1']});
+  const [tlsError] = await once(anonymous, 'error');
+  assert.match(tlsError.message, /certificate required|bad certificate/i);
+
   const clientDir = path.join(a, 'rust', 'sharing');
   const retired = path.join(clientDir, 'known.json');
   const knownFile = path.join(clientDir, 'devices.json');
@@ -126,6 +138,20 @@ test('a remembered shared link carries independent native streams, large frames 
   const { value, done } = await ready.next();
   assert.equal(done, false, tunnelError || 'the authenticated tunnel reports its private endpoint');
   const { endpoint: proxy } = JSON.parse(value);
+  const paired = JSON.parse(await readFile(knownFile, 'utf8'));
+  const clientCert = paired.devices[pin].certificate;
+  const leaf = new X509Certificate(Buffer.from(clientCert.leaf, 'base64'));
+  const issuer = new X509Certificate(Buffer.from(clientCert.issuer, 'base64'));
+  assert.ok(leaf.verify(issuer.publicKey), 'the enrolled client certificate is signed by the sharing authority');
+  const savedToken = paired.devices[pin].token;
+  const parts = savedToken.split('-');
+  parts[2] = (parts[2][0] === 'A' ? 'B' : 'A') + parts[2].slice(1);
+  paired.devices[pin].token = parts.join('-');
+  await writeFile(knownFile, JSON.stringify(paired));
+  const certOnly = await run([...clientArgs, '--no-remember', '--', 'mcp', 'list']);
+  assert.equal(certOnly.code, 0, certOnly.err);
+  paired.devices[pin].token = savedToken;
+  await writeFile(knownFile, JSON.stringify(paired));
   const guest = path.join(temp, 'guest');
   const guestCommand = await run(['--home', guest, 'share', 'connect', address, '--no-remember', '--', 'mcp', 'list'], token + '\n');
   assert.equal(guestCommand.code, 0, guestCommand.err);
@@ -291,6 +317,12 @@ test('a remembered shared link carries independent native streams, large frames 
   assert.deepEqual(stopped.types, []);
   const withdrawnPort = createConnection({host: '127.0.0.1', port: Number(address.split(':').at(-1))});
   await assert.rejects(once(withdrawnPort, 'connect'), { code: 'ECONNREFUSED' });
+  const reopened = await share('enable');
+  const previousCertificate = remembered.devices[pin].certificate;
+  const restart = await run(['--home', a, 'share', 'connect', reopened.addresses[0], '--', 'mcp', 'list']);
+  assert.equal(restart.code, 0, restart.err);
+  assert.deepEqual(JSON.parse(await readFile(knownFile, 'utf8')).devices[pin].certificate, previousCertificate);
+  await share('disable');
 });
 
 test('a native file receipt arrives before the client closes the socket or named pipe', { timeout: 30_000 }, async (t) => {
