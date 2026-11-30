@@ -1,8 +1,8 @@
 use crate::prompt_state::PromptSnapshot;
 use dim_agent_runtime::{
     AgentError, ContextHistory, QueryCursor, QueryEvent, QueryFilter, QueryOperand, QueryOutput,
-    QueryPage, QuerySelect, QuerySpec, QueryValue, Session, Timeline, TimelineQuery,
-    TimelineQueryReply, TimelineQueryScope,
+    QueryPage, QuerySelect, QuerySpec, QueryValue, Timeline, TimelineQuery, TimelineQueryReply,
+    TimelineQueryScope,
 };
 use dim_agent_types::*;
 use serde::{Deserialize, Serialize};
@@ -108,15 +108,6 @@ impl<'a> FoldRead<'a> {
             exhausted: sequence > through,
             ..Self::new(ContextReads::Timeline(timeline), None, through)
         }
-    }
-
-    pub(crate) fn in_session(
-        session: &'a Session,
-        branch: &'a str,
-        begin: Option<String>,
-        through: u64,
-    ) -> Self {
-        Self::new(ContextReads::Session(session, branch), begin, through)
     }
 
     pub(crate) fn tail(mut self) -> Self {
@@ -259,6 +250,8 @@ fn runs<'a>(
 /// An ephemeral view of a fixed timeline prefix, never a second history store.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HistoryEntry {
+    /// This entry carries the operator content of an adopted input.
+    pub operator: bool,
     pub id: String,
     pub message: Arc<Message>,
     pub tool_context: bool,
@@ -784,37 +777,76 @@ pub struct StreamedContext {
     pub compaction_cut: Option<dim_agent_types::TimelinePosition>,
 }
 
-impl HistoryRenderer {
-    /// [`Self::replay_context`] through the Session facade, for callers that do not hold
-    /// the branch's Timeline. A Session exposes no recovery snapshot, so the fold
-    /// begins at the chain's start, and the branches it covered are the ones the
-    /// reply placed facts in.
-    pub async fn context_in(
+impl StreamedContext {
+    /// Locates an operator image carried across a cut when the retained suffix contains no operator input.
+    pub(crate) async fn pinned_operator(
         &self,
-        session: &Session,
-        branch: &str,
+        timeline: &Timeline,
         through: u64,
-    ) -> dim_agent_runtime::Result<ContextHistory> {
-        if through > session.sequence(branch)? {
-            return Err(AgentError::InvalidInput(format!(
-                "future timeline sequence {through}"
-            )));
+        turn_id: &str,
+    ) -> dim_agent_runtime::Result<Option<usize>> {
+        let Some(EventKind::ContextCompaction(data)) =
+            self.compaction.as_deref().map(|event| &event.kind)
+        else {
+            return Ok(None);
+        };
+        if data.turn_id.as_deref() != Some(turn_id) {
+            return Ok(None);
         }
-        let mut context = FoldRead::in_session(session, branch, None, through)
-            .collect(None, Vec::new())
-            .await?;
-        for position in &context.positions {
-            if context.ancestry.last() != Some(&position.branch_id) {
-                context.ancestry.push(position.branch_id.clone());
+        let ContextCompactionResult::Completed {
+            replacement,
+            pinned_inputs: Some(ids),
+            ..
+        } = &data.outcome
+        else {
+            return Ok(None);
+        };
+        let Some(offset) = replacement.len().checked_sub(ids.len()) else {
+            return Ok(None);
+        };
+        let has_image = replacement[offset..]
+            .iter()
+            .any(|message| match &message.content {
+                MessageContent::Parts(parts) => parts
+                    .iter()
+                    .any(|part| matches!(part, MessagePart::Image { .. })),
+                MessageContent::Text(_) => false,
+            });
+        if !has_image {
+            return Ok(None);
+        }
+        let mut end = replacement.len();
+        for group in ids.chunk_by(|a, b| a == b).rev() {
+            let mut query = chain_by_id(&group[0], through, QuerySelect::Exists);
+            query.page = None;
+            query.query.filter = Some(QueryFilter::And {
+                conditions: vec![
+                    query.query.filter.take().unwrap(),
+                    QueryFilter::Present {
+                        value: QueryOperand::Field {
+                            path: "data.user".into(),
+                        },
+                    },
+                ],
+            });
+            if matches!(
+                timeline.query(query).await?.result,
+                QueryOutput::Exists { exists: true }
+            ) {
+                return Ok(Some(end - 1));
             }
+            end -= group.len();
         }
-        Ok(context)
+        Ok(None)
     }
 }
+
+impl HistoryRenderer {}
 
 /// One message an input or the projection places, with the in-effect
 /// state it changes: `Some((key, None))` ends a key.
 pub(crate) struct ProjectionEntry {
+    operator: bool,
     pub(crate) id: String,
     pub(crate) message: Arc<Message>,
     state: Option<(String, Option<ContextBaselineEntry>)>,
@@ -833,6 +865,7 @@ pub(crate) fn render_input<'a>(
             let InputBlock::Raw { text, key, retire } = block;
             let message = Arc::new(Message::text(Role::User, text));
             ProjectionEntry {
+                operator: false,
                 id: format!("{consumed_id}:block:{index}"),
                 state: key.as_ref().map(|key| {
                     (
@@ -848,6 +881,7 @@ pub(crate) fn render_input<'a>(
             }
         })
         .chain(input.user.as_ref().map(move |user| ProjectionEntry {
+            operator: true,
             id: consumed_id.to_owned(),
             message: Arc::new(user_message(user)),
             state: None,
@@ -1375,11 +1409,9 @@ pub fn fold_output_parts(parts: &mut Vec<MessagePart>, kind: &EventKind) -> Resu
 /// The event limit one page of a context fold asks for.
 const FOLD_PAGE: u64 = 256;
 
-/// The paged read a context fold takes: one branch's Timeline, or that branch
-/// through the Session facade.
+/// The paged read a context fold takes: one branch's Timeline.
 enum ContextReads<'a> {
     Timeline(&'a Timeline),
-    Session(&'a Session, &'a str),
 }
 
 impl ContextReads<'_> {
@@ -1459,13 +1491,11 @@ impl ContextReads<'_> {
     async fn batch_end(&self, through: u64) -> dim_agent_runtime::Result<()> {
         match self {
             Self::Timeline(timeline) => timeline.batch_end(through).await,
-            Self::Session(session, branch) => session.batch_end(branch, through).await,
         }
     }
     async fn query(&self, request: TimelineQuery) -> dim_agent_runtime::Result<TimelineQueryReply> {
         match self {
             Self::Timeline(timeline) => timeline.query(request).await,
-            Self::Session(session, branch) => session.query(branch, request).await,
         }
     }
     /// The latest completed compaction at or below `through`, when its cut is
@@ -1580,7 +1610,6 @@ impl ContextReads<'_> {
     fn head(&self) -> dim_agent_runtime::Result<u64> {
         match self {
             Self::Timeline(timeline) => Ok(timeline.sequence()),
-            Self::Session(session, branch) => session.sequence(branch),
         }
     }
     /// One page of the branch's context events from `from`.
@@ -1620,7 +1649,6 @@ impl ContextReads<'_> {
     fn branch(&self) -> String {
         match self {
             Self::Timeline(timeline) => timeline.branch_id(),
-            Self::Session(_, branch) => (*branch).to_owned(),
         }
     }
 }
@@ -1696,16 +1724,6 @@ pub async fn validate_context_boundary_at(
     boundary_at(ContextReads::Timeline(timeline), through).await
 }
 
-/// [`validate_context_boundary_at`] through the Session facade, for callers
-/// that do not hold the branch's Timeline.
-pub async fn validate_context_boundary_in(
-    session: &Session,
-    branch: &str,
-    through: u64,
-) -> dim_agent_runtime::Result<Result<(), String>> {
-    boundary_at(ContextReads::Session(session, branch), through).await
-}
-
 /// Completed output keeps all parts, including an empty assistant message.
 /// Interrupted output discards thinking and omits an empty message.
 pub(crate) fn settled_output_message(output: Vec<MessagePart>, completed: bool) -> Option<Message> {
@@ -1746,6 +1764,7 @@ fn entry(
     baseline: Arc<[ContextBaselineEntry]>,
 ) -> HistoryEntry {
     HistoryEntry {
+        operator: false,
         id,
         message,
         tool_context,
@@ -1773,12 +1792,14 @@ fn apply(
             (None, value) => delivered_state.extend(value),
         }
     }
-    history.push(entry(
+    let mut entry = entry(
         projection.id,
         projection.message,
         false,
         baseline(delivered_state),
-    ));
+    );
+    entry.operator = projection.operator;
+    history.push(entry);
 }
 
 fn baseline(state: &[ContextBaselineEntry]) -> Arc<[ContextBaselineEntry]> {

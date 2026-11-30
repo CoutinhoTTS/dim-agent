@@ -257,18 +257,25 @@ async fn turns(session: &Session, texts: &[&str]) {
     }
 }
 
-/// Waits until the branch history satisfies `done`.
+/// Waits until the branch history satisfies `done`, waking on the branch's
+/// next publication instead of polling.
 async fn until(
     session: &Session,
     done: impl Fn(&[Arc<AgentEvent>]) -> bool,
 ) -> Vec<Arc<AgentEvent>> {
+    let mut published = session
+        .publication("main")
+        .expect("main is a published line")
+        .watch();
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let events = chain_events(session, "main", ..).await.unwrap();
             if done(&events) {
                 return events;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            if published.changed().await.is_err() {
+                panic!("the branch closed before the expected facts");
+            }
         }
     })
     .await
@@ -673,7 +680,10 @@ pub(crate) fn assert_paired(events: &[Arc<AgentEvent>]) {
 async fn projected(timeline_session: &Session, branch: &str) -> Vec<Message> {
     let through = timeline_session.sequence(branch).unwrap();
     let context = dim_agent_capabilities::history::HistoryRenderer::default()
-        .context_in(timeline_session, branch, through)
+        .context(
+            timeline_session.line_of(branch).unwrap().timeline(),
+            through,
+        )
         .await
         .unwrap();
     let history = project_context_history(&context).unwrap();
@@ -1083,7 +1093,7 @@ struct OpeningReads {
     armed: Arc<AtomicBool>,
     reads: Arc<std::sync::Mutex<Option<ContextReads>>>,
     timeline: Key<Timeline>,
-    identity: Key<TimelineIdentity>,
+    identity: Key<BranchLifecycle>,
 }
 impl OpeningReads {
     fn new(
@@ -1124,7 +1134,7 @@ impl DynPlugin for OpeningReads {
                 .await?;
                 return Ok(Effect::Done);
             }
-            if identity.branch_id != "main" {
+            if identity.branch_id() != "main" {
                 timeline_events(&timeline, TimelineQueryScope::Chain, ..=0).await?;
                 let (context, reads) = TASK_READS
                     .scope(Default::default(), async {
@@ -1235,7 +1245,7 @@ async fn a_replaced_strategy_is_replayed_by_the_same_rule_and_checked_by_the_pol
         session.idle(&child).await.unwrap();
     }
     let context = dim_agent_capabilities::history::HistoryRenderer::default()
-        .context_in(&session, "main", fact)
+        .context(session.line_of("main").unwrap().timeline(), fact)
         .await
         .unwrap();
     let renamed = renamed_history(&context).unwrap();
@@ -1340,7 +1350,7 @@ async fn a_replaced_strategy_is_replayed_by_the_same_rule_and_checked_by_the_pol
             .contains(&("main".into(), 1..=published))
     );
     let timeline_context = dim_agent_capabilities::history::HistoryRenderer::default()
-        .context_in(&session, "main", fact)
+        .context(session.line_of("main").unwrap().timeline(), fact)
         .await
         .unwrap();
     let history = renamed_history(&timeline_context).unwrap();
