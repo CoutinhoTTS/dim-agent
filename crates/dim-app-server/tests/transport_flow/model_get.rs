@@ -706,10 +706,7 @@ async fn a_closing_line_answers_at_its_published_cutoff() {
         builder,
         ServerConfig {
             database_path: Some(directory.join("dimcode.sqlite")),
-            unix_path: Some(std::path::PathBuf::from("/tmp").join(format!(
-                "dim-model-get-published-{}/server.sock",
-                uuid::Uuid::new_v4()
-            ))),
+            unix_path: Some(directory.join("server.sock")),
             websocket_address: None,
             ..Default::default()
         },
@@ -1027,13 +1024,16 @@ async fn a_reloading_active_line_keeps_its_error() {
     defaults::install(&mut builder);
     defaults::mock_model_hosts(&mut builder);
     tools.install(&mut builder, Arc::new(MockTools));
+    use std::os::unix::fs::PermissionsExt;
+    let socket_dir = tempfile::Builder::new()
+        .prefix("dim-model-get-reload-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in("/tmp")
+        .unwrap();
     let server = serve(
         builder,
         ServerConfig {
-            unix_path: Some(std::path::PathBuf::from("/tmp").join(format!(
-                "dim-model-get-reload-{}/server.sock",
-                uuid::Uuid::new_v4()
-            ))),
+            unix_path: Some(socket_dir.path().join("server.sock")),
             websocket_address: None,
             ..Default::default()
         },
