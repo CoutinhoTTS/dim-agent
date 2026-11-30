@@ -52,6 +52,11 @@ The account owner confirms expiration from a successful usage response: explicit
 
 The diagnostic reads only usage for a signed-in account. Per daemon and signed-in account generation, concurrent attempts share one in-flight read, and fresh results are reused. Automatically starting a usage read is limited to once per five minutes, including failures and timeouts; a longer server `Retry-After` takes precedence where supplied. There is no polling, prefetch, or automatic diagnostic retry beyond the existing single 401 recovery. The read stops when no caller remains. Account changes discard results from the old generation. Explicit usage reads are not rate-limited by the diagnostic and their successful results can refresh it.
 
+An automatic usage read checks the initiating deadline after credential
+resolution and before sending or replaying the usage request. An already started
+token rotation still settles in the account store. An explicit usage read can
+join the in-flight work without inheriting the automatic deadline.
+
 ## On-demand model directory
 
 Each catalog read resolves the current account and fetches its relay directory.

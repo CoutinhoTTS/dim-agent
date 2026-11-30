@@ -2385,6 +2385,7 @@ impl ProviderService {
     pub(crate) async fn expired_subscription(
         self: &Arc<Self>,
         provider_id: String,
+        deadline: tokio::time::Instant,
         cancel: &CancellationToken,
     ) -> Option<SubscriptionExpiration> {
         let account = self.oauth.status(&provider_id, cancel).await.ok()?;
@@ -2416,7 +2417,9 @@ impl ProviderService {
         if !same_account(&catalog_account, &account) {
             return None;
         }
-        self.oauth.expired_subscription(account, cancel).await
+        self.oauth
+            .expired_subscription(account, deadline, cancel)
+            .await
     }
 
     pub async fn refresh(

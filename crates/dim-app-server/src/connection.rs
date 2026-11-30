@@ -1221,11 +1221,13 @@ impl Connection {
                 let expiration = if let Some(provider) = provider
                     && !remaining.is_zero()
                 {
-                    let lookup = provider.expired_subscription(params.provider_id, &rpc.unloading);
+                    let deadline = tokio::time::Instant::now() + remaining;
+                    let lookup =
+                        provider.expired_subscription(params.provider_id, deadline, &rpc.unloading);
                     tokio::select! {
                         biased;
                         _ = self.closed.cancelled() => None,
-                        _ = tokio::time::sleep(remaining) => None,
+                        _ = tokio::time::sleep_until(deadline) => None,
                         result = lookup => result,
                     }
                 } else {

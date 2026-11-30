@@ -293,6 +293,7 @@ pub trait ManagedProvider: Send + Sync + 'static {
     fn expired_subscription(
         &self,
         _expected: AccountSnapshot,
+        _deadline: tokio::time::Instant,
         _cancel: CancellationToken,
     ) -> ManagedFuture<Option<SubscriptionExpiration>> {
         Box::pin(async { Ok(None) })
@@ -653,11 +654,12 @@ impl ManagedProviders {
     pub(crate) async fn expired_subscription(
         &self,
         expected: AccountSnapshot,
+        deadline: tokio::time::Instant,
         cancel: &CancellationToken,
     ) -> Option<SubscriptionExpiration> {
         self.provider(cancel)
             .ok()?
-            .expired_subscription(expected, cancel.clone())
+            .expired_subscription(expected, deadline, cancel.clone())
             .await
             .ok()
             .flatten()

@@ -23,8 +23,8 @@ use dim_agent_types::{
 use dim_app_server::{
     RunningServer, ServerConfig,
     managed_provider::{
-        AccountSnapshot, ManagedModel, ManagedProvider, ManagedProviderBinding, ManagedProviders,
-        ManagedProvidersPlugin,
+        AccountSnapshot, ManagedError, ManagedModel, ManagedProvider, ManagedProviderBinding,
+        ManagedProviders, ManagedProvidersPlugin,
         management::{
             BrowserLoginBegin, LoginBegin, LoginState, ManagedBrowserLoginComplete,
             ManagedLoginAttempt,
@@ -1133,6 +1133,38 @@ async fn exhausted_preview_leaves_expiration_to_the_shared_account_read() {
     drop((first, second));
     server.shutdown();
     server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn expiration_diagnostic_does_not_send_usage_after_credential_resolution_crosses_deadline() {
+    let fixture = oauth::start().await;
+    let home = home();
+    let Process { root, providers } = process(&home).await;
+    *fixture.service.expires_in.lock().unwrap() = Some(json!(0));
+    fixture.service.refresh_wait.store(true, Ordering::SeqCst);
+    let account = login(&providers, &fixture.base).await;
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        fixture.service.refresh_started.notified(),
+    )
+    .await
+    .expect("renewal must hold the credential lease before diagnosis starts");
+
+    let owner = root.get::<dyn ManagedProvider>().unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    let lookup = owner.expired_subscription(account, deadline, cancel());
+    let (answer, ()) = tokio::join!(lookup, async {
+        tokio::time::sleep_until(deadline).await;
+        assert_eq!(fixture.service.calls("GET /api/me/usage"), 0);
+        fixture.service.refresh_wait.store(false, Ordering::SeqCst);
+        fixture.service.refresh_release.notify_one();
+    });
+    assert!(matches!(answer, Err(ManagedError::Cancelled)));
+    assert_eq!(fixture.service.calls("GET /api/me/usage"), 0);
+    owner.usage(PROVIDER).await.unwrap();
+    assert_eq!(fixture.service.calls("GET /api/me/usage"), 1);
+    root.shutdown().await.unwrap();
     std::fs::remove_dir_all(home).unwrap();
 }
 

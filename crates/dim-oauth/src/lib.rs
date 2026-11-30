@@ -201,6 +201,7 @@ struct HeldLease {
 struct AccountFlight<T> {
     account: AccountSnapshot,
     cancel: CancellationToken,
+    deadline: Mutex<Option<Instant>>,
     waiters: AtomicUsize,
     result: tokio::sync::watch::Sender<Option<Result<T>>>,
 }
@@ -793,16 +794,27 @@ impl Inner {
         &self,
         build: impl Fn(&Client, &Tokens) -> reqwest::RequestBuilder,
         cancel: Option<&CancellationToken>,
-        account: Option<&AccountSnapshot>,
+        usage: Option<&AccountFlight<Usage>>,
         mut observe: impl FnMut(&reqwest::Response),
     ) -> Result<(Grant, StatusCode, http::Body)> {
+        let can_send = || {
+            if let Some(flight) = usage {
+                let deadline = flight.deadline.lock().unwrap();
+                if deadline.is_some_and(|at| Instant::now() >= at) {
+                    flight.cancel.cancel();
+                    return false;
+                }
+            }
+            !cancel.is_some_and(CancellationToken::is_cancelled)
+        };
+        if !can_send() {
+            return Err(ManagedError::Cancelled);
+        }
         let mut current = self.store.resolve(None).await?;
-        let expected = account.cloned().unwrap_or_else(|| current.account.clone());
+        let expected =
+            usage.map_or_else(|| current.account.clone(), |flight| flight.account.clone());
         let mut retried = false;
         loop {
-            if cancel.is_some_and(CancellationToken::is_cancelled) {
-                return Err(ManagedError::Cancelled);
-            }
             if !same_account(&expected, &current.account) {
                 return Err(ManagedError::AccountChanged);
             }
@@ -810,6 +822,9 @@ impl Inner {
                 build(&self.client, &current.tokens).bearer_auth(current.tokens.str("access"));
             for (name, value) in identity_headers() {
                 req = req.header(name, value);
+            }
+            if !can_send() {
+                return Err(ManagedError::Cancelled);
             }
             let (status, body) = http::request_observing(req, cancel, &mut observe).await?;
             if status != StatusCode::UNAUTHORIZED {
@@ -820,6 +835,9 @@ impl Inner {
                 return Err(ManagedError::RefreshRejected);
             }
             retried = true;
+            if !can_send() {
+                return Err(ManagedError::Cancelled);
+            }
             current = self.store.resolve(Some(&current)).await?;
         }
     }
@@ -852,6 +870,7 @@ impl Inner {
                     let flight = Arc::new(AccountFlight {
                         account,
                         cancel: CancellationToken::new(),
+                        deadline: Mutex::new(None),
                         waiters: AtomicUsize::new(0),
                         result,
                     });
@@ -926,14 +945,15 @@ impl Inner {
 
     async fn read_usage(
         self: Arc<Self>,
-        expected: Option<&AccountSnapshot>,
+        diagnostic: Option<(&AccountSnapshot, Instant)>,
         cancel: CancellationToken,
     ) -> Result<Option<(AccountSnapshot, Usage)>> {
         let account = self.store.read_status().await?;
-        if expected.is_some_and(|expected| !same_account(expected, &account)) {
+        if diagnostic.is_some_and(|(expected, _)| !same_account(expected, &account)) {
             return Err(ManagedError::AccountChanged);
         }
-        let automatic = expected.is_some();
+        let deadline = diagnostic.map(|(_, deadline)| deadline);
+        let automatic = deadline.is_some();
         if account.account.is_none() {
             return if automatic {
                 Ok(None)
@@ -951,6 +971,9 @@ impl Inner {
             }
             let mut active = self.usage_read.lock().unwrap();
             let now = Instant::now();
+            if deadline.is_some_and(|deadline| now >= deadline) {
+                return Ok(None);
+            }
             if active
                 .as_ref()
                 .is_none_or(|read| !same_account(&read.account, &account))
@@ -966,11 +989,16 @@ impl Inner {
                 });
             }
             let state = active.as_mut().unwrap();
-            let flight = if let Some(flight) = state
-                .flight
-                .as_ref()
-                .filter(|flight| !flight.cancel.is_cancelled())
-            {
+            let flight = if let Some(flight) = state.flight.as_ref().filter(|flight| {
+                let mut deadline = flight.deadline.lock().unwrap();
+                if flight.cancel.is_cancelled() {
+                    return false;
+                }
+                if !automatic {
+                    *deadline = None;
+                }
+                true
+            }) {
                 flight.clone()
             } else {
                 if automatic {
@@ -988,6 +1016,7 @@ impl Inner {
                 let flight = Arc::new(AccountFlight {
                     account: account.clone(),
                     cancel: self.stop.child_token(),
+                    deadline: Mutex::new(deadline),
                     waiters: AtomicUsize::new(0),
                     result,
                 });
@@ -996,9 +1025,7 @@ impl Inner {
                 let pending = flight.clone();
                 self.tasks.spawn(async move {
                     let mut retry_after = None;
-                    let result = owner
-                        .fetch_usage(&pending.account, &pending.cancel, &mut retry_after)
-                        .await;
+                    let result = owner.fetch_usage(&pending, &mut retry_after).await;
                     let result = if pending.cancel.is_cancelled() {
                         Err(ManagedError::Cancelled)
                     } else {
@@ -1041,15 +1068,14 @@ impl Inner {
 
     async fn fetch_usage(
         &self,
-        account: &AccountSnapshot,
-        cancel: &CancellationToken,
+        flight: &AccountFlight<Usage>,
         retry_after: &mut Option<Instant>,
     ) -> Result<Usage> {
         let (grant, status, body) = self
             .authorized_for(
                 |c, t| c.get(format!("{}/api/me/usage", trimmed(t.str("issuer")))),
-                Some(cancel),
-                Some(account),
+                Some(&flight.cancel),
+                Some(flight),
                 |response| {
                     if matches!(response.status().as_u16(), 429 | 503)
                         && let Some(value) = response
@@ -1079,7 +1105,7 @@ impl Inner {
         if !status.is_success() {
             return Err(rejected(status, &body));
         }
-        if !same_account(account, &self.store.read_status().await?) {
+        if !same_account(&flight.account, &self.store.read_status().await?) {
             return Err(ManagedError::AccountChanged);
         }
         let mut usage = usage::project_usage(&body)?;
@@ -1350,11 +1376,15 @@ impl ManagedProvider for DimOAuth {
     fn expired_subscription(
         &self,
         expected: AccountSnapshot,
+        deadline: Instant,
         cancel: CancellationToken,
     ) -> ManagedFuture<Option<SubscriptionExpiration>> {
         let inner = self.0.clone();
         Box::pin(async move {
-            let Some((account, usage)) = inner.clone().read_usage(Some(&expected), cancel).await?
+            let Some((account, usage)) = inner
+                .clone()
+                .read_usage(Some((&expected, deadline)), cancel)
+                .await?
             else {
                 return Ok(None);
             };
