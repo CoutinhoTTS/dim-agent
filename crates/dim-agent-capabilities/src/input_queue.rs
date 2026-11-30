@@ -764,10 +764,10 @@ impl DynPlugin for InputMethodsPlugin {
                         let replacement = outcome.replacement;
                         let mut result = match outcome.withdrawal {
                             Withdrawal::Deleted { sequence } => {
-                                // Every deletion confirms its publication here:
-                                // a write that committed behind a failing store
-                                // still owes its caller that answer.
-                                {
+                                // A deletion the owner confirmed needs no
+                                // second check; one that carried a replacement
+                                // waits for the replacement's publication.
+                                if replacement.is_some() {
                                     let line = p.branch_id.clone();
                                     let confirmed = scope.line_call(LineCall::new(
                                         line.clone(),

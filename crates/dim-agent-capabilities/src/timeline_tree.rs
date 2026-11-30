@@ -5335,7 +5335,9 @@ fn input_refusal(error: RouteError) -> AgentError {
             code: Some(code),
             message,
             ..
-        } if code == "branch_ended" => AgentError::BranchEnded(message.clone()),
+        } if code == "BranchEnded" || code == "branch_ended" => {
+            AgentError::BranchEnded(message.clone())
+        }
         _ => AgentError::Closed(error.to_string()),
     }
 }

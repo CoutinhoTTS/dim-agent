@@ -366,7 +366,7 @@ fn line_face_error<'a>(
 ) -> impl Fn(dim_agent_runtime::RouteError) -> RpcError + 'a {
     move |error| match error {
         dim_agent_runtime::RouteError::NoLine { .. } => match tree.line(line.to_owned()) {
-            Ok(entry) if entry.state == dim_agent_runtime::BranchDirectoryState::Ended => {
+            Ok(entry) if entry.state != dim_agent_runtime::BranchDirectoryState::Open => {
                 RpcError::from(dim_agent_runtime::AgentError::BranchEnded(line.to_owned()))
             }
             _ => RpcError::app(

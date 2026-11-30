@@ -171,6 +171,24 @@ impl From<RouteError> for crate::AgentError {
             RouteError::SessionUnavailable { session, reason } => {
                 crate::AgentError::Closed(format!("{session} is unavailable: {reason}"))
             }
+            // An owner's refusal keeps its kind: the RPC layer answers the code
+            // the owner chose instead of a generic failure.
+            RouteError::Owner {
+                name,
+                code: Some(code),
+                message,
+                ..
+            } => match code.as_str() {
+                "InvalidInput" => crate::AgentError::InvalidInput(message),
+                "Closed" => crate::AgentError::Closed(message),
+                "UnknownBranch" => crate::AgentError::UnknownBranch(message),
+                "BranchEnded" => crate::AgentError::BranchEnded(message),
+                "PublicationUnknown" => crate::AgentError::PublicationUnknown(message),
+                "Cancelled" => crate::AgentError::Cancelled(message),
+                "Reloading" => crate::AgentError::Reloading(message),
+                "AmbiguousSubmission" => crate::AgentError::AmbiguousSubmission(message),
+                _ => crate::AgentError::fault(name, message),
+            },
             RouteError::Owner { name, message, .. } => crate::AgentError::fault(name, message),
             error @ (RouteError::NoService { .. }
             | RouteError::NotDataFace { .. }

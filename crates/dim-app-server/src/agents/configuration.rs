@@ -216,7 +216,7 @@ async fn configured_agent(tree: &TimelineTree, value: Value) -> Result<Value, Rp
     // has always answered it as ended, and its callers handle that.
     if tree
         .line(branch_id.clone())
-        .is_ok_and(|entry| entry.state == dim_agent_runtime::BranchDirectoryState::Ended)
+        .is_ok_and(|entry| entry.state != dim_agent_runtime::BranchDirectoryState::Open)
     {
         return Err(RpcError::from(dim_agent_runtime::AgentError::BranchEnded(
             branch_id,
