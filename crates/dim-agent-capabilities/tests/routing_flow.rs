@@ -67,7 +67,7 @@ impl Rig {
             ("timeline", "branch"),
             ("timelineContext", "branch"),
             ("sessionConfig", "session"),
-            ("treeCommands", "session"),
+            ("timelineTree", "session"),
             ("uiResources", "session"),
             ("sessionLoader", "session"),
             // The mechanism names the product also shares: a route refuses them

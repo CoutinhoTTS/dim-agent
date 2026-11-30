@@ -453,6 +453,7 @@ impl WaitTool {
             "waitFor",
             vec![serde_json::to_value(&request).expect("a wait request is data")],
         ));
+        let started = std::time::Instant::now();
         let result = match tokio::select! {
             reply = call => match reply {
                 Ok(reply) => serde_json::from_value::<WaitResult>(reply.unwrap_or_default())
@@ -461,7 +462,9 @@ impl WaitTool {
             },
             // A cancelled wait answers the same result a stopped one does, so a
             // caller reads one shape however it ended.
-            _ = cancel.cancelled() => Ok(WaitResult::Interrupted { waited_ms: 0 }),
+            _ = cancel.cancelled() => Ok(WaitResult::Interrupted {
+                waited_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            }),
         } {
             Ok(result) => result,
             Err(error) if error.to_string() == WaitCallError::AlreadyWaiting.to_string() => {

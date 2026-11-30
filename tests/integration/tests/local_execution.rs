@@ -1859,15 +1859,8 @@ async fn closing_a_branch_cancels_only_its_tasks_without_a_wake() {
     let pid = pid_in(&child_pid).await;
     session.idle(&child).await.unwrap();
     let timeline = harness.seen.timeline(&child);
-    session
-        .end_branch(
-            &child,
-            dim_agent_types::BranchSource::Host {
-                operation_id: "close".into(),
-            },
-        )
-        .await
-        .unwrap();
+    // The holder closes the line: this case is the close, not an end.
+    session.line_of(&child).unwrap().close().await.unwrap();
     assert!(!alive(&pid));
     let child_events = timeline_events(&timeline, TimelineQueryScope::Branch, ..)
         .await

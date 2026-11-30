@@ -414,7 +414,7 @@ async fn wait_returns_the_typed_result() {
     host.close().await.unwrap();
 }
 
-/// `treeCommands.inputIfHead` over the wire appends only while the last
+/// `timelineContext.inputIfHead` over the wire appends only while the last
 /// assigned sequence is still its `head`, and answers the committed event the
 /// native binding answers (principles §7.2; #1989).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
