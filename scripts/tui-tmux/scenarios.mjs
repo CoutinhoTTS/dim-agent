@@ -887,7 +887,8 @@ const scenarios = [
       fs.writeFileSync(path.join(project, name), 'workspace-side notes');
       const server = (...args) => execFileSync(tui.binary, ['--home', targetHome, ...args],
         {env, cwd: project, encoding: 'utf8', timeout: 20000});
-      const {addresses: [address], token} = JSON.parse(server('share', 'enable'));
+      const {addresses: [address]} = JSON.parse(server('share', 'enable'));
+      const {code} = JSON.parse(server('share', 'pair-code'));
       try {
         server('share', 'rename', 'ReviewOffice');
         const owner = await rpc(path.join(targetHome, 'rust', 'daemon.sock'));
@@ -915,7 +916,7 @@ const scenarios = [
         fs.writeFileSync(photo, Buffer.from(localPng, 'base64'));
         fs.writeFileSync(path.join(project, 'photo.png'), Buffer.from(targetPng, 'base64'));
         const command = [tui.binary, '--home', tui.home, 'share', 'connect', address, '--'];
-        execFileSync(command[0], [...command.slice(1), 'mcp', 'list'], {input: token + '\n', env, cwd: project, timeout: 20000, stdio: ['pipe','pipe','pipe']});
+        execFileSync(command[0], [...command.slice(1), 'mcp', 'list'], {input: code + '\n', env, cwd: project, timeout: 20000, stdio: ['pipe','pipe','pipe']});
         for (const args of [[], ['--fullscreen']]) {
           const terminal = await tui.launch([...args, '--cwd', project], {command, env, cols: 110, rows: 32, waitForComposer: true});
           terminal.send('Compare ');
@@ -1298,9 +1299,10 @@ const scenarios = [
           terminal.send(shared.addresses[0]);
           terminal.key('Enter');
           if (!index) {
-            await terminal.waitFor('Sharing token');
-            terminal.send(shared.token);
-            assert(!terminal.capture().includes(shared.token));
+            await terminal.waitFor('Pairing code');
+            const {code} = JSON.parse(remote('share', 'pair-code'));
+            terminal.send(code);
+            assert(!terminal.capture().includes(code));
             terminal.key('Enter');
           }
           await terminal.waitFor('OfficeFixture · Sessions');
@@ -1362,11 +1364,11 @@ const scenarios = [
           terminal.key('Escape');
           await terminal.waitFor('remote draft');
           const calls = turnRequests(tui.model).length;
-          const reset = JSON.parse(remote('share', 'reset'));
+          remote('share', 'reset');
           await terminal.waitFor('Reconnect OfficeFixture');
           terminal.key('Home', 'Enter');
-          await terminal.waitFor('Sharing token');
-          terminal.send(reset.token);
+          await terminal.waitFor('Pairing code');
+          terminal.send(JSON.parse(remote('share', 'pair-code')).code);
           terminal.key('Enter');
           await terminal.waitForAbsent('Computers');
           await terminal.waitFor(topic);
@@ -1557,8 +1559,8 @@ const scenarios = [
         await terminal.waitFor('Computer address');
         terminal.send(shared.addresses[0]);
         terminal.key('Enter');
-        await terminal.waitFor('Sharing token');
-        terminal.send(shared.token);
+        await terminal.waitFor('Pairing code');
+        terminal.send(JSON.parse(target('share', 'pair-code')).code);
         terminal.key('Enter');
         await terminal.waitFor('OfficeFixture · Sessions');
         await terminal.waitFor('No saved sessions yet.');
@@ -1633,7 +1635,7 @@ const scenarios = [
   {
     name: 'settings_manage_inbound_sharing',
     area: 'commands',
-    title: 'Settings controls inbound access, displays the complete token and revokes it on reset',
+    title: 'Settings controls inbound access, issues a readable one-time code and revokes pairings',
     async run(tui) {
       await tui.setup({respond: () => ({text: ANSWER})});
       const terminal = await tui.launch(['--fullscreen'], {
@@ -1655,23 +1657,27 @@ const scenarios = [
       terminal.key('Enter');
       await terminal.waitFor('Allow connections to this computer');
       terminal.key('Enter');
-      await terminal.waitFor('Sharing token');
-      const token = status().token;
+      await terminal.waitFor('New pairing code');
+      assert.ok(!('code' in status()) && !('token' in status()));
       terminal.key('Down', 'Enter');
       await terminal.waitFor('Enter save');
       terminal.send('-fixture');
       terminal.key('Enter');
+      await terminal.waitFor('New pairing code');
       await terminal.waitFor('-fixture');
       terminal.key('End', 'Up', 'Enter');
-      await terminal.waitFor('Esc back');
-      assert(terminal.capture().replace(/[^A-Z0-9]/g, '').includes(token.replaceAll('-', '')), 'the complete sharing token is readable');
+      await terminal.waitFor('Valid for five minutes');
+      const pattern = /[0-9A-HJKMNP-TV-Z]{4}(?:-[0-9A-HJKMNP-TV-Z]{4}){2}/;
+      const code = pattern.exec(terminal.capture())?.[0];
+      assert.ok(code, 'a person can read the complete code from the settings page');
+      const clientHome = path.join(tui.home, 'pairing-client');
+      const connectArgs = ['--home', clientHome, 'share', 'connect', status().addresses[0], '--', 'mcp', 'list'];
+      execFileSync(tui.binary, connectArgs, {env: tui.environment({}), input: code.toLowerCase() + '\n', timeout: 20000, stdio: 'pipe'});
+      execFileSync(tui.binary, connectArgs, {env: tui.environment({}), input: '', timeout: 20000, stdio: 'pipe'});
       terminal.key('Escape', 'Down', 'Enter');
       await terminal.waitFor('Disconnect all shared terminals');
       terminal.key('y');
       await terminal.waitFor('Allow connections to this computer');
-      for (let i = 0; i < 30 && status().token === token; i++) await sleep(100);
-      assert(status().token !== token, 'confirming reset must rotate the token');
-      const previousToken = status().token;
       terminal.key('Home', 'Enter');
       await terminal.waitFor('off');
       assert.equal(status().enabled, false);
@@ -1681,8 +1687,11 @@ const scenarios = [
       await terminal.waitFor('Allow connections to this computer');
       assert.equal(status().enabled, false);
       terminal.key('Home', 'Enter');
-      await terminal.waitFor('Sharing token');
-      assert(status().token && status().token !== previousToken, 'rotation while off replaces the token on next enable');
+      await terminal.waitFor('New pairing code');
+      terminal.key('End', 'Up', 'Enter');
+      await terminal.waitFor('five minutes');
+      const replacement = pattern.exec(terminal.capture())?.[0];
+      assert.ok(replacement && replacement !== code);
     },
   },
   {

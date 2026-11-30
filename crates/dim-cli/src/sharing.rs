@@ -9,7 +9,6 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 pub(crate) struct Status {
     pub name: String,
     pub enabled: bool,
-    pub token: Option<String>,
     pub types: Vec<LinkStatus>,
     pub error: Option<String>,
 }
@@ -53,6 +52,7 @@ pub(crate) fn run(home: &Path, args: &[String]) -> crate::Result<i32> {
             "status"
                 | "enable"
                 | "disable"
+                | "pair-code"
                 | "reset"
                 | "rename"
                 | "discover"
@@ -61,13 +61,16 @@ pub(crate) fn run(home: &Path, args: &[String]) -> crate::Result<i32> {
         )
     {
         return Err(
-            "Use share status, enable, disable, rename NAME, reset, tailscale, discover or connect ADDRESS"
+            "Use share status, enable, disable, rename NAME, pair-code, reset, tailscale, discover or connect ADDRESS"
                 .into(),
         );
     }
     Ok(command(home)?.args(args).status()?.code().unwrap_or(1))
 }
-pub(crate) fn setting(home: &Path, args: &[String]) -> crate::Result<Status> {
+pub(crate) fn setting<T: serde::de::DeserializeOwned>(
+    home: &Path,
+    args: &[String],
+) -> crate::Result<T> {
     let mut owner = Command::new(std::env::current_exe()?);
     let result = owner
         .env_remove("DIMCODE_TERMINAL_PROXY")

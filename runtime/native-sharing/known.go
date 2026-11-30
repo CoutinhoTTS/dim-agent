@@ -18,7 +18,8 @@ type route struct {
 }
 
 type lanPairing struct {
-	Token       credential      `json:"token"`
+	Credential  credential      `json:"credential"`
+	Input       *pairInput      `json:"-"`
 	Certificate *lanCertificate `json:"certificate,omitempty"`
 }
 
@@ -41,18 +42,32 @@ type known struct {
 }
 
 func readKnown(dir string) (known, error) {
+	lock := flock.New(filepath.Join(dir, "known.lock"))
+	if err := lock.Lock(); err != nil {
+		return known{}, err
+	}
+	defer lock.Unlock()
+	return loadKnown(dir)
+}
+func loadKnown(dir string) (known, error) {
 	var k known
 	if err := os.Remove(filepath.Join(dir, "known.json")); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return k, err
 	}
 	err := load(filepath.Join(dir, "devices.json"), &k)
 	if errors.Is(err, os.ErrNotExist) {
-		return known{Version: 2, Devices: map[string]savedComputer{}, Manual: []manualRoute{}}, nil
+		return known{Version: 3, Devices: map[string]savedComputer{}, Manual: []manualRoute{}}, nil
 	}
 	if err != nil {
 		return k, err
 	}
-	if k.Version != 2 {
+	if k.Version == 2 {
+		if err := os.Remove(filepath.Join(dir, "devices.json")); err != nil {
+			return k, err
+		}
+		return known{Version: 3, Devices: map[string]savedComputer{}, Manual: []manualRoute{}}, nil
+	}
+	if k.Version != 3 {
 		return k, errors.New("unsupported remembered computers version")
 	}
 	if k.Devices == nil {
@@ -60,7 +75,7 @@ func readKnown(dir string) (known, error) {
 	}
 	owners := make(map[route]string)
 	for pin, c := range k.Devices {
-		if len(c.Token.pin) == 0 || pin != encoding.EncodeToString(c.Token.pin) || !validName(c.Name) {
+		if len(c.Credential.Pin) != pinSize || len(c.Credential.Secret) != secretSize || pin != encoding.EncodeToString(c.Credential.Pin) || !validName(c.Name) {
 			return k, errors.New("invalid remembered device identity")
 		}
 		for _, r := range c.Routes {
@@ -158,11 +173,11 @@ func remember(dir string, r route, name string, pair lanPairing) error {
 		return err
 	}
 	defer lock.Unlock()
-	k, err := readKnown(dir)
+	k, err := loadKnown(dir)
 	if err != nil {
 		return err
 	}
-	pin := encoding.EncodeToString(pair.Token.pin)
+	pin := encoding.EncodeToString(pair.Credential.Pin)
 	if previous := k.owner(r); previous != "" && previous != pin {
 		c := k.Devices[previous]
 		c.Routes = slices.DeleteFunc(c.Routes, func(other route) bool { return other == r })
@@ -174,7 +189,7 @@ func remember(dir string, r route, name string, pair lanPairing) error {
 		}
 	}
 	c := k.Devices[pin]
-	if pair.Certificate == nil && bytes.Equal(c.Token.secret, pair.Token.secret) {
+	if pair.Certificate == nil && bytes.Equal(c.Credential.Secret, pair.Credential.Secret) {
 		pair.Certificate = c.Certificate
 	}
 	c.Name, c.Preferred, c.lanPairing = name, r.Type, pair

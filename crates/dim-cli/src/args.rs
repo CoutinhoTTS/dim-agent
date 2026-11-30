@@ -218,7 +218,7 @@ Commands:
                                   Read tasks or request cancellation
   migration retry TASK [--source OLD_HOME]
                                   Resume a task, reconciling imported objects
-  share status|enable|disable|rename NAME|reset|discover
+  share status|enable|disable|rename NAME|pair-code|reset|discover
   share tailscale allow NODE|tag:TAG
   share tailscale backend system|HOSTNAME
                                   Manage inbound sharing on this computer

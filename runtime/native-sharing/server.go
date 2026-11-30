@@ -23,7 +23,6 @@ import (
 type status struct {
 	Name      string           `json:"name"`
 	Enabled   bool             `json:"enabled"`
-	Token     string           `json:"token,omitempty"`
 	Addresses []string         `json:"addresses"`
 	Revision  uint64           `json:"revision"`
 	Error     string           `json:"error,omitempty"`
@@ -269,9 +268,6 @@ func localStatus(dir string, s settings, wait bool) (status, error) {
 			break
 		}
 		time.Sleep(40 * time.Millisecond)
-	}
-	if s.Enabled && len(s.Identity.Secret) > 0 {
-		st.Token = s.Identity.token()
 	}
 	if st.Types == nil {
 		st.Types = []linkTypeStatus{}

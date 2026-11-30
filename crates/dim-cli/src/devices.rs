@@ -191,7 +191,7 @@ impl Devices {
     pub async fn connect(
         &self,
         address: Option<String>,
-        token: String,
+        code: String,
         remember: bool,
         identity: Option<String>,
     ) -> Result<Arc<Target>> {
@@ -201,7 +201,7 @@ impl Devices {
             #[derive(Serialize)]
             struct Pair {
                 identity: Option<String>,
-                token: String,
+                code: String,
                 remember: bool,
             }
             let mut child = Command::from(sharing::command(&options.home)?)
@@ -212,7 +212,7 @@ impl Devices {
                 .spawn()?;
             let mut input = child.stdin.take().expect("piped input");
             let mut bytes = serde_json::to_vec(&Pair {
-                token,
+                code,
                 remember,
                 identity,
             })?;

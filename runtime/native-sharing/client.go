@@ -21,16 +21,16 @@ import (
 	"golang.org/x/term"
 )
 
-func tokenInput() (string, error) {
-	fmt.Fprint(os.Stderr, "Sharing token: ")
+func readPairingCode() (string, error) {
+	fmt.Fprint(os.Stderr, "Pairing code: ")
 	if term.IsTerminal(int(os.Stdin.Fd())) {
 		bytes, err := term.ReadPassword(int(os.Stdin.Fd()))
 		fmt.Fprintln(os.Stderr)
 		return string(bytes), err
 	}
-	var token strings.Builder
+	var input strings.Builder
 	var byteIn [1]byte
-	for token.Len() <= 128 {
+	for input.Len() <= 128 {
 		_, err := io.ReadFull(os.Stdin, byteIn[:])
 		if errors.Is(err, io.EOF) || byteIn[0] == '\n' {
 			break
@@ -38,18 +38,18 @@ func tokenInput() (string, error) {
 		if err != nil {
 			return "", err
 		}
-		token.WriteByte(byteIn[0])
+		input.WriteByte(byteIn[0])
 	}
-	return token.String(), nil
+	return input.String(), nil
 }
 
 const connectTimeout = 22 * time.Second
 
-var errPairingRequired = errors.New("Enter the sharing token shown on the other computer")
+var errPairingRequired = errors.New("Enter the pairing code shown on the other computer")
 
 type tunnelRequest struct {
 	Identity string `json:"identity,omitempty"`
-	Token    string `json:"token"`
+	Code     string `json:"code"`
 	Remember bool   `json:"remember"`
 }
 type tunnelReady struct {
@@ -72,15 +72,20 @@ func tunnel(ctx context.Context, dir, address string) error {
 	ctx, stop := context.WithCancel(ctx)
 	defer stop()
 	go func() { _, _ = io.Copy(io.Discard, input); stop() }()
-	err = connect(ctx, dir, address, request.Remember, request.Token != "", nil, &request)
-	if errors.Is(err, errPairingRequired) || errors.Is(err, errCredential) {
+	err = connect(ctx, dir, address, request.Remember, request.Code != "", nil, &request)
+	if errors.Is(err, errPairingRequired) || errors.Is(err, errCredential) || errors.Is(err, errPairingCode) {
+		if errors.Is(err, errCredential) {
+			err = errCredential
+		} else if errors.Is(err, errPairingCode) {
+			err = errPairingCode
+		}
 		return json.NewEncoder(os.Stdout).Encode(struct {
 			Pairing string `json:"pairing"`
 		}{err.Error()})
 	}
 	return err
 }
-func connect(ctx context.Context, dir, address string, saveToken, fresh bool, args []string, request *tunnelRequest) error {
+func connect(ctx context.Context, dir, address string, rememberDevice, fresh bool, args []string, request *tunnelRequest) error {
 	known, err := readKnown(dir)
 	if err != nil {
 		return err
@@ -118,7 +123,7 @@ func connect(ctx context.Context, dir, address string, saveToken, fresh bool, ar
 	var info targetInfo
 	var selected route
 	deadline := time.Now().Add(connectTimeout)
-	if !fresh && known.Devices[confirmed].Token.pin != nil {
+	if !fresh && known.Devices[confirmed].Credential.Pin != nil {
 		pair = known.Devices[confirmed].lanPairing
 		link, info, selected, err = dialRoutes(ctx, deadline, tmp, routes, cfg, &pair)
 	} else if !fresh && confirmed == "" {
@@ -141,34 +146,39 @@ func connect(ctx context.Context, dir, address string, saveToken, fresh bool, ar
 	}
 	if err != nil {
 		if request == nil && errors.Is(err, errCredential) {
-			return fmt.Errorf("reconnect with --pair and the current sharing token: %w", err)
+			return fmt.Errorf("reconnect with --pair and a new pairing code: %w", err)
 		}
 		return err
 	}
 	if link == nil {
-		var token string
+		var entered string
 		if request != nil {
-			token = request.Token
-			if token == "" {
+			entered = request.Code
+			if entered == "" {
 				return errPairingRequired
 			}
 		} else {
-			token, err = tokenInput()
+			entered, err = readPairingCode()
 			if err != nil {
 				return err
 			}
 		}
-		cred, err := parseCredential(token)
+		code, err := normalizeCode(entered)
 		if err != nil {
 			return err
 		}
-		if request != nil && request.Identity != "" && request.Identity != encoding.EncodeToString(cred.pin) {
-			return errors.New("sharing token belongs to a different computer")
+		input := &pairInput{Code: code}
+		if confirmed != "" {
+			if request != nil && request.Identity != "" || address == known.Devices[confirmed].Name {
+				input.Expected, err = encoding.DecodeString(confirmed)
+				if err != nil || len(input.Expected) != pinSize {
+					return errors.New("invalid selected computer identity")
+				}
+			} else {
+				routes = routes[:1]
+			}
 		}
-		if confirmed != "" && confirmed != encoding.EncodeToString(cred.pin) {
-			routes = routes[:1]
-		}
-		pair = lanPairing{Token: cred}
+		pair = lanPairing{Input: input}
 		link, info, selected, err = dialRoutes(ctx, time.Now().Add(connectTimeout), tmp, routes, cfg, &pair)
 		if err != nil {
 			return err
@@ -180,13 +190,13 @@ func connect(ctx context.Context, dir, address string, saveToken, fresh bool, ar
 	}
 	info.Link = selected.Type
 	endpoint = link.endpoint
-	if saveToken {
+	if rememberDevice {
 		if err = remember(dir, selected, info.Name, pair); err != nil {
 			return err
 		}
 	}
 	address = selected.address()
-	id := encoding.EncodeToString(pair.Token.pin)
+	id := encoding.EncodeToString(pair.Credential.Pin)
 	if request != nil {
 		if err := json.NewEncoder(os.Stdout).Encode(tunnelReady{info, endpoint, id, address}); err != nil {
 			return err

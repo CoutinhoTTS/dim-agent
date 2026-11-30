@@ -22,7 +22,7 @@ enum Page {
 }
 enum Field {
     Address(LinkKind),
-    Token(String),
+    Code(String),
     Path,
 }
 enum Reply {
@@ -165,7 +165,7 @@ impl DevicePanel {
                         if device.verified {
                             t("Remembered")
                         } else {
-                            t("Token required")
+                            t("Pairing required")
                         }
                     ),
                 ));
@@ -222,7 +222,7 @@ impl DevicePanel {
             .set_items(Ok(items), Some(&format!("remote:{address}")));
         self.page = Page::Addresses;
     }
-    fn connect(&mut self, address: Option<String>, token: String) {
+    fn connect(&mut self, address: Option<String>, code: String) {
         let runtime = self.devices.clone();
         let remember = self.remember;
         let identity = self.selected_identity.clone();
@@ -242,7 +242,7 @@ impl DevicePanel {
                 current.clone()
             } else {
                 runtime
-                    .connect(address.clone(), token, remember, identity)
+                    .connect(address.clone(), code, remember, identity)
                     .await?
             };
             if target.id == current.id
@@ -402,11 +402,11 @@ impl DevicePanel {
             }
             Ok(Reply::Opened(view)) => self.prepared = Some(*view),
             Err(err) => {
-                let msg = crate::sanitize::safe_line(&err.to_string());
+                let msg = crate::sanitize::safe_line(t(&err.to_string()));
                 if let Some(address) = self.pairing.take()
                     && err.is::<crate::devices::Pairing>()
                 {
-                    self.field = Some((Field::Token(address), LineInput::new("")));
+                    self.field = Some((Field::Code(address), LineInput::new("")));
                 }
                 self.error = msg;
                 self.list.set_hint(self.error.clone());
@@ -428,7 +428,7 @@ impl DevicePanel {
                         self.computers();
                     }
                 }
-                KeyCode::Tab if matches!(field, Field::Token(_)) => self.remember = !self.remember,
+                KeyCode::Tab if matches!(field, Field::Code(_)) => self.remember = !self.remember,
                 KeyCode::Enter => {
                     let (field, input) = self.field.take().unwrap();
                     let text = input.text().trim().to_owned();
@@ -437,7 +437,7 @@ impl DevicePanel {
                             Field::Address(kind) => {
                                 self.connect(Some(kind.address(&text)), String::new())
                             }
-                            Field::Token(a) => self.connect(Some(a), text),
+                            Field::Code(a) => self.connect(Some(a), text),
                             Field::Path => self.directories(Some(text)),
                         }
                     }
@@ -547,10 +547,10 @@ impl DevicePanel {
                 ("Tailscale · MagicDNS / IP", input.text().into())
             }
             Field::Path => (t("Directory path"), input.text().into()),
-            Field::Token(_) => (t("Sharing token"), "*".repeat(input.text().chars().count())),
+            Field::Code(_) => (t("Pairing code"), "*".repeat(input.text().chars().count())),
         };
         let mut lines = vec![crate::sanitize::safe_line(&shown)];
-        if matches!(field, Field::Token(_)) {
+        if matches!(field, Field::Code(_)) {
             lines.push(format!(
                 "[{}] {}   {}",
                 if self.remember { "x" } else { " " },

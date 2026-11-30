@@ -48,6 +48,17 @@ async function environment(t) {
   return { temp, a, b, tmp, env, start, run };
 }
 
+async function rejectDifferentComputer(start, home, address, code) {
+  const child = start(['--home', path.join(home, 'rust'), 'tunnel', address], helper);
+  let diagnostic = '';
+  child.stderr.on('data', data => { diagnostic += data; });
+  const closed = once(child, 'close');
+  child.stdin.write(JSON.stringify({identity: 'A'.repeat(32), code, remember: true}) + '\n');
+  const [exit] = await closed;
+  assert.notEqual(exit, 0);
+  assert.match(diagnostic, /pin-mismatch/);
+}
+
 test('a remembered shared link carries independent native streams, large frames and revocation', { skip: windows, timeout: 90_000 }, async (t) => {
   const { temp, a, b, env, start, run } = await environment(t);
   for (const flag of ['--help', '--version']) {
@@ -94,7 +105,12 @@ test('a remembered shared link carries independent native streams, large frames 
   await chmod(replacement, 0o700);
   await waitForDiagnostic('starting repaired helper');
   assert.equal((await share('status')).enabled, false);
-  const { token, name, addresses: [address], types } = await share('enable');
+  const enabled = await share('enable');
+  const { name, addresses: [address], types } = enabled;
+  assert.ok(!('token' in enabled) && !('code' in enabled));
+  const issue = async () => (await share('pair-code')).code;
+  const code = await issue();
+  assert.match(code, /^[0-9A-HJKMNP-TV-Z]{4}(-[0-9A-HJKMNP-TV-Z]{4}){2}$/);
   const {port, terminalPort} = types[0].config;
   assert.equal(port, Number(address.split(':').at(-1)));
   assert.ok(terminalPort > 0 && terminalPort !== port);
@@ -111,10 +127,10 @@ test('a remembered shared link carries independent native streams, large frames 
   const clientDir = path.join(a, 'rust', 'sharing');
   const retired = path.join(clientDir, 'known.json');
   const knownFile = path.join(clientDir, 'devices.json');
-  const pin = token.split('-')[1];
+  const legacyPin = 'A'.repeat(32);
   await mkdir(clientDir, { recursive: true, mode: 0o700 });
   await writeFile(retired, JSON.stringify({
-    tokens: { [pin]: { name, token } }, routes: { [address]: pin },
+    tokens: { [legacyPin]: { name, token: "retired" } }, routes: { [address]: legacyPin },
   }), { mode: 0o600 });
   const discovered = await run(['--home', a, 'share', 'discover']);
   assert.equal(discovered.code, 0, discovered.err);
@@ -123,40 +139,41 @@ test('a remembered shared link carries independent native streams, large frames 
   const clientArgs = ['--home', a, 'share', 'connect', address];
   const unpaired = await run([...clientArgs, '--', 'mcp', 'list'], 'incorrect\n');
   assert.notEqual(unpaired.code, 0);
-  assert.match(unpaired.err, /Sharing token: /);
+  assert.match(unpaired.err, /Pairing code: /);
   await assert.rejects(readFile(knownFile), { code: 'ENOENT' });
-  const wrongPin = (pin.startsWith('A') ? 'B' : 'A') + pin.slice(1);
-  const rejected = await run([...clientArgs, '--', 'mcp', 'list'], token.replace(pin, wrongPin) + '\n');
-  assert.notEqual(rejected.code, 0);
-  assert.match(rejected.err, /pin-mismatch/);
+  await rejectDifferentComputer(start, a, address, code);
   await assert.rejects(readFile(knownFile), { code: 'ENOENT' });
 
   const hold = start(['--home', path.join(a, 'rust'), 'tunnel', address], helper);
   let tunnelError = '';
   hold.stderr.on('data', chunk => { tunnelError += chunk; });
   const ready = createInterface({ input: hold.stdout })[Symbol.asyncIterator]();
-  hold.stdin.write(JSON.stringify({ token, remember: true }) + '\n');
+  hold.stdin.write(JSON.stringify({ code, remember: true }) + '\n');
   const { value, done } = await ready.next();
   assert.equal(done, false, tunnelError || 'the authenticated tunnel reports its private endpoint');
-  const { endpoint: proxy } = JSON.parse(value);
+  assert.ok(JSON.parse(value).endpoint, value);
+  const { endpoint: proxy, identity: pin } = JSON.parse(value);
   const paired = JSON.parse(await readFile(knownFile, 'utf8'));
   const clientCert = paired.devices[pin].certificate;
   const leaf = new X509Certificate(Buffer.from(clientCert.leaf, 'base64'));
   const issuer = new X509Certificate(Buffer.from(clientCert.issuer, 'base64'));
   assert.ok(leaf.verify(issuer.publicKey), 'the enrolled client certificate is signed by the sharing authority');
-  const savedToken = paired.devices[pin].token;
-  const parts = savedToken.split('-');
-  parts[2] = (parts[2][0] === 'A' ? 'B' : 'A') + parts[2].slice(1);
-  paired.devices[pin].token = parts.join('-');
+  assert.equal(paired.version, 3);
+  assert.ok(!JSON.stringify(paired).includes(code));
+  const savedSecret = paired.devices[pin].credential.secret;
+  paired.devices[pin].credential.secret = Buffer.alloc(24).toString('base64');
+  delete paired.devices[pin].certificate;
   await writeFile(knownFile, JSON.stringify(paired));
-  const invalidEnrollment = await run([...clientArgs, '--pair', '--', 'mcp', 'list'], parts.join('-') + '\n');
+  const invalidEnrollment = await run([...clientArgs, '--', 'mcp', 'list']);
   assert.notEqual(invalidEnrollment.code, 0);
   assert.match(invalidEnrollment.err, /admission-denied/);
   assert.equal(invalidEnrollment.out, '');
   assert.equal(await readFile(knownFile, 'utf8'), JSON.stringify(paired));
+  paired.devices[pin].certificate = clientCert;
+  await writeFile(knownFile, JSON.stringify(paired));
   const certOnly = await run([...clientArgs, '--no-remember', '--', 'mcp', 'list']);
   assert.equal(certOnly.code, 0, certOnly.err);
-  paired.devices[pin].token = savedToken;
+  paired.devices[pin].credential.secret = savedSecret;
   await writeFile(knownFile, JSON.stringify(paired));
   const sharingDir = path.join(b, 'rust', 'sharing');
   const settingsFile = path.join(sharingDir, 'sharing.json');
@@ -185,7 +202,10 @@ test('a remembered shared link carries independent native streams, large frames 
     try { await setSettings(originalSettings); } finally { process.kill(supervisor, 'SIGCONT'); }
   }
   const guest = path.join(temp, 'guest');
-  const guestCommand = await run(['--home', guest, 'share', 'connect', address, '--no-remember', '--', 'mcp', 'list'], token + '\n');
+  const replay = await run(['--home', guest, 'share', 'connect', address, '--', 'mcp', 'list'], code + '\n');
+  assert.notEqual(replay.code, 0);
+  assert.match(replay.err, /invalid or expired/i);
+  const guestCommand = await run(['--home', guest, 'share', 'connect', address, '--no-remember', '--', 'mcp', 'list'], (await issue()) + '\n');
   assert.equal(guestCommand.code, 0, guestCommand.err);
   await assert.rejects(readFile(path.join(guest, 'rust', 'sharing', 'devices.json')), { code: 'ENOENT' });
   const first = await rpc(proxy), second = await rpc(proxy);
@@ -288,11 +308,12 @@ test('a remembered shared link carries independent native streams, large frames 
     'fi',
     'exec "$DIM_TEST_TRANSPORT" "$@"', '',
   ].join('\n'), {mode: 0o700});
-  async function holdBusinessDial(pairingToken) {
+  async function holdBusinessDial() {
+    const pairingCode = await issue();
     const stage = await mkdtemp(path.join(temp, 'handoff-'));
     const saved = await readFile(knownFile, 'utf8');
     const pending = run(['--home', path.join(a, 'rust'), 'connect', address, '--pair', '--', 'mcp', 'list'],
-      pairingToken + '\n', heldHelper, {DIM_TEST_STAGE: stage, DIM_TEST_TRANSPORT: path.join(path.dirname(helper), 'dim-terminal-transport')});
+      pairingCode + '\n', heldHelper, {DIM_TEST_STAGE: stage, DIM_TEST_TRANSPORT: path.join(path.dirname(helper), 'dim-terminal-transport')});
     for (let i = 0; i < 100; i++) {
       if ((await readdir(stage)).includes('dialing')) break;
       await delay(50);
@@ -313,9 +334,9 @@ test('a remembered shared link carries independent native streams, large frames 
       assert.equal(await readFile(knownFile, 'utf8'), saved);
     };
   }
-  const lostBusiness = await holdBusinessDial(token);
+  const lostBusiness = await holdBusinessDial();
   await lostBusiness('offline');
-  const resetHandoff = await holdBusinessDial(token);
+  const resetHandoff = await holdBusinessDial();
   const pendingClose = once(second.stream, 'close');
   const handshake = createConnection({ host: '127.0.0.1', port: Number(address.split(':').at(-1)) });
   await once(handshake, 'connect');
@@ -332,23 +353,23 @@ test('a remembered shared link carries independent native streams, large frames 
   hold.stdin.end();
   const stale = await run([...clientArgs, '--', 'mcp', 'list']);
   assert.notEqual(stale.code, 0);
-  assert.match(stale.err, /--pair.*invalid sharing token.*revoked/);
+  assert.match(stale.err, /--pair.*Pairing was reset.*revoked/);
   assert.equal(stale.out, '');
   assert.equal(await readFile(knownFile, 'utf8'), beforeReset);
-  assert.doesNotMatch(stale.err, /Sharing token: /, 'reconnect must try its saved credential');
+  assert.doesNotMatch(stale.err, /Pairing code: /, 'reconnect must try its saved credential');
   const current = await share('status');
-  assert.notEqual(current.token, token);
-  const repaired = await run([...clientArgs, '--pair', '--', 'mcp', 'list'], current.token + '\n');
+  assert.ok(!('token' in current) && !('code' in current));
+  const repaired = await run([...clientArgs, '--pair', '--', 'mcp', 'list'], (await issue()) + '\n');
   assert.equal(repaired.code, 0, repaired.err);
   const reconnected = await run([...clientArgs, '--', 'mcp', 'list']);
   assert.equal(reconnected.code, 0, reconnected.err);
-  assert.doesNotMatch(reconnected.err, /Sharing token: /);
+  assert.doesNotMatch(reconnected.err, /Pairing code: /);
   const selected = await run(['--home', path.join(a, 'rust'), 'known'], '', helper);
   assert.equal(JSON.parse(selected.out).find(device => device.verified).identity, pin);
   const beforeSelection = await readFile(knownFile, 'utf8');
   const otherPin = (pin[0] === 'a' ? 'b' : 'a') + pin.slice(1);
   const changed = await run(['--home', path.join(a, 'rust'), 'tunnel', address],
-    JSON.stringify({ identity: otherPin, token: current.token, remember: true }) + '\n', helper);
+    JSON.stringify({ identity: otherPin, code: await issue(), remember: true }) + '\n', helper);
   assert.notEqual(changed.code, 0);
   assert.match(changed.err, /selected computer identity changed/);
   assert.equal(await readFile(knownFile, 'utf8'), beforeSelection);
@@ -386,10 +407,10 @@ test('a remembered shared link carries independent native streams, large frames 
   const alternateAddress = address.replace('127.0.0.1', 'localhost');
   const alternate = await run(['--home', a, 'share', 'connect', alternateAddress, '--', 'mcp', 'list']);
   assert.equal(alternate.code, 0, alternate.err);
-  assert.doesNotMatch(alternate.err, /Sharing token: /, 'a different route to the same authenticated instance can reconnect');
+  assert.doesNotMatch(alternate.err, /Pairing code: /, 'a different route to the same authenticated instance can reconnect');
   const remembered = JSON.parse(await readFile(knownFile, 'utf8'));
   assert.deepEqual(remembered.devices[pin].routes[0], { type: 'lan', endpoint: alternateAddress });
-  const disabledHandoff = await holdBusinessDial(current.token);
+  const disabledHandoff = await holdBusinessDial();
   const stopped = await share('disable');
   await disabledHandoff('sharing-disabled');
   assert.deepEqual(stopped.addresses, []);
@@ -485,9 +506,11 @@ test('daemon stop reports the same cleanup result through direct and shared conn
         if (shared) {
           const enabled = await run(['--home', native, 'enable'], '', helper);
           assert.equal(enabled.code, 0, enabled.err);
-          const { addresses, token } = JSON.parse(enabled.out);
+          const { addresses } = JSON.parse(enabled.out);
+          const issued = await run(['--home', native, 'pair-code'], '', helper);
+          assert.equal(issued.code, 0, issued.err);
           args = ['--home', a, 'share', 'connect', addresses[0], '--pair', '--'];
-          input = token + '\n';
+          input = JSON.parse(issued.out).code + '\n';
         }
         const directPipe = !shared && windows ? { DIMCODE_TERMINAL_PROXY: endpoint } : {};
         const result = await run([...args, 'daemon', 'stop'], input, cli, directPipe);
@@ -501,7 +524,7 @@ test('daemon stop reports the same cleanup result through direct and shared conn
       const [direct, shared] = results;
       assert.equal(shared.code, direct.code);
       assert.equal(shared.out, direct.out);
-      assert.equal(shared.err.replace('Sharing token: ', ''), direct.err);
+      assert.equal(shared.err.replace('Pairing code: ', ''), direct.err);
     });
   }
 });
@@ -522,7 +545,8 @@ test('paired LAN and tailnet routes reconnect to the same native server', {
   const server = start(['app-server', '--home', path.dirname(target), '--model-config', model, '--no-ws', '--unix', target]);
   server.stderr.resume();
   await once(server.stdout, 'data');
-  const {token, name, addresses: [address]} = await share(b, 'enable');
+  const {name, addresses: [address]} = await share(b, 'enable');
+  const {code} = await share(b, 'pair-code');
   let status;
   for (let i = 0; i < 80; i++) {
     status = (await share(b, 'status')).types.find(type => type.id === 'tailscale');
@@ -535,20 +559,16 @@ test('paired LAN and tailnet routes reconnect to the same native server', {
   assert.equal(candidate?.routes[0].type, 'tailscale');
   const entry = candidate.routes[0].endpoint;
   const remote = 'tailscale://' + entry;
-  const pin = token.split('-')[1];
   const connect = (addr, ...input) => run(['--home', a, 'share', 'connect', addr, '--', 'mcp', 'list'], ...input);
-  const wrongPin = (pin[0] === 'A' ? 'B' : 'A') + pin.slice(1);
-  const rejected = await connect(remote, token.replace(pin, wrongPin) + '\n');
-  assert.notEqual(rejected.code, 0);
-  assert.match(rejected.err, /pin-mismatch/);
-  const [prefix, fingerprint, secret] = token.split('-');
-  const wrongSecret = (secret[0] === 'A' ? 'B' : 'A') + secret.slice(1);
-  const denied = await connect(remote, [prefix, fingerprint, wrongSecret].join('-') + '\n');
+  await rejectDifferentComputer(start, a, remote, code);
+  const wrongCode = (code[0] === 'A' ? 'B' : 'A') + code.slice(1);
+  const denied = await connect(remote, wrongCode + '\n');
   assert.notEqual(denied.code, 0);
-  assert.match(denied.err, /admission-denied/);
+  assert.match(denied.err, /invalid or expired/i);
   await assert.rejects(readFile(path.join(a, 'rust', 'sharing', 'devices.json')), {code: 'ENOENT'});
-  const paired = await connect(remote, token + '\n');
+  const paired = await connect(remote, code + '\n');
   assert.equal(paired.code, 0, paired.err);
+  const [pin] = Object.keys(JSON.parse(await readFile(path.join(a, 'rust', 'sharing', 'devices.json'))).devices);
   const proxy = createServer(incoming => {
     const outgoing = createConnection({port: Number(address.split(':').at(-1)), host: '127.0.0.1'});
     incoming.on('error', () => outgoing.destroy());

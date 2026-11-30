@@ -33,9 +33,9 @@ Dim's original source uses MIT. See `NOTICE` for distribution attribution. Nativ
 
 ### Share an App Server
 
-On the computer you want to control, open `/settings → Remote access` and turn on **Allow connections to this computer**, or run `dima share enable` in a shell. Both show the reachable addresses and the complete token. The token is readable on a narrow screen by selecting it in Settings. Sharing starts off and stays available when you exit the TUI while the App Server is running.
+On the computer you want to control, open `/settings → Remote access` and turn on **Allow connections to this computer**, or run `dima share enable` in a shell. Select **New pairing code** or run `dima share pair-code` to get a code for one computer. It expires in five minutes. Generating another code replaces the unused one. Sharing starts off and stays available when you exit the TUI while the App Server is running.
 
-On the computer at the keyboard, start `dima` and open `/devices` from Home or a conversation. Select a computer or choose **Add by address**. On first use, enter the token displayed on the other computer. Leave **Remember on this computer** selected to reconnect using the saved credential. After upgrading from a version that stored devices in `known.json`, select each computer again and enter its current token once.
+On the computer at the keyboard, start `dima` and open `/devices` from Home or a conversation. Select a computer or choose **Add by address**. On first use, enter the pairing code displayed on the other computer. Leave **Remember on this computer** selected to reconnect using the saved credential. When upgrading from long sharing tokens, rediscover each computer or enter its address and pair again with a fresh code.
 
 ```text
 /devices
@@ -53,22 +53,22 @@ For a remembered computer, `dima --target "Office PC"` opens its active sessions
 
 On the computer at the keyboard, run `dima share discover` to see nearby LAN candidates and online tailnet nodes tagged `tag:dim-share`. You can also add a LAN address or Tailscale MagicDNS name directly in Computers.
 
-For LAN sharing, allow TCP ports 7443 and 7444 on the sharing computer by default. Enter the registration address (port 7443 by default) in Computers. Dim uses it to verify the computer, enroll a client certificate on first contact and locate the terminal port. Resetting the sharing token disconnects clients and requires them to pair again.
+For LAN sharing, allow TCP ports 7443 and 7444 on the sharing computer by default. Enter the registration address (port 7443 by default) in Computers. Dim uses it to verify the computer, enroll a client certificate on first contact and locate the terminal port. Revoking all pairings disconnects clients and requires them to pair again.
 
-**Open the remote TUI from a shell.** Run the following in your terminal. At the first prompt, type the token from the computer you want to control and press Enter. Input is hidden. Successful pairing opens an interactive TUI on that computer.
+**Open the remote TUI from a shell.** Run the following in your terminal. At the first prompt, type the pairing code from the computer you want to control and press Enter. Input is hidden. Successful pairing opens an interactive TUI on that computer.
 
 ```text
 $ dima share connect <address>
-Sharing token: _
+Pairing code: _
     |
     +-- Enter --> remote TUI
 ```
 
-For Tailscale sharing, sign both computers in to the same tailnet. On the sharing computer run `dima share tailscale allow <client-MagicDNS-name>` (or use an allowed `tag:NAME`) and `dima share enable`. Permit TCP port 7445 in your tailnet policy. Connect with `dima share connect tailscale://<sharing-computer>` or choose Tailscale in Computers. Once both routes have independently verified the same Dim public key, reconnecting by name can use either route with the same sharing token.
+For Tailscale sharing, sign both computers in to the same tailnet. On the sharing computer run `dima share tailscale allow <client-MagicDNS-name>` (or use an allowed `tag:NAME`) and `dima share enable`. Permit TCP port 7445 in your tailnet policy. Connect with `dima share connect tailscale://<sharing-computer>` or choose Tailscale in Computers. Once both routes have independently verified the same Dim public key, reconnecting by name can use either route with the saved credential.
 
 To use an embedded Tailscale node, select a hostname with `dima share tailscale backend <hostname>` and supply a Tailscale auth key in `TS_AUTHKEY` to the process starting the node. Its state persists under the selected Dim home. On the client, the first embedded dialing node is named `<hostname>-dial-1`. Concurrent connections use additional numbered nodes, which can share an allowed tailnet tag. Select `system` to use the system daemon again.
 
-**Run one remote CLI command.** Put the command after `--`. For example, `dima share connect <address> -- mcp list` prints the target's MCP configuration and returns to the shell. A previous successful pairing lets you run this without another token prompt. Connecting by computer name tries its last successfully remembered address first. Entering a saved address tries that address first, then the other verified addresses for the same computer. For a specific target directory, use `dima share connect <address> -- --cwd /srv/project mcp list`. To reopen a known session in the TUI, use `dima share connect <address> -- --resume <session-id>`.
+**Run one remote CLI command.** Put the command after `--`. For example, `dima share connect <address> -- mcp list` prints the target's MCP configuration and returns to the shell. A previous successful pairing lets you run this without entering a new code. Connecting by computer name tries its last successfully remembered address first. Entering a saved address tries that address first, then the other verified addresses for the same computer. For a specific target directory, use `dima share connect <address> -- --cwd /srv/project mcp list`. To reopen a known session in the TUI, use `dima share connect <address> -- --resume <session-id>`.
 
 In **Computers**, selecting a computer with several remembered addresses opens its address list. The last successful address is selected. Use the arrow keys and Enter to choose another.
 
@@ -78,7 +78,7 @@ Computers               Office · Addresses
                           192.168.1.42:7443
 ```
 
-Use `--no-remember` for a one-time pairing. After a token reset, enter the new one with `dima share connect <address> --pair`. Resetting the token or turning sharing off disconnects existing remote terminals. Remote access in Settings always controls the computer at the keyboard.
+Use `--no-remember` for a one-time pairing. After **Revoke all pairings** or `dima share reset`, generate a fresh code for each client and enter it with `dima share connect <address> --pair`. Revoking all pairings or turning sharing off disconnects existing remote terminals. Remote access in Settings always controls the computer at the keyboard.
 
 Run offline database maintenance (including `daemon vacuum` and raw Timeline `export`), migration, client updates, Web installation and local sharing settings directly on the intended computer. For a remote session export, use `dima share connect <address> -- session export <session-id> --format json`.
 

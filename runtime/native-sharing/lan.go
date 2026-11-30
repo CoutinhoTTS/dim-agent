@@ -71,6 +71,9 @@ type rowStatus struct {
 type admissionRefusal string
 
 func (r admissionRefusal) Error() string {
+	if r == "pairing-code-invalid" {
+		return errPairingCode.Error()
+	}
 	if r.Unwrap() != nil {
 		return errCredential.Error() + ": " + string(r)
 	}
@@ -79,6 +82,8 @@ func (r admissionRefusal) Error() string {
 
 func (r admissionRefusal) Unwrap() error {
 	switch r {
+	case "pairing-code-invalid":
+		return errPairingCode
 	case "revoked", "admission-denied":
 		return errCredential
 	default:
@@ -104,7 +109,7 @@ func (h *linkHost) waitForTerminal(ctx context.Context, dir string) (targetInfo,
 	case "":
 	case "pin-mismatch":
 		return targetInfo{}, errPinMismatch
-	case "sharing-disabled", "revoked", "admission-denied":
+	case "sharing-disabled", "revoked", "admission-denied", "pairing-code-invalid":
 		return targetInfo{}, admissionRefusal(decision.Error)
 	default:
 		return targetInfo{}, fmt.Errorf("terminal connection: %s", decision.Error)
@@ -330,7 +335,7 @@ func listenLAN(ctx context.Context, parent, address string, terminalPort int, te
 }
 
 func connectLAN(ctx, startup context.Context, dir, address string, cfg terminalSessionConfig, pair *lanPairing) (*linkHost, targetInfo, error) {
-	cred, cert := pair.Token, pair.Certificate
+	cert := pair.Certificate
 	host, portText, err := net.SplitHostPort(address)
 	if err != nil {
 		return nil, targetInfo{}, err
@@ -344,6 +349,33 @@ func connectLAN(ctx, startup context.Context, dir, address string, cfg terminalS
 		return nil, targetInfo{}, err
 	}
 	defer os.RemoveAll(attempt)
+	retry := false
+	if pair.Input != nil {
+		security := tcp.SecurityPolicy{Mode: "tls", VerifyServer: "none"}
+		if len(pair.Input.Expected) > 0 {
+			security = tcp.SecurityPolicy{Mode: "tls", Pin: &tcp.ServerPin{Algorithm: "dim-ed25519-sha256-160", Hex: hex.EncodeToString(pair.Input.Expected)}}
+		}
+		bootstrap, err := mountLAN(ctx, startup, attempt, "go:link-tcp-dial", "go:dim-lan-registration",
+			linkConfig{Host: host, Port: port, Reconnect: &retry, Security: &security}, registrationConfig{ExchangeDir: attempt, Pair: pair.Input})
+		if err != nil {
+			return nil, targetInfo{}, err
+		}
+		var result pairResult
+		err = bootstrap.waitFile(startup, filepath.Join(attempt, "paired.json"), &result)
+		bootstrap.close()
+		if err != nil {
+			return nil, targetInfo{}, err
+		}
+		if result.Error == "pin-mismatch" {
+			return nil, targetInfo{}, errPinMismatch
+		}
+		if result.Error != "" {
+			return nil, targetInfo{}, admissionRefusal(result.Error)
+		}
+		pair.Credential = result.Credential
+		pair.Input = nil
+	}
+	cred := pair.Credential
 	request := enrollmentRequest{Operation: "locate"}
 	var seed []byte
 	if cert == nil {
@@ -356,13 +388,12 @@ func connectLAN(ctx, startup context.Context, dir, address string, cfg terminalS
 			return nil, targetInfo{}, err
 		}
 		request.Operation = "enroll"
-		request.Secret = cred.secret
+		request.Secret = cred.Secret
 	}
 	if err = save(filepath.Join(attempt, "request.json"), request); err != nil {
 		return nil, targetInfo{}, err
 	}
-	retry := false
-	pin := tcp.ServerPin{Algorithm: "dim-ed25519-sha256-160", Hex: hex.EncodeToString(cred.pin)}
+	pin := tcp.ServerPin{Algorithm: "dim-ed25519-sha256-160", Hex: hex.EncodeToString(cred.Pin)}
 	link := linkConfig{Host: host, Port: port, Reconnect: &retry, Security: &tcp.SecurityPolicy{Mode: "tls", Pin: &pin}}
 	entry, err := mountLAN(ctx, startup, attempt, "go:link-tcp-dial", "go:dim-lan-registration", link, registrationConfig{ExchangeDir: attempt})
 	if err != nil {
@@ -385,7 +416,7 @@ func connectLAN(ctx, startup context.Context, dir, address string, cfg terminalS
 		return nil, targetInfo{}, err
 	}
 	key, ok := server.PublicKey.(ed25519.PublicKey)
-	if !ok || server.IsCA || !bytes.Equal(fingerprint(key), cred.pin) {
+	if !ok || server.IsCA || !bytes.Equal(fingerprint(key), cred.Pin) {
 		return nil, targetInfo{}, errPinMismatch
 	}
 	if cert == nil {
@@ -410,7 +441,7 @@ func connectLAN(ctx, startup context.Context, dir, address string, cfg terminalS
 	if err != nil {
 		return nil, targetInfo{}, err
 	}
-	dataConfig := linkConfig{tlsFiles: files, Host: host, Port: reply.Port, ServerName: lanServerName(cred.pin), Reconnect: &retry, Admission: &tcp.AdmissionPolicy{Mode: "open"}}
+	dataConfig := linkConfig{tlsFiles: files, Host: host, Port: reply.Port, ServerName: lanServerName(cred.Pin), Reconnect: &retry, Admission: &tcp.AdmissionPolicy{Mode: "open"}}
 	cfg.Ready = filepath.Join(attempt, "ready")
 	data, err := mountLAN(ctx, startup, dir, "go:link-tcp-dial", "go:dim-terminal-sessions", dataConfig, cfg)
 	var info targetInfo

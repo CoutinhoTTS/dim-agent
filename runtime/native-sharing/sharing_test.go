@@ -32,33 +32,29 @@ func TestPairingSurvivesRouteAndNameChangesButNotTokenReset(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	original := before.Identity.token()
-	proof, err := parseCredential(original)
-	if err != nil {
-		t.Fatal(err)
-	}
+	proof := before.Identity.credential()
 	for _, endpoint := range []string{"office.local:7443", "office.test:7443"} {
-		if err = remember(client, route{"lan", endpoint}, "Office", lanPairing{Token: proof}); err != nil {
+		if err = remember(client, route{"lan", endpoint}, "Office", lanPairing{Credential: proof}); err != nil {
 			t.Fatal(err)
 		}
 	}
 	saved, err := readKnown(client)
-	if err != nil || len(saved.Devices) != 1 || len(saved.Devices[encoding.EncodeToString(proof.pin)].Routes) != 2 {
+	if err != nil || len(saved.Devices) != 1 || len(saved.Devices[encoding.EncodeToString(proof.Pin)].Routes) != 2 {
 		t.Fatal("two verified routes must share one credential", err)
 	}
 	renamed, err := mutate(server, "rename", "Desk")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if renamed.Identity.token() != original {
+	if !bytes.Equal(renamed.Identity.Secret, proof.Secret) {
 		t.Fatal("renaming changed the credential")
 	}
 	reset, err := mutate(server, "reset", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	newCred, err := parseCredential(reset.Identity.token())
-	if err != nil || !bytes.Equal(proof.pin, newCred.pin) || bytes.Equal(proof.secret, newCred.secret) {
+	newCred := reset.Identity.credential()
+	if !bytes.Equal(proof.Pin, newCred.Pin) || bytes.Equal(proof.Secret, newCred.Secret) {
 		t.Fatal("reset must rotate the secret and retain the identity", err)
 	}
 }
@@ -71,12 +67,9 @@ func TestReassignedAddressResolvesToItsCurrentComputer(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		token, err := parseCredential(id.token())
-		if err != nil {
-			t.Fatal(err)
-		}
-		current = encoding.EncodeToString(token.pin)
-		if err := remember(dir, route{"lan", "desk:7443"}, "Desk", lanPairing{Token: token}); err != nil {
+		token := id.credential()
+		current = encoding.EncodeToString(token.Pin)
+		if err := remember(dir, route{"lan", "desk:7443"}, "Desk", lanPairing{Credential: token}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -95,14 +88,15 @@ func TestAmbiguousOrUnrecognizedRememberedDevicesCannotBeUsedOrOverwritten(t *te
 	if err != nil {
 		t.Fatal(err)
 	}
-	c, err := parseCredential(id.token())
+	c := id.credential()
+	wire, err := json.Marshal(c)
 	if err != nil {
 		t.Fatal(err)
 	}
 	for label, data := range map[string]string{
-		"repeated route":      fmt.Sprintf(`{"version":2,"devices":{%q:{"name":"Desk","token":%q,"routes":[{"type":"lan","endpoint":"desk:7443"},{"type":"lan","endpoint":"desk:7443"}]}}}`, encoding.EncodeToString(c.pin), c.token()),
-		"wrong stored pin":    fmt.Sprintf(`{"version":2,"devices":{"wrong":{"name":"Desk","token":%q}}}`, c.token()),
-		"unsupported version": `{"version":3,"devices":{}}`,
+		"repeated route":      fmt.Sprintf(`{"version":3,"devices":{%q:{"name":"Desk","credential":%s,"routes":[{"type":"lan","endpoint":"desk:7443"},{"type":"lan","endpoint":"desk:7443"}]}}}`, encoding.EncodeToString(c.Pin), wire),
+		"wrong stored pin":    fmt.Sprintf(`{"version":3,"devices":{"wrong":{"name":"Desk","credential":%s}}}`, wire),
+		"unsupported version": `{"version":4,"devices":{}}`,
 	} {
 		t.Run(label, func(t *testing.T) {
 			home := t.TempDir()
@@ -117,7 +111,7 @@ func TestAmbiguousOrUnrecognizedRememberedDevicesCannotBeUsedOrOverwritten(t *te
 			if err := run(t.Context(), []string{"--home", home, "known"}); err == nil {
 				t.Fatal("invalid stored identities became available")
 			}
-			if err := remember(dir, route{"lan", "desk:7443"}, "Desk", lanPairing{Token: c}); err == nil {
+			if err := remember(dir, route{"lan", "desk:7443"}, "Desk", lanPairing{Credential: c}); err == nil {
 				t.Fatal("a new pairing overwrote an unreadable store")
 			}
 			after, err := os.ReadFile(path)
@@ -128,78 +122,127 @@ func TestAmbiguousOrUnrecognizedRememberedDevicesCannotBeUsedOrOverwritten(t *te
 	}
 }
 
-func TestParseCredentialAcceptsTheGroupedTokenTheSettingsPageShows(t *testing.T) {
-	created, err := newIdentity()
+func TestPairingCodesExpireAndCanBeRedeemedOnceAcrossConnections(t *testing.T) {
+	dir := t.TempDir()
+	s, err := mutate(dir, "enable", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	compact := created.token()
-	grouped := groupToken(compact)
-	expected, err := parseCredential(compact)
-	if err != nil {
-		t.Fatal(err)
-	}
-	actual, err := parseCredential(grouped)
-	if err != nil {
-		t.Fatalf("grouped token: %v", err)
-	}
-	if !bytes.Equal(expected.pin, actual.pin) || !bytes.Equal(expected.secret, actual.secret) {
-		t.Fatal("the grouped form must name the same credential")
-	}
-	if _, err := parseCredential(grouped + "A"); err == nil {
-		t.Fatal("a token of the wrong length must be rejected")
-	}
-}
-
-func TestRememberedTokensStayInTheCompactFormat(t *testing.T) {
-	created, err := newIdentity()
-	if err != nil {
-		t.Fatal(err)
-	}
-	compact := created.token()
-	grouped := groupToken(compact)
-	if compact == grouped {
-		t.Fatal("the grouped form must differ from the compact one")
-	}
-	for _, entered := range []string{compact, grouped} {
-		dir := t.TempDir()
-		cred, err := parseCredential(entered)
+	gen := s.Identity.generation()
+	start := func(code string) (*pairOfferState, pairProof) {
+		t.Helper()
+		offer, session, err := offerPairing(dir, gen)
+		if err != nil || offer.Error != "" {
+			t.Fatalf("offer: %s %v", offer.Error, err)
+		}
+		proof, _, err := (pairInput{Code: code}).answer(offer)
 		if err != nil {
-			t.Fatalf("%q: %v", entered, err)
-		}
-		if err = remember(dir, route{"lan", "192.0.2.10:7443"}, "office-pc", lanPairing{Token: cred}); err != nil {
 			t.Fatal(err)
 		}
-		var disk struct {
-			Devices map[string]struct {
-				Token string `json:"token"`
-			} `json:"devices"`
-		}
-		if err := load(filepath.Join(dir, "devices.json"), &disk); err != nil {
+		return session, proof
+	}
+	issue := func() string {
+		t.Helper()
+		c, err := issuePairingCode(dir)
+		if err != nil {
 			t.Fatal(err)
 		}
-		saved := disk.Devices[encoding.EncodeToString(cred.pin)].Token
-		if saved != compact {
-			t.Fatalf("entered %q, saved %q, want %q", entered, saved, compact)
+		return c.Code
+	}
+	old, oldProof := start(issue())
+	code := issue()
+	if r, err := old.redeem(oldProof); err != nil || r.Error != "pairing-code-invalid" {
+		t.Fatal("replaced offer remained valid", err)
+	}
+	first, p1 := start(code)
+	second, p2 := start(code)
+	results := make(chan pairReply, 2)
+	for pending, proof := range map[*pairOfferState]pairProof{first: p1, second: p2} {
+		go func() {
+			reply, err := pending.redeem(proof)
+			if err != nil {
+				t.Error(err)
+			}
+			results <- reply
+		}()
+	}
+	a, b := <-results, <-results
+	if (len(a.Sealed) > 0) == (len(b.Sealed) > 0) {
+		t.Fatal("exactly one of two clients must claim the code")
+	}
+	expired, proof := start(issue())
+	_, err = editSettings(dir, func(s *settings) error { s.Grant.ExpiresAt = time.Now().Add(-time.Second); return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r, err := expired.redeem(proof); err != nil || r.Error != "pairing-code-invalid" {
+		t.Fatal("expired exchange was accepted", err)
+	}
+	if o, _, err := offerPairing(dir, gen); err != nil || o.Error != "pairing-code-invalid" {
+		t.Fatal("expired code started a new exchange", err)
+	}
+	code = issue()
+	normalized, err := normalizeCode(strings.ToLower(strings.ReplaceAll(code, "-", "")))
+	if err != nil || normalized != code {
+		t.Fatal("typed code must accept lowercase and optional separators")
+	}
+	wrong := "0000-0000-0000"
+	if code == wrong {
+		wrong = "1111-1111-1111"
+	}
+	for range 8 {
+		pending, proof := start(wrong)
+		r, err := pending.redeem(proof)
+		if err != nil || r.Error != "pairing-code-invalid" {
+			t.Fatal("invalid code was accepted", err)
 		}
+	}
+	if o, _, err := offerPairing(dir, gen); err != nil || o.Error != "pairing-code-invalid" {
+		t.Fatal("attempt limit did not invalidate code", err)
 	}
 }
 
-// groupToken is the grouped form the settings page draws.
-func groupToken(compact string) string {
-	var grouped strings.Builder
-	for index, part := range strings.Split(compact, "-") {
-		if index > 0 {
-			grouped.WriteByte('-')
-		}
-		for start := 0; start < len(part); start += 4 {
-			if start > 0 {
-				grouped.WriteByte('-')
-			}
-			grouped.WriteString(part[start:min(start+4, len(part))])
-		}
+func TestUpgradingSharingRequiresFreshPairingAndKeepsTheComputerIdentity(t *testing.T) {
+	dir := t.TempDir()
+	old, err := newIdentity()
+	if err != nil {
+		t.Fatal(err)
 	}
-	return grouped.String()
+	legacy := struct {
+		Identity identity `json:"identity"`
+		Enabled  bool     `json:"enabled"`
+		Name     string   `json:"name"`
+	}{old, true, "Office"}
+	if err = save(filepath.Join(dir, "sharing.json"), legacy); err != nil {
+		t.Fatal(err)
+	}
+	before := old.credential()
+	token := "DIM1-" + encoding.EncodeToString(before.Pin) + "-" + encoding.EncodeToString(before.Secret)
+	if _, err = normalizeCode(token); !errors.Is(err, errCredential) {
+		t.Fatal("legacy token must prompt for a new pairing code", err)
+	}
+	if err = os.WriteFile(filepath.Join(dir, "devices.json"), []byte(`{"version":2,"devices":{"old":{"token":"DIM1-legacy"}}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	devices, err := readKnown(dir)
+	if err != nil || len(devices.Devices) != 0 {
+		t.Fatal("legacy devices must be rediscovered", err)
+	}
+	if _, err = os.Stat(filepath.Join(dir, "devices.json")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("legacy credentials still on disk", err)
+	}
+	s, err := readSettings(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	after := s.Identity.credential()
+	if !bytes.Equal(before.Pin, after.Pin) || bytes.Equal(before.Secret, after.Secret) || !s.Enabled || s.Name != "Office" {
+		t.Fatal("upgrade must preserve the computer and revoke its old credential")
+	}
+	reloaded, err := readSettings(dir)
+	if err != nil || !bytes.Equal(reloaded.Identity.Secret, after.Secret) {
+		t.Fatal("upgrade must rotate the credential once", err)
+	}
 }
 
 func TestLANEnrollmentChecksProofKeyIssuerAndReset(t *testing.T) {

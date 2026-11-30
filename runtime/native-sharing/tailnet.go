@@ -101,7 +101,7 @@ func mountTailnet(ctx, startup context.Context, dir string, link tailnetLink, cf
 	isolate := map[string]string{"rutis/sessions": "dim-tailnet"}
 	rows := []linkRow{{ID: "terminal", Name: "go:dim-tailnet-sessions", Config: cfg, Isolate: isolate},
 		{ID: "tailscale", Name: "go:link-tailscale", Config: link, Isolate: isolate}}
-	return mountLink(ctx, startup, dir, "tailnet", rows, cfg.Token == nil)
+	return mountLink(ctx, startup, dir, "tailnet", rows, link.Listen != "")
 }
 
 func leaseTailnetNode(ctx context.Context, dir, name string) (*embeddedNode, *flock.Flock, error) {
@@ -146,7 +146,11 @@ func connectTailnet(ctx, startup context.Context, dir, address string, cfg termi
 		return nil, targetInfo{}, err
 	}
 	cfg.Ready = filepath.Join(attempt, "ready")
-	h, err := mountTailnet(ctx, startup, attempt, link, tailnetSessionConfig{Terminal: cfg, Token: &pair.Token})
+	session := tailnetSessionConfig{Terminal: cfg, Pair: pair.Input}
+	if pair.Input == nil {
+		session.Token = &pair.Credential
+	}
+	h, err := mountTailnet(ctx, startup, attempt, link, session)
 	if err != nil {
 		os.RemoveAll(attempt)
 		if lease != nil {
@@ -163,6 +167,13 @@ func connectTailnet(ctx, startup context.Context, dir, address string, cfg termi
 	if err != nil {
 		h.close()
 		return nil, targetInfo{}, err
+	}
+	if pair.Input != nil {
+		if err := load(filepath.Join(attempt, "paired.json"), &pair.Credential); err != nil {
+			h.close()
+			return nil, targetInfo{}, err
+		}
+		pair.Input = nil
 	}
 	h.endpoint = cfg.Endpoint
 	return h, info, nil
