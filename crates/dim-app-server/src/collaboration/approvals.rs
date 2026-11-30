@@ -1,5 +1,5 @@
 use super::*;
-use dim_agent_runtime::line_face;
+use dim_agent_runtime::LineCall;
 use dim_agent_capabilities::{
     approval::{Approval, ApprovalRespondError},
     input_queue::InputQueue,
@@ -395,9 +395,18 @@ impl CollaborationSession {
         let branch_id = branch_id.to_owned();
         let approval_id = approval_id.to_owned();
         tasks.spawn(async move {
-            if let Ok(approval) = line_face::<Approval>(&owner.scope, &branch_id) {
-                let _ = approval.respond(&approval_id, ApprovalDecision::Deny).await;
-            }
+            let _ = owner
+                .scope
+                .line_call(LineCall::new(
+                    branch_id,
+                    "approval",
+                    "decide",
+                    vec![
+                        serde_json::json!(approval_id),
+                        serde_json::json!("deny"),
+                    ],
+                ))
+                .await;
         });
     }
 
@@ -460,16 +469,24 @@ impl CollaborationSession {
             },
         );
         self.deny_member(&route.descriptor).await;
-        if let Ok(queue) = line_face::<InputQueue>(&self.scope, branch_id)
-            && let Err(error) = queue
-                .withdraw(InputWithdrawData {
-                    input_id: route.input_id.clone(),
-                    reason: Some("Member approval ended".into()),
-                    steer: None,
-                })
-                .await
+        if let Err(error) = self
+            .scope
+            .line_call(LineCall::new(
+                branch_id.to_owned(),
+                "inputQueue",
+                "withdraw",
+                vec![
+                    serde_json::to_value(InputWithdrawData {
+                        input_id: route.input_id.clone(),
+                        reason: Some("Member approval ended".into()),
+                        steer: None,
+                    })
+                    .expect("a withdrawal is data"),
+                ],
+            ))
+            .await
         {
-            dispatcher.fail(error);
+            dispatcher.fail(error.into());
         }
     }
 
@@ -529,15 +546,22 @@ impl CollaborationSession {
                 let branch_id = branch_id.to_owned();
                 let input_id = event.id.clone();
                 tasks.spawn(async move {
-                    if let Ok(queue) = line_face::<InputQueue>(&owner.scope, &branch_id) {
-                        let _ = queue
-                            .withdraw(InputWithdrawData {
-                                input_id,
-                                reason: Some("Member approval is not active".into()),
-                                steer: None,
-                            })
-                            .await;
-                    }
+                    let _ = owner
+                        .scope
+                        .line_call(LineCall::new(
+                            branch_id,
+                            "inputQueue",
+                            "withdraw",
+                            vec![
+                                serde_json::to_value(InputWithdrawData {
+                                    input_id,
+                                    reason: Some("Member approval is not active".into()),
+                                    steer: None,
+                                })
+                                .expect("a withdrawal is data"),
+                            ],
+                        ))
+                        .await;
                     owner.deny_member(&source.descriptor).await;
                 });
             }
@@ -680,24 +704,34 @@ impl CollaborationSession {
         if p.branch_id.is_empty() || p.request_id.is_empty() {
             return Err(RpcError::invalid("Approval identity must not be empty"));
         }
-        let approval = match line_face::<Approval>(&self.scope, &p.branch_id) {
-            Ok(approval) => approval,
+        if self.tree.line(p.branch_id.clone()).is_err() {
+            return Ok(MemberApprovalDetail::Ended);
+        }
+        let pending: Vec<ApprovalRequestData> = match self
+            .scope
+            .line_call(LineCall::new(
+                p.branch_id.clone(),
+                "approval",
+                "pending",
+                vec![],
+            ))
+            .await
+        {
+            Ok(reply) => serde_json::from_value(reply.unwrap_or_default())
+                .map_err(|error| RpcError::app(-32603, "approval", error.to_string()))?,
             Err(RouteError::NoLine { .. } | RouteError::SessionClosing(_)) => {
                 return Ok(MemberApprovalDetail::Ended);
             }
             Err(error) => return Err(error.into()),
         };
-        if self.tree.line(p.branch_id.clone()).is_err() {
-            return Ok(MemberApprovalDetail::Ended);
-        }
         let mut id = None;
-        approval.replay(|request| {
+        for request in &pending {
             if request.approval_id == p.request_id && request.call.name == MEMBER_APPROVAL_ALLOW {
                 id = serde_json::from_value::<Answer>(Value::Object(request.call.input.clone()))
                     .ok()
                     .map(|answer| answer.approval_id);
             }
-        });
+        }
         let route = id.and_then(|id| self.approval_route(&p.branch_id, &id));
         let Some(route) = route else {
             return Ok(MemberApprovalDetail::Ended);

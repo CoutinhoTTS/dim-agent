@@ -34,7 +34,7 @@ use dim_agent_runtime::{
     AgentBuilder, AgentError, BranchLifecycle, CollaborationRole, Dispatcher, Names, QueryFilter,
     QueryOperand, QueryOutput, QueryPage, QuerySelect, QuerySpec, QueryValue, RouteError, Session,
     SessionHold, SessionLifecycle, SessionScope, Timeline, TimelineContext, TimelineQuery,
-    TimelineQueryScope, line_face,
+    TimelineQueryScope, LineCall,
 };
 use dim_agent_types::*;
 use futures_util::{
@@ -2844,6 +2844,29 @@ impl CollaborationSession {
 
     /// Posts the result input unless a stop covered the request or the
     /// branch is closing.
+    /// Whether the line is closing or gone: its own state through the line's
+    /// face, and a line the tree no longer holds counts as closed.
+    async fn line_closed(&self, branch_id: &str) -> bool {
+        if self.tree.line(branch_id.to_owned()).is_err() {
+            return true;
+        }
+        match self
+            .scope
+            .line_call(LineCall::new(
+                branch_id.to_owned(),
+                "timelineContext",
+                "state",
+                vec![],
+            ))
+            .await
+        {
+            Ok(reply) => serde_json::from_value::<dim_agent_runtime::BranchStatus>(reply.unwrap_or_default())
+                .map(|status| status.closed)
+                .unwrap_or(true),
+            Err(_) => true,
+        }
+    }
+
     async fn adopt(
         &self,
         branch_id: &str,
@@ -2863,13 +2886,10 @@ impl CollaborationSession {
         if suppressed {
             return Ok(());
         }
-        let Ok(branch) = line_face::<TimelineContext>(&self.scope, branch_id) else {
-            return Ok(());
-        };
-        if branch.state().is_ok_and(|status| status.closed) {
+        let closing = self.line_closed(branch_id).await;
+        if closing {
             return Ok(());
         }
-        let closing = || branch.state().is_ok_and(|status| status.closed);
         let status = match &data.outcome {
             CollaborationOutcome::Completed => "completed",
             CollaborationOutcome::Failed { .. } => "failed",
@@ -2895,10 +2915,20 @@ impl CollaborationSession {
             mode: Some(InputMode::Steer),
             ..Default::default()
         };
-        match branch.input(input).await {
+        let written = self
+            .scope
+            .line_call(LineCall::new(
+                branch_id.to_owned(),
+                "timelineContext",
+                "input",
+                vec![serde_json::to_value(input).expect("an input is data")],
+            ))
+            .await;
+        match written {
             Ok(_) => Ok(()),
-            Err(AgentError::Closed(_)) if closing() => Ok(()),
-            Err(error) => Err(error),
+            Err(RouteError::NoLine { .. } | RouteError::SessionClosing(_)) if closing => Ok(()),
+            Err(RouteError::Owner { .. }) if closing => Ok(()),
+            Err(error) => Err(AgentError::from(error)),
         }
     }
 
@@ -2972,10 +3002,7 @@ impl CollaborationSession {
             .tree
             .line(branch_id.to_owned())
             .is_err_and(|_| true)
-            || match line_face::<TimelineContext>(&self.scope, branch_id) {
-                Err(_) => true,
-                Ok(branch) => branch.state().is_ok_and(|status| status.closed),
-            };
+            || self.line_closed(branch_id).await;
         let (ops, members): (Vec<String>, Vec<String>) = {
             let state = self.state.lock().unwrap();
             let ops = state
@@ -4501,18 +4528,24 @@ async fn restore(
                 return;
             }
             let result = async {
-                let queue = line_face::<dim_agent_capabilities::input_queue::InputQueue>(
-                    &service.scope,
-                    &branch_id,
-                )?;
                 for input_id in stale_inputs {
-                    queue
-                        .withdraw(InputWithdrawData {
-                            input_id,
-                            reason: Some(RELOADING.into()),
-                            steer: None,
-                        })
-                        .await?;
+                    service
+                        .scope
+                        .line_call(LineCall::new(
+                            branch_id.clone(),
+                            "inputQueue",
+                            "withdraw",
+                            vec![
+                                serde_json::to_value(InputWithdrawData {
+                                    input_id,
+                                    reason: Some(RELOADING.into()),
+                                    steer: None,
+                                })
+                                .expect("a withdrawal is data"),
+                            ],
+                        ))
+                        .await
+                        .map_err(AgentError::from)?;
                 }
                 Ok::<_, AgentError>(())
             }

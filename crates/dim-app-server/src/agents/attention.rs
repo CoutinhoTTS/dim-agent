@@ -1,6 +1,5 @@
 use super::*;
 use crate::session_tree::lines;
-use dim_agent_runtime::session_line_face;
 use crate::protocol::{AttentionCursor, AttentionList, AttentionPage, BranchAttention};
 use dim_agent_types::PendingRequestSummary;
 
@@ -11,7 +10,8 @@ impl SessionAttention {
             .map(|owner| owner.pending_summary())
             .unwrap_or_default();
         let approvals = lines(session).unwrap_or_default().into_iter().filter_map(|branch| {
-            session_line_face::<Approval>(session, &branch.id)
+            session
+                .service::<Approval>(&branch.id)
                 .ok()
                 .map(|owner| owner.pending_summary())
         });
@@ -104,7 +104,8 @@ impl AgentIndex {
                     continue;
                 }
                 let asked = questions.get(&key.branch_id).copied().unwrap_or_default();
-                let approvals = session_line_face::<Approval>(&session, &key.branch_id)
+                let approvals = session
+                    .service::<Approval>(&key.branch_id)
                     .map(|a| a.pending_summary())
                     .unwrap_or_default();
                 if asked.count + approvals.count == 0 {

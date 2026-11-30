@@ -523,24 +523,37 @@ impl Owner {
         }
     }
 
-    /// This line's own write entrance: the line's data face, selected by id
-    /// (ADR 027 D1, D2).
-    fn context(&self) -> Result<Arc<dim_agent_runtime::TimelineContext>, AgentError> {
-        dim_agent_runtime::line_face::<dim_agent_runtime::TimelineContext>(
-            &self.scope,
-            &self.branch_id,
-        )
-        .map_err(AgentError::from)
+    /// Commits `input` on `line` through that line's own entrance, by name
+    /// (ADR 027 D1, D2): `method` is `input` or `inputIfHead`.
+    async fn write_input(
+        &self,
+        line: &str,
+        method: &'static str,
+        input: &InputMessageData,
+    ) -> Result<serde_json::Value, AgentError> {
+        let arg = serde_json::to_value(input)
+            .map_err(|error| AgentError::fault("Goal", error.to_string()))?;
+        self.scope
+            .line_call(dim_agent_runtime::LineCall::new(
+                line,
+                "timelineContext",
+                method,
+                vec![arg],
+            ))
+            .await
+            .map_err(AgentError::from)
+            .map(|reply| reply.unwrap_or(serde_json::Value::Null))
     }
 
     /// Commits one Goal input on this branch and remembers it as the branch's
     /// newest Goal write (R5).
     async fn write(&self, input: InputMessageData) -> Result<Arc<AgentEvent>, AgentError> {
-        let event = self
-            .context()?
-            .input(input)
-            .await
-            .map(|write| write.event)?;
+        let write = self
+            .write_input(&self.branch_id, "input", &input)
+            .await?;
+        let write: dim_agent_runtime::InputWrite = serde_json::from_value(write)
+            .map_err(|error| AgentError::fault("Goal", error.to_string()))?;
+        let event = write.event;
         let mut state = self.state.lock().unwrap();
         state.last_write = state.last_write.max(event.sequence);
         drop(state);
@@ -555,7 +568,20 @@ impl Owner {
         input: InputMessageData,
         head: u64,
     ) -> Result<Option<Arc<AgentEvent>>, AgentError> {
-        let event = self.context()?.input_if_head(input, head).await?;
+        let arg = serde_json::to_value(&input)
+            .map_err(|error| AgentError::fault("Goal", error.to_string()))?;
+        let reply = self
+            .scope
+            .line_call(dim_agent_runtime::LineCall::new(
+                self.branch_id.clone(),
+                "timelineContext",
+                "inputIfHead",
+                vec![arg, serde_json::json!(head)],
+            ))
+            .await
+            .map_err(AgentError::from)?;
+        let event: Option<Arc<AgentEvent>> = serde_json::from_value(reply.unwrap_or_default())
+            .map_err(|error| AgentError::fault("Goal", error.to_string()))?;
         if let Some(event) = &event {
             let mut state = self.state.lock().unwrap();
             state.last_write = state.last_write.max(event.sequence);
@@ -2268,10 +2294,7 @@ impl Owner {
         line: &str,
         data: InputMessageData,
     ) -> Result<(), AgentError> {
-        dim_agent_runtime::line_face::<dim_agent_runtime::TimelineContext>(&self.scope, line)?
-            .input(data)
-            .await?;
-        Ok(())
+        self.write_input(line, "input", &data).await.map(|_| ())
     }
 
     /// Writes one conclusion about this evaluator's evaluation to the branch
