@@ -2149,13 +2149,19 @@ impl App {
         let (Some(runtime), Some(target)) = (self.devices.clone(), self.target.clone()) else {
             return;
         };
-        let reconnect = self.failure.is_some().then(|| {
+        let reconnect = target.address.as_ref().map(|_| {
             (
                 self.cwd_key.clone(),
                 (!self.session_id.is_empty()).then(|| self.session_id.clone()),
             )
         });
-        let mut panel = DevicePanel::new(runtime, target, self.local_return.clone(), reconnect);
+        let mut panel = DevicePanel::new(
+            runtime,
+            target,
+            self.local_return.clone(),
+            reconnect,
+            self.failure.is_some(),
+        );
         if current_sessions {
             panel.current_sessions();
         }

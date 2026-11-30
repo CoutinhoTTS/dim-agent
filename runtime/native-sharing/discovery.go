@@ -7,11 +7,14 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
+	"tailscale.com/net/tsaddr"
 	"time"
 
 	"github.com/arcships/rutis-network/discovery/mdns"
@@ -126,51 +129,92 @@ func advertise(ctx context.Context, name string, bound *net.TCPAddr) {
 }
 
 type device struct {
-	Name      string   `json:"name"`
-	Addresses []string `json:"addresses"`
-	Verified  bool     `json:"verified"`
-	Identity  string   `json:"identity,omitempty"`
+	Name     string  `json:"name"`
+	Routes   []route `json:"routes"`
+	Verified bool    `json:"verified"`
+	Identity string  `json:"identity,omitempty"`
 }
 
 func savedDevices(k known) []device {
 	devices := []device{}
 	for pin, saved := range k.Devices {
-		d := device{Name: saved.Name, Identity: pin, Verified: true, Addresses: saved.lanEndpoints()}
-		if len(d.Addresses) > 0 {
+		d := device{Name: saved.Name, Identity: pin, Verified: true}
+		for _, r := range saved.Routes {
+			if r.supported() {
+				d.Routes = append(d.Routes, r)
+			}
+		}
+		if len(d.Routes) > 0 {
 			devices = append(devices, d)
 		}
 	}
 	sort.Slice(devices, func(i, j int) bool {
 		if devices[i].Name == devices[j].Name {
-			return devices[i].Addresses[0] < devices[j].Addresses[0]
+			return devices[i].Routes[0].address() < devices[j].Routes[0].address()
 		}
 		return devices[i].Name < devices[j].Name
 	})
 	return devices
 }
 
-func browse(ctx context.Context, dir string) error {
+type pickerResult struct {
+	Devices   []device `json:"devices"`
+	Tailscale bool     `json:"tailscale"`
+}
+
+func listDevices(ctx context.Context, dir string, discover, picker bool) error {
 	k, err := readKnown(dir)
 	if err != nil {
 		return err
 	}
+	st, err := readSettings(dir)
+	if err != nil {
+		return err
+	}
+	available := false
+	if st.Tailnet.Node != "" {
+		_, statErr := os.Stat(filepath.Join(dir, "tsnet", "dial-1", "tailscaled.state"))
+		available = statErr == nil || os.Getenv("TS_AUTHKEY") != "" || os.Getenv("TS_AUTH_KEY") != ""
+	} else {
+		_, err := systemTailnet(ctx)
+		available = err == nil
+	}
+	devices := savedDevices(k)
+	if !available {
+		for i := range devices {
+			devices[i].Routes = slices.DeleteFunc(devices[i].Routes, func(r route) bool { return r.Type == "tailscale" })
+		}
+		devices = slices.DeleteFunc(devices, func(d device) bool { return len(d.Routes) == 0 })
+	}
+	if discover {
+		devices, err = browse(ctx, devices, dir, st.Tailnet.Node, available)
+		if err != nil {
+			return err
+		}
+	}
+	if picker {
+		return json.NewEncoder(os.Stdout).Encode(pickerResult{devices, available})
+	}
+	return json.NewEncoder(os.Stdout).Encode(devices)
+}
+
+func browse(ctx context.Context, devices []device, dir, node string, tailnet bool) ([]device, error) {
 	var observed bytes.Buffer
 	window, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
-	err = discovery(window, nil, nil, &observed)
+	err := discovery(window, nil, nil, &observed)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "LAN discovery unavailable:", err)
 	}
 	var candidates []mdns.Candidate
 	if err == nil {
 		if err = json.Unmarshal(observed.Bytes(), &candidates); err != nil {
-			return err
+			return nil, err
 		}
 	}
-	devices := savedDevices(k)
-	seen := make(map[string]bool)
+	seen := make(map[route]bool)
 	for _, d := range devices {
-		for _, endpoint := range d.Addresses {
+		for _, endpoint := range d.Routes {
 			seen[endpoint] = true
 		}
 	}
@@ -180,22 +224,29 @@ func browse(ctx context.Context, dir string) error {
 		}
 		candidate := device{Name: c.Instance}
 		for _, address := range c.Addresses {
-			ip := net.ParseIP(address)
-			if ip == nil {
+			ip, err := netip.ParseAddr(address)
+			if err != nil || tsaddr.IsTailscaleIP(ip.Unmap()) {
 				continue
 			}
-			if ip.IsLinkLocalUnicast() && ip.To4() == nil {
+			if ip.IsLinkLocalUnicast() && ip.Is6() {
 				address += "%" + c.Interface
 			}
-			endpoint := net.JoinHostPort(address, strconv.Itoa(int(c.Port)))
+			endpoint := route{"lan", net.JoinHostPort(address, strconv.Itoa(int(c.Port)))}
 			if !seen[endpoint] {
 				seen[endpoint] = true
-				candidate.Addresses = append(candidate.Addresses, endpoint)
+				candidate.Routes = append(candidate.Routes, endpoint)
 			}
 		}
-		if len(candidate.Addresses) > 0 {
+		if len(candidate.Routes) > 0 {
 			devices = append(devices, candidate)
 		}
 	}
-	return json.NewEncoder(os.Stdout).Encode(devices)
+	if tailnet {
+		for _, candidate := range tailnetCandidates(window, dir, node) {
+			if !seen[candidate.Routes[0]] {
+				devices = append(devices, candidate)
+			}
+		}
+	}
+	return devices, nil
 }

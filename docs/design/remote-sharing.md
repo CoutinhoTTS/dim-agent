@@ -101,7 +101,8 @@ dim-sharing（本机共享进程）
 - LAN 对外提供一个配对地址。首次配对时，客户端在本机生成 Ed25519 私钥，在已核对共享端公钥的连接上提交 Token 的 secret 和已签名的证书请求。此端口只提供注册和业务端口查询。共享端返回签发方、客户端证书以及业务端口的服务器证书。客户端核对本机公钥、签发链、用途和有效期，再通过第二个端口建立 mTLS。业务端口在 TLS 握手中验证客户端证书，通过 TCP 的 `OPEN` 准入后才启动终端。重连时，客户端在已核对公钥的配对连接上取得业务端口、服务端证书和当前签发方，核对签发方公钥后用已有证书建立 mTLS。
 - 业务监听行通过隔离的 `lanCredentials.acquire("listen")` 获取本次 TLS 握手使用的证书材料。共享关闭或签发方已轮换时，旧监听行拒绝握手。若设置在握手期间变化，终端入口会在启动终端前再次检查。配对端口仍可达时，错误 Token 返回 `admission-denied`，共享已关闭返回 `sharing-disabled`，签发方已轮换返回 `revoked`。客户端保留已校验公钥的配对连接，直到业务拨号结束，并在这条连接上确认最终准入结果。共享端撤下监听前，通过仍在交接的配对连接通知关闭或撤销原因。业务端口不可达时，只有经过该连接确认的拒绝才能改变错误分类。客户端在终端端点就绪并收到准入确认后保存配对并报告连接成功。
 - 默认配对端口为 7443，业务端口为 7444。设置配对端口后，业务端口取下一个端口（65535 配 65534）。选择 0 时由系统分配两个端口。两者使用同一监听地址，`status.types[].config` 显示实际端口。用户在 Computers 中只输入配对地址。
-- **其他链路**。Tailscale 负责 tailnet 节点准入，Dim 在开放业务流或合并设备前还要验证目标实例的公钥。各方式分别说明实例身份和业务通道如何对应。发现名称和对端自报的标识只用于展示。
+- **Tailscale**。共享端在 tailnet 的 7445 端口监听，限定允许的节点或标签。Tailscale 先校验节点身份。Dim 在这条连接中进行 TLS 1.3 握手，用共享实例的 Ed25519 密钥签署握手记录。客户端用 Token 中的公钥指纹验证签名方，再通过同一条加密连接发送共享 secret。授权成功后双方继续在这条连接上传输终端消息。首次连接与重连使用同一流程，用户只需输入 MagicDNS 名或 tailnet IP。
+- 系统后端使用已登录的 tailscaled，内嵌后端把 tsnet 身份保存在 Dim 的私有目录。两者均从所在 tailnet 查找带有 `tag:dim-share` 的在线节点。节点名称和发现标签用于查找候选，只有在选定路径验证实例公钥后才会保存路径。
 
 ### 4.3 两层职责
 
@@ -121,7 +122,7 @@ dim-sharing（本机共享进程）
 
 | 插件 | 传输 | 用途 |
 | --- | --- | --- |
-| `link/tailscale` | tailnet，WireGuard 加密，`allowPeer`/`allowTag` | Tailscale 方式的主路径；不需要证书，身份由 Dim 签名证明 |
+| `link/tailscale` | tailnet，WireGuard 加密，`allowPeer`/`allowTag` | Tailscale 方式的主路径；Dim 实例签署 TLS 握手，客户端复用共享 Token |
 | `link/tcp` | 双向 mTLS | 局域网方式的主路径；首次连接需要单向认证 + 指纹校验（[rutis-network#48](https://github.com/arcships/rutis-network/issues/48)），之后可切双向 mTLS |
 | `link/websocket` | `wss` + `tokenFile` | 局域网或自定义部署；服务端证书同样要在首次连接时用指纹校验（[rutis-network#48](https://github.com/arcships/rutis-network/issues/48)） |
 | `link/rcp` | 中继 + 端到端加密 + 凭据文件 | 跨 NAT 的远程方式，自带加密与凭据 |
@@ -242,6 +243,7 @@ Token 是 Dim 层的凭据，由两部分组成：
 ## 10. 规则核对
 
 - 作用域：共享状态属于本机共享进程；不写 Timeline，不新增 Dim 部件。
+- Tailscale 行注入上游 `rutis/sessions.open`。共享宿主的 `tailnetSession.wait` 随连接结束或行卸载返回，宿主据此关闭本地终端入口。两种方式都将授权后的消息交给同一终端服务。
 - 服务面：`status`/`discover` 是 `dim-sharing` 的进程协议，不是 Dim 服务面；`crates/dim-cli/src/sharing.rs` 是唯一消费者。
 - 数据：连接方式、路径、设备各定义一次；Go 与 Rust 字段一一对应，不做二次归一化。
 - 持久化：客户端设备记录见 §5.3，共享端的按方式配置与实例材料见 §5.4。
