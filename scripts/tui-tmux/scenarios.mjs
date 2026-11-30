@@ -1411,7 +1411,7 @@ const scenarios = [
         await picker.waitFor(shared.addresses[0]);
         picker.key('Down', 'Enter');
         await picker.waitFor('OfficeFixture · Sessions');
-        const remembered = JSON.parse(fs.readFileSync(path.join(tui.home, 'rust', 'sharing', 'known.json')));
+        const remembered = JSON.parse(fs.readFileSync(path.join(tui.home, 'rust', 'sharing', 'devices.json')));
         assert.equal(Object.values(remembered.devices)[0].routes[0].endpoint, shared.addresses[0]);
         picker.key('C-c');
         await picker.waitFor('Press Ctrl+C again to exit');

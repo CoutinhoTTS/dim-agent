@@ -35,7 +35,7 @@ Dim's original source uses MIT. See `NOTICE` for distribution attribution. Nativ
 
 On the computer you want to control, open `/settings → Remote access` and turn on **Allow connections to this computer**, or run `dima share enable` in a shell. Both show the reachable addresses and the complete token. The token is readable on a narrow screen by selecting it in Settings. Sharing starts off and stays available when you exit the TUI while the App Server is running.
 
-On the computer at the keyboard, start `dima` and open `/devices` from Home or a conversation. Select a computer or choose **Add by address**. On first use, enter the token displayed on the other computer. Leave **Remember on this computer** selected to reconnect using the saved credential.
+On the computer at the keyboard, start `dima` and open `/devices` from Home or a conversation. Select a computer or choose **Add by address**. On first use, enter the token displayed on the other computer. Leave **Remember on this computer** selected to reconnect using the saved credential. After upgrading from a version that stored devices in `known.json`, select each computer again and enter its current token once.
 
 ```text
 /devices

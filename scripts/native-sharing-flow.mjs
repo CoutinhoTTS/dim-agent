@@ -93,9 +93,24 @@ test('a remembered shared link carries independent native streams, large frames 
   await chmod(replacement, 0o700);
   await waitForDiagnostic('starting repaired helper');
   assert.equal((await share('status')).enabled, false);
-  const { token, addresses: [address] } = await share('enable');
+  const { token, name, addresses: [address] } = await share('enable');
+  const clientDir = path.join(a, 'rust', 'sharing');
+  const retired = path.join(clientDir, 'known.json');
+  const knownFile = path.join(clientDir, 'devices.json');
+  const pin = token.split('-')[1];
+  await mkdir(clientDir, { recursive: true, mode: 0o700 });
+  await writeFile(retired, JSON.stringify({
+    tokens: { [pin]: { name, token } }, routes: { [address]: pin },
+  }), { mode: 0o600 });
+  const discovered = await run(['--home', a, 'share', 'discover']);
+  assert.equal(discovered.code, 0, discovered.err);
+  assert.deepEqual(JSON.parse(discovered.out).filter(device => device.verified), []);
+  await assert.rejects(readFile(retired), { code: 'ENOENT' });
   const clientArgs = ['--home', a, 'share', 'connect', address];
-  assert.notEqual((await run([...clientArgs, '--', 'mcp', 'list'], 'incorrect\n')).code, 0);
+  const unpaired = await run([...clientArgs, '--', 'mcp', 'list'], 'incorrect\n');
+  assert.notEqual(unpaired.code, 0);
+  assert.match(unpaired.err, /Sharing token: /);
+  await assert.rejects(readFile(knownFile), { code: 'ENOENT' });
 
   const hold = start([...clientArgs, '--', '--no-tui']);
   hold.stdin.write(token + '\n');
@@ -211,25 +226,21 @@ test('a remembered shared link carries independent native streams, large frames 
   const reconnected = await run([...clientArgs, '--', 'mcp', 'list']);
   assert.equal(reconnected.code, 0, reconnected.err);
   assert.doesNotMatch(reconnected.err, /Sharing token: /);
-  const knownFile = path.join(a, 'rust', 'sharing', 'known.json');
-  const pin = current.token.split('-')[1];
   let staleDials = 0;
   const withdrawn = createServer(socket => { staleDials++; socket.destroy(); });
   withdrawn.listen(0, '127.0.0.1');
   await once(withdrawn, 'listening');
   t.after(() => withdrawn.close());
   const staleAddress = `127.0.0.1:${withdrawn.address().port}`;
-  await writeFile(knownFile, JSON.stringify({
-    tokens: { [pin]: { name: current.name, token: current.token } },
-    routes: { [staleAddress]: pin, [address]: pin },
-  }), { mode: 0o600 });
+  const saved = JSON.parse(await readFile(knownFile, 'utf8'));
+  saved.devices[pin].routes.unshift({ type: 'lan', endpoint: staleAddress });
+  await writeFile(knownFile, JSON.stringify(saved));
   const fallback = await run(['--home', a, 'share', 'connect', staleAddress, '--', 'mcp', 'list']);
   assert.equal(fallback.code, 0, fallback.err);
   assert.equal(staleDials, 1);
-  const migrated = JSON.parse(await readFile(knownFile, 'utf8'));
-  assert.equal(migrated.version, 2);
-  assert.equal(migrated.devices[pin].preferred, 'lan');
-  assert.deepEqual(migrated.devices[pin].routes, [
+  const afterFallback = JSON.parse(await readFile(knownFile, 'utf8'));
+  assert.equal(afterFallback.devices[pin].preferred, 'lan');
+  assert.deepEqual(afterFallback.devices[pin].routes, [
     { type: 'lan', endpoint: address }, { type: 'lan', endpoint: staleAddress },
   ]);
   const named = await run(['--home', a, '--target', current.name, '--cwd', folder, 'mcp', 'list']);

@@ -1,10 +1,7 @@
 package main
 
 import (
-	"bytes"
-	"encoding/json"
 	"errors"
-	"maps"
 	"net"
 	"os"
 	"path/filepath"
@@ -37,75 +34,23 @@ type known struct {
 	Manual  []manualRoute            `json:"manual"`
 }
 
-type legacyRouteOwners map[string]string
-
-func (owners *legacyRouteOwners) UnmarshalJSON(data []byte) error {
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	if token, err := decoder.Token(); err != nil || token != json.Delim('{') || *owners != nil {
-		return errors.New("invalid remembered addresses")
-	}
-	*owners = make(legacyRouteOwners)
-	for decoder.More() {
-		key, err := decoder.Token()
-		if err != nil {
-			return err
-		}
-		endpoint := key.(string)
-		var pin string
-		if err := decoder.Decode(&pin); err != nil {
-			return err
-		}
-		if previous, exists := (*owners)[endpoint]; exists && previous != pin {
-			return errors.New("ambiguous remembered address")
-		}
-		(*owners)[endpoint] = pin
-	}
-	return nil
-}
-
 func readKnown(dir string) (known, error) {
-	k := known{Version: 2, Devices: map[string]savedComputer{}, Manual: []manualRoute{}}
-	var disk struct {
-		Version json.RawMessage          `json:"version"`
-		Devices map[string]savedComputer `json:"devices"`
-		Manual  []manualRoute            `json:"manual"`
-		Tokens  map[string]struct {
-			Name  string     `json:"name"`
-			Token credential `json:"token"`
-		} `json:"tokens"`
-		Routes legacyRouteOwners `json:"routes"`
+	var k known
+	if err := os.Remove(filepath.Join(dir, "known.json")); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return k, err
 	}
-	err := load(filepath.Join(dir, "known.json"), &disk)
+	err := load(filepath.Join(dir, "devices.json"), &k)
 	if errors.Is(err, os.ErrNotExist) {
-		return k, nil
+		return known{Version: 2, Devices: map[string]savedComputer{}, Manual: []manualRoute{}}, nil
 	}
 	if err != nil {
 		return k, err
 	}
-	switch string(disk.Version) {
-	case "":
-		if disk.Tokens == nil || disk.Routes == nil || disk.Devices != nil {
-			return k, errors.New("invalid remembered computers")
-		}
-		for pin, c := range disk.Tokens {
-			k.Devices[pin] = savedComputer{Name: c.Name, Token: c.Token}
-		}
-		for _, endpoint := range slices.Sorted(maps.Keys(disk.Routes)) {
-			pin := disk.Routes[endpoint]
-			c, ok := k.Devices[pin]
-			if !ok {
-				return k, errors.New("remembered address has no device identity")
-			}
-			c.Routes = append(c.Routes, route{"lan", endpoint})
-			k.Devices[pin] = c
-		}
-	case "2":
-		if disk.Devices == nil || disk.Tokens != nil || disk.Routes != nil {
-			return k, errors.New("invalid remembered devices")
-		}
-		k.Devices, k.Manual = disk.Devices, disk.Manual
-	default:
+	if k.Version != 2 {
 		return k, errors.New("unsupported remembered computers version")
+	}
+	if k.Devices == nil {
+		return k, errors.New("invalid remembered devices")
 	}
 	owners := make(map[route]string)
 	for pin, c := range k.Devices {
@@ -190,5 +135,5 @@ func remember(dir, address, name string, cred credential) error {
 	c.Name, c.Token, c.Preferred = name, cred, r.Type
 	c.Routes = append([]route{r}, slices.DeleteFunc(c.Routes, func(other route) bool { return other == r })...)
 	k.Devices[pin] = c
-	return save(filepath.Join(dir, "known.json"), k)
+	return save(filepath.Join(dir, "devices.json"), k)
 }
