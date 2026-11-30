@@ -373,13 +373,18 @@ impl<'a> Reads<'a> {
             reads.set(path, binding, established);
             return Ok(());
         }
+        let request = ReadBindingRequest {
+            path: path
+                .to_str()
+                .ok_or_else(|| HostError::failed(format!("not a UTF-8 path: {}", path.display())))?
+                .to_owned(),
+            binding: Some(binding),
+            established,
+        };
         self.call::<()>(
             "setBinding",
-            vec![
-                path_arg(&path)?,
-                serde_json::to_value(binding).map_err(|error| HostError::failed(error.to_string()))?,
-                serde_json::json!(established),
-            ],
+            vec![serde_json::to_value(request)
+                .map_err(|error| HostError::failed(error.to_string()))?],
         )
         .await
     }
