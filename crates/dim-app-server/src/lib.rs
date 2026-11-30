@@ -1721,6 +1721,7 @@ pub fn register_faces(builder: &mut dim_agent_runtime::AgentBuilder) {
         ("configureControl", "hot-path"),
         ("connectionHub", "control"),
         ("contextModelHost", "hot-path"),
+        ("contextPreparationOwner", "owner-api"),
         ("contextUsage", "hot-path"),
         ("fileReads", "hot-path"),
         ("fileStorage", "object"),

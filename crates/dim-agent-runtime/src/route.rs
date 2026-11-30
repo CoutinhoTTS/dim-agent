@@ -442,14 +442,12 @@ impl Line {
     pub fn id(&self) -> &str {
         self.0.id()
     }
-    /// A data face of this line, selected by the holder: the same operations a
-    /// routed call reaches, as the branch scope's own copy.
-    pub fn face<T: ?Sized + Send + Sync + 'static>(&self) -> Routed<Arc<T>> {
-        self.0.public::<T>().map_err(owner)
-    }
     /// Closes this line's scope without ending it: the holder's own operation,
     /// which settles the line's work and releases its subtree. The line leaves
-    /// the Session's tree once its close settles.
+    /// the Session's tree once its close settles. The flow tests drive a close
+    /// through this, so it is a fixture binding rather than an owner
+    /// operation.
+    #[cfg(feature = "testing")]
     pub fn close(&self) -> BoxFuture<'static, crate::Result<()>> {
         self.0.close()
     }

@@ -57,6 +57,44 @@ export interface Approval {
   decide(requestId: string, decision: ApprovalDecision): Promise<void>
 }
 
+export type BaselineSource = "provider_baseline" | "full_estimate"
+
+/**
+ * What a preparation at the committed head would write into
+ * `context/budget`, plus the compaction threshold. Token counts are
+ * estimates that travel as JSON numbers and may carry a fraction, so
+ * clients decode them as `f64`.
+ */
+export type ContextUsage = {
+  through: number | bigint
+  contextWindow: number
+  outputTokens: number
+  thresholdTokens: number
+  estimatedInputTokens: number
+  baselineSource: BaselineSource
+}
+
+export type ContextUsageErrorKind = "notConfigured" | "notReady" | "model" | "read"
+
+/**
+ * Why a usage read answered nothing, as data: the caller maps the kind to the
+ * code its own protocol reports.
+ */
+export type ContextUsageError = {
+  kind: ContextUsageErrorKind
+  message: string
+}
+
+/** The face's service name comes from this type's name. */
+export interface ContextPreparation {
+  /**
+   * The current head's budget, for a caller that reaches this line by
+   * id. The caller's own cancellation ends the call it is waiting on.
+   * @throws {ContextUsageErrorThrown}
+   */
+  usageNow(): Promise<ContextUsage>
+}
+
 /** The connections attached to one Session now. */
 export type SessionPresenceRequest = {
   sessionId: string
@@ -2350,6 +2388,9 @@ export type AgentErrorThrown = RustError<"AgentError", "InvalidInput" | "Closed"
 /** What a method returning `Err(ApprovalRespondError)` throws. */
 export type ApprovalRespondErrorThrown = RustError<"ApprovalRespondError", "Unknown" | "Cancelled" | "Closed", undefined>
 
+/** What a method returning `Err(ContextUsageError)` throws. */
+export type ContextUsageErrorThrown = RustError<"ContextUsageError", string, ContextUsageError>
+
 /** What a method returning `Err(Error)` throws. */
 export type ErrorThrown = RustError<"Error", string, undefined>
 
@@ -2414,6 +2455,7 @@ export type WorktreeAssociationErrorThrown = RustError<"WorktreeAssociationError
 export interface Services {
   agentLoop: AgentLoop
   approval: Approval
+  contextPreparation: ContextPreparation
   sessionClientsHost: SessionClientsHost
   worktreeAssociations: WorktreeAssociations
   credentialVariablesHost: CredentialVariablesHost
@@ -2458,6 +2500,7 @@ export type LineFaces = {
   approval: Approval
   backgroundExec: BackgroundExec
   branchLine: BranchLine
+  contextPreparation: ContextPreparation
   dispatcher: Omit<Dispatcher, 'consume' | 'listen'>
   inputQueue: InputQueue
   permission: Omit<Permission, 'check'>

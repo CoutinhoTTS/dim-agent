@@ -173,7 +173,8 @@ impl Extension {
         Ok(Self {
             barrier,
             dispatcher: names.key()?,
-            context_preparation: names.key()?,
+            context_preparation: rutis::host::Key::of()
+                .instance(names.instance(dim_agent_runtime::BRANCH_GROUP).unwrap()),
             model_progress: names.state_cell()?,
             tool_executor: names.key()?,
         })

@@ -1842,7 +1842,8 @@ impl LoopPlugin {
             prepare: names.key()?,
             binding: names.key()?,
             history: names.key()?,
-            preparation: names.key()?,
+            preparation: rutis::host::Key::of()
+                .instance(names.instance(dim_agent_runtime::BRANCH_GROUP)?),
             context: names.key()?,
             strategy: names.key()?,
             guide: names.key()?,
