@@ -1,7 +1,6 @@
 pub fn lookup(english: &str) -> Option<&'static str> {
     Some(match english {
         "Computers" => "电脑",
-        "Active sessions" => "活跃会话",
         "Reconnect {name}" => "重新连接 {name}",
         "Resume this view" => "恢复当前会话界面",
         "Current" => "当前",
@@ -12,7 +11,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Connecting…" => "正在连接…",
         "New session…" => "新建会话…",
         "Choose a directory" => "选择目录",
-        "Attached" => "已连接",
         "Drives" => "驱动器",
         "Parent" => "上一级",
         "Start a session here" => "在此目录新建会话",
@@ -508,6 +506,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Could not save the theme: {error}" => "无法保存主题：{error}",
 
         "Sessions" => "会话",
+        "Recent sessions unavailable: {error}" => "无法读取最近会话：{error}",
         "Sessions · This workspace" => "会话 · 当前工作区",
         "Sessions · This repository" => "会话 · 当前仓库",
         "Sessions · All workspaces" => "会话 · 所有工作区",

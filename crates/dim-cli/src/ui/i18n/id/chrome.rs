@@ -1,7 +1,6 @@
 pub fn lookup(english: &str) -> Option<&'static str> {
     Some(match english {
         "Computers" => "Komputer",
-        "Active sessions" => "Sesi aktif",
         "Reconnect {name}" => "Sambungkan kembali ke {name}",
         "Resume this view" => "Lanjutkan tampilan ini",
         "Current" => "Saat ini",
@@ -12,7 +11,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Connecting…" => "Menyambungkan…",
         "New session…" => "Sesi baru…",
         "Choose a directory" => "Pilih direktori",
-        "Attached" => "Terhubung",
         "Drives" => "Drive",
         "Parent" => "Direktori induk",
         "Start a session here" => "Mulai sesi di sini",
@@ -492,6 +490,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
 
         // sessions_panel.rs
         "Sessions" => "Sesi",
+        "Recent sessions unavailable: {error}" => "Sesi terbaru tidak tersedia: {error}",
         "Sessions · This workspace" => "Sesi · Workspace ini",
         "Sessions · This repository" => "Sesi · Repositori ini",
         "Sessions · All workspaces" => "Sesi · Semua workspace",

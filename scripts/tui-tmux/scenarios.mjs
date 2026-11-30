@@ -187,7 +187,7 @@ async function checkDeviceDraftDestination(terminal, devicesOverDraft) {
   const switchBack = async () => {
     await devicesOverDraft();
     terminal.key('Home', 'Down', 'Enter');
-    await terminal.waitFor('OfficeFixture · Active sessions');
+    await terminal.waitFor('OfficeFixture · Sessions');
     terminal.key('Home', 'Enter');
     await terminal.waitFor('OfficeFixture:');
     await devicesOverDraft();
@@ -1237,7 +1237,7 @@ const scenarios = [
         terminal.key('Enter');
         await terminal.waitFor('This computer');
         terminal.key('Home', 'Enter');
-        await terminal.waitFor('This computer · Active sessions');
+        await terminal.waitFor('This computer · Sessions');
         await terminal.waitFor('New session…');
         return;
       }
@@ -1271,9 +1271,9 @@ const scenarios = [
             assert(!terminal.capture().includes(shared.token));
             terminal.key('Enter');
           }
-          await terminal.waitFor('OfficeFixture · Active sessions');
+          await terminal.waitFor('OfficeFixture · Sessions');
           terminal.key('End', 'Enter');
-          await terminal.waitFor('Enter a path');
+          await terminal.waitFor('bin');
           terminal.key('End', 'Enter');
           await terminal.waitFor('Directory path');
           terminal.send(project);
@@ -1307,7 +1307,7 @@ const scenarios = [
           await terminal.waitFor('[... 5 lines]');
           await devicesOverDraft();
           terminal.key('Home', 'Down', 'Enter');
-          await terminal.waitFor('OfficeFixture · Active sessions');
+          await terminal.waitFor('OfficeFixture · Sessions');
           terminal.key('Home', 'Enter');
           await terminal.waitFor('OfficeFixture:');
           await terminal.waitFor(topic);
@@ -1355,7 +1355,7 @@ const scenarios = [
           await exitWith(owner);
         }
         const named = await tui.launch(['--target', 'OfficeFixture'], {env});
-        await named.waitFor('OfficeFixture · Active sessions');
+        await named.waitFor('OfficeFixture · Sessions');
         named.key('Escape');
         await named.waitFor('Computers');
         named.key('Escape');
@@ -1368,9 +1368,12 @@ const scenarios = [
         named.key('C-c');
         assert.equal((await named.waitForExit()).status, 130);
         const disconnected = await tui.launch(['--target', 'OfficeFixture'], {env});
-        await disconnected.waitFor('OfficeFixture · Active sessions');
+        await disconnected.waitFor('OfficeFixture · Sessions');
         disconnected.key('End', 'Enter');
+        await disconnected.waitFor('bin');
+        disconnected.key('End', 'Up');
         await disconnected.waitFor('Start a session here');
+        disconnected.key('Enter');
         remote('share', 'disable');
         await disconnected.waitFor('Disconnected · draft kept');
         disconnected.key('C-d');
@@ -1378,6 +1381,142 @@ const scenarios = [
       } finally {
         complete?.();
         remote('daemon', 'stop');
+      }
+    },
+  },
+  {
+    name: 'devices_list_active_and_recent_by_activity',
+    requiresSharing: true,
+    area: 'commands',
+    title: 'One activity-ordered Session list marks open Sessions with a dot and opens a recent one',
+    async run(tui) {
+      await tui.setup({respond: () => ({text: ANSWER})});
+      const env = tui.environment({DIMCODE_SHARING_LISTEN: '127.0.0.1:0'});
+      const targetHome = path.join(tui.root, 'target');
+      const olderDir = path.join(tui.root, 'older-project');
+      const newerDir = path.join(tui.root, 'newer-project');
+      fs.mkdirSync(olderDir, {recursive: true});
+      fs.mkdirSync(newerDir, {recursive: true});
+      const olderProject = fs.realpathSync(olderDir);
+      const newerProject = fs.realpathSync(newerDir);
+      const target = (...args) => execFileSync(
+        tui.binary,
+        ['--home', targetHome, '--model-config', tui.modelFile, ...args],
+        {encoding: 'utf8', env, cwd: olderProject, timeout: 20000},
+      );
+      const shared = JSON.parse(target('share', 'enable'));
+      const state = async () => {
+        const client = await rpc(path.join(targetHome, 'rust', 'daemon.sock'));
+        try {
+          const active = (await client.call('session.active', {})).result;
+          const page = (await client.call('session.catalog', {limit: 20, withPreview: true})).result;
+          return {active, sessions: page.sessions};
+        } finally {
+          client.stream.destroy();
+        }
+      };
+      const rename = async (sessionId, title) => {
+        const client = await rpc(path.join(targetHome, 'rust', 'daemon.sock'));
+        try {
+          const reply = await client.call('session.rename', {sessionId, title});
+          assert.ok(reply.result, JSON.stringify(reply.error));
+        } finally {
+          client.stream.destroy();
+        }
+      };
+      const startOwner = async (project, prompt, title) => {
+        const owner = await tui.launch(['--cwd', project], {
+          command: [tui.binary, '--home', targetHome, '--model-config', tui.modelFile],
+          env,
+          waitForComposer: true,
+        });
+        await owner.sendPrompt(prompt);
+        await owner.waitFor(ANSWER);
+        const running = await state();
+        const row = running.active.find(session => session.cwd === project);
+        assert.ok(row, `the owner Session is active: ${JSON.stringify(running.active)}`);
+        await rename(row.sessionId, title);
+        await exitWith(owner);
+        return row.sessionId;
+      };
+      try {
+        target('share', 'rename', 'OfficeFixture');
+        const terminal = await tui.launch([], {env, waitForComposer: true});
+        terminal.send('/devices');
+        terminal.key('Enter');
+        await terminal.waitFor('Computers');
+        terminal.key('End', 'Enter');
+        await terminal.waitFor('Computer address');
+        terminal.send(shared.addresses[0]);
+        terminal.key('Enter');
+        await terminal.waitFor('Sharing token');
+        terminal.send(shared.token);
+        terminal.key('Enter');
+        await terminal.waitFor('OfficeFixture · Sessions');
+        await terminal.waitFor('No saved sessions yet.');
+        terminal.key('Escape');
+        await terminal.waitFor('Computers');
+        terminal.key('Escape');
+        await terminal.waitForAbsent('Computers');
+        await terminal.waitFor('Ask anything');
+
+        const olderId = await startOwner(olderProject, 'older fixture session', 'Older fixture');
+        await sleep(80);
+        const newerId = await startOwner(newerProject, 'newer fixture session', 'Newer fixture');
+        await sleep(120);
+        const idle = await state();
+        assert.deepEqual(idle.active, [], 'closing the owners leaves no active Session');
+        const older = idle.sessions.find(session => session.sessionId === olderId);
+        const newer = idle.sessions.find(session => session.sessionId === newerId);
+        assert.ok(older && newer);
+        assert.ok(newer.updatedAt > older.updatedAt, 'the second Session is newer');
+
+        terminal.send('/devices');
+        terminal.key('Enter');
+        await terminal.waitFor('Computers');
+        await terminal.waitFor('OfficeFixture');
+        terminal.key('Home', 'Down', 'Enter');
+        await terminal.waitFor('OfficeFixture · Sessions');
+        const recent = await terminal.waitFor('Older fixture');
+        assert.ok(recent.indexOf('Newer fixture') < recent.indexOf('Older fixture'));
+        assert.ok(!recent.includes('●'), 'a list with no open Session has no dot');
+        terminal.key('Down', 'Enter');
+        await terminal.waitFor('older fixture session', {history: true});
+        await terminal.waitFor('OfficeFixture:');
+        const opened = await state();
+        const open = opened.active.find(session => session.sessionId === olderId);
+        assert.ok(open, 'opening the recent row attaches the Session');
+        assert.equal(typeof open.updatedAt, 'number');
+
+        const observer = await tui.launch([], {env, waitForComposer: true});
+        observer.send('/devices');
+        observer.key('Enter');
+        await observer.waitFor('Computers');
+        await observer.waitFor('OfficeFixture');
+        observer.key('Home', 'Down', 'Enter');
+        await observer.waitFor('OfficeFixture · Sessions');
+        const observed = await observer.waitFor('Older fixture');
+        const lines = observed.split('\n');
+        const olderRow = lines.find(line => line.includes('Older fixture'));
+        const newerRow = lines.find(line => line.includes('Newer fixture'));
+        assert.ok(olderRow.includes('●'), 'the open Session carries the dot');
+        assert.ok(!newerRow.includes('●'), 'a recent Session has no dot');
+        assert.ok(observed.indexOf('Newer fixture') < observed.indexOf('Older fixture'));
+        assert.ok(!observed.includes('Running') && !observed.includes('Attached'));
+        assert.ok(observed.indexOf('Older fixture') < observed.indexOf('New session…'));
+        observer.key('Escape');
+        await observer.waitFor('Computers');
+        await observer.waitFor('OfficeFixture');
+        observer.key('Escape');
+        await observer.waitForAbsent('Computers');
+        await observer.waitFor('Ask anything');
+        await exitWith(observer);
+        await exitWith(terminal);
+      } finally {
+        try {
+          target('daemon', 'stop');
+        } catch {
+        }
       }
     },
   },

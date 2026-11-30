@@ -1,7 +1,6 @@
 pub fn lookup(english: &str) -> Option<&'static str> {
     Some(match english {
         "Computers" => "コンピューター",
-        "Active sessions" => "アクティブなセッション",
         "Reconnect {name}" => "{name} に再接続",
         "Resume this view" => "この画面に戻る",
         "Current" => "現在",
@@ -12,7 +11,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Connecting…" => "接続中…",
         "New session…" => "新しいセッション…",
         "Choose a directory" => "ディレクトリを選択",
-        "Attached" => "接続中",
         "Drives" => "ドライブ",
         "Parent" => "親ディレクトリ",
         "Start a session here" => "ここでセッションを開始",
@@ -472,6 +470,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
 
         // sessions_panel.rs
         "Sessions" => "セッション",
+        "Recent sessions unavailable: {error}" => "最近のセッションを取得できません: {error}",
         "Sessions · This workspace" => "セッション · このワークスペース",
         "Sessions · This repository" => "セッション · このリポジトリ",
         "Sessions · All workspaces" => "セッション · すべてのワークスペース",

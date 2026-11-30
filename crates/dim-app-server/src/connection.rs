@@ -1586,11 +1586,23 @@ impl Connection {
                 ) {
                     continue;
                 }
+                let updated_at = match rpc.index.catalog_updated_at(session.id()).await {
+                    Ok(value) => value,
+                    Err(error) => {
+                        tracing::warn!(
+                            session_id = session.id(),
+                            %error,
+                            "Session activity was not read for the active list"
+                        );
+                        None
+                    }
+                };
                 active.push(ActiveSession {
                     session_id: record.session_id,
                     cwd: record.cwd,
                     title: record.title.and_then(|row| row.title),
                     running,
+                    updated_at,
                 });
             }
         }

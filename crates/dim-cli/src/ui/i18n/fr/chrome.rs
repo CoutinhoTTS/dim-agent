@@ -1,7 +1,6 @@
 pub fn lookup(english: &str) -> Option<&'static str> {
     Some(match english {
         "Computers" => "Ordinateurs",
-        "Active sessions" => "Sessions actives",
         "Reconnect {name}" => "Se reconnecter à {name}",
         "Resume this view" => "Reprendre cette vue",
         "Current" => "Actuel",
@@ -12,7 +11,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Connecting…" => "Connexion…",
         "New session…" => "Nouvelle session…",
         "Choose a directory" => "Choisir un dossier",
-        "Attached" => "Connectée",
         "Drives" => "Lecteurs",
         "Parent" => "Dossier parent",
         "Start a session here" => "Démarrer une session ici",
@@ -498,6 +496,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
 
         // sessions_panel.rs
         "Sessions" => "Sessions",
+        "Recent sessions unavailable: {error}" => "Sessions récentes indisponibles : {error}",
         "Sessions · This workspace" => "Sessions · Cet espace de travail",
         "Sessions · This repository" => "Sessions · Ce dépôt",
         "Sessions · All workspaces" => "Sessions · Tous les espaces de travail",

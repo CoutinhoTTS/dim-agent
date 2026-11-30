@@ -11,6 +11,7 @@ use crate::ui::theme::ansi::{Paint, fg, paint};
 
 const ROW_INDENT: usize = 2;
 const DETAIL_GAP: usize = 2;
+const STATUS_WIDTH: usize = 2;
 const ESC_CLOSE: &str = "esc close";
 
 #[derive(Debug, Clone)]
@@ -33,6 +34,8 @@ pub struct Row {
     /// Shown unbolded and faint with `(unavailable)` beside the label; still
     /// runs, and the app says why it cannot.
     pub unavailable: bool,
+    /// An open Session: the device picker draws a status dot for it.
+    pub active: bool,
 }
 
 impl Row {
@@ -85,6 +88,8 @@ pub fn title_room(inner: usize) -> usize {
 pub struct Columns {
     /// Where details start, counted from the label.
     label: usize,
+    /// Whether rows reserve the two-cell active-status column.
+    status: bool,
 }
 
 impl Columns {
@@ -117,12 +122,13 @@ impl Columns {
         let room = inner.saturating_sub(ROW_INDENT);
         Self {
             label: (label + DETAIL_GAP).min((room / 2).max(command).min(room).max(1)),
+            status: rows.iter().any(|row| row.active),
         }
     }
 
     /// Where a row's detail starts, counted from the panel's first column.
     pub fn detail(&self) -> usize {
-        ROW_INDENT + self.label
+        ROW_INDENT + if self.status { STATUS_WIDTH } else { 0 } + self.label
     }
 }
 
@@ -145,16 +151,27 @@ pub fn panel_row(row: &Row, selected: bool, inner: usize, columns: Columns, p: &
     }
     let marker = if row.unavailable { t(UNAVAILABLE) } else { "" };
     let marker_width = display_width(marker);
+    let status = if columns.status {
+        if row.active { "● " } else { "  " }
+    } else {
+        ""
+    };
+    let status_width = display_width(status);
     let key = row
         .key
         .as_deref()
         .map(|key| format!("{}{key}", " ".repeat(DETAIL_GAP)))
         .filter(|key| {
-            ROW_INDENT + display_width(&row.label) + marker_width + display_width(key) <= inner
+            ROW_INDENT
+                + status_width
+                + display_width(&row.label)
+                + marker_width
+                + display_width(key)
+                <= inner
         })
         .unwrap_or_default();
     let room = inner
-        .saturating_sub(ROW_INDENT + display_width(&key))
+        .saturating_sub(ROW_INDENT + status_width + display_width(&key))
         .max(1);
     let limit = if row.detail.is_empty() || columns.label >= room {
         room
@@ -191,7 +208,11 @@ pub fn panel_row(row: &Row, selected: bool, inner: usize, columns: Columns, p: &
             truncate_cells(&format!("{}{}", " ".repeat(gap), row.detail), available)
         }
     };
-    let used = ROW_INDENT + display_width(&label) + display_width(&detail) + display_width(&key);
+    let used = ROW_INDENT
+        + status_width
+        + display_width(&label)
+        + display_width(&detail)
+        + display_width(&key);
     let fill = " ".repeat(inner.saturating_sub(used));
     let part = |text: &str, fg: &str, bold: bool| {
         paint(
@@ -221,8 +242,17 @@ pub fn panel_row(row: &Row, selected: bool, inner: usize, columns: Columns, p: &
         (&p.text, &p.muted, &p.keybind)
     };
     format!(
-        "{}{}{}{}",
+        "{}{}{}{}{}",
         part(IDLE_MARKER, text, false),
+        part(
+            status,
+            if row.active && !selected {
+                &p.success
+            } else {
+                text
+            },
+            false
+        ),
         part(&label, text, true),
         part(&format!("{detail}{fill}"), faint, false),
         part(&key, keyed, true),
