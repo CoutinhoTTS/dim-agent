@@ -1,3 +1,4 @@
+use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use super::deletion::Store;
 use super::*;
 use dim_agent_runtime::SessionLines;

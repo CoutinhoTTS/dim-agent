@@ -419,7 +419,7 @@ async fn wait_returns_the_typed_result() {
 /// native binding answers (principles §7.2; #1989).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tree_commands_input_if_head_appends_only_while_its_head_stands() {
-    use dim_agent_capabilities::timeline_tree::{SessionTreeExt, TimelineTree, TreeTestExt};
+    use dim_agent_capabilities::timeline_tree::{TimelineTree};
     async fn try_call(
         face: &Arc<dyn HostDispatch>,
         method: &str,
@@ -447,7 +447,7 @@ async fn tree_commands_input_if_head_appends_only_while_its_head_stands() {
     let face = session_ctx
         .get_at::<dyn HostDispatch>(&host_key("treeCommands").instance(session_instance))
         .expect("treeCommands is a Session data face");
-    let tree = session.session_service::<TimelineTree>().unwrap();
+    let _tree = session.session_service::<TimelineTree>().unwrap();
     let head = session.sequence("main").unwrap();
 
     let written = try_call(
@@ -474,10 +474,14 @@ async fn tree_commands_input_if_head_appends_only_while_its_head_stands() {
         sequence > head,
         "the input commits behind the head the caller named: head {head}, event {written}"
     );
-    let native = tree
-        .input("main".into(), input("test:head", "one"))
+    let native = session
+        .line_of("main")
+        .unwrap()
+        .context()
+        .input(input("test:head", "one"))
         .await
-        .unwrap();
+        .unwrap()
+        .event;
     assert_eq!(
         written,
         serde_json::to_value(&*native).unwrap(),

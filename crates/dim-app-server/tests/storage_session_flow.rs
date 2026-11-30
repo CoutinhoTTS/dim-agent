@@ -1,4 +1,5 @@
-use dim_agent_capabilities::{defaults, timeline_tree::TreeCommands};
+use dim_agent_capabilities::timeline_tree::SessionTreeExt;
+use dim_agent_capabilities::{defaults, timeline_tree::TimelineTree};
 use dim_agent_runtime::Names;
 use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::testing::branch_events;
@@ -56,14 +57,14 @@ impl DynPlugin for CaptureTimeline {
 }
 
 struct GenericCleanupFault {
-    tree: Arc<Mutex<Option<Arc<TreeCommands>>>>,
+    tree: Arc<Mutex<Option<Arc<TimelineTree>>>>,
     timeline: Key<Timeline>,
     identity: Key<BranchLifecycle>,
     dispatcher: Key<Dispatcher>,
-    commands: Key<TreeCommands>,
+    commands: Key<TimelineTree>,
 }
 impl GenericCleanupFault {
-    fn new(names: &Names<'_>, tree: Arc<Mutex<Option<Arc<TreeCommands>>>>) -> rutis::Result<Self> {
+    fn new(names: &Names<'_>, tree: Arc<Mutex<Option<Arc<TimelineTree>>>>) -> rutis::Result<Self> {
         Ok(Self {
             tree,
             timeline: names.key()?,
@@ -160,9 +161,16 @@ async fn storage_failure_during_generic_cleanup_supersedes_the_session_fault() {
             prompt: "idle sibling".into(), source: BranchSource::Host { operation_id: "idle sibling".into() },
         }).await.unwrap();
         session.idle(&idle).await.unwrap();
-        let idle_handle = tree.lock().unwrap().as_ref().unwrap().get(&idle).unwrap();
-        idle_handle.close().await.unwrap();
-        assert!(idle_handle.state().unwrap().closed);
+        session
+            .end_branch(
+                &idle,
+                BranchSource::Host {
+                    operation_id: "close idle sibling".into(),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(session.state(&idle).unwrap().closed);
         session.idle("main").await.unwrap();
         let connection = Connection::open(&path).unwrap();
         connection.execute_batch("CREATE TRIGGER fail_cleanup BEFORE INSERT ON timeline_events WHEN NEW.kind = 'permission/changed' BEGIN SELECT RAISE(ABORT, 'cleanup storage failure'); END").unwrap();

@@ -1,8 +1,9 @@
 //! ShellInput through the public RPC interface (design Appendix D).
+use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use super::*;
 use dim_agent_capabilities::{
     model_provider::ModelProviderPlugin, shell_input::testing::hold_start,
-    timeline_tree::TreeCommands, workspace_tools::WorkspaceToolsConfig,
+    workspace_tools::WorkspaceToolsConfig,
 };
 use dim_agent_runtime::BranchLifecycle;
 use dim_agent_runtime::SessionLines;
@@ -1028,19 +1029,13 @@ async fn reloading_workspace_tools_answers_the_page_method_with_service_reloadin
 struct Probe(Arc<std::sync::Mutex<Option<Probed>>>);
 struct Probed {
     ctx: rutis::Ctx,
-    tree: Arc<TreeCommands>,
 }
 struct ProbePlugin {
     probe: Probe,
-
-    tree: rutis::host::Key<TreeCommands>,
 }
 impl ProbePlugin {
-    fn new(names: &dim_agent_runtime::Names<'_>, probe: Probe) -> rutis::Result<Self> {
-        Ok(Self {
-            probe,
-            tree: names.key()?,
-        })
+    fn new(_names: &dim_agent_runtime::Names<'_>, probe: Probe) -> rutis::Result<Self> {
+        Ok(Self { probe })
     }
 }
 impl rutis::host::DynPlugin for ProbePlugin {
@@ -1048,18 +1043,14 @@ impl rutis::host::DynPlugin for ProbePlugin {
         "test.shell-probe"
     }
     fn injects(&self) -> Vec<rutis::host::TypeKey> {
-        vec![self.tree.erase()]
+        vec![]
     }
     fn apply<'a>(
         &'a self,
         ctx: &'a rutis::Ctx,
     ) -> rutis::host::BoxFuture<'a, rutis::Result<rutis::host::Effect>> {
         Box::pin(async move {
-            let tree = ctx.require_at(&self.tree)?;
-            *self.probe.0.lock().unwrap() = Some(Probed {
-                ctx: ctx.clone(),
-                tree,
-            });
+            *self.probe.0.lock().unwrap() = Some(Probed { ctx: ctx.clone() });
             Ok(rutis::host::Effect::Done)
         })
     }
@@ -1254,9 +1245,6 @@ impl Shell {
         &self,
     ) -> rutis::host::BoxFuture<'static, Result<(), Arc<rutis::host::ErrorKind>>> {
         self.restart_plugin("ShellInput")
-    }
-    fn tree(&self) -> Arc<TreeCommands> {
-        self.probe.0.lock().unwrap().as_ref().unwrap().tree.clone()
     }
     /// A host's idle unload of the Session once its main branch is idle:
     /// whether the Session was released. The next call restores it.
@@ -1976,7 +1964,13 @@ async fn a_closed_branch_refuses_the_write_but_not_the_run() {
     let held = shell.client.send("shell.run", params).await;
     started(&mut shell.client, held).await;
     let pid = read(&shell.work, "pid");
-    shell.tree().get(&child).unwrap().close().await.unwrap();
+    shell
+        .client
+        .rpc(
+            "session.branch_end",
+            json!({"sessionId": sid, "branchId": child}),
+        )
+        .await;
     assert!(alive(&pid));
     std::fs::write(shell.work.join("go"), "").unwrap();
     let reply = shell.client.response(held).await;
@@ -1984,7 +1978,7 @@ async fn a_closed_branch_refuses_the_write_but_not_the_run() {
     assert_eq!(result["status"], "completed", "{reply}");
     assert_eq!(result["output"], "started\nfinished\n");
     let error = &result["recorded"]["error"];
-    assert_eq!(error["appError"], "session_closed", "{reply}");
+    assert_eq!(error["appError"], "branch_ended", "{reply}");
     assert!(error["message"].is_string());
     shell.shutdown().await;
 }

@@ -1,6 +1,7 @@
 //! Integration tests for the persistent shell execution capability.
 //! Recovery contract: docs/design/shell-exec-recovery.md.
 
+use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use crate::compaction_support;
 use crate::process_support;
 use dim_agent_capabilities::toolchain::ToolchainSourceHost;

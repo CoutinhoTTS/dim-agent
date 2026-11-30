@@ -1,3 +1,4 @@
+use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use super::*;
 use dim_agent_runtime::testing::branch_events as read_branch_events;
 use dim_agent_runtime::{Session, SessionLines};

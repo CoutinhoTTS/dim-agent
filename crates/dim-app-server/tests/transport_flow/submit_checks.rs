@@ -1,5 +1,6 @@
 //! The operator-input entries consult the Session's `submitChecks` before
 //! writing (Hooks A.6.2, appendix D items 5 and 6).
+use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use super::*;
 use dim_agent_capabilities::{
     adapters::EchoModel,

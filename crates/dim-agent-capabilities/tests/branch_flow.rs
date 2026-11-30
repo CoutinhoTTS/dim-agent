@@ -3206,14 +3206,19 @@ async fn parent_close_waits_for_dispatch_before_releasing_branch_reservations() 
         .await
         .unwrap();
     pause(&session, &probe).await;
-    let main = session.line_of("main").unwrap();
     let high = session.sequence("main").unwrap();
     let caller = session.clone();
     let waiting =
         tokio::spawn(async move { caller.branch("main".into(), high, options("child")).await });
     let create = wait_create(&session, high).await;
     let mut events = Committed::after(&session, "main", create.sequence);
-    let mut closing = main.close();
+    let closing_session = session.clone();
+    let mut closing = Box::pin(closing_session.end_branch(
+        "main",
+        BranchSource::Host {
+            operation_id: "close main".into(),
+        },
+    ));
     soon(async {
         loop {
             if matches!(events.next().await.kind, EventKind::StopInterrupt(_)) {
@@ -3232,8 +3237,8 @@ async fn parent_close_waits_for_dispatch_before_releasing_branch_reservations() 
     probe.release.notify_one();
     let child = soon(waiting).await.unwrap().unwrap();
     soon(closing).await.unwrap();
-    assert!(main.state().unwrap().closed);
-    assert!(main.state().unwrap().failure.is_none());
+    assert!(session.state("main").unwrap().closed);
+    assert!(session.state("main").unwrap().failure.is_none());
     assert_eq!(session.branches().len(), 2);
     session
         .submit("still usable".into(), InputMode::Queue, &child)

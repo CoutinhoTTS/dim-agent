@@ -1,5 +1,6 @@
 //! `session.model.get`: one line's adopted configuration at that line's own
 //! cutoff.
+use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use super::*;
 use dim_agent_capabilities::prompt_state::PromptSnapshot;
 use dim_agent_runtime::SessionLines;

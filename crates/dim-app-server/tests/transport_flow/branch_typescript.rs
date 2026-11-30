@@ -2,6 +2,7 @@
 //! (branch-typescript.md): a row that injects `dispatcher` runs in every
 //! branch, follows its committed events in order and writes input through
 //! `treeCommands`.
+use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use super::*;
 use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::Timeline;
@@ -89,12 +90,13 @@ async fn assert_line_state(
     let line = session
         .service::<dim_agent_capabilities::timeline_tree::BranchLine>(branch)
         .unwrap();
+    let view = line.view().await.unwrap();
     let state: serde_json::Value =
         serde_json::from_str(marker.split_once("/>").unwrap().1).unwrap();
     assert_eq!(
         state,
         json!({
-            "resolved": line.resolved(), "ending": line.ending(), "cursor": line.cursor("main").await.unwrap(),
+            "resolved": view.role, "ending": view.ending, "cursor": view.cursors.get("main").copied(),
         })
     );
     assert_eq!(

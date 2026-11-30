@@ -1,3 +1,4 @@
+use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_capabilities::host::{HostFuture, ToolExecutionContext};
 use dim_agent_capabilities::tool_registry::{
     ToolContribution, ToolHandler, ToolProvider, ToolRegistry, ToolSourceSet, definition,

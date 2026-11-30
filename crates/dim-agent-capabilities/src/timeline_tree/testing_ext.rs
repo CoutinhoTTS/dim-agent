@@ -6,8 +6,7 @@
 //! Server now does, through the tree rather than a facade.
 use super::{CreateLine, TimelineTree, never_cancelled};
 use dim_agent_runtime::{
-    BoxFuture, BranchDirectory, BranchDirectoryEntry, BranchDirectoryState, BranchOptions, Result,
-    Session, TimelineInfo,
+    BoxFuture, BranchDirectory, BranchDirectoryEntry, BranchOptions, Result, Session, TimelineInfo,
 };
 use dim_agent_types::BranchSource;
 
@@ -16,8 +15,7 @@ pub fn tree(session: &Session) -> Result<std::sync::Arc<TimelineTree>> {
     session.session_service::<TimelineTree>()
 }
 
-/// The tree's operations, under the names the tests and the App Server read
-/// by: a line is created, read, ended and made default through the tree.
+/// The tree's operations, under the names the tests read them by.
 pub trait SessionTreeExt {
     fn branch(
         &self,
@@ -85,10 +83,12 @@ impl SessionTreeExt for Session {
         self.complete_directory().lines
     }
     fn complete_directory(&self) -> BranchDirectory {
-        tree(self).map(|tree| tree.directory()).unwrap_or(BranchDirectory {
-            default: String::new(),
-            lines: vec![],
-        })
+        tree(self)
+            .map(|tree| tree.directory())
+            .unwrap_or(BranchDirectory {
+                default: String::new(),
+                lines: vec![],
+            })
     }
     fn default_and_directory(&self) -> (String, Vec<BranchDirectoryEntry>) {
         let directory = self.complete_directory();
@@ -111,7 +111,7 @@ impl SessionTreeExt for Session {
     }
 }
 
-/// The tree's operations under the names the flow tests read them by.
+/// The tree's own operations under the names the tests read them by.
 pub trait TreeTestExt {
     fn line_query(
         &self,
@@ -131,15 +131,6 @@ pub trait TreeTestExt {
         source: BranchSource,
         final_message: Option<String>,
     ) -> BoxFuture<'_, Result<()>>;
-    fn list(&self) -> Vec<TimelineInfo>;
-    fn info(&self, line: String) -> Result<TimelineInfo>;
-    fn head(&self, line: &str) -> Option<u64>;
-    fn default_branch(&self) -> Result<String>;
-    fn set_default_branch(
-        &self,
-        line: String,
-        source: BranchSource,
-    ) -> BoxFuture<'_, Result<String>>;
     fn line_create(
         &self,
         parent: String,
@@ -149,7 +140,16 @@ pub trait TreeTestExt {
             dyn Fn() -> BoxFuture<'static, std::result::Result<(), rutis::Error>> + Send + Sync,
         >,
     ) -> BoxFuture<'_, Result<String>>;
-    fn end(&self, line: String, source: BranchSource) -> BoxFuture<'_, Result<()>>;
+    fn line_end(&self, line: String, source: BranchSource) -> BoxFuture<'_, Result<()>>;
+    fn list(&self) -> Vec<TimelineInfo>;
+    fn info(&self, line: String) -> Result<TimelineInfo>;
+    fn head(&self, line: &str) -> Option<u64>;
+    fn default_branch(&self) -> Result<String>;
+    fn set_default_branch(
+        &self,
+        line: String,
+        source: BranchSource,
+    ) -> BoxFuture<'_, Result<String>>;
 }
 
 impl TreeTestExt for TimelineTree {
@@ -204,25 +204,6 @@ impl TreeTestExt for TimelineTree {
     ) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move { TimelineTree::end(self, line, source, final_message).await })
     }
-    fn list(&self) -> Vec<TimelineInfo> {
-        self.directory().lines.into_iter().map(|e| e.info).collect()
-    }
-    fn info(&self, line: String) -> Result<TimelineInfo> {
-        Ok(self.line(line)?.info)
-    }
-    fn head(&self, line: &str) -> Option<u64> {
-        self.line(line.to_owned()).ok().map(|entry| entry.head)
-    }
-    fn default_branch(&self) -> Result<String> {
-        Ok(self.directory().default)
-    }
-    fn set_default_branch(
-        &self,
-        line: String,
-        source: BranchSource,
-    ) -> BoxFuture<'_, Result<String>> {
-        Box::pin(async move { TimelineTree::set_default(self, line, source).await })
-    }
     fn line_create(
         &self,
         parent: String,
@@ -246,7 +227,26 @@ impl TreeTestExt for TimelineTree {
             .await
         })
     }
-    fn end(&self, line: String, source: BranchSource) -> BoxFuture<'_, Result<()>> {
+    fn line_end(&self, line: String, source: BranchSource) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move { TimelineTree::end(self, line, source, None).await })
+    }
+    fn list(&self) -> Vec<TimelineInfo> {
+        self.directory().lines.into_iter().map(|e| e.info).collect()
+    }
+    fn info(&self, line: String) -> Result<TimelineInfo> {
+        Ok(self.line(line)?.info)
+    }
+    fn head(&self, line: &str) -> Option<u64> {
+        self.line(line.to_owned()).ok().map(|entry| entry.head)
+    }
+    fn default_branch(&self) -> Result<String> {
+        Ok(self.directory().default)
+    }
+    fn set_default_branch(
+        &self,
+        line: String,
+        source: BranchSource,
+    ) -> BoxFuture<'_, Result<String>> {
+        Box::pin(async move { TimelineTree::set_default(self, line, source).await })
     }
 }

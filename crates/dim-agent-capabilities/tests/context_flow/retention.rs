@@ -2,7 +2,7 @@
 //! a compaction keeps the longest tail that fits a quarter of the input
 //! budget or what the `0.5 × B` bound leaves after the resident parts, and
 //! recovery compares the trigger's own estimate with the input budget.
-use dim_agent_capabilities::timeline_tree::{SessionTreeExt, TimelineTree, TreeTestExt};
+use dim_agent_capabilities::timeline_tree::{SessionTreeExt};
 use super::*;
 use dim_agent_capabilities::context_block;
 use dim_agent_runtime::testing::chain_events;

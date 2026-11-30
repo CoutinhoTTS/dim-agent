@@ -1,3 +1,4 @@
+use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use super::*;
 use dim_agent_capabilities::approval::{AdmitCall, Approval};
 use dim_agent_capabilities::permission::{CommandRules, ReadCommandRules};

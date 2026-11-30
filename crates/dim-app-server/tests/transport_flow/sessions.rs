@@ -1,5 +1,6 @@
 //! The Agents `sessions` service (sessions service design §16), called by
 //! name through its `dyn HostDispatch` key as a process plugin calls it.
+
 use super::*;
 use dim_agent_capabilities::permission::{
     CommandRules, NoCommandRules, Permission, PermissionState,

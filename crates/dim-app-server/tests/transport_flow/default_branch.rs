@@ -1,5 +1,6 @@
 //! The default branch through the public RPC interface (design §9, §14, §15,
 //! §20.10, §20.17, §20.21, §20.22, §20.23, §20.27).
+use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use super::deletion::Store;
 use super::*;
 use dim_agent_runtime::SessionLines;

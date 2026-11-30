@@ -1,5 +1,6 @@
 //! `session.fork` through the wire (S5c §6, acceptance 3 to 8) on
 //! disposable native stores.
+use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use super::deletion::{Store, eventually, session, turn};
 use super::*;
 use dim_agent_runtime::Session;

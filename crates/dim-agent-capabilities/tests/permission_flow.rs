@@ -1,5 +1,5 @@
 //! Branch permission through the public Session interfaces.
-use dim_agent_capabilities::timeline_tree::{SessionTreeExt, TimelineTree, TreeTestExt};
+use dim_agent_capabilities::timeline_tree::{SessionTreeExt};
 use dim_agent_capabilities::{
     approval::{AdmitCall, Approval},
     defaults, file_access,
