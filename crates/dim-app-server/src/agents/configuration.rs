@@ -318,25 +318,30 @@ async fn adopt_profile(
         scope: prompt_scope.clone(),
     };
     let entry = prompt_sources::session_entry(profile.system_prompt, prompt_scope);
-    let adopted = scope
-        .line_call(LineCall::new(
-            branch_id.clone(),
-            "prompt",
-            "adoptSources",
-            vec![
-                serde_json::to_value(dim_agent_capabilities::prompt::PromptAdoption {
-                    model,
-                    sources: vec![dim_agent_capabilities::prompt::PromptSourceAdoption {
-                        target,
-                        entry,
-                    }],
-                })
-                .expect("a prompt adoption is data"),
-            ],
-        ))
-        .await;
     let adoption = async {
-        let reply = adopted.map_err(RpcError::from)?;
+        // Cancellation before the owner admits the adoption prevents it; one
+        // already admitted settles on its own.
+        if cancel.is_cancelled() {
+            return Err(RpcError::interrupted());
+        }
+        let reply = scope
+            .line_call(LineCall::new(
+                branch_id.clone(),
+                "prompt",
+                "adoptSources",
+                vec![
+                    serde_json::to_value(dim_agent_capabilities::prompt::PromptAdoption {
+                        model,
+                        sources: vec![dim_agent_capabilities::prompt::PromptSourceAdoption {
+                            target,
+                            entry,
+                        }],
+                    })
+                    .expect("a prompt adoption is data"),
+                ],
+            ))
+            .await
+            .map_err(RpcError::from)?;
         serde_json::from_value::<dim_agent_runtime::ConfigureOutcome>(reply.unwrap_or_default())
             .map_err(|error| RpcError::app(-32603, "configure", error.to_string()))
     };
