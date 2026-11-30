@@ -419,17 +419,6 @@ async fn wait_returns_the_typed_result() {
 /// native binding answers (principles §7.2; #1989).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_line_takes_input_only_while_its_head_stands() {
-    async fn try_call(
-        face: &Arc<dyn HostDispatch>,
-        method: &str,
-        args: Vec<BridgeValue>,
-    ) -> std::result::Result<Value, String> {
-        let reply = face
-            .invoke(method, BridgeValue::List(args))
-            .map_err(|error| error.to_string())?;
-        let value = settle(reply).await.map_err(|error| error.to_string())?;
-        decode_value(value).map_err(|error| error.to_string())
-    }
     fn input(id: &str, text: &str) -> InputMessageData {
         InputMessageData {
             submission_id: Some(id.into()),
@@ -439,8 +428,6 @@ async fn a_line_takes_input_only_while_its_head_stands() {
     let Fixture {
         host,
         session,
-        session_ctx,
-        branch_instance,
         ..
     } = fixture(Arc::new(MockTools)).await;
     let head = session.sequence("main").unwrap();

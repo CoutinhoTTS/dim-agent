@@ -4,7 +4,7 @@
 //! operations. They are a test binding: the flow tests describe product
 //! behaviour, and they read and change a Session's lines the way the App
 //! Server now does, through the tree rather than a facade.
-use super::{CreateLine, TimelineTree, never_cancelled};
+use super::{CreateLine, TimelineTree};
 use dim_agent_runtime::{
     BoxFuture, BranchDirectory, BranchDirectoryEntry, BranchOptions, Result, Session, TimelineInfo,
 };
