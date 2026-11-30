@@ -266,7 +266,8 @@ Token 是 Dim 层的凭据，由两部分组成：
 ## 11. 需求上升
 
 - [rutis-network#47](https://github.com/arcships/rutis-network/issues/47)：适配器准入契约补齐宿主凭据注入、首次连接校验与准入结果上报。
-- [rutis-network#48](https://github.com/arcships/rutis-network/issues/48)：`link/tcp` 支持单向认证与证书指纹校验。
+- [rutis-network#48](https://github.com/arcships/rutis-network/issues/48)：`link/tcp` 支持单向认证与证书指纹校验。首次注册还需要建立客户端对签发方的信任。客户端最初只有 pin 和 secret，客户端需要依据该 pin 建立对签发方的信任，再验证签发结果。[TCP 注册契约](https://github.com/arcships/rutis-network/blob/link/tcp/v0.2.0/docs/design/48-tcp-admission.en.md)
+- §4.2 的身份证明需要链路将本次连接的 channel binding 与获准的通道一起交给 Dim，两端能各自取得同一值。行标识会跨重连复用，不能证明签名属于本次连接。在这项交付可用前，依赖该证明的行只做链路准入验证，不接入 App Server 业务流。[会话入口](https://github.com/arcships/rutis-network/blob/link/tcp/v0.2.0/link/tcp/bridge.go)
 - Dim 侧跟踪：[#2372](https://github.com/arcships/dim/issues/2372)。
 - 打包与加载归 #2275；TUI 契约归 [Tui.md §3.6](plugins/Tui.md#36-ui-registry-and-ui-leaves)。
 
