@@ -155,7 +155,18 @@ impl Owner {
     fn branch_of(&self, params: &Value) -> Result<String, RpcError> {
         match named_branch(params)? {
             Some(branch) => Ok(branch),
-            None => Ok(self.tree.directory().default),
+            None => {
+                let directory = self.tree.directory();
+                let live = directory.lines.iter().any(|entry| {
+                    entry.info.id == directory.default
+                        && entry.state != dim_agent_runtime::BranchDirectoryState::Ended
+                });
+                if live {
+                    Ok(directory.default)
+                } else {
+                    Err(RpcError::app(-32000, "branch_ended", "the line has ended"))
+                }
+            }
         }
     }
 

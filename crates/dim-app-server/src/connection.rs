@@ -350,7 +350,12 @@ impl Connection {
         if session.is_closing() || !usage.is_exclusive(self.is_attached(session.id())) {
             return Err(conflict());
         }
-        for branch in lines(session)? {
+        // A line that ended keeps no work: its history must not block a
+        // temporary route.
+        for branch in lines(session)?
+            .into_iter()
+            .filter(|line| !ended_head(session, &line.id).unwrap_or(None).is_some())
+        {
             let line = rpc_line(rpc.index.as_ref(), session.id(), &branch.id)?;
             let dispatched = line.dispatch_watch().borrow().clone();
             let publication = line.publication();

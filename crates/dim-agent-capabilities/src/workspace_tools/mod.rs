@@ -357,6 +357,19 @@ impl WorkspaceToolsPlugin {
         })
     }
 }
+/// A task read's line selection as the RPC answers it: a branch id that names
+/// no line of this Session is an invalid request, not an ended branch.
+fn line_face_error(error: dim_agent_runtime::RouteError) -> RpcError {
+    match error {
+        dim_agent_runtime::RouteError::NoLine { .. } => RpcError::app(
+            -32000,
+            "session_invalid_input",
+            "branchId names no line of this Session",
+        ),
+        error => RpcError::from(error),
+    }
+}
+
 impl DynPlugin for WorkspaceToolsPlugin {
     fn name(&self) -> &str {
         "WorkspaceTools"
@@ -540,7 +553,8 @@ impl DynPlugin for WorkspaceToolsPlugin {
                             let page = line_owner::<background::BackgroundExec>(
                                 &identity,
                                 &branch_id,
-                            )?
+                            )
+                            .map_err(line_face_error)?
                             .output_page(task_id, cursor.unwrap_or(0), limit)
                                 .await
                                 .map_err(|error| match error {
@@ -579,7 +593,8 @@ impl DynPlugin for WorkspaceToolsPlugin {
                                 "sessionId, branchId and taskId must not be empty",
                             ));
                         }
-                        let text = line_owner::<background::BackgroundExec>(&identity, &branch_id)?
+                        let text = line_owner::<background::BackgroundExec>(&identity, &branch_id)
+                            .map_err(line_face_error)?
                             .output(task_id)
                             .await
                             .map_err(|error| match error {

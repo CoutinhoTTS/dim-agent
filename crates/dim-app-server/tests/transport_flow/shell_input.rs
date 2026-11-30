@@ -1983,6 +1983,48 @@ async fn a_closed_branch_refuses_the_write_but_not_the_run() {
     shell.shutdown().await;
 }
 
+/// A line that ended takes no new run: the owner refuses before the process
+/// starts, so an ended line never launches anything.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_ended_line_refuses_a_new_run_before_it_launches() {
+    let mut shell = Shell::launch_with(
+        json!({"tools": ["branch"], "permissionPolicy": {"allowedTools": ["branch"]}}),
+    )
+    .await;
+    let sid = shell.sid.clone();
+    let at = shell.through().await;
+    let created = shell
+        .client
+        .rpc(
+            "session.branch_create",
+            json!({"sessionId": sid, "parentBranchId": "main", "at": at, "prompt": "child"}),
+        )
+        .await;
+    let child = created["result"]["branch"]["branchId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{created}"))
+        .to_owned();
+    shell
+        .client
+        .rpc(
+            "session.branch_end",
+            json!({"sessionId": sid, "branchId": child}),
+        )
+        .await;
+    let mut params = shell.run_params("late", "printf never", "private");
+    params["branchId"] = json!(child);
+    let refused = shell.client.rpc("shell.run", params).await;
+    assert_eq!(
+        refused["error"]["data"]["appError"], "branch_ended",
+        "{refused}"
+    );
+    assert!(
+        !shell.work.join("pid").exists(),
+        "the ended line started no process: {refused}"
+    );
+    shell.shutdown().await;
+}
+
 /// Design D11 (second half) and D8 for ShellInput alone: reloading only the
 /// plugin interrupts the call, terminates the tree (here one that ignores
 /// SIGTERM, so the old generation unloads for its grace) and writes nothing.

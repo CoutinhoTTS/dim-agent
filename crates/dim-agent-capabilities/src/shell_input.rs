@@ -385,7 +385,14 @@ impl ShellInput {
             Some(branch_id) => branch_id,
             None => self.tree.directory().default,
         };
-        self.tree.line(branch_id.clone())?;
+        if self.tree.line(branch_id.clone())?.state != dim_agent_runtime::BranchDirectoryState::Open
+        {
+            return Err(RpcError::app(
+                -32000,
+                "branch_ended",
+                format!("line {branch_id} has ended"),
+            ));
+        }
         let prepared = async {
             #[cfg(feature = "testing")]
             testing::pause(&self.cwd).await;
