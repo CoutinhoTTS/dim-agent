@@ -218,10 +218,14 @@ func mountLink(ctx, startup context.Context, dir, mode string, rows []linkRow, l
 		if state.LastError == "pin-mismatch" {
 			return nil, errPinMismatch
 		}
-		if state.LastError != "" {
-			return nil, fmt.Errorf("%s: %s", mode, state.LastError)
+		name := "LAN link"
+		if mode == "tailnet" {
+			name = "Tailscale link"
 		}
-		return nil, fmt.Errorf("%s failed to start: %w", mode, errors.Join(h.err, net.ErrClosed))
+		if state.LastError != "" {
+			return nil, fmt.Errorf("%s: %s", name, state.LastError)
+		}
+		return nil, fmt.Errorf("%s failed to start: %w", name, errors.Join(h.err, net.ErrClosed))
 	case <-deadline.Done():
 		stop()
 		<-h.done
