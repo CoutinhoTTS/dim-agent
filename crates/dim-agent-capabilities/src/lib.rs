@@ -79,7 +79,6 @@ fn register_names_in(catalog: &mut dim_agent_runtime::names::ServiceCatalog) {
     };
     let session = Some(SESSION_GROUP);
     register::<timeline_tree::TimelineTree>(catalog, session);
-    register::<timeline_tree::TreeCommands>(catalog, session);
     register::<tool_registry::ToolRegistry>(catalog, session);
     catalog.register_shared_instance("toolSourcesView", SESSION_GROUP);
     register::<history::HistoryRenderer>(catalog, session);
@@ -150,7 +149,7 @@ impl PublicService for shell_session::ShellSession {}
 impl PublicService for workspace_tools::file_reads::FileReads {}
 impl PublicService for timeline_tree::BranchLine {}
 impl PublicService for tool_registry::ToolRegistry {}
-impl PublicService for timeline_tree::TreeCommands {}
+impl PublicService for timeline_tree::TimelineTree {}
 impl PublicService for prompt_sources::PromptSourcesBranch {}
 impl PublicService for wait::Wait {}
 impl PublicService for skills::SkillsBranch {}

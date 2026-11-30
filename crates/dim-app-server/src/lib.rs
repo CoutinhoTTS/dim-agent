@@ -33,6 +33,7 @@ pub mod runtime_manager;
 pub mod session_grants;
 pub mod session_language;
 mod session_tool_mode;
+mod session_tree;
 pub mod session_typescript;
 pub mod settings;
 pub mod settings_methods;

@@ -120,8 +120,7 @@ pub enum RouteError {
 
 impl RouteError {
     /// The code a caller matches on, as the `sessions` envelope carries it.
-    pub fn code(&self) -> &'static str {
-        match self {
+    pub fn code(&self) -> &'static str {        match self {
             Self::NoSession(_) => "no_session",
             Self::SessionClosing(_) => "session_closing",
             Self::SessionReloading(_) => "session_reloading",
@@ -132,6 +131,58 @@ impl RouteError {
             Self::MethodNotRoutable { .. } => "method_not_routable",
             Self::WrongScope { .. } => "wrong_scope",
             Self::Owner { .. } => "owner",
+        }
+    }
+}
+
+/// One of this Session's lines' data face `T`, selected by id for a part of the
+/// same Session (ADR 027 D1, D2). The selection belongs to the holder of the
+/// Session's lines; the caller then calls that owner's own operations
+/// in-process, as a routed call reaches the same operations by name. A line
+/// that is not live answers [`RouteError::NoLine`].
+pub fn line_face<T: ?Sized + Send + Sync + 'static>(
+    scope: &SessionScope,
+    line_id: &str,
+) -> Routed<Arc<T>> {
+    let line = scope.line_context(line_id)?;
+    line.public::<T>().map_err(owner)
+}
+
+/// One of a Session's lines' data face `T`, selected by id for a caller that
+/// holds the Session: the in-process binding of the routed call that reaches
+/// `(session, line)` by name (ADR 027 D1, D2, [`SessionScope::line_call`]). A
+/// line that is gone answers [`RouteError::NoLine`].
+pub fn session_line_face<T: ?Sized + Send + Sync + 'static>(
+    session: &Session,
+    line_id: &str,
+) -> Routed<Arc<T>> {
+    let routed = session
+        .routed()
+        .ok_or_else(|| RouteError::SessionClosing(session.id().to_owned()))?;
+    routed.line(line_id)?.face::<T>()
+}
+
+/// What a caller acts on when a routed call or selection fails: a line that is
+/// gone refuses the work as ended, a Session that is closing closes it, and an
+/// owner's failure keeps the owner's message under its own name.
+impl From<RouteError> for crate::AgentError {
+    fn from(error: RouteError) -> Self {
+        match error {
+            RouteError::NoLine { line, .. } => crate::AgentError::BranchEnded(line),
+            RouteError::NoSession(session) | RouteError::SessionClosing(session) => {
+                crate::AgentError::Closed(session)
+            }
+            RouteError::SessionReloading(reason) => crate::AgentError::Reloading(reason),
+            RouteError::SessionUnavailable { session, reason } => {
+                crate::AgentError::Closed(format!("{session} is unavailable: {reason}"))
+            }
+            RouteError::Owner {
+                name, message, ..
+            } => crate::AgentError::fault(name, message),
+            error @ (RouteError::NoService { .. }
+            | RouteError::NotDataFace { .. }
+            | RouteError::MethodNotRoutable { .. }
+            | RouteError::WrongScope { .. }) => crate::AgentError::fault("route", error.to_string()),
         }
     }
 }
@@ -395,6 +446,11 @@ impl Line {
     }
     pub fn id(&self) -> &str {
         self.0.id()
+    }
+    /// A data face of this line, selected by the holder: the same operations a
+    /// routed call reaches, as the branch scope's own copy.
+    pub fn face<T: ?Sized + Send + Sync + 'static>(&self) -> Routed<Arc<T>> {
+        self.0.public::<T>().map_err(owner)
     }
     /// The published head of this line.
     pub fn sequence(&self) -> u64 {

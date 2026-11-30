@@ -6,17 +6,16 @@ use crate::{
     tool_registry::{ToolContribution, ToolHandler, ToolRegistry},
 };
 use dim_agent_runtime::{
-    AgentError, Branch, BranchDirectoryEntry, BranchDirectoryState, BranchLifecycle, BranchOptions,
-    BranchRefusal, BranchRuntime, Dispatcher, Names, OpeningKind, OpeningReporter, QueryComparison,
-    QueryFilter, QueryOperand, QueryOutput, QueryPage, QueryPick, QuerySelect, QuerySpec,
-    QueryValue, Result, SessionScope, StoredBranch, StoredEvent, Timeline, TimelineFactory,
-    TimelineInfo, TimelineKey, TimelineQuery, TimelineQueryReply, TimelineQueryScope,
-    TimelineStore, TimelineTreeControl,
+    AgentError, Branch, BranchDirectory, BranchDirectoryEntry, BranchDirectoryState,
+    BranchLifecycle, BranchOptions, BranchRefusal, BranchRuntime, Dispatcher, InputWrite, LineCall,
+    Names, OpeningKind, OpeningReporter, QueryComparison, QueryEvent, QueryFilter, QueryOperand,
+    QueryOutput, QueryPage, QueryPick, QuerySelect, QuerySpec, QueryValue, Result, RouteError,
+    SessionScope, StoredBranch, StoredEvent, Timeline, TimelineFactory, TimelineInfo, TimelineKey,
+    TimelineLifecycle, TimelineQuery, TimelineQueryReply, TimelineQueryScope, TimelineStore,
 };
 use dim_agent_types::*;
 use futures_util::{FutureExt, future::join_all};
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
-use rutis::service;
 use rutis::{Ctx, Error};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -436,311 +435,219 @@ pub struct TimelineTree {
     /// its settling task.
     admitted: tokio::sync::Notify,
 }
-/// Shared with Timeline roots; never owns the tree or its child roots.
-pub struct TreeCommands {
-    tree: Weak<TimelineTree>,
+/// One open of a line: the parent it is cut from, the cut, the line's own
+/// options, and, for an open the `branch` tool makes, the tool's policy.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CreateLine {
+    pub parent: String,
+    pub at: u64,
+    pub options: BranchOptions,
+    /// Present when the `branch` tool opens the line: its eligibility and the
+    /// Session's cap are charged in the lock that reserves the line (design
+    /// §4, §6.1).
+    #[serde(default)]
+    pub open: Option<ToolOpening>,
 }
-#[service]
-impl TreeCommands {
-    #[service(skip)]
-    pub fn get(&self, id: &str) -> Result<Branch> {
-        let tree = self
-            .tree
-            .upgrade()
-            .ok_or_else(|| AgentError::Closed("TimelineTree".into()))?;
-        if tree.ended_head(id).is_some() {
-            return Err(AgentError::BranchEnded(id.into()));
+/// An open by the `branch` tool: the notice the new line gives its opener when
+/// a turn ends quietly, and the Session's cap on open tool lines.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ToolOpening {
+    /// Whether the opener gets the quiet-turn notice.
+    pub idle_notice: bool,
+    /// The most tool lines the Session may hold open at this open.
+    pub max_open_lines: u64,
+}
+#[rutis::service]
+impl TimelineTree {
+    /// The Session's branch directory: the line the conversation is on, and
+    /// every line the tree holds, open, ending and ended. Both come from one
+    /// acquisition, so a move or an end that commits while this read holds the
+    /// lock is either wholly in the answer or wholly out of it (design §14).
+    pub fn directory(&self) -> BranchDirectory {
+        let (default, entries) = {
+            let state = self.state.lock().unwrap();
+            (state.default.clone(), Self::directory_records(&state))
+        };
+        BranchDirectory {
+            default,
+            lines: self.complete_directory(entries),
         }
-        tree.owned_context(id)
-            .map(|context| context.branch())
-            .ok_or_else(|| AgentError::UnknownBranch(id.into()))
     }
-    pub fn list(&self) -> Vec<TimelineInfo> {
-        self.tree
-            .upgrade()
-            .map(|tree| tree.list())
-            .unwrap_or_default()
+    /// One line's directory record, from its reservation on, so a part that
+    /// loads with its own line reads it during its replay. An ended line keeps
+    /// its record at its fixed head.
+    pub fn line(&self, id: String) -> std::result::Result<BranchDirectoryEntry, AgentError> {
+        let entry = self
+            .directory()
+            .lines
+            .into_iter()
+            .find(|entry| entry.info.id == id)
+            .ok_or_else(|| AgentError::UnknownBranch(id.clone()))?;
+        Ok(entry)
     }
-    #[service(skip)]
-    pub async fn branch(
-        &self,
-        parent: String,
-        at: u64,
-        options: BranchOptions,
-        admission: CancellationToken,
-    ) -> Result<Branch> {
-        self.tree
-            .upgrade()
-            .ok_or_else(|| AgentError::Closed("TimelineTree".into()))?
-            .create_child(parent, at, options, admission, None)
-            .await
-    }
-    /// Opens a line for the `branch` tool: the caller's eligibility and the
-    /// Session's cap are charged in the same lock that reserves the line (§4,
-    /// §6.1).
-    async fn open_tool_line(
-        &self,
-        parent: String,
-        at: u64,
-        options: BranchOptions,
-        admission: CancellationToken,
-        open: ToolOpen,
-    ) -> Result<Branch> {
-        self.tree
-            .upgrade()
-            .ok_or_else(|| AgentError::Closed("TimelineTree".into()))?
-            .create_child(parent, at, options, admission, Some(open))
-            .await
-    }
-    // The data methods below spell out `std::result::Result` for rutis'
-    // export generator, which resolves an alias's item type where the alias
-    // is defined (arcships/rutis#463).
-    /// The directory record of branch `id`, from its reservation on, so a
-    /// part that loads with its own line reads it during its replay.
-    pub fn info(&self, id: String) -> std::result::Result<TimelineInfo, AgentError> {
-        let tree = self
-            .tree
-            .upgrade()
-            .ok_or_else(|| AgentError::Closed("TimelineTree".into()))?;
-        tree.info(&id).ok_or(AgentError::UnknownBranch(id))
-    }
-    /// Commits `input` to branch `id` through its validating `Branch::input`
-    /// and returns the committed event, or the input already committed with
-    /// its submission id.
-    pub async fn input(
-        &self,
-        id: String,
-        input: InputMessageData,
-    ) -> std::result::Result<Arc<AgentEvent>, AgentError> {
-        self.get(&id)?.input(input).await
-    }
-    /// Commits `input` to branch `id` only while its last assigned sequence is
-    /// still `head`: a fact behind `head` writes nothing and answers `null`,
-    /// even for a submission id already committed. At `head` it answers the
-    /// committed event, or the input already committed with its submission id.
-    pub async fn input_if_head(
-        &self,
-        id: String,
-        input: InputMessageData,
-        head: u64,
-    ) -> std::result::Result<Option<Arc<AgentEvent>>, AgentError> {
-        self.get(&id)?.input_if_head(input, head).await
-    }
-    /// Commits `inputs` to branch `id` as one atomic batch through its
-    /// validating `Branch::inputs`: the given order, contiguous sequences and
-    /// one publication. Rust only: no other language has a consumer.
-    #[service(skip)]
-    pub async fn inputs(
-        &self,
-        id: String,
-        inputs: Vec<InputMessageData>,
-    ) -> std::result::Result<Vec<Arc<AgentEvent>>, AgentError> {
-        self.get(&id)?.inputs(inputs).await
-    }
-    /// Ends the line `id` with `source`; only the target is checked (§10).
+    /// The data methods below spell out `std::result::Result` for rutis'
+    /// export generator, which resolves an alias's item type where the alias
+    /// is defined (arcships/rutis#463).
+    /// Ends the line `id` with `source`; only the target is checked. A tool
+    /// end's `final_message` rides on the line's `branch/end`, and the parent
+    /// receives it once the end is admitted (design §10).
     pub async fn end(
-        &self,
-        id: String,
-        source: BranchSource,
-    ) -> std::result::Result<(), AgentError> {
-        self.tree
-            .upgrade()
-            .ok_or_else(|| AgentError::Closed("TimelineTree".into()))?
-            .end(&id, source)
-            .await
-    }
-    /// Ends the line `id` with a tool end's `final_message` riding on its
-    /// `branch/end`, which the parent receives once the end is admitted
-    /// (design §10). Rust only: the `branch` tool is its one caller.
-    #[service(skip)]
-    pub async fn end_with_final(
         &self,
         id: String,
         source: BranchSource,
         final_message: Option<String>,
     ) -> std::result::Result<(), AgentError> {
-        self.tree
-            .upgrade()
-            .ok_or_else(|| AgentError::Closed("TimelineTree".into()))?
-            .end_with_final(&id, source, final_message)
-            .await
-    }
-    /// The line the Session's conversation is on: the root until a
-    /// `branch/default` moves it, then that fact's line while it is open and
-    /// selectable (design §4, §5, §20.20).
-    pub fn default_branch(&self) -> Result<String> {
-        self.tree
-            .upgrade()
-            .ok_or_else(|| AgentError::Closed("TimelineTree".into()))
-            .map(|tree| tree.state.lock().unwrap().default.clone())
+        self.end_with_final(&id, source, final_message).await
     }
     /// Moves the default branch to `id` and answers it. The target must be an
     /// open conversation line that is not already the default branch, and
     /// neither it nor any ancestor of it may be ending or ended. The move
     /// writes `branch/default` on the root and one status note to each
     /// participant that is not the root (design §4, §10, §14).
-    pub async fn set_default_branch(&self, id: String, source: BranchSource) -> Result<String> {
-        self.tree
-            .upgrade()
-            .ok_or_else(|| AgentError::Closed("TimelineTree".into()))?
-            .set_default_branch(&id, source)
-            .await
+    pub async fn set_default(
+        &self,
+        id: String,
+        source: BranchSource,
+    ) -> std::result::Result<String, AgentError> {
+        self.set_default_branch(&id, source).await
     }
-    /// One page of `id`'s committed batches up to `through`; an ended line
-    /// reads at its fixed head and `through` must end an atomic batch.
-    pub async fn page(
+    /// One bounded read of a line's history: its own committed facts, or the
+    /// fields an own-line or chain query selects, at a cutoff that cannot move
+    /// under the caller. An open line reads what it published; an ended line
+    /// reads its fixed head, with the same shape and the same visibility. An
+    /// event read ends on an atomic batch boundary, so the next one can start
+    /// there.
+    pub async fn read(
+        &self,
+        line: String,
+        query: TimelineQuery,
+    ) -> std::result::Result<TimelineQueryReply, AgentError> {
+        if query.include_publishing {
+            return Err(AgentError::InvalidInput(
+                "a line read stops at the published head".into(),
+            ));
+        }
+        if !matches!(query.query.select, QuerySelect::Events)
+            || query.scope == TimelineQueryScope::Chain
+        {
+            return self.query(&line, query).await;
+        }
+        let head = self
+            .head(&line)
+            .ok_or_else(|| AgentError::UnknownBranch(line.clone()))?;
+        let after = match &query.from {
+            Some(from) if from.branch_id == line => from.sequence.saturating_sub(1),
+            Some(_) => {
+                return Err(AgentError::InvalidInput(
+                    "an event read starts in the line it reads".into(),
+                ));
+            }
+            None => 0,
+        };
+        let limit = match &query.page {
+            Some(page) => usize::try_from(page.limit.get()).unwrap_or(usize::MAX),
+            None => {
+                return Err(AgentError::InvalidInput(
+                    "an event read names its page size".into(),
+                ));
+            }
+        };
+        let through = query.through.unwrap_or(head);
+        let events = self.page(&line, after, limit, through).await?;
+        Ok(TimelineQueryReply {
+            through,
+            result: QueryOutput::Events {
+                events: events
+                    .into_iter()
+                    .map(|event| QueryEvent {
+                        group: vec![],
+                        position: TimelinePosition {
+                            branch_id: line.clone(),
+                            sequence: event.sequence,
+                        },
+                        event,
+                    })
+                    .collect(),
+            },
+            next: None,
+        })
+    }
+    /// Ends a raw-event page on an atomic batch boundary without reading its
+    /// payloads: the sequence a read of `after..` stops at.
+    pub async fn page_end(
         &self,
         id: String,
         after: u64,
-        limit: usize,
+        limit: u64,
         through: u64,
-    ) -> std::result::Result<Vec<Arc<AgentEvent>>, AgentError> {
-        self.tree
-            .upgrade()
-            .ok_or_else(|| AgentError::Closed("TimelineTree".into()))?
-            .page(&id, after, limit, through)
-            .await
-    }
-    /// Ends a raw-event page on an atomic batch boundary without reading its payloads.
-    #[service(skip)]
-    pub async fn page_end(
-        &self,
-        id: &str,
-        after: u64,
-        limit: std::num::NonZeroU64,
-        through: u64,
-    ) -> Result<u64> {
-        let tree = self
-            .tree
-            .upgrade()
-            .ok_or_else(|| AgentError::Closed("TimelineTree".into()))?;
-        let head = tree
-            .head(id)
-            .ok_or_else(|| AgentError::UnknownBranch(id.into()))?;
+    ) -> std::result::Result<u64, AgentError> {
+        let head = self
+            .head(&id)
+            .ok_or_else(|| AgentError::UnknownBranch(id.clone()))?;
+        if limit == 0 {
+            return Err(AgentError::InvalidInput(
+                "a page keeps at least one fact".into(),
+            ));
+        }
         if after > through || through > head {
             return Err(AgentError::InvalidInput("future Timeline cursor".into()));
         }
-        let target = after.saturating_add(limit.get()).min(through);
-        if let Some(context) = tree.owned_context(id) {
+        let target = after.saturating_add(limit).min(through);
+        if let Some(context) = self.owned_context(&id) {
             let timeline = context.timeline();
             timeline.batch_end(after).await?;
             timeline.batch_end(through).await?;
             timeline.batch_end_at(target).await
         } else {
             let key = TimelineKey {
-                session_id: tree.session_id.clone(),
-                branch_id: id.into(),
+                session_id: self.session_id.clone(),
+                branch_id: id,
             };
-            tree.store.batch_end(&key, after).await?;
-            tree.store.batch_end(&key, through).await?;
-            tree.store.batch_end_at(&key, target).await
+            self.store.batch_end(&key, after).await?;
+            self.store.batch_end(&key, through).await?;
+            self.store.batch_end_at(&key, target).await
         }
     }
-    /// Computes properties at a fixed cutoff. Chain scope reads only published
-    /// facts, with each ancestor bounded by its inherited cut. An ended line
-    /// reads its persisted facts and has no publishing tail.
-    pub async fn query(
-        &self,
-        id: String,
-        query: dim_agent_runtime::TimelineQuery,
-    ) -> std::result::Result<dim_agent_runtime::TimelineQueryReply, AgentError> {
-        self.tree
-            .upgrade()
-            .ok_or_else(|| AgentError::Closed("TimelineTree".into()))?
-            .query(&id, query)
-            .await
-    }
-    /// The head a read of `id` ends at: fixed once ended, published while
-    /// open.
-    #[service(skip)]
-    pub fn head(&self, id: &str) -> Option<u64> {
-        self.tree.upgrade()?.head(id)
-    }
     /// Checks that `sequence` ends an atomic batch of line `id`, forwarding to
-    /// its Timeline while open and reading the store once it ends. The check
-    /// stays out of the service surface because no other language reads batch
-    /// structure.
-    #[service(skip)]
+    /// its Timeline while open and reading the store once it ends, so a cut
+    /// there can start a read (ADR 020 D4).
     pub async fn batch_end(
         &self,
         id: String,
         sequence: u64,
     ) -> std::result::Result<(), AgentError> {
-        self.tree
-            .upgrade()
-            .ok_or_else(|| AgentError::Closed("TimelineTree".into()))?
-            .batch_end(&id, sequence)
-            .await
+        self.batch_end_of(&id, sequence).await
     }
-    /// The line the latest `branch/default` moved from, `None` when the root
-    /// held the role or no move was recorded. Rust only: the status note's
-    /// reconciling load is its one reader (design §5).
-    #[service(skip)]
-    pub fn default_from(&self) -> Option<String> {
-        self.tree
-            .upgrade()
-            .and_then(|tree| tree.state.lock().unwrap().default_from.clone())
-    }
-    /// A signal that changes after each move; it wakes a line's writer, which
-    /// reads the transitions the tree owes it from its own queue, not from this
-    /// value (design §5).
-    #[service(skip)]
-    fn default_moves(&self) -> watch::Receiver<u64> {
-        self.tree
-            .upgrade()
-            .map(|tree| tree.default_moved.subscribe())
-            .unwrap_or_else(|| watch::channel(0).1)
-    }
-    /// The oldest move `id` owes a status note for, in commit order; this call
-    /// takes it off the line's queue (design §5, §20.21).
-    #[service(skip)]
-    fn next_move(&self, id: &str) -> Option<DefaultMove> {
-        self.tree.upgrade()?.next_move(id)
-    }
-    /// A signal that changes when line `id` ends a turn; it carries that
-    /// `turn/end`'s sequence.
-    #[service(skip)]
-    fn turn_ends(&self, id: &str) -> Option<watch::Receiver<u64>> {
-        self.tree.upgrade()?.turn_ends(id)
-    }
-    /// Whether line `id` did anything after `from` that a line it opened must
-    /// see: an operator input, or a tool call.
-    #[service(skip)]
-    async fn activity_after(
-        &self,
-        id: &str,
-        from: u64,
-        through: u64,
-    ) -> std::result::Result<bool, AgentError> {
-        self.tree
-            .upgrade()
-            .ok_or_else(|| AgentError::Closed("TimelineTree".into()))?
-            .activity_after(id, from, through)
-            .await
-    }
-    /// Creates a child of `parent` cut at `at` and returns its id.
+    /// Creates a child of `line.parent` cut at `line.at` and answers its id.
     /// `cancelled` is the caller's cancellation as an explicit argument, the
     /// form every cross-language contract uses for it (C4's `cancelled`): the
-    /// creation's admission is cancelled, as [`Self::branch`]'s token does,
-    /// once the future it returns completes, or fails because the caller is
-    /// gone. Dropping the call cancels it too. TimelineTree records the outcome.
-    /// Cancellation is observed through that future, so it ends only a
-    /// creation still open when the future completes: a child already built
-    /// returns its id, however early the caller's cancellation completed on
-    /// its own side.
+    /// creation's admission is cancelled once the future it returns completes,
+    /// or fails because the caller is gone. Dropping the call cancels it too.
+    /// TimelineTree records the outcome. Cancellation is observed through that
+    /// future, so it ends only a creation still open when the future completes:
+    /// a child already built returns its id, however early the caller's
+    /// cancellation completed on its own side.
     pub async fn create(
         &self,
-        parent: String,
-        at: u64,
-        options: BranchOptions,
+        line: CreateLine,
         cancelled: Arc<
             dyn Fn() -> BoxFuture<'static, std::result::Result<(), Error>> + Send + Sync,
         >,
-    ) -> Result<String> {
+    ) -> std::result::Result<String, AgentError> {
         let admission = CancellationToken::new();
         let cancel_on_drop = admission.clone().drop_guard();
         let caller = admission.clone();
-        let created = self.branch(parent, at, options, admission);
+        let open = line.open.map(|open| ToolOpen {
+            idle_notice: if open.idle_notice {
+                IdleNotice::Steer
+            } else {
+                IdleNotice::None
+            },
+            max_open_lines: usize::try_from(open.max_open_lines).unwrap_or(usize::MAX),
+        });
+        let created = self.create_child(line.parent, line.at, line.options, admission, open);
         tokio::pin!(created);
         let created = tokio::select! {
             result = &mut created => result,
@@ -751,6 +658,35 @@ impl TreeCommands {
         };
         cancel_on_drop.disarm();
         Ok(created?.id().to_owned())
+    }
+    /// Reads one line's directory record with the creation purpose its parent
+    /// recorded and the end fact the line committed.
+    pub async fn display(
+        &self,
+        id: String,
+    ) -> std::result::Result<read::DirectoryDisplay, AgentError> {
+        read::display(self, id).await
+    }
+    /// Whether `id`'s own `branch/end` is committed: the line is ending or
+    /// ended, so its facts answer at the cutoff that fact left even while its
+    /// scope is closing. An active line answers `false`; an unknown line is an
+    /// error.
+    pub fn end_committed(
+        &self,
+        id: String,
+    ) -> std::result::Result<bool, AgentError> {
+        let entry = self.line(id)?;
+        Ok(entry.state != BranchDirectoryState::Open)
+    }
+    /// The configuration `id` adopted at `through`, or at its head when
+    /// omitted, with that cutoff. An ended line reads at its fixed head and is
+    /// not reopened.
+    pub async fn adopted_configuration(
+        &self,
+        id: String,
+        through: Option<u64>,
+    ) -> std::result::Result<read::AdoptedConfiguration, AgentError> {
+        read::adopted_configuration(self, id, through).await
     }
 }
 /// One page of an open line's own facts after `after`, at most `limit`, never
@@ -1578,7 +1514,7 @@ impl TimelineTree {
     }
     /// The batch-end check of one line, forwarding to its Timeline while open
     /// and reading the store at the tree's key after it ends.
-    async fn batch_end(&self, id: &str, sequence: u64) -> Result<()> {
+    async fn batch_end_of(&self, id: &str, sequence: u64) -> Result<()> {
         if let Some(context) = self.owned_context(id) {
             return context.timeline().batch_end(sequence).await;
         }
@@ -1906,9 +1842,6 @@ impl TimelineTree {
             .map(|node| node.info.clone())
             .or_else(|| state.ended.get(id).map(|ended| ended.info.clone()))
     }
-    async fn end(&self, id: &str, source: BranchSource) -> Result<()> {
-        self.end_with_final(id, source, None).await
-    }
     /// Ends `id` with `final_message` riding on `branch/end` when it is a tool
     /// end, and waits for the close. The guard, the command and the message are
     /// one operation: a refused end writes neither, so a line the user has just
@@ -2147,7 +2080,7 @@ impl TimelineTree {
         let branch = id.to_owned();
         let wait = self.settle(operations, async move {
             Self::published(&timeline, event.sequence).await?;
-            owner.set_default(&branch, from);
+            owner.apply_default(&branch, from);
             Ok(branch)
         });
         drop(admitted);
@@ -2224,7 +2157,7 @@ impl TimelineTree {
     /// transition both participants owe a note, queued under the same lock that
     /// moves `default`, so a reader never sees the new default without the note
     /// the tree owes for it (design §5, §12.1, §20.21).
-    fn set_default(&self, id: &str, from: Option<String>) {
+    fn apply_default(&self, id: &str, from: Option<String>) {
         let transition = DefaultMove {
             from,
             to: id.to_owned(),
@@ -2917,6 +2850,12 @@ impl TimelineTree {
     }
     /// The line the latest `branch/default` moved from, as the restore read
     /// recorded it.
+    /// The line the latest `branch/default` moved from, `None` when the root
+    /// held the role or no move was recorded. Rust only: the status note's
+    /// reconciling load is its one reader (design §5).
+    fn default_from(&self) -> Option<String> {
+        self.state.lock().unwrap().default_from.clone()
+    }
     fn recorded_default_from(&self) -> Option<String> {
         self.state.lock().unwrap().default_from.clone()
     }
@@ -3004,7 +2943,7 @@ impl TimelineTree {
     }
 }
 
-impl TimelineTreeControl for TimelineTree {
+impl TimelineLifecycle for TimelineTree {
     fn begin_close(&self) {
         let mut state = self.state.lock().unwrap();
         state.closing = true;
@@ -3013,7 +2952,7 @@ impl TimelineTreeControl for TimelineTree {
         self.settle_cancelled(cancelled);
         self.cancel.cancel();
     }
-    fn create_main(&self) -> BoxFuture<'_, Result<Branch>> {
+    fn create_main(&self) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
             let ready = {
                 let mut state = self.state.lock().unwrap();
@@ -3043,7 +2982,7 @@ impl TimelineTreeControl for TimelineTree {
                 );
                 ready
             };
-            Self::await_branch(ready).await
+            Self::await_branch(ready).await.map(|_| ())
         })
     }
     fn restore(&self, branches: Vec<StoredBranch>) -> BoxFuture<'_, Result<()>> {
@@ -3284,28 +3223,11 @@ impl TimelineTreeControl for TimelineTree {
             }
             if let Some(default) = restored.filter(|default| self.selectable_now(default)) {
                 let from = self.recorded_default_from();
-                self.set_default(&default, from);
+                self.apply_default(&default, from);
             } else {
                 self.state.lock().unwrap().default = ROOT_BRANCH_ID.into();
             }
             Ok(())
-        })
-    }
-    fn branch(
-        &self,
-        parent: String,
-        at: u64,
-        options: BranchOptions,
-        admission: CancellationToken,
-    ) -> BoxFuture<'_, Result<Branch>> {
-        self.create_child(parent, at, options, admission, None)
-    }
-    fn get(&self, id: &str) -> Option<Branch> {
-        self.state.lock().unwrap().nodes.get(id).and_then(|node| {
-            node.ready
-                .borrow()
-                .as_ref()
-                .and_then(|result| result.as_ref().ok().cloned())
         })
     }
     fn published(&self, id: &str) -> Result<Branch> {
@@ -3324,51 +3246,18 @@ impl TimelineTreeControl for TimelineTree {
             })
             .ok_or_else(|| AgentError::UnknownBranch(id.into()))
     }
-    fn end(&self, id: String, source: BranchSource) -> BoxFuture<'_, Result<()>> {
-        Box::pin(async move { TimelineTree::end(self, &id, source).await })
-    }
-    fn default_branch(&self) -> Result<String> {
-        Ok(self.state.lock().unwrap().default.clone())
-    }
-    fn set_default_branch(
-        &self,
-        id: String,
-        source: BranchSource,
-    ) -> BoxFuture<'_, Result<String>> {
-        Box::pin(async move { TimelineTree::set_default_branch(self, &id, source).await })
-    }
     fn ended_head(&self, id: &str) -> Option<u64> {
         TimelineTree::ended_head(self, id)
     }
-    fn list(&self) -> Vec<TimelineInfo> {
+    fn published_ids(&self) -> Vec<String> {
         self.state
             .lock()
             .unwrap()
             .nodes
             .values()
             .filter(|node| matches!(&*node.ready.borrow(), Some(Ok(_))))
-            .map(|node| node.info.clone())
+            .map(|node| node.info.id.clone())
             .collect()
-    }
-    fn directory(&self) -> Vec<BranchDirectoryEntry> {
-        // Collect the records under the lock, then resolve heads through
-        // `head()`, which takes the lock itself.
-        let entries = {
-            let state = self.state.lock().unwrap();
-            Self::directory_records(&state)
-        };
-        self.complete_directory(entries)
-    }
-    fn default_and_directory(&self) -> (String, Vec<BranchDirectoryEntry>) {
-        // One acquisition answers both, so the default a client selects is one
-        // of the identities and lifecycle states in the same answer (design
-        // §14): a move or an end that commits while this read holds the lock
-        // is either wholly in the answer or wholly out of it.
-        let (default, entries) = {
-            let state = self.state.lock().unwrap();
-            (state.default.clone(), Self::directory_records(&state))
-        };
-        (default, self.complete_directory(entries))
     }
     fn close(&self) -> BoxFuture<'_, Result<()>> {
         self.start_close();
@@ -3396,7 +3285,7 @@ impl TimelineTreeControl for TimelineTree {
 pub struct TreeTimelinePlugin {
     timeline: Key<Timeline>,
     dispatcher: Key<Dispatcher>,
-    commands: Key<TreeCommands>,
+    tree: Key<TimelineTree>,
     lifecycle: Key<dim_agent_runtime::BranchLifecycle>,
 }
 impl TreeTimelinePlugin {
@@ -3404,7 +3293,7 @@ impl TreeTimelinePlugin {
         Ok(Self {
             timeline: names.key()?,
             dispatcher: names.key()?,
-            commands: names.key()?,
+            tree: names.key()?,
             lifecycle: names.key()?,
         })
     }
@@ -3417,7 +3306,7 @@ impl DynPlugin for TreeTimelinePlugin {
         vec![
             self.timeline.erase(),
             self.dispatcher.erase(),
-            self.commands.erase(),
+            self.tree.erase(),
             self.lifecycle.erase(),
         ]
     }
@@ -3425,12 +3314,12 @@ impl DynPlugin for TreeTimelinePlugin {
         Box::pin(async move {
             let timeline = ctx.require_at(&self.timeline)?;
             let dispatcher = ctx.require_at(&self.dispatcher)?;
-            let commands = ctx.require_at(&self.commands)?;
+            let tree = Arc::downgrade(&ctx.require_at(&self.tree)?);
             let lifecycle = ctx.require_at(&self.lifecycle)?;
-            let cleanup = commands.clone();
+            let cleanup = tree.clone();
             let parent = lifecycle.branch_id();
             ctx.effect(move || async move {
-                if let Some(tree) = cleanup.tree.upgrade() {
+                if let Some(tree) = cleanup.upgrade() {
                     let cancelled = TimelineTree::cancel_pending(
                         &mut tree.state.lock().unwrap(),
                         Some(&parent),
@@ -3445,21 +3334,19 @@ impl DynPlugin for TreeTimelinePlugin {
                 &["branch/create", "branch/end", "turn/end"],
                 move |event| {
                     let branch = &lifecycle.branch_id();
+                    let closed = || AgentError::Closed("TimelineTree".into());
                     let result = match &event.kind {
-                        EventKind::BranchCreate(_) => commands
-                            .tree
+                        EventKind::BranchCreate(_) => tree
                             .upgrade()
-                            .ok_or_else(|| AgentError::Closed("TimelineTree".into()))
+                            .ok_or_else(closed)
                             .and_then(|tree| tree.on_create(branch, &timeline, &event)),
-                        EventKind::BranchEnd(data) => commands
-                            .tree
+                        EventKind::BranchEnd(data) => tree
                             .upgrade()
-                            .ok_or_else(|| AgentError::Closed("TimelineTree".into()))
+                            .ok_or_else(closed)
                             .map(|tree| tree.on_end(branch, event.sequence, data.clone())),
-                        EventKind::TurnEnd(_) => commands
-                            .tree
+                        EventKind::TurnEnd(_) => tree
                             .upgrade()
-                            .ok_or_else(|| AgentError::Closed("TimelineTree".into()))
+                            .ok_or_else(closed)
                             .map(|tree| tree.on_turn_end(branch, event.sequence)),
                         _ => Ok(()),
                     };
@@ -3471,9 +3358,10 @@ impl DynPlugin for TreeTimelinePlugin {
     }
 }
 pub struct TimelineTreePlugin {
-    commands: Key<TreeCommands>,
     tree: Key<TimelineTree>,
-    control: Key<dyn TimelineTreeControl>,
+    /// The assembly's own handle on the tree, at a type key of the Session's
+    /// instance: the lifecycle belongs to no name and to no data face.
+    lifecycle_key: Key<dyn TimelineLifecycle>,
     factory: Key<TimelineFactory>,
     store: Key<dyn TimelineStore>,
     lifecycle: Key<SessionScope>,
@@ -3482,9 +3370,9 @@ pub struct TimelineTreePlugin {
 impl TimelineTreePlugin {
     pub fn new(names: &Names<'_>) -> rutis::Result<Self> {
         Ok(Self {
-            commands: names.key()?,
             tree: names.key()?,
-            control: names.key()?,
+            lifecycle_key: Key::of()
+                .instance(names.instance(dim_agent_runtime::SESSION_GROUP)?),
             factory: names.key()?,
             store: names.key()?,
             lifecycle: names.key()?,
@@ -3532,12 +3420,9 @@ impl DynPlugin for TimelineTreePlugin {
                 TimelineTree::new(factory, store, lifecycle.session_id().clone(), ctx.clone());
             let owner = tree.clone();
             ctx.effect(move || async move { owner.close().await.map_err(Into::into) })?;
-            let commands = Arc::new(TreeCommands {
-                tree: Arc::downgrade(&tree),
-            });
-            ctx.provide_at(self.commands.clone(), commands)?;
             ctx.provide_at(self.tree.clone(), tree.clone())?;
-            ctx.provide_at(self.control.clone(), tree as Arc<dyn TimelineTreeControl>)?;
+            let lifecycle: Arc<dyn TimelineLifecycle> = tree;
+            ctx.provide_at(self.lifecycle_key.clone(), lifecycle)?;
             Ok(Effect::Done)
         })
     }
@@ -3545,7 +3430,8 @@ impl DynPlugin for TimelineTreePlugin {
 /// Session part: registers the `branch` tool, which forks the calling
 /// branch through the tree.
 pub struct BranchToolPlugin {
-    tree: Key<TreeCommands>,
+    tree: Key<TimelineTree>,
+    scope: Key<SessionScope>,
     tools: Key<ToolRegistry>,
     config: BranchToolConfig,
 }
@@ -3558,6 +3444,7 @@ impl BranchToolPlugin {
     pub fn with_config(names: &Names<'_>, config: BranchToolConfig) -> rutis::Result<Self> {
         Ok(Self {
             tree: names.key()?,
+            scope: names.key()?,
             tools: names.key()?,
             config,
         })
@@ -3568,11 +3455,12 @@ impl DynPlugin for BranchToolPlugin {
         "BranchTool"
     }
     fn injects(&self) -> Vec<TypeKey> {
-        vec![self.tree.erase(), self.tools.erase()]
+        vec![self.tree.erase(), self.scope.erase(), self.tools.erase()]
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let tree = ctx.require_at(&self.tree)?;
+            let scope = ctx.require_at(&self.scope)?;
             let tools = ctx.require_at(&self.tools)?;
             tools.register(
                 ctx,
@@ -3585,6 +3473,7 @@ impl DynPlugin for BranchToolPlugin {
                     ),
                     handler: Arc::new(BranchTool {
                         tree,
+                        scope,
                         max_open_lines: self
                             .config
                             .max_open_lines
@@ -3778,7 +3667,8 @@ pub struct BranchLinePlugin {
     dispatcher: Key<Dispatcher>,
     lifecycle: Key<BranchLifecycle>,
     session: Key<dim_agent_runtime::SessionLifecycle>,
-    tree: Key<TreeCommands>,
+    tree: Key<TimelineTree>,
+    scope: Key<SessionScope>,
     guide: Key<GuideEntries>,
     config: BranchToolConfig,
 }
@@ -3796,6 +3686,7 @@ impl BranchLinePlugin {
             lifecycle: names.key()?,
             session: names.key()?,
             tree: names.key()?,
+            scope: names.key()?,
             guide: names.key()?,
             config,
         })
@@ -3812,6 +3703,7 @@ impl DynPlugin for BranchLinePlugin {
             self.lifecycle.erase(),
             self.session.erase(),
             self.tree.erase(),
+            self.scope.erase(),
             self.guide.erase(),
         ]
     }
@@ -3822,9 +3714,10 @@ impl DynPlugin for BranchLinePlugin {
             let _lifecycle = ctx.require_at(&self.lifecycle)?;
             let lifecycle = ctx.require_at(&self.lifecycle)?;
             let session = ctx.require_at(&self.session)?;
-            let tree = ctx.require_at(&self.tree)?;
+            let tree = Arc::downgrade(&ctx.require_at(&self.tree)?);
+            let scope = ctx.require_at(&self.scope)?;
             let guide = ctx.require_at(&self.guide)?;
-            let scope = GuideScope::Branch(lifecycle.branch_id().clone());
+            let guide_scope = GuideScope::Branch(lifecycle.branch_id().clone());
             for (markers, order, text) in [
                 (vec!["dim-branch-lines"], 40, ROSTER_ENTRY),
                 (
@@ -3835,7 +3728,7 @@ impl DynPlugin for BranchLinePlugin {
             ] {
                 guide.register(
                     ctx,
-                    scope.clone(),
+                    guide_scope.clone(),
                     GuideEntry {
                         markers: markers.into_iter().map(str::to_owned).collect(),
                         order,
@@ -3846,9 +3739,11 @@ impl DynPlugin for BranchLinePlugin {
             let line = Arc::new(BranchLine {
                 own: lifecycle.branch_id().clone(),
                 tree,
+                scope,
                 timeline: timeline.clone(),
                 config: self.config.clone(),
                 view: Mutex::new(LineView::default()),
+                cursors_rebuilt: AtomicBool::new(false),
                 wanted: Mutex::new(std::collections::VecDeque::new()),
                 changed: tokio::sync::Notify::new(),
                 stop: CancellationToken::new(),
@@ -3921,7 +3816,12 @@ impl DynPlugin for BranchLinePlugin {
 }
 pub struct BranchLine {
     own: String,
-    tree: Arc<TreeCommands>,
+    /// The tree this line's directory record and its owner-internal signals
+    /// come from: a weak handle, because the tree holds this line's scope.
+    tree: Weak<TimelineTree>,
+    /// This Session's own scope: writing to another line goes to that line's
+    /// owner by id (ADR 027 D1, D2).
+    scope: Arc<SessionScope>,
     /// The line's own Timeline, which a load writes through before the tree
     /// has registered the line.
     timeline: Arc<Timeline>,
@@ -3929,21 +3829,67 @@ pub struct BranchLine {
     /// closing sentence and the status notes' guidance blocks.
     config: BranchToolConfig,
     view: Mutex<LineView>,
+    /// Whether this generation rebuilt the cursors from the line's own facts.
+    cursors_rebuilt: AtomicBool,
     wanted: Mutex<std::collections::VecDeque<Decision>>,
     changed: tokio::sync::Notify,
     stop: CancellationToken,
 }
-#[service]
+/// What one line's own part publishes about itself: the role and parent its
+/// directory record gives it, whether its own end is committed, and where its
+/// latest read of each line stopped (design §5, §6).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BranchLineView {
+    pub role: LineRole,
+    pub parent: Option<String>,
+    /// The line committed its own `branch/end`: it takes no further writes.
+    pub ending: bool,
+    /// The `nextCursor` of the line's latest successful read of each line.
+    pub cursors: BTreeMap<String, u64>,
+}
+#[rutis::service]
 impl BranchLine {
-    /// The latest live block under `key`, read through the tree at the line's
-    /// published head.
+    /// This line's view of itself, as one value. The cursors are rebuilt from
+    /// the line's own facts the first time they are asked for in a generation,
+    /// so a reloaded part continues each read where the line stopped.
+    pub async fn view(&self) -> std::result::Result<BranchLineView, AgentError> {
+        self.rebuild_cursors().await?;
+        let view = self.view.lock().unwrap();
+        let Some(role) = view.role else {
+            drop(view);
+            let info = self
+                .tree()?
+                .line(self.own.clone())?
+                .info;
+            let role = match info.source {
+                None => LineRole::Main,
+                Some(BranchSource::Tool { .. }) => LineRole::Tool,
+                Some(BranchSource::Host { .. }) => LineRole::Host,
+                Some(BranchSource::User { .. }) => LineRole::User,
+            };
+            let mut view = self.view.lock().unwrap();
+            view.role = Some(role);
+            view.parent = info.parent;
+            return Ok(BranchLineView {
+                role,
+                parent: view.parent.clone(),
+                ending: view.ending,
+                cursors: view.cursors.clone(),
+            });
+        };
+        Ok(BranchLineView {
+            role,
+            parent: view.parent.clone(),
+            ending: view.ending,
+            cursors: view.cursors.clone(),
+        })
+    }
+    /// The latest live block under `key`, read at the line's published head.
     async fn block(&self, key: &str) -> Result<Option<(String, String, bool)>> {
         let reply = self
-            .tree
-            .query(
-                self.own.clone(),
-                self.block_query(key, self.tree.head(&self.own)),
-            )
+            .timeline
+            .query(self.block_query(key, Some(self.timeline.sequence())))
             .await?;
         Ok(block_row(key, reply))
     }
@@ -4006,7 +3952,7 @@ impl BranchLine {
         let mut query = TimelineQuery {
             scope: TimelineQueryScope::Branch,
             from: None,
-            through: self.tree.head(&self.own),
+            through: Some(self.timeline.sequence()),
             include_publishing: true,
             query: QuerySpec {
                 filter: Some(QueryFilter::And {
@@ -4054,11 +4000,7 @@ impl BranchLine {
             },
             page: None,
         };
-        let QueryOutput::Exists { exists } = self
-            .tree
-            .query(self.own.clone(), query.clone())
-            .await?
-            .result
+        let QueryOutput::Exists { exists } = self.timeline.query(query.clone()).await?.result
         else {
             unreachable!("parent input ownership")
         };
@@ -4089,11 +4031,7 @@ impl BranchLine {
             limit: NonZeroU64::MIN,
             after: None,
         });
-        let QueryOutput::Rows { rows } = self
-            .tree
-            .query(self.own.clone(), query.clone())
-            .await?
-            .result
+        let QueryOutput::Rows { rows } = self.timeline.query(query.clone()).await?.result
         else {
             unreachable!("parent handover")
         };
@@ -4117,7 +4055,7 @@ impl BranchLine {
         query.query.select = QuerySelect::Exists;
         query.query.pick = None;
         query.page = None;
-        let QueryOutput::Exists { exists } = self.tree.query(self.own.clone(), query).await?.result
+        let QueryOutput::Exists { exists } = self.timeline.query(query).await?.result
         else {
             unreachable!("handover interruption")
         };
@@ -4125,9 +4063,12 @@ impl BranchLine {
     }
     async fn roster_state(&self) -> Result<()> {
         let children = self
-            .tree
-            .list()
+            .tree()?
+            .directory()
+            .lines
             .into_iter()
+            .filter(|entry| entry.state != BranchDirectoryState::Ended)
+            .map(|entry| entry.info)
             .filter(|info| {
                 info.parent.as_deref() == Some(self.own.as_str())
                     && matches!(info.source, Some(BranchSource::Tool { .. }))
@@ -4135,14 +4076,12 @@ impl BranchLine {
             .collect::<Vec<_>>();
         if children.is_empty() && self.view.lock().unwrap().children.is_empty() {
             let reply = self
-                .tree
-                .query(
-                    self.own.clone(),
-                    TimelineQuery {
-                        scope: TimelineQueryScope::Branch,
-                        from: None,
-                        through: self.tree.head(&self.own),
-                        include_publishing: true,
+                .timeline
+                .query(TimelineQuery {
+                    scope: TimelineQueryScope::Branch,
+                    from: None,
+                    through: Some(self.timeline.sequence()),
+                    include_publishing: true,
                         query: QuerySpec {
                             filter: Some(QueryFilter::In {
                                 value: QueryOperand::Field {
@@ -4169,32 +4108,29 @@ impl BranchLine {
             }
             let at = child.create_anchor.expect("child creation position");
             let reply = self
-                .tree
-                .query(
-                    self.own.clone(),
-                    TimelineQuery {
-                        scope: TimelineQueryScope::Branch,
-                        from: Some(TimelinePosition {
-                            branch_id: self.own.clone(),
-                            sequence: at,
-                        }),
-                        through: Some(at),
-                        include_publishing: true,
-                        query: QuerySpec {
-                            filter: None,
-                            select: QuerySelect::Fields {
-                                fields: vec!["data.prompt".into()],
-                            },
-                            group_by: vec![],
-                            pick: None,
-                            order_by: vec![],
+                .timeline
+                .query(TimelineQuery {
+                    scope: TimelineQueryScope::Branch,
+                    from: Some(TimelinePosition {
+                        branch_id: self.own.clone(),
+                        sequence: at,
+                    }),
+                    through: Some(at),
+                    include_publishing: true,
+                    query: QuerySpec {
+                        filter: None,
+                        select: QuerySelect::Fields {
+                            fields: vec!["data.prompt".into()],
                         },
-                        page: Some(QueryPage {
-                            limit: NonZeroU64::MIN,
-                            after: None,
-                        }),
+                        group_by: vec![],
+                        pick: None,
+                        order_by: vec![],
                     },
-                )
+                    page: Some(QueryPage {
+                        limit: NonZeroU64::MIN,
+                        after: None,
+                    }),
+                })
                 .await?;
             let QueryOutput::Rows { rows } = reply.result else {
                 unreachable!("child purpose")
@@ -4363,12 +4299,8 @@ impl BranchLine {
             _ => None,
         }
     }
-    /// The line committed its own `branch/end`.
-    pub fn ending(&self) -> bool {
-        self.view.lock().unwrap().ending
-    }
     /// The `nextCursor` of the line's latest successful read of `target`.
-    pub async fn cursor(&self, target: &str) -> Result<Option<u64>> {
+    async fn cursor(&self, target: &str) -> Result<Option<u64>> {
         if let Some(cursor) = self.view.lock().unwrap().cursors.get(target).copied() {
             return Ok(Some(cursor));
         }
@@ -4426,7 +4358,7 @@ impl BranchLine {
         let mut query = TimelineQuery {
             scope: TimelineQueryScope::Branch,
             from: None,
-            through: self.tree.head(&self.own),
+            through: Some(self.timeline.sequence()),
             include_publishing: true,
             query: QuerySpec {
                 filter: Some(QueryFilter::And {
@@ -4455,7 +4387,7 @@ impl BranchLine {
                 after: None,
             }),
         };
-        let reply = self.tree.query(self.own.clone(), query.clone()).await?;
+        let reply = self.timeline.query(query.clone()).await?;
         let QueryOutput::Rows { rows } = reply.result else {
             unreachable!("read call identity")
         };
@@ -4493,7 +4425,7 @@ impl BranchLine {
                 "data.results[].result.structuredContent.nextCursor".into(),
             ],
         };
-        let reply = self.tree.query(self.own.clone(), query).await?;
+        let reply = self.timeline.query(query).await?;
         let QueryOutput::Rows { rows } = reply.result else {
             unreachable!("read cursor")
         };
@@ -4524,32 +4456,103 @@ impl BranchLine {
         }
         Ok(cursor)
     }
+    /// The tree that holds this line, or [`AgentError::Closed`] once it is
+    /// gone.
+    fn tree(&self) -> Result<Arc<TimelineTree>> {
+        self.tree
+            .upgrade()
+            .ok_or_else(|| AgentError::Closed("TimelineTree".into()))
+    }
+    /// The line's directory record, `None` before the tree registers it and
+    /// after it is gone.
+    fn line(&self) -> Option<BranchDirectoryEntry> {
+        self.tree().ok()?.line(self.own.clone()).ok()
+    }
+    /// Fills in the cursors a reloaded generation holds none of: the targets
+    /// this line read, each continuing where the line's own facts say its last
+    /// successful read stopped. Runs once per generation.
+    async fn rebuild_cursors(&self) -> Result<()> {
+        if self.cursors_rebuilt.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let through = self.timeline.sequence();
+        let mut targets = Vec::new();
+        if through > 0 {
+            let equal = |path: &str, value: serde_json::Value| QueryFilter::Compare {
+                left: QueryOperand::Field { path: path.into() },
+                comparison: QueryComparison::Eq,
+                right: QueryOperand::Value { value },
+            };
+            let reply = self
+                .timeline
+                .query(TimelineQuery {
+                    scope: TimelineQueryScope::Branch,
+                    from: None,
+                    through: Some(through),
+                    include_publishing: true,
+                    query: QuerySpec {
+                        filter: Some(QueryFilter::And {
+                            conditions: vec![
+                                equal("kind", "step/tool-use".into()),
+                                equal("data.call.name", "branch".into()),
+                                equal("data.call.input.action", "read".into()),
+                            ],
+                        }),
+                        select: QuerySelect::Fields {
+                            fields: vec!["data.call.input.branch".into()],
+                        },
+                        group_by: vec![],
+                        pick: None,
+                        order_by: vec![],
+                    },
+                    page: Some(QueryPage {
+                        limit: NonZeroU64::new(through).expect("a read page keeps one fact"),
+                        after: None,
+                    }),
+                })
+                .await?;
+            let QueryOutput::Rows { rows } = reply.result else {
+                unreachable!("read targets select rows")
+            };
+            for row in rows {
+                if let Some(QueryValue::Value {
+                    value: serde_json::Value::String(target),
+                }) = row.values.first()
+                {
+                    targets.push(target.clone());
+                }
+            }
+        }
+        targets.sort();
+        targets.dedup();
+        for target in targets {
+            self.cursor(&target).await?;
+        }
+        self.cursors_rebuilt.store(true, Ordering::Release);
+        Ok(())
+    }
     /// The sequence this line was cut from its parent at; 0 for main.
     fn branch_point(&self) -> u64 {
-        self.tree
-            .info(self.own.clone())
-            .ok()
-            .and_then(|info| info.branch_point)
+        self.line()
+            .and_then(|entry| entry.info.branch_point)
             .unwrap_or(0)
     }
     /// The sequence of the `branch/create` event on the parent that opened
     /// this line; every cut is at or below it.
     fn opened(&self) -> u64 {
-        self.tree
-            .info(self.own.clone())
-            .ok()
-            .and_then(|info| info.create_anchor)
+        self.line()
+            .and_then(|entry| entry.info.create_anchor)
             .unwrap_or(0)
     }
     /// The line's role and parent, from its directory record.
-    pub fn resolved(&self) -> Option<(LineRole, Option<String>)> {
+    fn resolved(&self) -> Option<(LineRole, Option<String>)> {
         {
             let view = self.view.lock().unwrap();
             if let Some(role) = view.role {
                 return Some((role, view.parent.clone()));
             }
         }
-        let info = self.tree.info(self.own.clone()).ok()?;
+        let info = self.line()?.info;
         let role = match info.source {
             None => LineRole::Main,
             Some(BranchSource::Tool { .. }) => LineRole::Tool,
@@ -4577,8 +4580,11 @@ impl BranchLine {
         let mut parent = self
             .resolved()
             .and_then(|(_, parent)| parent)
-            .and_then(|parent| self.tree.turn_ends(&parent));
-        let mut defaults = Some(self.tree.default_moves());
+            .and_then(|parent| self.tree().ok()?.turn_ends(&parent));
+        let mut defaults = self
+            .tree()
+            .ok()
+            .map(|tree| tree.default_moved.subscribe());
         loop {
             let next = self.wanted.lock().unwrap().pop_front();
             if let Some(decision) = next {
@@ -4588,7 +4594,7 @@ impl BranchLine {
                 let _ = self.write(decision).await;
                 continue;
             }
-            if let Some(change) = self.tree.next_move(&self.own) {
+            if let Some(change) = self.tree().ok().and_then(|tree| tree.next_move(&self.own)) {
                 let became_default = change.to == self.own;
                 let other = match became_default {
                     true => change.from.unwrap_or_else(|| ROOT_BRANCH_ID.into()),
@@ -4659,11 +4665,7 @@ impl BranchLine {
                 let Some(parent) = parent.filter(|_| role == LineRole::Tool) else {
                     return Ok(());
                 };
-                if self
-                    .tree
-                    .default_branch()
-                    .is_ok_and(|default| default == self.own)
-                {
+                if self.tree()?.directory().default == self.own {
                     return Ok(());
                 }
                 let needs_identity = self.view.lock().unwrap().identity.is_none();
@@ -4676,7 +4678,7 @@ impl BranchLine {
                 let query = TimelineQuery {
                     scope: TimelineQueryScope::Branch,
                     from: None,
-                    through: self.tree.head(&self.own),
+                    through: Some(self.timeline.sequence()),
                     include_publishing: true,
                     query: QuerySpec {
                         filter: Some(QueryFilter::And {
@@ -4761,7 +4763,7 @@ impl BranchLine {
                     }),
                 };
                 let QueryOutput::Rows { rows } =
-                    self.tree.query(self.own.clone(), query).await?.result
+                    self.timeline.query(query).await?.result
                 else {
                     unreachable!("current driving input")
                 };
@@ -4794,7 +4796,7 @@ impl BranchLine {
                     mode: Some(InputMode::Steer),
                     ..InputMessageData::default()
                 };
-                self.tree.input(parent, data).await.map(|_| ())
+                self.write_line(&parent, data).await.map(|_| ())
             }
             Decision::Moved {
                 became_default,
@@ -4807,7 +4809,7 @@ impl BranchLine {
                 let Some(parent) = parent.filter(|_| role != LineRole::Main) else {
                     return Ok(());
                 };
-                let Some(head) = self.tree.head(&parent) else {
+                let Some(head) = self.tree().ok().and_then(|tree| tree.head(&parent)) else {
                     return Ok(());
                 };
                 let cut = self.branch_point();
@@ -4834,7 +4836,7 @@ impl BranchLine {
                     }
                     (cursor.unwrap_or(cut), parent_from(&view, &parent, opened))
                 };
-                if !self.tree.activity_after(&parent, from, head).await? {
+                if !self.tree()?.activity_after(&parent, from, head).await? {
                     return Ok(());
                 }
                 let body = format!(
@@ -4857,7 +4859,7 @@ impl BranchLine {
                     mode: Some(InputMode::Append),
                     ..InputMessageData::default()
                 };
-                let written = self.tree.input(self.own.clone(), data).await?;
+                let written = self.write_own(data).await?;
                 let mut view = self.view.lock().unwrap();
                 if view.parent_input.as_deref() != Some(written.id.as_str()) {
                     // The live fold may not have seen this input yet; a trigger
@@ -4948,13 +4950,42 @@ impl BranchLine {
             }),
             ..InputMessageData::default()
         };
-        self.tree.input(self.own.clone(), data).await?;
+        self.write_own(data).await?;
         let mut view = self.view.lock().unwrap();
         if let Some((text, retired)) = roster {
             view.roster = Some((text, retired));
         }
         view.legacy = false;
         Ok(())
+    }
+    /// Appends validated input to this line through its own Timeline: the
+    /// write entrance of the line a part of it holds, refusing a line whose
+    /// own `branch/end` committed.
+    async fn write_own(&self, data: InputMessageData) -> Result<Arc<AgentEvent>> {
+        if self
+            .line()
+            .is_some_and(|entry| entry.state != BranchDirectoryState::Open)
+        {
+            return Err(AgentError::BranchEnded(self.own.clone()));
+        }
+        crate::branch_input::append_own(&self.timeline, data, Vec::new())
+    }
+    /// Writes `data` to another line of this Session: the line's own entrance
+    /// takes the write and decides its result (ADR 027 D1, D2).
+    async fn write_line(&self, line: &str, data: InputMessageData) -> Result<Arc<AgentEvent>> {
+        let arg = serde_json::to_value(&data)
+            .map_err(|error| AgentError::fault("BranchLine", error.to_string()))?;
+        let reply = self
+            .scope
+            .line_call(LineCall::new(line, "timelineContext", "input", vec![arg]))
+            .await
+            .map_err(|error| match error {
+                RouteError::NoLine { line, .. } => AgentError::BranchEnded(line),
+                error => AgentError::Closed(error.to_string()),
+            })?;
+        let write: InputWrite = serde_json::from_value(reply.unwrap_or_default())
+            .map_err(|error| AgentError::fault("BranchLine", error.to_string()))?;
+        Ok(write.event)
     }
 }
 impl BranchLine {
@@ -4963,8 +4994,8 @@ impl BranchLine {
     /// rendered block (design §12.1).
     async fn recorded_purpose(&self, parent: &str, at: u64) -> Result<String> {
         let reply = self
-            .tree
-            .query(
+            .tree()?
+            .read(
                 parent.to_owned(),
                 TimelineQuery {
                     scope: TimelineQueryScope::Branch,
@@ -5025,12 +5056,11 @@ impl BranchLine {
         if !receives_note(role) {
             return Ok(());
         }
-        let default = self.tree.default_branch()?;
+        let default = self.tree()?.directory().default;
         let (is_default, other) = match default == self.own {
             true => (
                 true,
-                self.tree
-                    .default_from()
+                self.tree()?.default_from()
                     .unwrap_or_else(|| ROOT_BRANCH_ID.into()),
             ),
             false => (false, default),
@@ -5107,7 +5137,7 @@ impl BranchLine {
         };
         // Once the line runs, input goes through the tree, which refuses it on
         // an ended line.
-        self.tree.input(self.own.clone(), data).await?;
+        self.write_own(data).await?;
         self.view.lock().unwrap().identity = Some((text, false));
         Ok(())
     }
@@ -5122,7 +5152,7 @@ impl BranchLine {
         let Some(parent) = parent else {
             return Ok(None);
         };
-        let Some(info) = self.tree.info(self.own.clone()).ok() else {
+        let Some(info) = self.line().map(|entry| entry.info) else {
             return Ok(None);
         };
         let Some(source) = info.source else {
@@ -5340,7 +5370,10 @@ fn first_line(purpose: &str) -> String {
 }
 
 struct BranchTool {
-    tree: Arc<TreeCommands>,
+    tree: Arc<TimelineTree>,
+    /// This Session's own scope: the calling line's view and the writes to
+    /// another line go to that line's owner by id (ADR 027 D1, D2).
+    scope: Arc<SessionScope>,
     /// The Session's cap on open tool lines (§6.1).
     max_open_lines: usize,
 }
@@ -5370,6 +5403,28 @@ struct BranchInput {
     after: Option<u64>,
     #[serde(default)]
     limit: Option<u64>,
+}
+/// The cancellation argument of a caller that has none: the returned callback
+/// never answers, so the creation it belongs to ends only when it completes.
+pub fn never_cancelled() -> Arc<dyn Fn() -> BoxFuture<'static, std::result::Result<(), Error>> + Send + Sync>
+{
+    Arc::new(|| Box::pin(async { std::future::pending().await }))
+}
+
+/// The caller's cancellation as the explicit argument a cross-language
+/// creation takes (C4's `cancelled`): the returned callback answers once the
+/// token is cancelled, and never inside a commit lock.
+fn capability_cancelled(
+    cancel: &CancellationToken,
+) -> Arc<dyn Fn() -> BoxFuture<'static, std::result::Result<(), Error>> + Send + Sync> {
+    let cancel = cancel.clone();
+    Arc::new(move || {
+        let cancel = cancel.clone();
+        Box::pin(async move {
+            cancel.cancelled().await;
+            Ok(())
+        })
+    })
 }
 fn refusal(code: &str, text: String) -> ToolResult {
     let mut output = ToolResult::error(text.clone());
@@ -5405,36 +5460,57 @@ impl BranchTool {
             }
         }
         let branch = self
-            .tree
-            .get(&context.branch_id)
-            .map_err(|error| HostError::failed(error.to_string()))?;
-        let line = branch
-            .service::<BranchLine>()
-            .map_err(|error| HostError::failed(error.to_string()))?;
-        let own = match line.resolved() {
-            Some((role, parent)) => OwnLine {
-                id: context.branch_id.clone(),
-                role,
-                parent,
-                ending: line.ending(),
-            },
-            None => {
-                return Err(HostError::failed(
-                    "the calling line has no directory record",
-                ));
-            }
+            .view(&context.branch_id)
+            .await?;
+        let own = OwnLine {
+            id: context.branch_id.clone(),
+            role: branch.role,
+            parent: branch.parent.clone(),
+            ending: branch.ending,
         };
         crate::context_policy::check_cancel(&cancel)?;
         match input.action.as_str() {
             "create" => self.create(input, &context, &call.id, cancel).await,
             "message" => self.message(&own, input).await,
-            "read" => self.read(&own, input, &line).await,
+            "read" => self.read(&own, input, &branch).await,
             "end" => tokio::select! {
                 result = self.end(&own, input, &context, &call.id) => result,
                 _ = cancel.cancelled() => Err(HostError::Cancelled("branch end cancelled".into())),
             },
             action => Err(invalid(format!("unknown action {action}"))),
         }
+    }
+    /// The calling line's own part, as one value read from that line.
+    async fn view(&self, line: &str) -> std::result::Result<BranchLineView, HostError> {
+        let reply = self
+            .scope
+            .line_call(LineCall::new(line, "branchLine", "view", vec![]))
+            .await
+            .map_err(|error| HostError::failed(error.to_string()))?;
+        serde_json::from_value(reply.unwrap_or_default())
+            .map_err(|error| HostError::failed(error.to_string()))
+    }
+    /// Sends `data` to another line: that line's own entrance takes the write
+    /// and decides its result (ADR 027 D1, D2).
+    async fn write_line(
+        &self,
+        line: &str,
+        data: InputMessageData,
+    ) -> std::result::Result<(), AgentError> {
+        let arg = serde_json::to_value(&data)
+            .map_err(|error| AgentError::fault("BranchTool", error.to_string()))?;
+        self.scope
+            .line_call(LineCall::new(line, "timelineContext", "input", vec![arg]))
+            .await
+            .map(|_| ())
+            .map_err(|error| match error {
+                RouteError::NoLine { line, .. } => AgentError::BranchEnded(line),
+                error => AgentError::Closed(error.to_string()),
+            })
+    }
+    /// The calling line's cut and its head.
+    fn line_record(&self, id: &str) -> Option<BranchDirectoryEntry> {
+        self.tree.line(id.to_owned()).ok()
     }
     /// Opens a tool line cut before this request's model start (design §11).
     async fn create(
@@ -5451,11 +5527,15 @@ impl BranchTool {
         let at = match input.at {
             Some(at) => at,
             None => {
-                let parent = self
-                    .tree
-                    .get(&context.branch_id)
-                    .map_err(|error| HostError::failed(error.to_string()))?;
-                let through = parent.sequence();
+                let through = self
+                    .line_record(&context.branch_id)
+                    .ok_or_else(|| {
+                        HostError::failed(format!(
+                            "the calling line {} has no directory record",
+                            context.branch_id
+                        ))
+                    })?
+                    .head;
                 let mut query = TimelineQuery {
                     scope: TimelineQueryScope::Branch,
                     from: None,
@@ -5496,8 +5576,9 @@ impl BranchTool {
                         after: None,
                     }),
                 };
-                let reply = parent
-                    .query(query.clone())
+                let reply = self
+                    .tree
+                    .read(context.branch_id.clone(), query.clone())
                     .await
                     .map_err(|error| HostError::failed(error.to_string()))?;
                 let QueryOutput::Rows { rows } = reply.result else {
@@ -5522,8 +5603,9 @@ impl BranchTool {
                     values: vec!["step/model-start".into()],
                 };
                 query.query.pick = Some(QueryPick::Last);
-                let reply = parent
-                    .query(query)
+                let reply = self
+                    .tree
+                    .read(context.branch_id.clone(), query)
                     .await
                     .map_err(|error| HostError::failed(error.to_string()))?;
                 let QueryOutput::Rows { rows } = reply.result else {
@@ -5542,26 +5624,28 @@ impl BranchTool {
         };
         let opened = self
             .tree
-            .open_tool_line(
-                context.branch_id.clone(),
-                at,
-                BranchOptions {
-                    prompt,
-                    source: BranchSource::Tool {
-                        turn_id: context.turn_id.clone(),
-                        request_id: context.request_id.clone(),
-                        call_id: call_id.into(),
+            .create(
+                CreateLine {
+                    parent: context.branch_id.clone(),
+                    at,
+                    options: BranchOptions {
+                        prompt,
+                        source: BranchSource::Tool {
+                            turn_id: context.turn_id.clone(),
+                            request_id: context.request_id.clone(),
+                            call_id: call_id.into(),
+                        },
                     },
+                    open: Some(ToolOpening {
+                        idle_notice: input.idle_notice == IdleNotice::Steer,
+                        max_open_lines: self.max_open_lines as u64,
+                    }),
                 },
-                cancel,
-                ToolOpen {
-                    idle_notice: input.idle_notice,
-                    max_open_lines: self.max_open_lines,
-                },
+                capability_cancelled(&cancel),
             )
             .await;
         match opened {
-            Ok(branch) => Ok(ToolResult::text(format!("Line created: {}", branch.id()))),
+            Ok(line) => Ok(ToolResult::text(format!("Line created: {line}"))),
             Err(AgentError::BranchRefused {
                 refusal: BranchRefusal::NotOpener,
                 ..
@@ -5612,8 +5696,8 @@ impl BranchTool {
             mode: Some(mode),
             ..InputMessageData::default()
         };
-        match self.tree.input(target.id.clone(), data).await {
-            Ok(_) => Ok(ToolResult::text(format!("Sent to {}.", target.id))),
+        match self.write_line(&target.id, data).await {
+            Ok(()) => Ok(ToolResult::text(format!("Sent to {}.", target.id))),
             Err(AgentError::BranchEnded(line)) => Ok(self.ended(&line)),
             Err(error) => Err(HostError::failed(error.to_string())),
         }
@@ -5623,7 +5707,7 @@ impl BranchTool {
         &self,
         own: &OwnLine,
         input: BranchInput,
-        line: &BranchLine,
+        line: &BranchLineView,
     ) -> std::result::Result<ToolResult, HostError> {
         let id = input
             .branch
@@ -5657,23 +5741,19 @@ impl BranchTool {
         let cut = match cut_from {
             true => self
                 .tree
-                .info(own.id.clone())
+                .line(own.id.clone())
                 .ok()
-                .and_then(|info| info.branch_point)
+                .and_then(|entry| entry.info.branch_point)
                 .unwrap_or(0),
             false => 0,
         };
         let after = match input.after {
             Some(after) => after.max(cut),
-            None => line
-                .cursor(&target.id)
-                .await
-                .map_err(|error| HostError::failed(error.to_string()))?
-                .unwrap_or(cut),
+            None => line.cursors.get(&target.id).copied().unwrap_or(cut),
         };
         let head = self
-            .tree
-            .head(&target.id)
+            .line_record(&target.id)
+            .map(|entry| entry.head)
             .ok_or_else(|| HostError::failed(format!("unknown line {}", target.id)))?;
         if after > head {
             return Err(HostError::failed(format!(
@@ -5684,9 +5764,9 @@ impl BranchTool {
         let next = self
             .tree
             .page_end(
-                &target.id,
+                target.id.clone(),
                 after,
-                NonZeroU64::new(limit as u64).unwrap(),
+                limit as u64,
                 head,
             )
             .await
@@ -5731,7 +5811,7 @@ impl BranchTool {
         };
         match self
             .tree
-            .end_with_final(own.id.clone(), source, Some(content))
+            .end(own.id.clone(), source, Some(content))
             .await
         {
             Ok(()) => Ok(ToolResult::text(format!(
@@ -5751,7 +5831,7 @@ impl BranchTool {
         }
     }
     fn line(&self, id: &str) -> Option<TimelineInfo> {
-        self.tree.info(id.to_string()).ok()
+        self.tree.line(id.to_owned()).ok().map(|entry| entry.info)
     }
     fn not_kin(&self) -> ToolResult {
         refusal(
@@ -5840,7 +5920,7 @@ enum LineRead {
 }
 
 async fn line_read_items(
-    tree: &TreeCommands,
+    tree: &TimelineTree,
     branch: &str,
     after: u64,
     through: u64,
@@ -5878,7 +5958,7 @@ async fn line_read_items(
     ];
     for (index, (kinds, fields)) in selections.into_iter().enumerate() {
         let reply = tree
-            .query(
+            .read(
                 branch.into(),
                 TimelineQuery {
                     scope: TimelineQueryScope::Branch,

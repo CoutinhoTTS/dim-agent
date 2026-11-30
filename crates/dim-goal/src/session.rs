@@ -10,7 +10,7 @@ use dim_agent_capabilities::{
     host::{HostFuture, ToolExecutionContext},
     methods::{Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, reply},
     prompt_guide::{GuideEntries, GuideEntry, GuideScope},
-    timeline_tree::TreeCommands,
+    timeline_tree::TimelineTree,
     tool_registry::{ToolContribution, ToolHandler, ToolRegistry},
 };
 use dim_agent_runtime::{Names, SessionScope, TimelineKey};
@@ -22,7 +22,7 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 pub struct GoalSession {
-    tree: Key<TreeCommands>,
+    tree: Key<TimelineTree>,
     tools: Key<ToolRegistry>,
     methods: Key<SessionMethods>,
     guide: Key<GuideEntries>,
@@ -117,7 +117,7 @@ impl DynPlugin for GoalSession {
                             let id = owner.branch_of(&params)?;
                             return tokio::select! {
                                 result = async {
-                                    match owner.tree.get(&id) {
+                                    match owner.tree.line(id.clone()) {
                                         Ok(_) => {
                                             let key = TimelineKey {
                                                 session_id: owner.identity.session_id().clone(),
@@ -125,7 +125,7 @@ impl DynPlugin for GoalSession {
                                             };
                                             owner.changes.current(&key).await
                                         }
-                                        Err(dim_agent_runtime::AgentError::BranchEnded(_)) => {
+                                        Err(dim_agent_runtime::AgentError::UnknownBranch(_)) => {
                                             crate::read::current(&owner.tree, &id, &cancel).await
                                         }
                                         Err(error) => Err(error),
@@ -144,7 +144,7 @@ impl DynPlugin for GoalSession {
 }
 
 struct Owner {
-    tree: Arc<TreeCommands>,
+    tree: Arc<TimelineTree>,
     identity: Arc<SessionScope>,
     changes: Changes,
 }
@@ -155,7 +155,7 @@ impl Owner {
     fn branch_of(&self, params: &Value) -> Result<String, RpcError> {
         match named_branch(params)? {
             Some(branch) => Ok(branch),
-            None => Ok(self.tree.default_branch()?),
+            None => Ok(self.tree.directory().default),
         }
     }
 
@@ -205,7 +205,7 @@ impl Owner {
         };
         // The branch is checked through the tree first, so a missing or ended
         // branch answers as it does to every other write.
-        self.tree.get(&branch).map_err(RpcError::from)?;
+        self.tree.line(branch.clone()).map_err(RpcError::from)?;
         let sequence = self
             .changes
             .change(

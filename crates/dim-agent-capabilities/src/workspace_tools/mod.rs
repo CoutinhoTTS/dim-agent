@@ -22,13 +22,13 @@ use crate::{
     host::{HostError, HostFuture, SessionFiles, ToolDriver, ToolExecutionContext, ToolHost},
     host_platform::{HostInfo, HostPlatform, OutputPageError},
     methods::{Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, params, reply},
-    timeline_tree::TreeCommands,
+    timeline_tree::TimelineTree,
     tool_registry::ToolConcurrency,
 };
 use background::BackgroundExecPlugin;
 use dim_agent_runtime::{
     AgentBuilder, CAPABILITY_RELOADING, CollaborationRole, Names, PartRegistry, PartScope,
-    SessionScope,
+    SessionScope, line_face,
 };
 use dim_agent_types::*;
 use file_reads::{FileReads, FileReadsPlugin};
@@ -158,7 +158,8 @@ pub(crate) struct WorkspaceTools {
     /// would finish after its result. Member asynchronous execution is a
     /// separate design.
     member: bool,
-    tree: Arc<TreeCommands>,
+    tree: Arc<TimelineTree>,
+    scope: Arc<SessionScope>,
     files: FileTools,
     /// Cancelled on unload: new calls settle as reloading, running ones stop.
     lifecycle: CancellationToken,
@@ -186,10 +187,6 @@ impl WorkspaceTools {
         if self.lifecycle.is_cancelled() {
             return Err(HostError::Cancelled(CAPABILITY_RELOADING.into()));
         }
-        let branch = self
-            .tree
-            .get(&context.branch_id)
-            .map_err(HostError::from_agent)?;
         let combined = self.lifecycle.child_token();
         let link = async {
             cancel.cancelled().await;
@@ -198,13 +195,25 @@ impl WorkspaceTools {
         };
         let work = async {
             if call.name == "exec" {
-                exec::execute(self, &branch, &call, &context, combined.clone()).await
+                let background = line_face::<background::BackgroundExec>(
+                    &self.scope,
+                    &context.branch_id,
+                )
+                
+                    .map_err(|error| HostError::from_agent(error.into()))?;
+                exec::execute(self, &background, &call, &context, combined.clone()).await
             } else if call.name == "exec_stop" {
-                exec::stop(&branch, &call, &combined).await
+                let background = line_face::<background::BackgroundExec>(
+                    &self.scope,
+                    &context.branch_id,
+                )
+                
+                    .map_err(|error| HostError::from_agent(error.into()))?;
+                exec::stop(&background, &call, &combined).await
             } else if FileTools::handles(&call.name) {
-                let reads = branch
-                    .service::<FileReads>()
-                    .map_err(HostError::from_agent)?;
+                let reads = line_face::<FileReads>(&self.scope, &context.branch_id)
+                    
+                    .map_err(|error| HostError::from_agent(error.into()))?;
                 self.files.execute(&call, &reads, combined.clone()).await
             } else {
                 Ok(ToolResult::error(format!("Unknown tool: {}", call.name)))
@@ -328,7 +337,7 @@ struct WorkspaceToolsPlugin {
     platform: Key<HostPlatform>,
     session_config: Key<SessionScope>,
     identity: Key<SessionScope>,
-    tree: Key<TreeCommands>,
+    tree: Key<TimelineTree>,
     methods: Key<SessionMethods>,
     /// The owner's one walked index, shared with `workspace.files.search`.
     mentions: Key<mentions::MentionIndex>,
@@ -422,6 +431,7 @@ impl DynPlugin for WorkspaceToolsPlugin {
                 platform,
                 host,
                 tree,
+                scope: identity.clone(),
                 lifecycle: CancellationToken::new(),
                 calls: TaskTracker::new(),
             });
@@ -499,7 +509,7 @@ impl DynPlugin for WorkspaceToolsPlugin {
                     Box::pin(async move { pending::finished(&tree, call.params, &cancel).await })
                 }),
             )?;
-            let tree = tools.tree.clone();
+            let scope = tools.scope.clone();
             methods.register(
                 ctx,
                 OUTPUT_METHOD,
@@ -509,7 +519,7 @@ impl DynPlugin for WorkspaceToolsPlugin {
                 ],
                 Arc::new(move |call, _, _| {
                     let MethodCall { method, params: value, .. } = call;
-                    let tree = tree.clone();
+                    let identity = scope.clone();
                     Box::pin(async move {
                         if method == PAGE_OUTPUT_METHOD {
                             #[derive(serde::Deserialize)]
@@ -534,10 +544,11 @@ impl DynPlugin for WorkspaceToolsPlugin {
                                 ));
                             }
                             let limit = limit.unwrap_or(OUTPUT_PAGE_BYTES);
-                            let page = tree
-                                .get(&branch_id)?
-                                .service::<background::BackgroundExec>()?
-                                .output_page(task_id, cursor.unwrap_or(0), limit)
+                            let page = line_face::<background::BackgroundExec>(
+                                &identity,
+                                &branch_id,
+                            )?
+                            .output_page(task_id, cursor.unwrap_or(0), limit)
                                 .await
                                 .map_err(|error| match error {
                                     OutputPageError::Unknown => RpcError::app(
@@ -575,9 +586,7 @@ impl DynPlugin for WorkspaceToolsPlugin {
                                 "sessionId, branchId and taskId must not be empty",
                             ));
                         }
-                        let text = tree
-                            .get(&branch_id)?
-                            .service::<background::BackgroundExec>()?
+                        let text = line_face::<background::BackgroundExec>(&identity, &branch_id)?
                             .output(task_id)
                             .await
                             .map_err(|error| match error {

@@ -3,7 +3,8 @@
 use crate::protocol::ApprovalDecision;
 use dim_agent_capabilities::approval::{Approval, ApprovalRespondError};
 use dim_agent_capabilities::methods::RpcError;
-use dim_agent_runtime::{AgentError, Session};
+use crate::session_tree::lines;
+use dim_agent_runtime::{AgentError, Session, session_line_face};
 use dim_agent_types::ApprovalRequestData;
 
 /// `approval.respond` on the approval capability of `branch_id`.
@@ -34,9 +35,10 @@ pub(crate) async fn respond(
 /// Replays the pending requests of every branch under each branch's
 /// Approval lock; see `Approval::replay` for the ordering it guarantees.
 pub(crate) fn replay(session: &Session, mut notify: impl FnMut(&str, &ApprovalRequestData)) {
-    for branch in session.branches() {
-        if let Ok(approval) = session.service::<Approval>(&branch.id) {
-            approval.replay(|request| notify(&branch.id, request));
+    for entry in lines(session).unwrap_or_default() {
+        let id = entry.id;
+        if let Ok(approval) = session_line_face::<Approval>(session, &id) {
+            approval.replay(|request| notify(&id, request));
         }
     }
 }

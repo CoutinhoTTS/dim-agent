@@ -11,14 +11,13 @@
 //! as TS only commits inputs of a running turn.
 use crate::{
     host::{CancelledFn, HostError, HostFuture, ToolExecutionContext, call_until_cancelled},
-    timeline_tree::TreeCommands,
     tool_registry::{ToolConcurrency, ToolContribution, ToolHandler, ToolRegistry, definition},
     workspace_tools::background::{WAKE_TASK_TAG, tagged},
 };
 use dim_agent_runtime::{
     AgentBuilder, CAPABILITY_RELOADING, Dispatcher, Names, QueryFilter, QueryOperand, QueryOutput,
-    QueryPage, QueryPick, QuerySelect, QuerySpec, QueryValue, Timeline, TimelineQuery,
-    TimelineQueryScope,
+    QueryPage, QueryPick, QuerySelect, QuerySpec, QueryValue, SessionScope, Timeline, TimelineQuery,
+    TimelineQueryScope, line_face,
 };
 use dim_agent_types::*;
 use rutis::Ctx;
@@ -388,7 +387,9 @@ fn wait_definition() -> ToolDefinition {
     definition
 }
 
-struct WaitTool(Arc<TreeCommands>);
+struct WaitTool {
+    scope: Arc<SessionScope>,
+}
 impl WaitTool {
     async fn run(
         &self,
@@ -419,11 +420,8 @@ impl WaitTool {
                 }
             },
         };
-        let wait = self
-            .0
-            .get(&context.branch_id)
-            .and_then(|branch| branch.service::<Wait>())
-            .map_err(HostError::from_agent)?;
+        let wait = line_face::<Wait>(&self.scope, &context.branch_id)
+            .map_err(|error| HostError::from_agent(error.into()))?;
         let result = match wait
             .arrival(
                 task_id.as_deref(),
@@ -480,13 +478,13 @@ impl ToolHandler for WaitTool {
 }
 
 pub struct WaitPlugin {
-    tree: Key<TreeCommands>,
+    scope: Key<SessionScope>,
     tools: Key<ToolRegistry>,
 }
 impl WaitPlugin {
     pub fn new(names: &Names<'_>) -> rutis::Result<Self> {
         Ok(Self {
-            tree: names.key()?,
+            scope: names.key()?,
             tools: names.key()?,
         })
     }
@@ -496,17 +494,17 @@ impl DynPlugin for WaitPlugin {
         "Wait"
     }
     fn injects(&self) -> Vec<TypeKey> {
-        vec![self.tree.erase(), self.tools.erase()]
+        vec![self.scope.erase(), self.tools.erase()]
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
-            let tree = ctx.require_at(&self.tree)?;
+            let scope = ctx.require_at(&self.scope)?;
             let tools = ctx.require_at(&self.tools)?;
             tools.register(
                 ctx,
                 ToolContribution {
                     definition: wait_definition(),
-                    handler: Arc::new(WaitTool(tree)),
+                    handler: Arc::new(WaitTool { scope }),
                 },
             )?;
             Ok(Effect::Done)

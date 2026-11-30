@@ -4,11 +4,11 @@ use crate::{
     agent_loop::AgentLoop,
     context_preparation::{ContextOpError, ContextPreparation},
     methods::{Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, params, reply},
-    timeline_tree::TreeCommands,
+    timeline_tree::TimelineTree,
 };
 use dim_agent_runtime::{
-    Branch, Names, QueryFilter, QueryOperand, QueryOutput, QueryPage, QuerySelect, QuerySpec,
-    QueryValue, TimelineQuery, TimelineQueryScope,
+    Names, QueryFilter, QueryOperand, QueryOutput, QueryPage, QuerySelect, QuerySpec, QueryValue,
+    SessionScope, Timeline, TimelineQuery, TimelineQueryScope, line_face,
 };
 use dim_agent_types::*;
 use rutis::Ctx;
@@ -20,13 +20,15 @@ use tokio_util::sync::CancellationToken;
 pub const NAMESPACE: &str = "session.context";
 
 pub struct ContextMethodsPlugin {
-    tree: Key<TreeCommands>,
+    tree: Key<TimelineTree>,
+    scope: Key<SessionScope>,
     methods: Key<SessionMethods>,
 }
 impl ContextMethodsPlugin {
     pub fn new(names: &Names<'_>) -> rutis::Result<Self> {
         Ok(Self {
             tree: names.key()?,
+            scope: names.key()?,
             methods: names.key()?,
         })
     }
@@ -36,11 +38,12 @@ impl DynPlugin for ContextMethodsPlugin {
         "ContextMethods"
     }
     fn injects(&self) -> Vec<TypeKey> {
-        vec![self.tree.erase(), self.methods.erase()]
+        vec![self.tree.erase(), self.scope.erase(), self.methods.erase()]
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let tree = ctx.require_at(&self.tree)?;
+            let scope = ctx.require_at(&self.scope)?;
             let methods = ctx.require_at(&self.methods)?;
             methods.register(
                 ctx,
@@ -56,6 +59,7 @@ impl DynPlugin for ContextMethodsPlugin {
                         ..
                     } = call;
                     let tree = tree.clone();
+                    let scope = scope.clone();
                     Box::pin(async move {
                         #[derive(serde::Deserialize)]
                         #[serde(rename_all = "camelCase")]
@@ -63,10 +67,11 @@ impl DynPlugin for ContextMethodsPlugin {
                             branch_id: String,
                         }
                         let Params { branch_id } = params(value)?;
-                        let branch = tree.get(&branch_id)?;
                         match method.as_str() {
-                            "session.context.compact" => compact(&branch, &cancel).await,
-                            _ => usage(&branch, cancel).await,
+                            "session.context.compact" => {
+                                compact(&tree, &scope, &branch_id, &cancel).await
+                            }
+                            _ => usage(&scope, &branch_id, cancel).await,
                         }
                     })
                 }),
@@ -77,20 +82,27 @@ impl DynPlugin for ContextMethodsPlugin {
 }
 /// Writes `context/compact`, or joins the outstanding command, and waits for
 /// the result that carries that command.
-async fn compact(branch: &Branch, cancel: &CancellationToken) -> Result<Value, RpcError> {
-    let command = branch.service::<AgentLoop>()?.compact()?;
-    let publication = branch.publication();
+async fn compact(
+    tree: &TimelineTree,
+    scope: &SessionScope,
+    branch_id: &str,
+    cancel: &CancellationToken,
+) -> Result<Value, RpcError> {
+    let command = line_face::<AgentLoop>(scope, branch_id)?.compact()?;
+    let publication = line_face::<Timeline>(scope, branch_id)?;
     let mut watch = publication.watch();
     let mut after = command;
     loop {
         let head = watch.borrow_and_update().0;
         if head > after {
-            let result = branch
-                .query(TimelineQuery {
+            let result = tree
+                .read(
+                    branch_id.to_owned(),
+                    TimelineQuery {
                     scope: TimelineQueryScope::Branch,
                     include_publishing: false,
                     from: Some(TimelinePosition {
-                        branch_id: branch.id().into(),
+                        branch_id: branch_id.to_owned(),
                         sequence: after + 1,
                     }),
                     through: Some(head),
@@ -127,7 +139,8 @@ async fn compact(branch: &Branch, cancel: &CancellationToken) -> Result<Value, R
                         limit: NonZeroU64::MIN,
                         after: None,
                     }),
-                })
+                },
+                )
                 .await?;
             let QueryOutput::Rows { rows } = result.result else {
                 unreachable!("field selection returns rows")
@@ -190,8 +203,15 @@ async fn compact(branch: &Branch, cancel: &CancellationToken) -> Result<Value, R
     }
 }
 
-async fn usage(branch: &Branch, cancel: CancellationToken) -> Result<Value, RpcError> {
-    match branch.service::<ContextPreparation>()?.usage(cancel).await {
+async fn usage(
+    scope: &SessionScope,
+    branch_id: &str,
+    cancel: CancellationToken,
+) -> Result<Value, RpcError> {
+    match line_face::<ContextPreparation>(scope, branch_id)?
+        .usage(cancel)
+        .await
+    {
         Ok(usage) => reply(usage),
         Err(ContextOpError::NotReady) => Err(RpcError::app(
             -32000,

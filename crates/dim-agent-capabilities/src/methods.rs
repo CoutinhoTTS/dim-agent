@@ -154,6 +154,12 @@ impl RpcError {
         }
     }
 }
+impl From<dim_agent_runtime::RouteError> for RpcError {
+    fn from(error: dim_agent_runtime::RouteError) -> Self {
+        RpcError::from(AgentError::from(error))
+    }
+}
+
 impl From<AgentError> for RpcError {
     fn from(error: AgentError) -> Self {
         // A capability's refusal reaches its caller as `Framework` when a

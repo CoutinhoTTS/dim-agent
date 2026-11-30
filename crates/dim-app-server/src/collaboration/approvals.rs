@@ -1,4 +1,5 @@
 use super::*;
+use dim_agent_runtime::line_face;
 use dim_agent_capabilities::{
     approval::{Approval, ApprovalRespondError},
     input_queue::InputQueue,
@@ -394,11 +395,7 @@ impl CollaborationSession {
         let branch_id = branch_id.to_owned();
         let approval_id = approval_id.to_owned();
         tasks.spawn(async move {
-            if let Ok(approval) = owner
-                .tree
-                .get(&branch_id)
-                .and_then(|branch| branch.service::<Approval>())
-            {
+            if let Ok(approval) = line_face::<Approval>(&owner.scope, &branch_id) {
                 let _ = approval.respond(&approval_id, ApprovalDecision::Deny).await;
             }
         });
@@ -463,8 +460,7 @@ impl CollaborationSession {
             },
         );
         self.deny_member(&route.descriptor).await;
-        if let Ok(branch) = self.tree.get(branch_id)
-            && let Ok(queue) = branch.service::<InputQueue>()
+        if let Ok(queue) = line_face::<InputQueue>(&self.scope, branch_id)
             && let Err(error) = queue
                 .withdraw(InputWithdrawData {
                     input_id: route.input_id.clone(),
@@ -472,7 +468,6 @@ impl CollaborationSession {
                     steer: None,
                 })
                 .await
-            && !branch.is_closing()
         {
             dispatcher.fail(error);
         }
@@ -534,9 +529,7 @@ impl CollaborationSession {
                 let branch_id = branch_id.to_owned();
                 let input_id = event.id.clone();
                 tasks.spawn(async move {
-                    if let Ok(branch) = owner.tree.get(&branch_id)
-                        && let Ok(queue) = branch.service::<InputQueue>()
-                    {
+                    if let Ok(queue) = line_face::<InputQueue>(&owner.scope, &branch_id) {
                         let _ = queue
                             .withdraw(InputWithdrawData {
                                 input_id,
@@ -687,17 +680,16 @@ impl CollaborationSession {
         if p.branch_id.is_empty() || p.request_id.is_empty() {
             return Err(RpcError::invalid("Approval identity must not be empty"));
         }
-        let branch = match self.tree.get(&p.branch_id) {
-            Ok(branch) => branch,
-            Err(
-                AgentError::UnknownBranch(_) | AgentError::BranchEnded(_) | AgentError::Closed(_),
-            ) => return Ok(MemberApprovalDetail::Ended),
+        let approval = match line_face::<Approval>(&self.scope, &p.branch_id) {
+            Ok(approval) => approval,
+            Err(RouteError::NoLine { .. } | RouteError::SessionClosing(_)) => {
+                return Ok(MemberApprovalDetail::Ended);
+            }
             Err(error) => return Err(error.into()),
         };
-        if branch.is_closing() {
+        if self.tree.line(p.branch_id.clone()).is_err() {
             return Ok(MemberApprovalDetail::Ended);
         }
-        let approval = branch.service::<Approval>()?;
         let mut id = None;
         approval.replay(|request| {
             if request.approval_id == p.request_id && request.call.name == MEMBER_APPROVAL_ALLOW {

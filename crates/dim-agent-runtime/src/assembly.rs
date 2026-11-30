@@ -1183,7 +1183,7 @@ impl SessionAssembly {
         let loaded = self.loaded().ok()?;
         let tree = loaded
             .ctx
-            .get_at::<dyn TimelineTreeControl>(&loaded.scope.key::<dyn TimelineTreeControl>())?;
+            .get_at::<dyn TimelineLifecycle>(&loaded.scope.key::<dyn TimelineLifecycle>())?;
         Some(tree.published(id).ok()?.0)
     }
 
@@ -1871,7 +1871,7 @@ pub(crate) fn loader_error(error: rutis_loader::LoaderError) -> AgentError {
 pub(crate) struct BuiltSession {
     pub owner: Arc<SessionAssembly>,
     pub view: FiberView,
-    pub tree: Arc<dyn TimelineTreeControl>,
+    pub tree: Arc<dyn TimelineLifecycle>,
 }
 
 pub(crate) enum SessionInitialization {
@@ -1968,9 +1968,9 @@ pub(crate) async fn build_session(
                 .collect(),
         });
         *owner.loaded.lock().unwrap() = Some(session.clone());
-        let tree = required::<dyn TimelineTreeControl>(
+        let tree = required::<dyn TimelineLifecycle>(
             &session.ctx,
-            session.scope.key::<dyn TimelineTreeControl>(),
+            session.scope.key::<dyn TimelineLifecycle>(),
         )?;
         let phase = match &initialization {
             SessionInitialization::Prepared(_) | SessionInitialization::Restore(_) => {
@@ -1982,7 +1982,7 @@ pub(crate) async fn build_session(
             match initialization {
                 SessionInitialization::Prepared(branches)
                 | SessionInitialization::Restore(branches) => tree.restore(branches).await,
-                SessionInitialization::New => tree.create_main().await.map(|_| ()),
+                SessionInitialization::New => tree.create_main().await,
             }
         };
         tokio::pin!(initialize);

@@ -1,3 +1,4 @@
+use crate::session_tree::{default_line, ended_head};
 use crate::{
     ProcessActivity, ProcessHold, ServerConfig,
     protocol::{AgentInfo, CreateWorktree, SessionAttention, SessionOrigin},
@@ -655,7 +656,7 @@ fn held_line(
 ) -> dim_agent_runtime::Result<dim_agent_runtime::Line> {
     routed.line(line).map_err(|error| match error {
         dim_agent_runtime::RouteError::NoLine { line, .. } => {
-            if routed.session().ended_head(&line).is_some() {
+            if ended_head(routed.session(), &line).unwrap_or(None).is_some() {
                 AgentError::BranchEnded(line)
             } else {
                 AgentError::UnknownBranch(line)
@@ -720,10 +721,37 @@ async fn ended_page(
     limit: usize,
     through: u64,
 ) -> dim_agent_runtime::Result<Vec<Arc<dim_agent_types::AgentEvent>>> {
-    session
-        .session_service::<dim_agent_capabilities::timeline_tree::TreeCommands>()?
-        .page(branch.to_owned(), after, limit, through)
-        .await
+    let events = session
+        .session_service::<dim_agent_capabilities::timeline_tree::TimelineTree>()?
+        .read(
+            branch.to_owned(),
+            TimelineQuery {
+                scope: TimelineQueryScope::Branch,
+                include_publishing: false,
+                from: Some(TimelinePosition {
+                    branch_id: branch.into(),
+                    sequence: after.saturating_add(1),
+                }),
+                through: Some(through),
+                query: QuerySpec {
+                    filter: None,
+                    select: QuerySelect::Events,
+                    group_by: vec![],
+                    pick: None,
+                    order_by: vec![],
+                },
+                page: Some(QueryPage {
+                    limit: std::num::NonZeroU64::new(limit as u64)
+                        .unwrap_or(std::num::NonZeroU64::MIN),
+                    after: None,
+                }),
+            },
+        )
+        .await?;
+    let dim_agent_runtime::QueryOutput::Events { events } = events.result else {
+        unreachable!("an event read answers events")
+    };
+    Ok(events.into_iter().map(|row| row.event).collect())
 }
 
 /// The facts after `after` a page asks for, up to `limit`.
@@ -1160,9 +1188,9 @@ impl AgentIndex {
         // The line is selected once: a line the user ended, one that leaves
         // the tree before the selection, and one that ends during the read are
         // all served from the archive at the fixed cutoff ([#2227]).
-        let line = match session.ended_head(branch) {
-            Some(_) => None,
-            None => self.line(id, branch).ok(),
+        let line = match ended_head(&session, branch) {
+            Ok(Some(_)) => None,
+            _ => self.line(id, branch).ok(),
         };
         let Some(line) = line else {
             return ended_page(&session, branch, after, limit, through).await;
@@ -1456,9 +1484,10 @@ impl AgentIndex {
             // stores it, so loading or unloading never changes it; the
             // running state follows the line the conversation is on
             // (design §14, §15).
-            match session.default_branch().and_then(|default| {
+            match default_line(&session).and_then(|default| {
                 self.line(&summary.session.session_id, &default)
                     .and_then(|line| line.context().state())
+                    .map_err(|error| AgentError::from(error))
             }) {
                 Ok(state) => summary.session.running = state.running,
                 Err(_) if session.is_unloading() => {}
@@ -1569,7 +1598,7 @@ impl AgentIndex {
         // The running state and the cursor report the line the Session's
         // conversation is on, read once; the record's own sequence stays the
         // root's (design §14, §15).
-        let default = session.default_branch()?;
+        let default = default_line(&session)?;
         let line = self.line(session.id(), &default)?;
         Ok(crate::protocol::SessionRecord {
             info: crate::protocol::SessionInfo {
@@ -2465,10 +2494,11 @@ impl AgentIndex {
             check_configuration(session, &config, &line, expected).await?;
         }
         if let Some((provider, scope)) = scope {
-            let (adopted, _) = session
-                .session_service::<dim_agent_capabilities::timeline_tree::TreeCommands>()?
+            let adopted = session
+                .session_service::<dim_agent_capabilities::timeline_tree::TimelineTree>()?
                 .adopted_configuration(ROOT_BRANCH_ID.into(), Some(at))
-                .await?;
+                .await?
+                .configuration;
             let (provider_id, metadata) = match &adopted {
                 Some(adopted) => (&adopted.provider_id, adopted.metadata.as_ref()),
                 None => (&config.model.provider_id, config.model.metadata.as_ref()),

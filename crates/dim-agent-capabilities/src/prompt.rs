@@ -1075,6 +1075,12 @@ impl Prompt {
     /// and the caller answers the line from the tree at its published cutoff
     /// instead of letting this read replay sources or wait for a write the
     /// close may hold back.
+    /// The configuration this line runs with as its own Prompt fold holds
+    /// it: the one a profile read reports, without a history read.
+    pub fn snapshot(&self) -> crate::prompt_state::PromptSnapshot {
+        self.snapshot.get()
+    }
+
     pub async fn adopted_configuration(&self) -> Result<(Option<ModelConfiguration>, u64)> {
         let captured = self.timeline.committed();
         #[cfg(feature = "testing")]

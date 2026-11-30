@@ -5,14 +5,16 @@ mod recovery;
 use crate::{
     host::HostFuture,
     methods::{Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, params, reply},
-    timeline_tree::TreeCommands,
+    timeline_tree::TimelineTree,
 };
 use dim_agent_runtime::{
-    AgentError, Dispatcher, InputSnapshot, Names, Registrations, Result, StateCell, Timeline,
+    AgentError, Dispatcher, InputSnapshot, Names, Registrations, Result, SessionScope, StateCell,
+    Timeline, TimelineContext, line_face,
 };
 use dim_agent_types::*;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use rutis::{Ctx, Error};
+use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
@@ -26,7 +28,7 @@ enum Decision {
     Delete(String, Option<InputMessageData>),
 }
 /// InputQueue's answer to one `input/withdraw`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "camelCase")]
 pub enum Withdrawal {
     /// The input was held: `input/deleted` at this sequence, never applied.
@@ -36,6 +38,13 @@ pub enum Withdrawal {
 }
 
 type WithdrawalAnswer = (Withdrawal, Option<Arc<AgentEvent>>);
+/// A committed withdrawal, and the input its `steer` wrote in the same commit.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WithdrawalOutcome {
+    pub withdrawal: Withdrawal,
+    pub replacement: Option<Arc<AgentEvent>>,
+}
 
 /// One committed input until Loop consumes it.
 struct Entry {
@@ -230,7 +239,7 @@ impl InputQueue {
         }
         self.withdraw_checked(command)
             .await
-            .map(|(answer, _)| answer)
+            .map(|outcome| outcome.withdrawal)
     }
 
     fn publish(&self, through: u64, queued: usize) {
@@ -290,7 +299,14 @@ impl InputQueue {
     /// A Steer result is committed; callers confirm publication before exposing a receipt.
     /// Plain withdrawals wait for publication here.
     #[service(skip)]
-    pub async fn withdraw_checked(&self, command: InputWithdrawData) -> Result<WithdrawalAnswer> {
+    pub async fn withdraw_checked(&self, command: InputWithdrawData) -> Result<WithdrawalOutcome> {
+        let (withdrawal, replacement) = self.withdraw_commit(command).await?;
+        Ok(WithdrawalOutcome {
+            withdrawal,
+            replacement,
+        })
+    }
+    async fn withdraw_commit(&self, command: InputWithdrawData) -> Result<WithdrawalAnswer> {
         command
             .validate_external()
             .map_err(|reason| AgentError::InvalidInput(reason.into()))?;
@@ -618,7 +634,8 @@ struct WithdrawParams {
 /// the branch's InputQueue, so Rpc names no owning service.
 pub struct InputMethodsPlugin {
     session: rutis::host::InstanceId,
-    tree: Key<TreeCommands>,
+    tree: Key<TimelineTree>,
+    scope: Key<SessionScope>,
     methods: Key<SessionMethods>,
     checks: Key<SubmitChecks>,
 }
@@ -627,6 +644,7 @@ impl InputMethodsPlugin {
         Ok(Self {
             session: names.instance(dim_agent_runtime::SESSION_GROUP)?,
             tree: names.key()?,
+            scope: names.key()?,
             methods: names.key()?,
             checks: names.key()?,
         })
@@ -637,11 +655,12 @@ impl DynPlugin for InputMethodsPlugin {
         "InputMethods"
     }
     fn injects(&self) -> Vec<TypeKey> {
-        vec![self.tree.erase(), self.methods.erase()]
+        vec![self.tree.erase(), self.scope.erase(), self.methods.erase()]
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let tree = ctx.require_at(&self.tree)?;
+            let scope = ctx.require_at(&self.scope)?;
             let methods = ctx.require_at(&self.methods)?;
             let checks = Arc::new(SubmitChecks::default());
             ctx.provide_at(self.checks.clone(), checks.clone())?;
@@ -659,14 +678,14 @@ impl DynPlugin for InputMethodsPlugin {
                 Arc::new(move |call, cancel, _| {
                     let MethodCall { method, params: value, .. } = call;
                     let tree = tree.clone();
+                    let scope = scope.clone();
                     let checks = checks.clone();
                     Box::pin(async move {
                         if method == "session.input.pending" {
                             return pending::read(&tree, value, &cancel).await;
                         }
                         let p: WithdrawParams = params(value)?;
-                        let branch = tree.get(&p.branch_id)?;
-                        let queue = branch.service::<InputQueue>()?;
+                        let queue = line_face::<InputQueue>(&scope, &p.branch_id)?;
                         let mut steer = p.steer.map(|user| InputMessageData {
                             user: Some(user),
                             mode: Some(InputMode::Steer),
@@ -712,7 +731,7 @@ impl DynPlugin for InputMethodsPlugin {
                                 }
                             }
                         }
-                        let (answer, replacement) = queue
+                        let outcome = queue
                             .withdraw_checked(
                                 InputWithdrawData {
                                     input_id: p.input_id,
@@ -721,19 +740,25 @@ impl DynPlugin for InputMethodsPlugin {
                                 },
                             )
                             .await?;
-                        let mut result = match answer {
+                        let replacement = outcome.replacement;
+                        let mut result = match outcome.withdrawal {
                             Withdrawal::Deleted { sequence } => {
                                 if replacement.is_some() {
-                                    let publication = branch.publication();
-                                    let mut progress = publication.watch();
+                                    let line = &p.branch_id;
+                                    let confirmed = async {
+                                        line_face::<TimelineContext>(&scope, line)?
+                                            .wait_published(sequence)
+                                            .await
+                                            .map_err(RpcError::from)
+                                    };
                                     tokio::select! {
-                                        _ = progress.wait_for(
-                                            |&(published, closed)| published >= sequence || closed,
-                                        ) => {}
+                                        result = confirmed => {
+                                            if result.is_err() { /* answered below */ }
+                                        }
                                         _ = cancel.cancelled() =>
                                             return Err(RpcError::interrupted()),
                                     }
-                                    if publication.sequence() < sequence {
+                                    if line_face::<Timeline>(&scope, line)?.sequence() < sequence {
                                         return Err(RpcError::app(
                                             -32000,
                                             "publication_unknown",
