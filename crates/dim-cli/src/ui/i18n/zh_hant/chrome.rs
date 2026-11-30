@@ -466,6 +466,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "An attachment is still being prepared; wait or cancel it before switching computers." => {
             "附件仍在準備中；請等待或取消後再切換電腦。"
         }
+        "Two drafts are still here; clear one before opening the command palette." => {
+            "仍有兩份草稿；請先清空一份再開啟命令面板。"
+        }
         "Sessions · This workspace" => "工作階段 · 目前工作區",
         "Sessions · This repository" => "工作階段 · 目前儲存庫",
         "Sessions · All workspaces" => "工作階段 · 所有工作區",

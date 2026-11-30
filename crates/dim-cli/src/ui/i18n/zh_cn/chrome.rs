@@ -526,6 +526,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "An attachment is still being prepared; wait or cancel it before switching computers." => {
             "附件仍在准备中；请等待或取消后再切换电脑。"
         }
+        "Two drafts are still here; clear one before opening the command palette." => {
+            "仍有两份草稿；请先清空一份再打开命令面板。"
+        }
         "Sessions · This workspace" => "会话 · 当前工作区",
         "Sessions · This repository" => "会话 · 当前仓库",
         "Sessions · All workspaces" => "会话 · 所有工作区",

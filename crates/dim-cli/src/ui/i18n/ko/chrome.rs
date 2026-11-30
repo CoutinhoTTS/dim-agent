@@ -470,6 +470,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "An attachment is still being prepared; wait or cancel it before switching computers." => {
             "첨부 파일을 준비하는 중입니다. 컴퓨터를 전환하기 전에 기다리거나 취소하세요."
         }
+        "Two drafts are still here; clear one before opening the command palette." => {
+            "아직 초안이 두 개 있습니다. 명령 팔레트를 열기 전에 하나를 지우세요."
+        }
         "Sessions · This workspace" => "세션 · 이 워크스페이스",
         "Sessions · This repository" => "세션 · 이 저장소",
         "Sessions · All workspaces" => "세션 · 모든 워크스페이스",

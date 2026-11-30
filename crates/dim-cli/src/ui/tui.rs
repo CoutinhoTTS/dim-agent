@@ -2085,6 +2085,12 @@ impl App {
     /// Opens the command palette on the draft it replaces; the draft comes
     /// back when command entry ends ([`Self::handle`]).
     fn open_palette(&mut self) {
+        if self.palette_stash.is_some() && self.composer.has_draft() {
+            self.set_notice(t(
+                "Two drafts are still here; clear one before opening the command palette.",
+            ));
+            return;
+        }
         self.palette_return = None;
         self.pending_menu_return = None;
         if let Some(draft) = self.composer.take_draft() {
@@ -22740,6 +22746,14 @@ mod tests {
         assert_eq!(app.composer.text(), "first draft");
         assert!(app.palette_stash.is_some());
         assert!(app.palette_return.is_none());
+        app.open_palette();
+        assert_eq!(app.composer.text(), "first draft");
+        assert!(app.palette_stash.is_some());
+        assert!(
+            app.notice
+                .as_ref()
+                .is_some_and(|(text, _)| text.contains("Two drafts"))
+        );
     }
 
     #[test]

@@ -534,6 +534,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "An attachment is still being prepared; wait or cancel it before switching computers." => {
             "Todavía se está preparando un archivo adjunto; espera o cancela antes de cambiar de equipo."
         }
+        "Two drafts are still here; clear one before opening the command palette." => {
+            "Todavía hay dos borradores; borra uno antes de abrir la paleta de comandos."
+        }
         "Sessions · This workspace" => "Sesiones · Este espacio de trabajo",
         "Sessions · This repository" => "Sesiones · Este repositorio",
         "Sessions · All workspaces" => "Sesiones · Todos los espacios de trabajo",
