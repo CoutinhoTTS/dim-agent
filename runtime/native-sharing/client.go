@@ -212,6 +212,10 @@ func dialLAN(ctx context.Context, deadline time.Time, dir string, routes []strin
 		if err == nil {
 			return lan, info, address, nil
 		}
+		var refusal admissionRefusal
+		if errors.As(err, &refusal) {
+			return nil, targetInfo{}, "", err
+		}
 		failures = append(failures, err)
 	}
 	return nil, targetInfo{}, "", errors.Join(failures...)

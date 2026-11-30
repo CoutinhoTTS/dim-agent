@@ -68,12 +68,21 @@ type rowStatus struct {
 	LastError    string `json:"lastError"`
 }
 
-func admissionFailure(reason string) error {
-	switch reason {
-	case "revoked", "certificate-rejected", "admission-denied":
-		return fmt.Errorf("%w: %s", errCredential, reason)
+type admissionRefusal string
+
+func (r admissionRefusal) Error() string {
+	if r.Unwrap() != nil {
+		return errCredential.Error() + ": " + string(r)
+	}
+	return "LAN admission: " + string(r)
+}
+
+func (r admissionRefusal) Unwrap() error {
+	switch r {
+	case "revoked", "admission-denied":
+		return errCredential
 	default:
-		return fmt.Errorf("LAN admission: %s", reason)
+		return nil
 	}
 }
 
@@ -92,7 +101,7 @@ func (h *linkHost) waitForTerminal(ctx context.Context, dir string) (targetInfo,
 		return targetInfo{}, err
 	}
 	if decision.Error != "" {
-		return targetInfo{}, admissionFailure(decision.Error)
+		return targetInfo{}, admissionRefusal(decision.Error)
 	}
 	if err := h.active(ctx); err != nil {
 		return targetInfo{}, err
@@ -194,7 +203,7 @@ func mountLAN(ctx, startup context.Context, dir, name, provider string, link lin
 		<-h.done
 
 		if state.LastError == "certificate-rejected" || state.LastError == "admission-denied" || state.LastError == "revoked" {
-			return nil, admissionFailure(state.LastError)
+			return nil, fmt.Errorf("%w: %s", errCredential, state.LastError)
 		}
 		if state.LastError == "pin-mismatch" {
 			return nil, errPinMismatch
@@ -345,14 +354,14 @@ func connectLAN(ctx, startup context.Context, dir, address string, cfg terminalS
 	if err != nil {
 		return nil, targetInfo{}, err
 	}
+	defer entry.close()
 	var reply enrollmentReply
 	err = entry.waitFile(startup, filepath.Join(attempt, "reply.json"), &reply)
-	entry.close()
 	if err != nil {
 		return nil, targetInfo{}, err
 	}
 	if reply.Error != "" {
-		return nil, targetInfo{}, admissionFailure(reply.Error)
+		return nil, targetInfo{}, admissionRefusal(reply.Error)
 	}
 	if reply.Port <= 0 || reply.Port > 65535 {
 		return nil, targetInfo{}, errors.New("invalid LAN service port")
@@ -377,7 +386,7 @@ func connectLAN(ctx, startup context.Context, dir, address string, cfg terminalS
 			return nil, targetInfo{}, fmt.Errorf("%w: %v", errCredential, err)
 		}
 		if !bytes.Equal(previous.RawSubjectPublicKeyInfo, current.RawSubjectPublicKeyInfo) {
-			return nil, targetInfo{}, fmt.Errorf("%w: revoked", errCredential)
+			return nil, targetInfo{}, admissionRefusal("revoked")
 		}
 	}
 	if err = cert.validate(); err != nil {
@@ -390,12 +399,26 @@ func connectLAN(ctx, startup context.Context, dir, address string, cfg terminalS
 	dataConfig := linkConfig{tlsFiles: files, Host: host, Port: reply.Port, ServerName: lanServerName(cred.pin), Reconnect: &retry, Admission: &tcp.AdmissionPolicy{Mode: "open"}}
 	cfg.Ready = filepath.Join(attempt, "ready")
 	data, err := mountLAN(ctx, startup, dir, "go:link-tcp-dial", "go:dim-terminal-sessions", dataConfig, cfg)
-	if err != nil {
-		return nil, targetInfo{}, err
+	var info targetInfo
+	if err == nil {
+		info, err = data.waitForTerminal(startup, attempt)
 	}
-	info, err := data.waitForTerminal(startup, attempt)
+	entry.stop()
+	<-entry.done
+	var final admissionDecision
+	finalErr := load(filepath.Join(attempt, "handoff.json"), &final)
+	if finalErr == nil && final.Outcome != "admitted" {
+		err = admissionRefusal(final.Outcome)
+	} else if err == nil && finalErr != nil {
+		err = fmt.Errorf("LAN admission confirmation: %w", errors.Join(net.ErrClosed, entry.err))
+	}
+	if err == nil {
+		err = data.active(startup)
+	}
 	if err != nil {
-		data.close()
+		if data != nil {
+			data.close()
+		}
 		return nil, targetInfo{}, err
 	}
 	data.endpoint = cfg.Endpoint

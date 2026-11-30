@@ -3,7 +3,7 @@ import { spawn } from 'node:child_process';
 import { createPrivateKey, randomUUID, X509Certificate } from 'node:crypto';
 import tls from 'node:tls';
 import { once } from 'node:events';
-import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { rpc } from './tui-tmux/native-rpc.mjs';
 import { createConnection, createServer } from 'node:net';
 import os from 'node:os';
@@ -274,6 +274,47 @@ test('a remembered shared link carries independent native streams, large frames 
   const expected = await direct.call('sharing.absent', large);
   const actual = await second.call('sharing.absent', large);
   assert.deepEqual(actual.error, expected.error);
+  const heldBin = path.join(temp, 'held-bin');
+  await mkdir(heldBin);
+  const heldHelper = path.join(heldBin, 'dim-sharing');
+  await copyFile(helper, heldHelper);
+  await writeFile(path.join(heldBin, 'dim-terminal-transport'), [
+    '#!/bin/sh',
+    'if [ "$1" = link ] && grep -q "go:link-tcp-dial" "$2" && grep -q "go:dim-terminal-sessions" "$2"; then',
+    '  touch "$DIM_TEST_STAGE/dialing"',
+    '  for i in $(seq 1 200); do [ -f "$DIM_TEST_STAGE/resume" ] && break; sleep 0.05; done',
+    '  [ -f "$DIM_TEST_STAGE/drop" ] && exit 1',
+    'fi',
+    'exec "$DIM_TEST_TRANSPORT" "$@"', '',
+  ].join('\n'), {mode: 0o700});
+  async function holdBusinessDial(pairingToken) {
+    const stage = await mkdtemp(path.join(temp, 'handoff-'));
+    const saved = await readFile(knownFile, 'utf8');
+    const pending = run(['--home', path.join(a, 'rust'), 'connect', address, '--pair', '--', 'mcp', 'list'],
+      pairingToken + '\n', heldHelper, {DIM_TEST_STAGE: stage, DIM_TEST_TRANSPORT: path.join(path.dirname(helper), 'dim-terminal-transport')});
+    for (let i = 0; i < 100; i++) {
+      if ((await readdir(stage)).includes('dialing')) break;
+      await delay(50);
+    }
+    assert.ok((await readdir(stage)).includes('dialing'), 'registration completed before the business dial was held');
+    return async reason => {
+      if (reason === 'offline') await writeFile(path.join(stage, 'drop'), '');
+      await writeFile(path.join(stage, 'resume'), '');
+      const result = await pending;
+      assert.notEqual(result.code, 0);
+      assert.equal(result.out, '');
+      if (reason === 'offline') {
+        assert.match(result.err, /LAN link failed to start/);
+        assert.doesNotMatch(result.err, /revoked|sharing-disabled|admission-denied/);
+      } else {
+        assert.ok(result.err.includes(reason), result.err);
+      }
+      assert.equal(await readFile(knownFile, 'utf8'), saved);
+    };
+  }
+  const lostBusiness = await holdBusinessDial(token);
+  await lostBusiness('offline');
+  const resetHandoff = await holdBusinessDial(token);
   const pendingClose = once(second.stream, 'close');
   const handshake = createConnection({ host: '127.0.0.1', port: Number(address.split(':').at(-1)) });
   await once(handshake, 'connect');
@@ -285,6 +326,7 @@ test('a remembered shared link carries independent native streams, large frames 
   });
   const beforeReset = await readFile(knownFile, 'utf8');
   await share('reset');
+  await resetHandoff('revoked');
   await Promise.all([pendingClose, interrupted]);
   hold.stdin.end();
   const stale = await run([...clientArgs, '--', 'mcp', 'list']);
@@ -346,7 +388,9 @@ test('a remembered shared link carries independent native streams, large frames 
   assert.doesNotMatch(alternate.err, /Sharing token: /, 'a different route to the same authenticated instance can reconnect');
   const remembered = JSON.parse(await readFile(knownFile, 'utf8'));
   assert.deepEqual(remembered.devices[pin].routes[0], { type: 'lan', endpoint: alternateAddress });
+  const disabledHandoff = await holdBusinessDial(current.token);
   const stopped = await share('disable');
+  await disabledHandoff('sharing-disabled');
   assert.deepEqual(stopped.addresses, []);
   assert.deepEqual(stopped.types, []);
   const withdrawnPort = createConnection({host: '127.0.0.1', port: Number(address.split(':').at(-1))});

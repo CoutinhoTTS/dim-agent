@@ -136,7 +136,19 @@ async fn run_rows(
         let _ = std::io::Read::read(&mut std::io::stdin(), &mut [0; 1]);
         let _ = stop.send(());
     });
-    let result = tokio::select! { r=run=>r, _=ended=>Ok(()) };
+    let result = tokio::select! {
+        result = run => result,
+        _ = ended => {
+            if mode == "link" && host.service("lanRegistration").is_some() {
+                let root = host.root();
+                let finish = rutis_bridge::session::call_service::<()>(&root, "lanRegistration", "finish", ());
+                tokio::time::timeout(std::time::Duration::from_secs(2), finish)
+                    .await.map_err(Error::from).and_then(|result| result.map_err(Error::from))
+            } else {
+                Ok(())
+            }
+        }
+    };
     host.root().shutdown().await?;
     result
 }

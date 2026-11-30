@@ -297,7 +297,7 @@ func TestRegistrationSessionsReleaseResourcesWhileTheRowRemainsLive(t *testing.T
 	}
 	synctest.Test(t, func(t *testing.T) {
 		row := liveRegistrationRow{context.Background(), make(chan struct{})}
-		s := registrationSessions{row, registrationConfig{SettingsDir: dir, Generation: st.Identity.generation(), Port: 7444}}
+		s := registrationSessions{row: row, cfg: registrationConfig{SettingsDir: dir, Generation: st.Identity.generation(), Port: 7444}, pending: make(map[*registrationPeer]struct{})}
 		open := func() (net.Conn, <-chan error) {
 			t.Helper()
 			peer, listener := net.Pipe()

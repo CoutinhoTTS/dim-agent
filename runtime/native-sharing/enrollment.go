@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/arcships/rutis-network/link/tcp"
@@ -29,18 +30,103 @@ func (i identity) generation() string {
 }
 
 type registrationSessions struct {
-	row context.Context
-	cfg registrationConfig
+	row     context.Context
+	cfg     registrationConfig
+	mu      sync.Mutex
+	pending map[*registrationPeer]struct{}
+	retired string
+}
+
+type registrationPeer struct {
+	far      tcp.Far
+	mu       sync.Mutex
+	finished bool
+	settled  chan struct{}
+}
+
+type admissionDecision struct {
+	Outcome string `json:"decision"`
+}
+
+func (p *registrationPeer) decide(reason string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.finished {
+		return nil
+	}
+	p.finished = true
+	if reason == "" {
+		reason = "admitted"
+	}
+	wire, err := json.Marshal(admissionDecision{reason})
+	if err != nil {
+		return err
+	}
+	return p.far.Send(wire)
+}
+
+type registrationControl struct{ sessions *registrationSessions }
+
+func (c *registrationControl) Finish(ctx context.Context) error {
+	s := c.sessions
+	if s.cfg.ExchangeDir != "" {
+		s.mu.Lock()
+		var peer *registrationPeer
+		for p := range s.pending {
+			peer = p
+		}
+		s.mu.Unlock()
+		if peer == nil {
+			return nil
+		}
+		select {
+		case <-peer.settled:
+			return nil
+		default:
+		}
+		wire, err := json.Marshal(enrollmentRequest{Operation: "confirm"})
+		if err != nil {
+			return err
+		}
+		if err := peer.far.Send(wire); err != nil {
+			return err
+		}
+		select {
+		case <-peer.settled:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	st, err := readSettings(s.cfg.SettingsDir)
+	if err != nil {
+		return err
+	}
+	reason := st.admissionError(s.cfg.Generation)
+	if reason == "" {
+		return nil
+	}
+	s.mu.Lock()
+	s.retired = reason
+	var sends sync.WaitGroup
+	for p := range s.pending {
+		sends.Go(func() { _ = p.decide(reason) })
+	}
+	s.mu.Unlock()
+	sends.Wait()
+	return nil
 }
 
 var registrationRow = rutis.Define(rutis.Plugin[registrationConfig]{
 	Name:     "dim-lan-registration",
-	Provides: rutis.Provides{"rutis/sessions": rutis.MethodsOf[*registrationSessions]()},
+	Provides: rutis.Provides{"rutis/sessions": rutis.MethodsOf[*registrationSessions](), "lanRegistration": rutis.MethodsOf[*registrationControl]()},
 	Apply: func(row *rutis.Ctx, cfg registrationConfig) error {
 		if (cfg.ExchangeDir == "") == (cfg.SettingsDir == "") {
 			return errors.New("registration requires one sharing role")
 		}
-		row.Provide("rutis/sessions", &registrationSessions{row, cfg})
+		s := &registrationSessions{row: row, cfg: cfg, pending: make(map[*registrationPeer]struct{})}
+		row.Provide("rutis/sessions", s)
+		row.Provide("lanRegistration", &registrationControl{s})
 		return nil
 	},
 })
@@ -63,19 +149,69 @@ func (s *registrationSessions) Open(_ context.Context, far tcp.Far) (tcp.Near, e
 			return tcp.Near{}, err
 		}
 	}
-	deadline, cancel := context.WithTimeout(s.row, 10*time.Second)
-	stop := context.AfterFunc(deadline, func() { far.Close(tcp.CloseReason{Kind: "timeout"}) })
-	release := func() { stop(); cancel() }
+	peer := &registrationPeer{far: far, settled: make(chan struct{})}
+	lifetime, cancel := context.WithCancel(s.row)
+	timer := time.AfterFunc(10*time.Second, cancel)
+	forget := func() { s.mu.Lock(); delete(s.pending, peer); s.mu.Unlock() }
+	stop := context.AfterFunc(lifetime, func() { forget(); far.Close(tcp.CloseReason{Kind: "timeout"}) })
+	release := func() { timer.Stop(); stop(); cancel(); forget() }
+	track := func() string {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if lifetime.Err() != nil {
+			return "admission-timeout"
+		}
+		if s.retired == "" {
+			s.pending[peer] = struct{}{}
+			timer.Reset(lanConnectTimeout)
+		}
+		return s.retired
+	}
 	if outbound != nil {
 		if err := far.Send(outbound); err != nil {
 			release()
 			return tcp.Near{}, err
 		}
 	}
-	received := false
+	received, admitted := false, false
 	return tcp.Near{Receive: func(_ context.Context, frame []byte) error {
-		if received || len(frame) > 8192 {
+		if len(frame) > 8192 {
 			return errors.New("admission-malformed")
+		}
+		if received {
+			if !admitted {
+				return errors.New("admission-malformed")
+			}
+			if cfg.ExchangeDir != "" {
+				var decision admissionDecision
+				if err := json.Unmarshal(frame, &decision); err != nil {
+					return err
+				}
+				switch decision.Outcome {
+				case "admitted", "sharing-disabled", "revoked":
+				default:
+					return errors.New("admission-malformed")
+				}
+				select {
+				case <-peer.settled:
+					return errors.New("admission-malformed")
+				default:
+				}
+				if err := save(filepath.Join(cfg.ExchangeDir, "handoff.json"), decision); err != nil {
+					return err
+				}
+				close(peer.settled)
+				return nil
+			}
+			var request enrollmentRequest
+			if json.Unmarshal(frame, &request) != nil || request.Operation != "confirm" {
+				return errors.New("admission-malformed")
+			}
+			st, err := readSettings(cfg.SettingsDir)
+			if err != nil {
+				return err
+			}
+			return peer.decide(st.admissionError(cfg.Generation))
 		}
 		received = true
 		if cfg.ExchangeDir != "" {
@@ -83,6 +219,10 @@ func (s *registrationSessions) Open(_ context.Context, far tcp.Far) (tcp.Near, e
 			if err := json.Unmarshal(frame, &reply); err != nil {
 				return err
 			}
+			if reply.Error == "" {
+				reply.Error = track()
+			}
+			admitted = reply.Error == ""
 			return save(filepath.Join(cfg.ExchangeDir, "reply.json"), reply)
 		}
 		var request enrollmentRequest
@@ -105,7 +245,13 @@ func (s *registrationSessions) Open(_ context.Context, far tcp.Far) (tcp.Near, e
 		default:
 			reply.Error = "admission-malformed"
 		}
+		peer.mu.Lock()
+		defer peer.mu.Unlock()
 		if reply.Error == "" {
+			reply.Error = track()
+		}
+		admitted = reply.Error == ""
+		if admitted {
 			reply.Port = cfg.Port
 			reply.ServerCert = cfg.ServerCert
 			reply.Issuer = cfg.Issuer
