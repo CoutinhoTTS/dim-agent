@@ -100,16 +100,15 @@ creation and at restore.
 
 ### Data face
 
-The branch-scoped `branchLine` face exposes the owner's existing read operations:
-`resolved()` returns `[role, parent]` or `null`, where role is `main` (the root), `tool`, `host` (a plugin line) or
-`user` (a line a client opened); `ending()` reports whether the line committed its own `branch/end`;
-`cursor(target)` returns its latest successful read cursor for that target or
-`null`. Cursor read failures use the standard `AgentError` name, variant code
-and display message on the wire; native error source identity is not serialized.
-The native binding and foreign dispatcher call these same operations. Reads retain the current cached
-role/cursor behavior and load only the requested target's cursor when needed;
-they do not read or rebuild all history. Writer lifecycle and event settlement
-are unchanged. See [service faces](../../../design/service-faces.md).
+The branch-scoped `branchLine` face exposes one read, `view()`: the line's role
+(`main` for the root, `tool`, `host` for a plugin line, `user` for a line a
+client opened), its parent, whether it committed its own `branch/end`, and the
+latest successful read cursor per line. The cursors are rebuilt from the line's
+own facts the first time a generation asks for them, so a part that reloaded
+continues each read where the line stopped; the view never rebuilds all
+history. Read failures use the standard `AgentError` name, variant code and
+display message on the wire. The `branch` tool and the tree's opening work call
+this same operation. See [service faces](../../../design/service-faces.md).
 
 ### Dependencies
 
