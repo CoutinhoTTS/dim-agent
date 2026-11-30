@@ -7,7 +7,7 @@ use crate::{
     skills_management::skills_error,
 };
 use dim_agent_capabilities::{
-    host::{ModelPortError, ModelSelectionRequest},
+    host::{HostError, HostErrorKind, ModelPortError, ModelSelectionRequest},
     methods::{Accepted, CallSite, CallerConnection, Callers, NotifyError, RpcError},
     permission::{Permission, PermissionState, PermissionUpdateError},
     skills::SkillsBranch,
@@ -17,6 +17,7 @@ use dim_agent_runtime::{AgentError, Names, Session, TimelineQueryDirection, Time
 use dim_agent_types::{
     ContentBlock, DEFAULT_BRANCH_ID, InputMessageData, ROOT_BRANCH_ID, UserInput,
 };
+mod attention;
 mod mcp;
 mod subscription;
 mod tree;
@@ -49,6 +50,16 @@ const CONTROL_RESERVE: usize = 8;
 /// branch when a concurrent move ends the line it started on.
 const SUMMARY_READ_ATTEMPTS: usize = 2;
 
+/// The line `session` names, for a holder in this connection's code: the
+/// route's answer becomes the protocol's own failure.
+fn rpc_line(
+    index: &crate::agents::AgentIndex,
+    session: &str,
+    line: &str,
+) -> Result<dim_agent_runtime::Line, RpcError> {
+    index.line(session, line).map_err(RpcError::from)
+}
+
 /// One storeless listing row's snapshot: the Session's default branch, its
 /// running state and the cutoffs both reads of the row use (session catalog
 /// §3.3). The line can end under the read, which only a move off it allows
@@ -59,10 +70,12 @@ fn summary_record(
     session: &Session,
 ) -> dim_agent_runtime::Result<(SessionInfo, crate::agents::SummaryCutoff)> {
     let default = session.default_branch()?;
-    let status = session.state(&default)?;
+    let line = crate::agents::AgentIndex::host_line(host, session.id(), &default)?;
+    let status = line.context().state()?;
     let cutoff = crate::agents::SummaryCutoff {
-        preview_through: session.sequence(ROOT_BRANCH_ID)?,
-        activity_through: session.sequence(&default)?,
+        preview_through: crate::agents::AgentIndex::host_line(host, session.id(), ROOT_BRANCH_ID)?
+            .sequence(),
+        activity_through: line.sequence(),
         default,
     };
     Ok((
@@ -126,6 +139,7 @@ pub(crate) struct Connection {
     /// is in flight and the window an attachment lives in is private.
     transitions: tokio::sync::Mutex<()>,
     next_attachment: AtomicU64,
+    attention_watch: OnceLock<()>,
 }
 struct Inflight {
     connection: Arc<Connection>,
@@ -303,6 +317,7 @@ impl Connection {
             attachments: Mutex::new(HashMap::new()),
             transitions: tokio::sync::Mutex::new(()),
             next_attachment: AtomicU64::new(1),
+            attention_watch: OnceLock::new(),
         });
         connection
             .hub
@@ -320,6 +335,7 @@ impl Connection {
     }
     async fn scoped_route_admission(
         &self,
+        rpc: &RpcService,
         usage: &SessionUse,
     ) -> Result<tokio::sync::OwnedMutexGuard<()>, RpcError> {
         let admission = usage.admission().await;
@@ -334,12 +350,13 @@ impl Connection {
             return Err(conflict());
         }
         for branch in session.branches() {
-            let dispatched = session.dispatch_watch(&branch.id)?.borrow().clone();
-            let publication = session.publication(&branch.id)?;
+            let line = rpc_line(rpc.index.as_ref(), session.id(), &branch.id)?;
+            let dispatched = line.dispatch_watch().borrow().clone();
+            let publication = line.publication();
             if dispatched.failure.is_some()
                 || publication.has_pending()
                 || dispatched.sequence < publication.sequence()
-                || session.state(&branch.id)?.running
+                || line.context().state()?.running
             {
                 return Err(conflict());
             }
@@ -667,8 +684,11 @@ impl Connection {
                 "Connection request limit reached",
             ));
         }
-        let cancel = matches!(request.call, Call::Catalog(_) | Call::Summaries(_))
-            .then(|| self.closed.child_token());
+        let cancel = matches!(
+            request.call,
+            Call::Catalog(_) | Call::Summaries(_) | Call::WorkspaceSummaries(_)
+        )
+        .then(|| self.closed.child_token());
         ids.insert(request.id.clone(), cancel);
         Ok(Inflight {
             connection: self.clone(),
@@ -745,10 +765,13 @@ impl Connection {
                 Call::Hello(_)
                     | Call::Ping
                     | Call::Shutdown(_)
+                    | Call::AttentionList(_)
+                    | Call::AttentionWatch
                     | Call::ActiveSessions
                     | Call::Summaries(_)
                     | Call::Catalog(_)
                     | Call::CatalogCancel(_)
+                    | Call::WorkspaceSummaries(_)
                     | Call::AgentList
             )
         {
@@ -765,12 +788,16 @@ impl Connection {
                     | Call::BranchGet(_)
                     | Call::ModelGet(_)
                     | Call::Keys(_)
+                    | Call::AttentionList(_)
+                    | Call::AttentionWatch
                     | Call::ActiveSessions
                     | Call::Summaries(_)
                     | Call::Catalog(_)
                     | Call::CatalogCancel(_)
+                    | Call::WorkspaceSummaries(_)
                     | Call::SessionMethods(_)
                     | Call::ModelPreview(_)
+                    | Call::AccountExpiration(_)
                     | Call::Delete(_)
                     | Call::Fork(_)
                     | Call::BranchEnd(_)
@@ -854,6 +881,13 @@ impl Connection {
                     ));
                 }
                 (None, None)
+            }
+            Call::AccountExpiration(_) if self.entry != Entry::Local => {
+                return Err(RpcError::app(
+                    -32000,
+                    "local_transport_required",
+                    "Account expiration requires a protected local connection",
+                ));
             }
             Call::BranchEnd(p) => {
                 if p.branch_id.is_empty() {
@@ -1177,6 +1211,30 @@ impl Connection {
             }
             Call::Create(params) => self.create(rpc, *params).await,
             Call::ModelPreview(params) => rpc.preview_model(params).await,
+            Call::AccountExpiration(params) => {
+                use std::time::{Duration, SystemTime, UNIX_EPOCH};
+                let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+                let remaining = Duration::from_millis(params.deadline_unix_ms)
+                    .saturating_sub(now)
+                    .min(Duration::from_secs(5));
+                let provider = rpc.ctx.get::<crate::provider::ProviderService>();
+                let expiration = if let Some(provider) = provider
+                    && !remaining.is_zero()
+                {
+                    let deadline = tokio::time::Instant::now() + remaining;
+                    let lookup =
+                        provider.expired_subscription(params.provider_id, deadline, &rpc.unloading);
+                    tokio::select! {
+                        biased;
+                        _ = self.closed.cancelled() => None,
+                        _ = tokio::time::sleep_until(deadline) => None,
+                        result = lookup => result,
+                    }
+                } else {
+                    None
+                };
+                Ok(Reply::AccountExpiration(AccountExpiration { expiration }))
+            }
             Call::CatalogCancel(params) => {
                 if let Some(Some(cancel)) = self
                     .ids
@@ -1196,6 +1254,13 @@ impl Connection {
                     )));
                 }
                 params.limit = Some(limit);
+                if let Some(session_ids) = &params.session_ids
+                    && session_ids.submitted() > CATALOG_SESSION_IDS_MAX
+                {
+                    return Some(Err(RpcError::invalid(format!(
+                        "catalog sessionIds must hold at most {CATALOG_SESSION_IDS_MAX} entries"
+                    ))));
+                }
                 let cancel = self.ids.lock().expect("request identities")[&id]
                     .clone()
                     .expect("catalog reads have cancellation");
@@ -1220,7 +1285,41 @@ impl Connection {
                     Err(error) => Err(RpcError::from(error)),
                 }
             }
+            Call::AttentionList(params) => rpc
+                .index
+                .attention_page(params, self.protocol_version())
+                .map(Reply::Attention),
+            Call::AttentionWatch => {
+                self.watch_attention(rpc);
+                Ok(Reply::empty())
+            }
             Call::ActiveSessions => self.active_sessions(rpc).await,
+            Call::WorkspaceSummaries(mut params) => {
+                let limit = params.limit.unwrap_or(50);
+                if !(1..=200).contains(&limit) {
+                    return Some(Err(RpcError::invalid(
+                        "workspace limit must be between 1 and 200",
+                    )));
+                }
+                params.limit = Some(limit);
+                let cancel = self.ids.lock().expect("request identities")[&id]
+                    .clone()
+                    .expect("workspace reads have cancellation");
+                match rpc
+                    .index
+                    .session_workspace_summaries(params, self.protocol_version(), cancel)
+                    .await
+                {
+                    Ok(page) => Ok(Reply::WorkspaceSummaries(page)),
+                    Err(AgentError::InvalidInput(reason)) => Err(RpcError::invalid(reason)),
+                    Err(AgentError::Cancelled(_)) => Err(RpcError::app(
+                        -32000,
+                        "cancelled",
+                        "Workspace summary read cancelled",
+                    )),
+                    Err(error) => Err(RpcError::from(error)),
+                }
+            }
             Call::Summaries(Summaries {
                 agent_id,
                 include_closed,
@@ -1308,10 +1407,13 @@ impl Connection {
                     };
                     record.attached_clients = self.hub.attached_clients(&record.session_id);
                     summaries.push(SessionSummary {
+                        attention: Some(crate::protocol::SessionAttention::read(&session)),
                         closed: rpc.index.closed(&record.session_id),
                         session: record,
                         preview,
                         updated_at,
+                        // A daemon without a store has no association to read.
+                        source_cwd: None,
                     });
                 }
                 Ok(Reply::Summaries(summaries))
@@ -1370,9 +1472,12 @@ impl Connection {
                             Err(error) => return Some(Err(error.into())),
                         },
                     };
-                    let result = session
+                    let stopped = match self.line_ended_aware(&session, &branch) {
+                        Ok(line) => line.context(),
+                        Err(error) => return Some(Err(error)),
+                    };
+                    let result = stopped
                         .stop(
-                            &branch,
                             params
                                 .reason
                                 .unwrap_or_else(|| "User requested stop".into()),
@@ -1402,7 +1507,17 @@ impl Connection {
                         biased;
                         _ = self.closed.cancelled() => return None,
                         _ = rpc.unloading.cancelled() => Err(RpcError::reloading()),
-                        result = session.idle(&branch) => result.map_err(RpcError::from),
+                        result = async {
+                            // A line the user ended has no idle to wait for:
+                            // the answer is the end itself ([#2227]).
+                            if session.ended_head(&branch).is_some() {
+                                return Err(RpcError::from(
+                                    dim_agent_runtime::AgentError::BranchEnded(branch.clone()),
+                                ));
+                            }
+                            let line = rpc_line(rpc.index.as_ref(), session.id(), &branch)?;
+                            line.context().idle().await.map_err(RpcError::from)
+                        } => result,
                     };
                     match result {
                         Ok(sequence) => self.barrier(sequence, delivery, &rpc.unloading).await,
@@ -1456,15 +1571,14 @@ impl Connection {
                 )
                 .await
             {
-                Ok(fork) => fork
-                    .sequence(ROOT_BRANCH_ID)
+                Ok(fork) => rpc_line(rpc.index.as_ref(), fork.id(), ROOT_BRANCH_ID)
+                    .map(|line| line.sequence())
                     .map(|sequence| {
                         Reply::Fork(ForkResult {
                             session_id: fork.id().to_owned(),
                             sequence,
                         })
-                    })
-                    .map_err(RpcError::from),
+                    }),
                 Err(error) => Err(error),
             },
             Call::ApprovalRespond(params) => {
@@ -1486,8 +1600,9 @@ impl Connection {
                 result.map_err(|error| {
                     let live = rpc
                         .index
-                        .session(&params.session_id)
-                        .and_then(|(_, session)| session.state(&branch).ok())
+                        .line(&params.session_id, &branch)
+                        .ok()
+                        .and_then(|line| line.context().state().ok())
                         .is_some_and(|state| !state.closed);
                     if error.is_closed() && live {
                         RpcError::reloading()
@@ -1564,10 +1679,11 @@ impl Connection {
                 {
                     continue;
                 }
-                let running = session
-                    .branches()
-                    .iter()
-                    .any(|branch| session.state(&branch.id).is_ok_and(|state| state.running));
+                let running = session.branches().iter().any(|branch| {
+                    AgentIndex::host_line(&host, session.id(), &branch.id)
+                        .and_then(|line| line.context().state())
+                        .is_ok_and(|state| state.running)
+                });
                 if !running && self.hub.attached_clients(session.id()) == 0 {
                     continue;
                 }
@@ -1586,11 +1702,23 @@ impl Connection {
                 ) {
                     continue;
                 }
+                let updated_at = match rpc.index.catalog_updated_at(session.id()).await {
+                    Ok(value) => value,
+                    Err(error) => {
+                        tracing::warn!(
+                            session_id = session.id(),
+                            %error,
+                            "Session activity was not read for the active list"
+                        );
+                        None
+                    }
+                };
                 active.push(ActiveSession {
                     session_id: record.session_id,
                     cwd: record.cwd,
                     title: record.title.and_then(|row| row.title),
                     running,
+                    updated_at,
                 });
             }
         }
@@ -1725,6 +1853,7 @@ impl Connection {
                     .get::<dim_agent_capabilities::prompt_state::PromptSnapshot>(&branch)?
                     .and_then(|state| state.configuration);
                 let scoped_target = p.startup.is_none() && p.provider_id.is_some();
+                let startup_input = p.startup.is_some();
                 if p.require_expired_route
                     && (self.entry != Entry::Local || !scoped_target || p.model_id.is_none())
                 {
@@ -1752,7 +1881,7 @@ impl Connection {
                     ));
                 }
                 let mut scoped_admission = if recover_shared {
-                    Some(self.scoped_route_admission(usage).await?)
+                    Some(self.scoped_route_admission(rpc, usage).await?)
                 } else {
                     None
                 };
@@ -1789,6 +1918,7 @@ impl Connection {
                             Path::new(&session.config().cwd),
                             p.model_preferences.values(),
                             startup,
+                            Some(&self.id),
                             Some(&current),
                             &rpc.unloading,
                         )
@@ -1810,6 +1940,7 @@ impl Connection {
                                 }),
                                 Some(PathBuf::from(&session.config().cwd)),
                                 p.model_preferences.values().into(),
+                                Some(&self.id),
                             )
                             .await?
                         }
@@ -1857,9 +1988,29 @@ impl Connection {
                     && let Some(provider) = route_owner
                     && let Some(admission) = provider.scoped_model(&self.id, &model)?
                 {
-                    scoped_admission = Some(self.scoped_route_admission(usage).await?);
+                    scoped_admission = Some(self.scoped_route_admission(rpc, usage).await?);
                     model = admission.model.clone();
                     startup_admission = Some(admission);
+                }
+                // A model-only switch keeps the session's adopted startup
+                // compaction choice (#2235 PR 1b): the two window fields of
+                // the configuration it replaces carry over — nothing else of
+                // the startup does, and a configuration without either gains
+                // no startup record. A startup adoption of this same update
+                // already resolved its own window, so the carry-over stays
+                // out of its way.
+                if !startup_input
+                    && let Some(startup) = current
+                        .as_ref()
+                        .and_then(|model| model.metadata.as_ref())
+                        .and_then(|metadata| metadata.startup.as_ref())
+                    && (startup.auto_compact_window.is_some()
+                        || startup.auto_compact_window_explicit)
+                {
+                    let metadata = model.metadata.get_or_insert_default();
+                    let inherited = metadata.startup.get_or_insert_default();
+                    inherited.auto_compact_window = startup.auto_compact_window;
+                    inherited.auto_compact_window_explicit = startup.auto_compact_window_explicit;
                 }
                 // A model selection replaces the model, not the profile the
                 // branch adopted: the record names the profile whose prompt
@@ -2057,6 +2208,7 @@ impl Connection {
                     params.model,
                     params.model_preferences.unwrap_or_default(),
                     params.startup,
+                    Some(&self.id),
                 )
                 .await?;
         }
@@ -2152,7 +2304,7 @@ impl Connection {
                 session.config().model.config.as_ref(),
                 session.config().model.metadata.as_ref(),
             ),
-            sequence: session.sequence(ROOT_BRANCH_ID).map_err(RpcError::from)?,
+            sequence: rpc_line(rpc.index.as_ref(), session.id(), ROOT_BRANCH_ID)?.sequence(),
             worktree: worktree.as_ref().map(|created| created.reply()),
             auto_compact_window_elevation,
         }))
@@ -2224,6 +2376,23 @@ pub(crate) fn provider_error(error: dim_agent_capabilities::host::HostError) -> 
         _ => "provider_failed",
     };
     RpcError::app(-32000, kind, error.to_string())
+}
+
+fn model_selection_error(error: HostError, default_preview: bool) -> RpcError {
+    let exhausted = default_preview
+        && matches!(
+            error,
+            HostError::Failed {
+                kind: HostErrorKind::NoAvailableModel,
+                ..
+            }
+        );
+    let mut error = provider_error(error);
+    if exhausted && let Some(data) = &mut error.data {
+        data.details
+            .insert("defaultCandidatesExhausted".into(), true.into());
+    }
+    error
 }
 
 /// A model port's failure as the client reads it: only a cancelled call is
@@ -2651,6 +2820,7 @@ impl RpcService {
                 params.model,
                 params.model_preferences.unwrap_or_default().into(),
                 params.startup,
+                None,
             )
             .await?;
         Ok(Reply::ModelPreview(ModelPreviewResult {
@@ -2675,6 +2845,7 @@ impl RpcService {
         model: Option<ModelSelection>,
         preferences: ModelPreferenceUpdate,
         startup: Option<crate::provider::StartupInput>,
+        scope: Option<&str>,
     ) -> Result<Option<crate::provider::StartupSelection>, RpcError> {
         if !self.index.selects_models() && !preferences.is_empty() {
             return Err(RpcError::invalid(
@@ -2706,17 +2877,22 @@ impl RpcService {
                     })
                     .unwrap_or_default()
             });
+            let default_preview = scope.is_none()
+                && target.provider.is_none()
+                && target.model_id.is_none()
+                && startup.connection.is_none();
             let admission = provider
                 .startup_configuration(
                     target,
                     Path::new(&config.cwd),
                     preferences.values(),
                     startup,
+                    scope,
                     None,
                     &self.unloading,
                 )
                 .await
-                .map_err(provider_error)?;
+                .map_err(|error| model_selection_error(error, default_preview))?;
             config.model = admission.model.clone();
             return Ok(Some(admission));
         }
@@ -2745,6 +2921,7 @@ impl RpcService {
                     explicit.or_else(|| profile.model.clone()),
                     Some(PathBuf::from(&config.cwd)),
                     preferences,
+                    scope,
                 )
                 .await?;
         } else if let Some(model) = model {
@@ -2768,21 +2945,24 @@ impl RpcService {
         explicit: Option<dim_agent_types::ModelId>,
         cwd: Option<PathBuf>,
         preferences: ModelPreferenceUpdate,
+        scope: Option<&str>,
     ) -> Result<dim_agent_types::ModelSelection, RpcError> {
         if self.config.product_home.is_some() {
             let provider = self
                 .ctx
                 .get::<crate::provider::ProviderService>()
                 .ok_or_else(RpcError::reloading)?;
+            let default_preview = scope.is_none() && explicit.is_none();
             return provider
                 .configuration_with_preference_update(
                     explicit,
                     cwd.as_deref(),
                     preferences,
+                    scope,
                     &self.unloading,
                 )
                 .await
-                .map_err(provider_error);
+                .map_err(|error| model_selection_error(error, default_preview));
         }
         if !preferences.is_empty() {
             return Err(provider_error(

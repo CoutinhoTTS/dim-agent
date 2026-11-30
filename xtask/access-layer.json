@@ -51,144 +51,14 @@
       "item": "ToolHost::0"
     },
     {
-      "kind": "rust-only-field",
-      "file": "crates/dim-agent-capabilities/src/host_platform.rs",
-      "item": "HostPlatform::arch"
-    },
-    {
-      "kind": "rust-only-method",
-      "file": "crates/dim-agent-capabilities/src/host_platform.rs",
-      "item": "HostPlatform::build_process_spec"
-    },
-    {
-      "kind": "rust-only-method",
-      "file": "crates/dim-agent-capabilities/src/host_platform.rs",
-      "item": "HostPlatform::child_path_process"
-    },
-    {
-      "kind": "rust-only-field",
-      "file": "crates/dim-agent-capabilities/src/host_platform.rs",
-      "item": "HostPlatform::command_shutdown"
-    },
-    {
-      "kind": "rust-only-field",
-      "file": "crates/dim-agent-capabilities/src/host_platform.rs",
-      "item": "HostPlatform::command_workers"
-    },
-    {
-      "kind": "rust-only-field",
-      "file": "crates/dim-agent-capabilities/src/host_platform.rs",
-      "item": "HostPlatform::commands"
-    },
-    {
-      "kind": "rust-only-method",
-      "file": "crates/dim-agent-capabilities/src/host_platform.rs",
-      "item": "HostPlatform::configured"
-    },
-    {
-      "kind": "rust-only-field",
-      "file": "crates/dim-agent-capabilities/src/host_platform.rs",
-      "item": "HostPlatform::env"
-    },
-    {
-      "kind": "rust-only-field",
-      "file": "crates/dim-agent-capabilities/src/host_platform.rs",
-      "item": "HostPlatform::execution"
-    },
-    {
-      "kind": "rust-only-field",
-      "file": "crates/dim-agent-capabilities/src/host_platform.rs",
-      "item": "HostPlatform::home"
-    },
-    {
-      "kind": "rust-only-method",
-      "file": "crates/dim-agent-capabilities/src/host_platform.rs",
-      "item": "HostPlatform::installed_toolchains"
-    },
-    {
-      "kind": "rust-only-field",
-      "file": "crates/dim-agent-capabilities/src/host_platform.rs",
-      "item": "HostPlatform::os"
-    },
-    {
-      "kind": "rust-only-field",
-      "file": "crates/dim-agent-capabilities/src/host_platform.rs",
-      "item": "HostPlatform::platform_roots"
-    },
-    {
-      "kind": "service-skip",
-      "file": "crates/dim-agent-capabilities/src/host_platform.rs",
-      "item": "HostPlatform::prepare_isolated_process"
-    },
-    {
-      "kind": "rust-only-method",
-      "file": "crates/dim-agent-capabilities/src/host_platform.rs",
-      "item": "HostPlatform::remove_exec_directory"
-    },
-    {
-      "kind": "rust-only-method",
-      "file": "crates/dim-agent-capabilities/src/host_platform.rs",
-      "item": "HostPlatform::retained_output_page"
-    },
-    {
-      "kind": "rust-only-method",
-      "file": "crates/dim-agent-capabilities/src/host_platform.rs",
-      "item": "HostPlatform::spawn_pty"
-    },
-    {
-      "kind": "service-skip",
-      "file": "crates/dim-agent-capabilities/src/host_platform.rs",
-      "item": "HostPlatform::spawn_tree"
-    },
-    {
-      "kind": "service-skip",
-      "file": "crates/dim-agent-capabilities/src/host_platform.rs",
-      "item": "HostPlatform::spawn_with_stdin_process"
-    },
-    {
       "kind": "rust-only-method",
       "file": "crates/dim-agent-capabilities/src/host_platform.rs",
       "item": "HostPlatform::start_shell"
     },
     {
-      "kind": "rust-only-field",
-      "file": "crates/dim-agent-capabilities/src/host_platform.rs",
-      "item": "HostPlatform::timezone"
-    },
-    {
-      "kind": "rust-only-field",
-      "file": "crates/dim-agent-capabilities/src/host_platform.rs",
-      "item": "HostPlatform::toolchain"
-    },
-    {
-      "kind": "service-skip",
-      "file": "crates/dim-agent-capabilities/src/host_platform.rs",
-      "item": "HostPlatform::with_execution_settings"
-    },
-    {
-      "kind": "service-skip",
-      "file": "crates/dim-agent-capabilities/src/host_platform.rs",
-      "item": "HostPlatform::with_toolchain_source"
-    },
-    {
       "kind": "rust-only-method",
       "file": "crates/dim-agent-capabilities/src/host_platform/confined.rs",
       "item": "HostPlatform::spawn_confined_process"
-    },
-    {
-      "kind": "rust-only-method",
-      "file": "crates/dim-agent-capabilities/src/host_platform/exec_shell_settings.rs",
-      "item": "HostPlatform::read_exec_shell_settings"
-    },
-    {
-      "kind": "rust-only-method",
-      "file": "crates/dim-agent-capabilities/src/host_platform/exec_shell_settings.rs",
-      "item": "HostPlatform::update_exec_shell_settings"
-    },
-    {
-      "kind": "rust-only-method",
-      "file": "crates/dim-agent-capabilities/src/host_platform/isolation.rs",
-      "item": "HostPlatform::prepare_isolated_process"
     },
     {
       "kind": "service-skip",
@@ -396,11 +266,6 @@
       "item": "ToolSourcesView"
     },
     {
-      "kind": "host-dispatch",
-      "file": "crates/dim-agent-capabilities/src/toolchain.rs",
-      "item": "ToolchainSourceHost"
-    },
-    {
       "kind": "rust-only-method",
       "file": "crates/dim-agent-capabilities/src/wait.rs",
       "item": "Wait::subscription"
@@ -411,44 +276,9 @@
       "item": "BackgroundExec::start"
     },
     {
-      "kind": "rust-only-method",
-      "file": "crates/dim-agent-capabilities/src/workspace_tools/exec.rs",
-      "item": "HostPlatform::command_task"
-    },
-    {
-      "kind": "rust-only-method",
-      "file": "crates/dim-agent-capabilities/src/workspace_tools/exec.rs",
-      "item": "HostPlatform::retain_output_by_id"
-    },
-    {
-      "kind": "rust-only-method",
-      "file": "crates/dim-agent-capabilities/src/workspace_tools/exec.rs",
-      "item": "HostPlatform::start_command"
-    },
-    {
-      "kind": "rust-only-method",
-      "file": "crates/dim-agent-capabilities/src/workspace_tools/exec.rs",
-      "item": "HostPlatform::tail_by_id"
-    },
-    {
-      "kind": "session-forwarding",
-      "file": "crates/dim-agent-runtime/src/agent.rs",
-      "item": "Session::batch_end"
-    },
-    {
-      "kind": "session-forwarding",
-      "file": "crates/dim-agent-runtime/src/agent.rs",
-      "item": "Session::branch_diagnostics"
-    },
-    {
       "kind": "session-forwarding",
       "file": "crates/dim-agent-runtime/src/agent.rs",
       "item": "Session::configure"
-    },
-    {
-      "kind": "session-forwarding",
-      "file": "crates/dim-agent-runtime/src/agent.rs",
-      "item": "Session::dispatch_watch"
     },
     {
       "kind": "session-forwarding",
@@ -468,52 +298,7 @@
     {
       "kind": "session-forwarding",
       "file": "crates/dim-agent-runtime/src/agent.rs",
-      "item": "Session::idle"
-    },
-    {
-      "kind": "session-forwarding",
-      "file": "crates/dim-agent-runtime/src/agent.rs",
-      "item": "Session::input"
-    },
-    {
-      "kind": "session-forwarding",
-      "file": "crates/dim-agent-runtime/src/agent.rs",
-      "item": "Session::input_commit"
-    },
-    {
-      "kind": "session-forwarding",
-      "file": "crates/dim-agent-runtime/src/agent.rs",
-      "item": "Session::inputs"
-    },
-    {
-      "kind": "session-forwarding",
-      "file": "crates/dim-agent-runtime/src/agent.rs",
-      "item": "Session::interrupt"
-    },
-    {
-      "kind": "session-forwarding",
-      "file": "crates/dim-agent-runtime/src/agent.rs",
-      "item": "Session::lookup"
-    },
-    {
-      "kind": "session-forwarding",
-      "file": "crates/dim-agent-runtime/src/agent.rs",
       "item": "Session::on"
-    },
-    {
-      "kind": "session-forwarding",
-      "file": "crates/dim-agent-runtime/src/agent.rs",
-      "item": "Session::publication"
-    },
-    {
-      "kind": "session-forwarding",
-      "file": "crates/dim-agent-runtime/src/agent.rs",
-      "item": "Session::query"
-    },
-    {
-      "kind": "session-forwarding",
-      "file": "crates/dim-agent-runtime/src/agent.rs",
-      "item": "Session::sequence"
     },
     {
       "kind": "session-forwarding",
@@ -526,29 +311,14 @@
       "item": "Session::set_default_branch"
     },
     {
-      "kind": "session-forwarding",
-      "file": "crates/dim-agent-runtime/src/agent.rs",
-      "item": "Session::state"
-    },
-    {
-      "kind": "session-forwarding",
-      "file": "crates/dim-agent-runtime/src/agent.rs",
-      "item": "Session::stop"
-    },
-    {
-      "kind": "session-forwarding",
-      "file": "crates/dim-agent-runtime/src/agent.rs",
-      "item": "Session::submit"
-    },
-    {
-      "kind": "session-forwarding",
-      "file": "crates/dim-agent-runtime/src/agent.rs",
-      "item": "Session::watch"
-    },
-    {
       "kind": "branch-type",
       "file": "crates/dim-agent-runtime/src/branch.rs",
       "item": "Branch"
+    },
+    {
+      "kind": "service-skip",
+      "file": "crates/dim-agent-runtime/src/config.rs",
+      "item": "BranchLifecycle::branch_id"
     },
     {
       "kind": "service-skip",
@@ -558,12 +328,12 @@
     {
       "kind": "service-skip",
       "file": "crates/dim-agent-runtime/src/config.rs",
-      "item": "BranchLifecycle::watch"
+      "item": "BranchLifecycle::session_id"
     },
     {
-      "kind": "rust-only-method",
+      "kind": "service-skip",
       "file": "crates/dim-agent-runtime/src/config.rs",
-      "item": "SessionConfig::exclude_codemode_below"
+      "item": "BranchLifecycle::watch"
     },
     {
       "kind": "rust-only-field",
@@ -841,5 +611,10 @@
       "item": "DimOAuth"
     }
   ],
-  "removed": []
+  "removed": [
+    "agentConfig",
+    "sessionConfig",
+    "sessionIdentity",
+    "timelineIdentity"
+  ]
 }

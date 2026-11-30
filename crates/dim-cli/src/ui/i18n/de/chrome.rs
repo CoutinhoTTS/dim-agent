@@ -1,7 +1,10 @@
 pub fn lookup(english: &str) -> Option<&'static str> {
     Some(match english {
+        "Your Dim plan has expired; Dim-hosted models are unavailable" => {
+            "Dein Dim-Abo ist abgelaufen. Von Dim gehostete Modelle sind nicht verfügbar."
+        }
+        "Renew your Dim plan: {url}" => "Verlängere dein Dim-Abo: {url}",
         "Computers" => "Computer",
-        "Active sessions" => "Aktive Sitzungen",
         "Reconnect {name}" => "Erneut mit {name} verbinden",
         "Resume this view" => "Ansicht wiederherstellen",
         "Current" => "Aktuell",
@@ -12,7 +15,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Connecting…" => "Verbindung wird hergestellt…",
         "New session…" => "Neue Sitzung…",
         "Choose a directory" => "Verzeichnis wählen",
-        "Attached" => "Verbunden",
         "Drives" => "Laufwerke",
         "Parent" => "Übergeordnet",
         "Start a session here" => "Hier eine Sitzung starten",
@@ -29,6 +31,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Allow connections to this computer" => "Verbindungen zu diesem Computer erlauben",
         "Computer name" => "Computername",
         "Sharing token" => "Freigabetoken",
+        "Addresses" => "Adressen",
         "Reset sharing token" => "Freigabetoken zurücksetzen",
         "Disconnect all shared terminals and issue a new token?" => {
             "Alle verbundenen Terminals trennen und ein neues Token ausstellen?"
@@ -281,6 +284,25 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Opened link" => "Link geöffnet",
         "Link: {url}" => "Link: {url}",
         "Not available" => "Nicht verfügbar",
+        "Compaction window" => "Kompaktierungsfenster",
+        "Enter edit · r reset" => "Enter bearbeiten · r zurücksetzen",
+        "↑↓ move · Esc close" => "↑↓ bewegen · Esc schließen",
+        "Compaction window: {error}" => "Kompaktierungsfenster: {error}",
+        "Enter save the saved preference · Esc cancel" => {
+            "Enter gespeicherte Vorgabe speichern · Esc abbrechen"
+        }
+        "set at startup" => "beim Start gesetzt",
+        "raised to the floor" => "auf die Untergrenze angehoben",
+        "over capacity" => "über der Kapazität",
+        "{effective} · saved {literal} ({reason})" => {
+            "{effective} · gespeichert {literal} ({reason})"
+        }
+        "Compaction settings are not available" => {
+            "Kompaktierungseinstellungen sind nicht verfügbar"
+        }
+        "Compaction window {configured} raised to the shaping floor {tokens} for the current model" => {
+            "Kompaktierungsfenster {configured} für das aktuelle Modell auf die Untergrenze {tokens} angehoben"
+        }
         "files changed  {count}" => "Dateien geändert  {count}",
         "active session" => "aktive Session",
         "new-session draft" => "Entwurf für neue Session",
@@ -337,8 +359,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "Files" => "Dateien",
         "Searching…" => "Suche…",
-        "type filter · enter select · esc clear/close" => {
-            "Filter eingeben · enter wählen · esc leeren/schließen"
+        "type filter · enter select · esc back · closes at /" => {
+            "Filter eingeben · enter wählen · esc zurück · schließt bei /"
         }
         "↑↓ select · enter/tab insert · esc close" => {
             "↑↓ wählen · enter/tab einfügen · esc schließen"
@@ -506,6 +528,13 @@ pub fn lookup(english: &str) -> Option<&'static str> {
 
         // sessions_panel.rs
         "Sessions" => "Sessions",
+        "Recent sessions unavailable: {error}" => "Letzte Sessions nicht verfügbar: {error}",
+        "An attachment is still being prepared; wait or cancel it before switching computers." => {
+            "Ein Anhang wird noch vorbereitet; warte oder brich ab, bevor du den Computer wechselst."
+        }
+        "Two drafts are still here; clear one before opening the command palette." => {
+            "Es sind noch zwei Entwürfe vorhanden; lösche einen, bevor du die Befehlspalette öffnest."
+        }
         "Sessions · This workspace" => "Sessions · Dieser Arbeitsbereich",
         "Sessions · This repository" => "Sessions · Dieses Repository",
         "Sessions · All workspaces" => "Sessions · Alle Arbeitsbereiche",

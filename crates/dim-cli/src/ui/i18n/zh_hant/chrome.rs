@@ -1,7 +1,10 @@
 pub fn lookup(english: &str) -> Option<&'static str> {
     Some(match english {
+        "Your Dim plan has expired; Dim-hosted models are unavailable" => {
+            "你的 Dim 方案已到期，無法使用 Dim 託管的模型。"
+        }
+        "Renew your Dim plan: {url}" => "續訂 Dim 方案：{url}",
         "Computers" => "電腦",
-        "Active sessions" => "活躍工作階段",
         "Reconnect {name}" => "重新連線至 {name}",
         "Resume this view" => "恢復目前畫面",
         "Current" => "目前",
@@ -12,7 +15,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Connecting…" => "連線中…",
         "New session…" => "新增工作階段…",
         "Choose a directory" => "選擇目錄",
-        "Attached" => "已連線",
         "Drives" => "磁碟機",
         "Parent" => "上一層",
         "Start a session here" => "在此目錄新增工作階段",
@@ -29,6 +31,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Allow connections to this computer" => "允許其他電腦連線到本機",
         "Computer name" => "電腦名稱",
         "Sharing token" => "共享 Token",
+        "Addresses" => "位址",
         "Reset sharing token" => "重設共享 Token",
         "Disconnect all shared terminals and issue a new token?" => {
             "中斷所有遠端終端的連線並產生新 Token？"
@@ -255,6 +258,19 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Opened link" => "已開啟連結",
         "Link: {url}" => "連結：{url}",
         "Not available" => "無法使用",
+        "Compaction window" => "壓縮視窗",
+        "Enter edit · r reset" => "Enter 編輯 · r 重設",
+        "↑↓ move · Esc close" => "↑↓ 移動 · Esc 關閉",
+        "Compaction window: {error}" => "壓縮視窗：{error}",
+        "Enter save the saved preference · Esc cancel" => "Enter 儲存已存偏好 · Esc 取消",
+        "set at startup" => "啟動時設定",
+        "raised to the floor" => "已抬升至下限",
+        "over capacity" => "超出容量",
+        "{effective} · saved {literal} ({reason})" => "{effective} · 已存 {literal}（{reason}）",
+        "Compaction settings are not available" => "壓縮設定無法使用",
+        "Compaction window {configured} raised to the shaping floor {tokens} for the current model" => {
+            "壓縮視窗 {configured} 已被抬升至當前模型的塑形下限 {tokens}"
+        }
         "files changed  {count}" => "已變更檔案  {count}",
         "active session" => "目前工作階段",
         "new-session draft" => "新工作階段草稿",
@@ -303,7 +319,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "Files" => "檔案",
         "Searching…" => "正在搜尋…",
-        "type filter · enter select · esc clear/close" => "輸入篩選 · enter 選擇 · esc 清除/關閉",
+        "type filter · enter select · esc back · closes at /" => {
+            "輸入篩選 · enter 選擇 · esc 返回 · 在 / 關閉"
+        }
         "↑↓ select · enter/tab insert · esc close" => "↑↓ 選擇 · enter/tab 插入 · esc 關閉",
         "not sent to the model" => "未傳送給模型",
         "… {count} more lines" => "… 還有 {count} 行",
@@ -448,6 +466,13 @@ pub fn lookup(english: &str) -> Option<&'static str> {
 
         // sessions_panel.rs
         "Sessions" => "工作階段",
+        "Recent sessions unavailable: {error}" => "無法讀取最近工作階段：{error}",
+        "An attachment is still being prepared; wait or cancel it before switching computers." => {
+            "附件仍在準備中；請等待或取消後再切換電腦。"
+        }
+        "Two drafts are still here; clear one before opening the command palette." => {
+            "仍有兩份草稿；請先清空一份再開啟命令面板。"
+        }
         "Sessions · This workspace" => "工作階段 · 目前工作區",
         "Sessions · This repository" => "工作階段 · 目前儲存庫",
         "Sessions · All workspaces" => "工作階段 · 所有工作區",

@@ -1,7 +1,10 @@
 pub fn lookup(english: &str) -> Option<&'static str> {
     Some(match english {
+        "Your Dim plan has expired; Dim-hosted models are unavailable" => {
+            "Tu plan de Dim ha caducado. Los modelos alojados por Dim no están disponibles."
+        }
+        "Renew your Dim plan: {url}" => "Renueva tu plan de Dim: {url}",
         "Computers" => "Equipos",
-        "Active sessions" => "Sesiones activas",
         "Reconnect {name}" => "Volver a conectar con {name}",
         "Resume this view" => "Recuperar esta vista",
         "Current" => "Actual",
@@ -12,7 +15,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Connecting…" => "Conectando…",
         "New session…" => "Nueva sesión…",
         "Choose a directory" => "Elegir un directorio",
-        "Attached" => "Conectada",
         "Drives" => "Unidades",
         "Parent" => "Directorio superior",
         "Start a session here" => "Iniciar una sesión aquí",
@@ -29,6 +31,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Allow connections to this computer" => "Permitir conexiones a este equipo",
         "Computer name" => "Nombre del equipo",
         "Sharing token" => "Token de acceso",
+        "Addresses" => "Direcciones",
         "Reset sharing token" => "Restablecer token de acceso",
         "Disconnect all shared terminals and issue a new token?" => {
             "¿Desconectar todos los terminales remotos y generar un nuevo token?"
@@ -277,6 +280,25 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Opened link" => "Enlace abierto",
         "Link: {url}" => "Enlace: {url}",
         "Not available" => "No disponible",
+        "Compaction window" => "Ventana de compactación",
+        "Enter edit · r reset" => "Enter editar · r restablecer",
+        "↑↓ move · Esc close" => "↑↓ mover · Esc cerrar",
+        "Compaction window: {error}" => "Ventana de compactación: {error}",
+        "Enter save the saved preference · Esc cancel" => {
+            "Enter guardar la preferencia guardada · Esc cancelar"
+        }
+        "set at startup" => "establecido al iniciar",
+        "raised to the floor" => "elevado al mínimo",
+        "over capacity" => "sobre la capacidad",
+        "{effective} · saved {literal} ({reason})" => {
+            "{effective} · guardado {literal} ({reason})"
+        }
+        "Compaction settings are not available" => {
+            "Los ajustes de compactación no están disponibles"
+        }
+        "Compaction window {configured} raised to the shaping floor {tokens} for the current model" => {
+            "Ventana de compactación {configured} elevada al suelo de forma {tokens} para el modelo actual"
+        }
         "files changed  {count}" => "archivos cambiados  {count}",
         "active session" => "sesión activa",
         "new-session draft" => "borrador de nueva sesión",
@@ -337,8 +359,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "Files" => "Archivos",
         "Searching…" => "Buscando…",
-        "type filter · enter select · esc clear/close" => {
-            "escribe filtro · enter elegir · esc borrar/cerrar"
+        "type filter · enter select · esc back · closes at /" => {
+            "escribe filtro · enter elegir · esc atrás · cierra en /"
         }
         "↑↓ select · enter/tab insert · esc close" => {
             "↑↓ elegir · enter/tab insertar · esc cerrar"
@@ -512,6 +534,13 @@ pub fn lookup(english: &str) -> Option<&'static str> {
 
         // sessions_panel.rs
         "Sessions" => "Sesiones",
+        "Recent sessions unavailable: {error}" => "Sesiones recientes no disponibles: {error}",
+        "An attachment is still being prepared; wait or cancel it before switching computers." => {
+            "Todavía se está preparando un archivo adjunto; espera o cancela antes de cambiar de equipo."
+        }
+        "Two drafts are still here; clear one before opening the command palette." => {
+            "Todavía hay dos borradores; borra uno antes de abrir la paleta de comandos."
+        }
         "Sessions · This workspace" => "Sesiones · Este espacio de trabajo",
         "Sessions · This repository" => "Sesiones · Este repositorio",
         "Sessions · All workspaces" => "Sesiones · Todos los espacios de trabajo",

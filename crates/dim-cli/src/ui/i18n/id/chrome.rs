@@ -1,7 +1,10 @@
 pub fn lookup(english: &str) -> Option<&'static str> {
     Some(match english {
+        "Your Dim plan has expired; Dim-hosted models are unavailable" => {
+            "Paket Dim Anda telah kedaluwarsa. Model yang dihosting Dim tidak tersedia."
+        }
+        "Renew your Dim plan: {url}" => "Perpanjang paket Dim Anda: {url}",
         "Computers" => "Komputer",
-        "Active sessions" => "Sesi aktif",
         "Reconnect {name}" => "Sambungkan kembali ke {name}",
         "Resume this view" => "Lanjutkan tampilan ini",
         "Current" => "Saat ini",
@@ -12,7 +15,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Connecting…" => "Menyambungkan…",
         "New session…" => "Sesi baru…",
         "Choose a directory" => "Pilih direktori",
-        "Attached" => "Terhubung",
         "Drives" => "Drive",
         "Parent" => "Direktori induk",
         "Start a session here" => "Mulai sesi di sini",
@@ -29,6 +31,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Allow connections to this computer" => "Izinkan koneksi ke komputer ini",
         "Computer name" => "Nama komputer",
         "Sharing token" => "Token berbagi",
+        "Addresses" => "Alamat",
         "Reset sharing token" => "Atur ulang token berbagi",
         "Disconnect all shared terminals and issue a new token?" => {
             "Putuskan semua terminal jarak jauh dan buat token baru?"
@@ -271,6 +274,23 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Opened link" => "Tautan dibuka",
         "Link: {url}" => "Tautan: {url}",
         "Not available" => "Tak tersedia",
+        "Compaction window" => "Jendela pemadatan",
+        "Enter edit · r reset" => "Enter ubah · r reset",
+        "↑↓ move · Esc close" => "↑↓ pindah · Esc tutup",
+        "Compaction window: {error}" => "Jendela pemadatan: {error}",
+        "Enter save the saved preference · Esc cancel" => {
+            "Enter simpan preferensi tersimpan · Esc batal"
+        }
+        "set at startup" => "ditetapkan saat mulai",
+        "raised to the floor" => "dinaikkan ke batas bawah",
+        "over capacity" => "melebihi kapasitas",
+        "{effective} · saved {literal} ({reason})" => {
+            "{effective} · tersimpan {literal} ({reason})"
+        }
+        "Compaction settings are not available" => "Pengaturan pemadatan tak tersedia",
+        "Compaction window {configured} raised to the shaping floor {tokens} for the current model" => {
+            "Jendela pemadatan {configured} dinaikkan ke batas minimum pembentukan {tokens} untuk model saat ini"
+        }
         "files changed  {count}" => "file diubah  {count}",
         "active session" => "sesi aktif",
         "new-session draft" => "draf sesi baru",
@@ -327,8 +347,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "Files" => "File",
         "Searching…" => "Mencari…",
-        "type filter · enter select · esc clear/close" => {
-            "ketik filter · enter pilih · esc hapus/tutup"
+        "type filter · enter select · esc back · closes at /" => {
+            "ketik filter · enter pilih · esc kembali · tutup di /"
         }
         "↑↓ select · enter/tab insert · esc close" => {
             "↑↓ pilih · enter/tab sisip · esc tutup"
@@ -492,6 +512,13 @@ pub fn lookup(english: &str) -> Option<&'static str> {
 
         // sessions_panel.rs
         "Sessions" => "Sesi",
+        "Recent sessions unavailable: {error}" => "Sesi terbaru tidak tersedia: {error}",
+        "An attachment is still being prepared; wait or cancel it before switching computers." => {
+            "Lampiran masih disiapkan; tunggu atau batalkan sebelum berganti komputer."
+        }
+        "Two drafts are still here; clear one before opening the command palette." => {
+            "Masih ada dua draf; hapus salah satunya sebelum membuka palet perintah."
+        }
         "Sessions · This workspace" => "Sesi · Workspace ini",
         "Sessions · This repository" => "Sesi · Repositori ini",
         "Sessions · All workspaces" => "Sesi · Semua workspace",

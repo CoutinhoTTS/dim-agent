@@ -2471,7 +2471,7 @@ fn tui_effort_dialog_selects_the_current_models_effort_and_cancels_without_writi
         terminal.until("Reasoning effort configuration unchanged: high");
         terminal.write(b"/effort\r");
         terminal.until("Current: high");
-        terminal.write(b"\x1b");
+        terminal.leave_command_bar();
         terminal.until(if fullscreen {
             "test / model · high"
         } else {
@@ -3086,7 +3086,7 @@ fn fullscreen_login_releases_mouse_for_the_link_and_restores_the_preference_on_c
             wire.reply(&providers, json!([{"providerId":"dimcode-api-oauth","displayName":"DimAgent","loginMethods":["browser"]}]));
             let status = wire.read("account.status");
             assert_eq!(status["params"], json!({"providerId":"dimcode-api-oauth"}));
-            wire.reply(&status, json!({"account":null}));
+            wire.reply(&status, json!({"account":null,"credentialEpoch":"fixture-epoch","generation":0}));
             let begin = wire.read("account.login.browser.begin");
             assert_eq!(begin["params"]["providerId"], "dimcode-api-oauth");
             wire.reply(&begin, json!({"attemptId":"attempt","authorizationUrl":URL,"expiresAt":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() + 60_000}));
@@ -5020,7 +5020,7 @@ fn tui_export_dialog_matches_the_subcommand_and_cancel_sends_nothing() {
             terminal.until("Markdown (.md)");
             terminal.until("JSON (.json)");
             terminal.until(if locale == "en" { "cancel" } else { "取消" });
-            terminal.write(b"\x1b");
+            terminal.leave_command_bar();
             terminal.until("\x1b[?25h");
             terminal.write(b"/export\r");
             terminal.until("Markdown (.md)");
@@ -5273,7 +5273,7 @@ fn tui_rapid_queue_controls_settle_each_held_input_once() {
                 terminal.write(b"\r\r\r\r");
             }
             if matches!(shortcut, "panel" | "delete") {
-                terminal.write(b"\x1b");
+                terminal.write(b"\x1b[27u\x1b[27u\x1b[27u");
                 terminal.until("/queue · Shift+← edit last");
             }
             terminal.until_anywhere("already left the queue");
@@ -5789,7 +5789,8 @@ fn tui_command_output_refreshes_one_read_and_preserves_its_branch_and_terminal_r
     terminal.until("final child result");
     terminal.write(b"\x1b[27u");
     terminal.until("Background tasks");
-    terminal.write(b"\x1b[27u\x1b[27ucontinue after output\r");
+    terminal.leave_command_bar();
+    terminal.write(b"continue after output\r");
     terminal.until("main remains usable");
     assert!(!terminal.transcript.contains("must-not-copy"));
     proceed.send(()).unwrap();
@@ -5922,7 +5923,8 @@ fn tui_tasks_panel_stops_the_selected_command_or_member() {
     terminal.until("Survey the crates");
     terminal.write(b"x");
     terminal.until("Cancelled");
-    terminal.write(b"\x1b[27u/tasks\r");
+    terminal.write(b"\x1b[27u\x1b[27u\x1b[27u");
+    terminal.write(b"/tasks\r");
     terminal.until("Survey the crates");
     terminal.write(b"\x1b[B\r");
     terminal.until("Agent is starting; no member Session to stop yet");
@@ -5930,7 +5932,8 @@ fn tui_tasks_panel_stops_the_selected_command_or_member() {
     terminal.until("Check the docs");
     terminal.write(b"x");
     terminal.until("agent cancelled: stopped by the user");
-    terminal.write(b"\x1b[27ucontinue the leader\r");
+    terminal.write(b"\x1b[27u\x1b[27u\x1b[27u");
+    terminal.write(b"continue the leader\r");
     terminal.until("agent result · Check the docs · writer");
     terminal.until("Other agent completed normally.");
     terminal.write(b"/tasks\r");
@@ -6224,7 +6227,8 @@ fn tui_shift_tab_cycles_permissions_and_preserves_the_draft_in_both_modes() {
         }
         terminal.write(b"/permissions\r");
         terminal.until("Permission mode");
-        terminal.write(b"\x1b[Z\x1b");
+        terminal.write(b"\x1b[Z");
+        terminal.leave_command_bar();
         controls.send(()).unwrap();
         wait_checked.recv_timeout(PATIENCE).unwrap();
         terminal.write(b"keep this draft");
@@ -7260,7 +7264,7 @@ fn tui_provider_create_recovery_preserves_changed_draft_until_confirmation() {
     terminal.until("Provider changed; review the retained draft");
     terminal.write(b"\r");
     terminal.until("Connected Recovered provider; listed its models");
-    terminal.write(b"\x1b\x1b");
+    terminal.leave_command_bar();
     terminal.until("Ask anything...");
     terminal.write(b"/exit\r");
     let status = terminal.wait();
@@ -7473,8 +7477,7 @@ fn tui_models_picker_hides_manage_models_without_management_methods() {
     );
     assert!(!opened.contains("2 unavailable"), "{opened}");
     assert!(!opened.contains("Manage models"), "{opened}");
-    terminal.raw(b"\x1b");
-    thread::sleep(Duration::from_millis(200));
+    terminal.leave_command_bar();
     terminal.write(b"/exit\r");
     terminal.until("Bye!");
     assert!(terminal.wait().success());
@@ -7742,8 +7745,7 @@ fn tui_models_picker_draws_its_hint_in_the_interface_language() {
         !shown.contains("Enter select + default"),
         "the English hint was drawn: {shown}"
     );
-    terminal.raw(b"\x1b");
-    thread::sleep(Duration::from_millis(200));
+    terminal.leave_command_bar();
     terminal.write(b"/exit\r");
     terminal.until("再见！");
     assert!(terminal.wait().success());
@@ -7799,7 +7801,7 @@ fn tui_models_picker_scrolls_across_batches_and_reopens_without_a_cache() {
     let shown = strip_ansi(&terminal.transcript);
     assert!(!shown.contains("Next page") && !shown.contains("Previous page"));
     assert!(!shown.contains("Test / second-disabled"));
-    terminal.raw(b"\x1b");
+    terminal.leave_command_bar();
     terminal.until("Ask anything...");
     terminal.write(b"/models\r");
     terminal.until("Changed / second");

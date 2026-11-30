@@ -1,7 +1,6 @@
 pub fn lookup(english: &str) -> Option<&'static str> {
     Some(match english {
         "Computers" => "电脑",
-        "Active sessions" => "活跃会话",
         "Reconnect {name}" => "重新连接 {name}",
         "Resume this view" => "恢复当前会话界面",
         "Current" => "当前",
@@ -12,7 +11,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Connecting…" => "正在连接…",
         "New session…" => "新建会话…",
         "Choose a directory" => "选择目录",
-        "Attached" => "已连接",
         "Drives" => "驱动器",
         "Parent" => "上一级",
         "Start a session here" => "在此目录新建会话",
@@ -30,6 +28,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Allow connections to this computer" => "允许其他电脑连接本机",
         "Computer name" => "电脑名称",
         "Sharing token" => "共享 Token",
+        "Addresses" => "地址",
         "Reset sharing token" => "重置共享 Token",
         "Disconnect all shared terminals and issue a new token?" => {
             "断开所有已连接的远程终端并生成新 Token？"
@@ -269,6 +268,19 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Opened link" => "已打开链接",
         "Link: {url}" => "链接：{url}",
         "Not available" => "不可用",
+        "Compaction window" => "压缩窗口",
+        "Enter edit · r reset" => "Enter 编辑 · r 重置",
+        "↑↓ move · Esc close" => "↑↓ 移动 · Esc 关闭",
+        "Compaction window: {error}" => "压缩窗口：{error}",
+        "Enter save the saved preference · Esc cancel" => "Enter 保存已存偏好 · Esc 取消",
+        "set at startup" => "启动时设置",
+        "raised to the floor" => "已抬升至下限",
+        "over capacity" => "超出容量",
+        "{effective} · saved {literal} ({reason})" => "{effective} · 已存 {literal}（{reason}）",
+        "Compaction settings are not available" => "压缩设置不可用",
+        "Compaction window {configured} raised to the shaping floor {tokens} for the current model" => {
+            "压缩窗口 {configured} 已被抬升至当前模型的塑形下限 {tokens}"
+        }
         "files changed  {count}" => "文件已修改  {count}",
         "active session" => "活动会话",
         "new-session draft" => "新会话草稿",
@@ -317,7 +329,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "Files" => "文件",
         "Searching…" => "正在搜索…",
-        "type filter · enter select · esc clear/close" => "输入筛选 · Enter 选择 · Esc 清除/关闭",
+        "type filter · enter select · esc back · closes at /" => {
+            "输入筛选 · Enter 选择 · Esc 返回 · 在 / 关闭"
+        }
         "↑↓ select · enter/tab insert · esc close" => "↑↓ 选择 · enter/tab 插入 · esc 关闭",
         "not sent to the model" => "未发送给模型",
         "… {count} more lines" => "… 还有 {count} 行",
@@ -459,6 +473,10 @@ pub fn lookup(english: &str) -> Option<&'static str> {
 
         "Default for new sessions in {folder}: {model}" => "新会话在 {folder} 的默认模型：{model}",
         "Default for new sessions: {model}" => "新会话的默认模型：{model}",
+        "Your Dim plan has expired; Dim-hosted models are unavailable" => {
+            "套餐已到期，Dim 托管模型暂不可用"
+        }
+        "Renew your Dim plan: {url}" => "续订 Dim 套餐：{url}",
         "Enter select · Esc clear/close" => "Enter 选择 · Esc 清除/关闭",
         "esc close" => "Esc 关闭",
         "Suggestions" => "建议",
@@ -508,6 +526,13 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Could not save the theme: {error}" => "无法保存主题：{error}",
 
         "Sessions" => "会话",
+        "Recent sessions unavailable: {error}" => "无法读取最近会话：{error}",
+        "An attachment is still being prepared; wait or cancel it before switching computers." => {
+            "附件仍在准备中；请等待或取消后再切换电脑。"
+        }
+        "Two drafts are still here; clear one before opening the command palette." => {
+            "仍有两份草稿；请先清空一份再打开命令面板。"
+        }
         "Sessions · This workspace" => "会话 · 当前工作区",
         "Sessions · This repository" => "会话 · 当前仓库",
         "Sessions · All workspaces" => "会话 · 所有工作区",

@@ -1,7 +1,10 @@
 pub fn lookup(english: &str) -> Option<&'static str> {
     Some(match english {
+        "Your Dim plan has expired; Dim-hosted models are unavailable" => {
+            "Dim プランの有効期限が切れたため、Dim がホストするモデルは利用できません。"
+        }
+        "Renew your Dim plan: {url}" => "Dim プランを更新: {url}",
         "Computers" => "コンピューター",
-        "Active sessions" => "アクティブなセッション",
         "Reconnect {name}" => "{name} に再接続",
         "Resume this view" => "この画面に戻る",
         "Current" => "現在",
@@ -12,7 +15,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Connecting…" => "接続中…",
         "New session…" => "新しいセッション…",
         "Choose a directory" => "ディレクトリを選択",
-        "Attached" => "接続中",
         "Drives" => "ドライブ",
         "Parent" => "親ディレクトリ",
         "Start a session here" => "ここでセッションを開始",
@@ -29,6 +31,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Allow connections to this computer" => "このコンピューターへの接続を許可",
         "Computer name" => "コンピューター名",
         "Sharing token" => "共有トークン",
+        "Addresses" => "アドレス",
         "Reset sharing token" => "共有トークンをリセット",
         "Disconnect all shared terminals and issue a new token?" => {
             "すべてのリモート端末を切断し、新しいトークンを発行しますか？"
@@ -269,6 +272,23 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Opened link" => "リンクを開きました",
         "Link: {url}" => "リンク：{url}",
         "Not available" => "利用不可",
+        "Compaction window" => "圧縮ウィンドウ",
+        "Enter edit · r reset" => "Enter 編集 · r リセット",
+        "↑↓ move · Esc close" => "↑↓ 移動 · Esc 閉じる",
+        "Compaction window: {error}" => "圧縮ウィンドウ: {error}",
+        "Enter save the saved preference · Esc cancel" => {
+            "Enter 保存済みの設定を保存 · Esc キャンセル"
+        }
+        "set at startup" => "起動時に設定",
+        "raised to the floor" => "下限まで引き上げ",
+        "over capacity" => "容量超過",
+        "{effective} · saved {literal} ({reason})" => {
+            "{effective} · 保存済み {literal}（{reason}）"
+        }
+        "Compaction settings are not available" => "圧縮設定は利用できません",
+        "Compaction window {configured} raised to the shaping floor {tokens} for the current model" => {
+            "圧縮ウィンドウ {configured} は現在のモデルのシェーピング下限 {tokens} に引き上げられました"
+        }
         "files changed  {count}" => "変更ファイル  {count}",
         "active session" => "アクティブセッション",
         "new-session draft" => "新規セッション下書き",
@@ -319,8 +339,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "Files" => "ファイル",
         "Searching…" => "検索中…",
-        "type filter · enter select · esc clear/close" => {
-            "フィルタを入力 · enter 選択 · esc 消去/閉じる"
+        "type filter · enter select · esc back · closes at /" => {
+            "フィルタを入力 · enter 選択 · esc 戻る · / で閉じる"
         }
         "↑↓ select · enter/tab insert · esc close" => "↑↓ 選択 · enter/tab 挿入 · esc 閉じる",
         "not sent to the model" => "モデルへ未送信",
@@ -472,6 +492,13 @@ pub fn lookup(english: &str) -> Option<&'static str> {
 
         // sessions_panel.rs
         "Sessions" => "セッション",
+        "Recent sessions unavailable: {error}" => "最近のセッションを取得できません: {error}",
+        "An attachment is still being prepared; wait or cancel it before switching computers." => {
+            "添付ファイルを準備中です。コンピューターを切り替える前に待つかキャンセルしてください。"
+        }
+        "Two drafts are still here; clear one before opening the command palette." => {
+            "下書きが 2 つ残っています。コマンドパレットを開く前に 1 つ消してください。"
+        }
         "Sessions · This workspace" => "セッション · このワークスペース",
         "Sessions · This repository" => "セッション · このリポジトリ",
         "Sessions · All workspaces" => "セッション · すべてのワークスペース",
