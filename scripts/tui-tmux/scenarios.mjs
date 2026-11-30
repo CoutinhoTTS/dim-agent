@@ -2163,17 +2163,19 @@ const scenarios = [
       await terminal.waitFor('Permission required');
       terminal.key('a');
       await terminal.waitFor('Ran 1 command');
-      await terminal.waitFor('Fixture background work');
+      await terminal.waitFor(/│ Background tasks[^\n]*\n[^\n]*│ ◐ Fixture background work/);
       await terminal.waitFor('1 in background');
 
       terminal.send('/tasks');
       terminal.key('Enter');
-      await terminal.waitFor('Background tasks');
+      await terminal.waitFor('╭─ Background tasks');
       await terminal.waitFor('command · Running');
       terminal.key('x');
       await terminal.waitForAbsent('1 in background');
       terminal.key('Escape');
-      await terminal.waitForAbsent('Background tasks');
+      await terminal.waitForAbsent('╭─ Background tasks');
+      await terminal.waitForAbsent('│ Background tasks');
+      assert(!terminal.capture({history: true}).includes('│ Background tasks'));
       terminal.key('Escape');
       terminal.key('Escape');
       await terminal.untilComposer();
@@ -2213,6 +2215,7 @@ const scenarios = [
         }
         await terminal.waitFor('Started both tickers.');
         await terminal.waitFor('2 in background');
+        await terminal.waitFor('│ Background tasks');
         assert(stripRows(terminal.capture()), `both task rows drawn\n${terminal.capture()}`);
       };
 
@@ -2257,16 +2260,16 @@ const scenarios = [
       await start(scroll);
       scroll.send('/tasks');
       scroll.key('Enter');
-      await scroll.waitFor('Background tasks');
+      await scroll.waitFor('╭─ Background tasks');
       assert(stripRows(scroll.capture()), `the strip stays under the list\n${scroll.capture()}`);
       scroll.key('Enter');
       await scroll.waitFor('x stop command · Esc back');
       await scroll.waitFor(/tick-[ab]-\d+/);
       assert(stripRows(scroll.capture()), `the strip stays under the detail\n${scroll.capture()}`);
       scroll.key('Escape');
-      await scroll.waitFor('Background tasks');
+      await scroll.waitFor('╭─ Background tasks');
       scroll.key('Escape');
-      await scroll.waitForAbsent('Background tasks');
+      await scroll.waitForAbsent('╭─ Background tasks');
       scroll.key('Escape');
       scroll.key('Escape');
       await scroll.untilComposer();
@@ -2278,17 +2281,20 @@ const scenarios = [
     area: 'members',
     title: 'A delegated member draws a task row, opens its conversation and stop-all settles it',
     async run(tui) {
+      const assignment = 'MEMBER-TASK: inspect the fixture workspace';
+      const hasInput = (request, tag, text) => request.messages?.some((message) =>
+        message.role === 'user' && typeof message.content === 'string' &&
+        message.content.startsWith(`<${tag} `) && message.content.includes(text));
       await tui.setup({
         respond: (request) => {
-          const tools = (request.tools ?? []).length > 0;
-          const last = lastMessage(request);
-          const text = userText(request);
-          if (text.includes('MEMBER-TASK')) {
+          if (hasInput(request, 'dim-agent-report', 'Status: cancelled.')) {
+            return {text: 'Noted the cancellation.'};
+          }
+          if (hasInput(request, 'dim-agent-message', assignment)) {
             return {text: 'member working line. '.repeat(60), chunkSize: 6, chunkDelayMs: 250};
           }
-          if (!tools) return {text: ANSWER};
-          if (text.includes('resultId')) return {text: 'Noted the cancellation.'};
-          if (last.role === 'tool') return {text: 'The member was started.'};
+          if (lastMessage(request).role === 'tool') return {text: 'The member was started.'};
+          if (!request.tools?.length || userText(request) !== 'delegate-member-task') return {text: ANSWER};
           return {
             toolCalls: [
               {
@@ -2296,7 +2302,7 @@ const scenarios = [
                 arguments: {
                   action: 'request',
                   title: 'Fixture member task',
-                  prompt: 'MEMBER-TASK: inspect the fixture workspace',
+                  prompt: assignment,
                   profile: {
                     name: 'fixture-member',
                     description: 'A fixture member',
@@ -2322,22 +2328,27 @@ const scenarios = [
 
       terminal.send('/tasks');
       terminal.key('Enter');
-      await terminal.waitFor('Background tasks');
+      await terminal.waitFor('╭─ Background tasks');
       await terminal.waitFor('agent · fixture-member · Running');
       terminal.key('Enter');
       await terminal.waitFor('Member conversation');
       await terminal.waitFor('x interrupt member · Esc back');
-      await terminal.waitFor('MEMBER-TASK: inspect the fixture workspace');
       await terminal.waitFor('Member Session:');
+      await waitForRequest(tui.model, (request) => hasInput(request, 'dim-agent-message', assignment), {
+        describe: 'the assignment in the member model request',
+      });
+      await terminal.waitFor('│ ◦ member working line.');
       terminal.key('Escape');
-      await terminal.waitFor('Background tasks');
+      await terminal.waitFor('╭─ Background tasks');
       terminal.key('C-x');
       await terminal.waitFor('attempted 1, errors 0, unavailable');
       await terminal.waitFor('agent cancelled: stopped by the user');
       terminal.key('Escape');
-      await terminal.waitForAbsent('Background tasks');
-      terminal.key('Escape');
-      terminal.key('Escape');
+      await terminal.waitForAbsent('╭─ Background tasks');
+      if (terminal.capture().includes('│ › /tasks')) {
+        for (const _ of '/tasks') terminal.key('BSpace');
+      }
+      await terminal.untilComposer();
       await terminal.waitFor('Noted the cancellation.', {timeout: 30_000});
       await terminal.waitForAbsent('1 in background');
       await exitWith(terminal);
