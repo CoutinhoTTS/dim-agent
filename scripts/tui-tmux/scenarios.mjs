@@ -1390,10 +1390,8 @@ const scenarios = [
         await named.waitFor('Computers');
         named.key('Escape');
         await named.waitForAbsent('Computers');
-        named.key('Escape');
-        named.key('Escape');
-        await named.untilComposer();
         named.send('/devices');
+        await named.waitFor('closes at /');
         named.key('Enter');
         await named.waitFor('This computer');
         named.key('C-c');
