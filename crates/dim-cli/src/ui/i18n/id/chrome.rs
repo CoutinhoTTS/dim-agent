@@ -509,6 +509,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         // sessions_panel.rs
         "Sessions" => "Sesi",
         "Recent sessions unavailable: {error}" => "Sesi terbaru tidak tersedia: {error}",
+        "An attachment is still being prepared; wait or cancel it before switching computers." => {
+            "Lampiran masih disiapkan; tunggu atau batalkan sebelum berganti komputer."
+        }
         "Sessions · This workspace" => "Sesi · Workspace ini",
         "Sessions · This repository" => "Sesi · Repositori ini",
         "Sessions · All workspaces" => "Sesi · Semua workspace",

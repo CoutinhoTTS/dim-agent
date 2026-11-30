@@ -341,9 +341,19 @@ fn run_terminal(
             app.apply(update);
             dirty = true;
         }
+        let switch_blocked = app.switch_would_strand_drafts();
         if let Some(Prompt::Devices(panel)) = &mut app.prompt {
             dirty |= panel.poll();
             if let Some(view) = panel.take_open() {
+                if switch_blocked {
+                    view.host.shutdown();
+                    panel.refuse(
+                        t("An attachment is still being prepared; wait or cancel it before switching computers.")
+                            .to_owned(),
+                    );
+                    dirty = true;
+                    continue;
+                }
                 let old_target = app.target.as_ref().expect("selected target");
                 let previous = (
                     old_target.id.clone(),
@@ -2789,6 +2799,13 @@ impl App {
         if let Some(parts) = self.retained_uploads.remove(&key) {
             self.composer.restore_draft(parts);
         }
+    }
+
+    /// A preparing attachment draft and a palette-stashed draft would collide
+    /// in the single composer the switch restores; keep both by refusing the
+    /// switch until one is settled.
+    fn switch_would_strand_drafts(&self) -> bool {
+        self.preparing_draft.is_some() && self.palette_stash.is_some()
     }
 
     fn retain_preparing_draft(&mut self) {
@@ -22665,6 +22682,21 @@ mod tests {
             }],
         }));
         assert_eq!(app.composer.text(), "second");
+    }
+
+    #[test]
+    fn a_preparing_draft_and_a_palette_draft_block_a_switch() {
+        let (mut app, _sent, _home) = session_with_queue(false, &[]);
+        app.composer.set_draft("second draft");
+        app.palette_stash = app.composer.take_draft();
+        assert!(!app.switch_would_strand_drafts());
+        app.preparing_draft = Some(PreparingDraft {
+            original: vec![DraftPart::Text("first draft".into())],
+            line: app.target_line(),
+            session: Origin::Session(app.session_id.clone()),
+            cancel: tokio_util::sync::CancellationToken::new(),
+        });
+        assert!(app.switch_would_strand_drafts());
     }
 
     #[test]

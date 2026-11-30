@@ -109,6 +109,7 @@ impl DevicePanel {
         self.field = None;
         self.list.set_title(t("Computers"));
         self.list.set_notes(Vec::new());
+        self.list.set_hint(t("Enter select · Esc back").into());
         self.found(vec![]);
         let devices = self.devices.clone();
         self.request(async move { Ok(Reply::Known(devices.list(false).await?)) });
@@ -182,6 +183,11 @@ impl DevicePanel {
             let rows = target.overview().await?;
             Ok(Reply::Overview(target, rows))
         });
+    }
+    pub fn refuse(&mut self, message: String) {
+        self.pending = None;
+        self.error = message.clone();
+        self.list.set_hint(message);
     }
     pub fn current_sessions(&mut self) {
         let target = self.current.clone();

@@ -467,6 +467,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         // sessions_panel.rs
         "Sessions" => "세션",
         "Recent sessions unavailable: {error}" => "최근 세션을 불러올 수 없습니다: {error}",
+        "An attachment is still being prepared; wait or cancel it before switching computers." => {
+            "첨부 파일을 준비하는 중입니다. 컴퓨터를 전환하기 전에 기다리거나 취소하세요."
+        }
         "Sessions · This workspace" => "세션 · 이 워크스페이스",
         "Sessions · This repository" => "세션 · 이 저장소",
         "Sessions · All workspaces" => "세션 · 모든 워크스페이스",

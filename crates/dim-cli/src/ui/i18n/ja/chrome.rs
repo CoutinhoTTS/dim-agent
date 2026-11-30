@@ -489,6 +489,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         // sessions_panel.rs
         "Sessions" => "セッション",
         "Recent sessions unavailable: {error}" => "最近のセッションを取得できません: {error}",
+        "An attachment is still being prepared; wait or cancel it before switching computers." => {
+            "添付ファイルを準備中です。コンピューターを切り替える前に待つかキャンセルしてください。"
+        }
         "Sessions · This workspace" => "セッション · このワークスペース",
         "Sessions · This repository" => "セッション · このリポジトリ",
         "Sessions · All workspaces" => "セッション · すべてのワークスペース",

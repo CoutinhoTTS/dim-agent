@@ -523,6 +523,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
 
         "Sessions" => "会话",
         "Recent sessions unavailable: {error}" => "无法读取最近会话：{error}",
+        "An attachment is still being prepared; wait or cancel it before switching computers." => {
+            "附件仍在准备中；请等待或取消后再切换电脑。"
+        }
         "Sessions · This workspace" => "会话 · 当前工作区",
         "Sessions · This repository" => "会话 · 当前仓库",
         "Sessions · All workspaces" => "会话 · 所有工作区",

@@ -463,6 +463,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         // sessions_panel.rs
         "Sessions" => "工作階段",
         "Recent sessions unavailable: {error}" => "無法讀取最近工作階段：{error}",
+        "An attachment is still being prepared; wait or cancel it before switching computers." => {
+            "附件仍在準備中；請等待或取消後再切換電腦。"
+        }
         "Sessions · This workspace" => "工作階段 · 目前工作區",
         "Sessions · This repository" => "工作階段 · 目前儲存庫",
         "Sessions · All workspaces" => "工作階段 · 所有工作區",

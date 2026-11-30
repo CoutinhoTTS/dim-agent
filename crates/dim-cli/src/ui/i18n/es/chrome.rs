@@ -531,6 +531,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         // sessions_panel.rs
         "Sessions" => "Sesiones",
         "Recent sessions unavailable: {error}" => "Sesiones recientes no disponibles: {error}",
+        "An attachment is still being prepared; wait or cancel it before switching computers." => {
+            "Todavía se está preparando un archivo adjunto; espera o cancela antes de cambiar de equipo."
+        }
         "Sessions · This workspace" => "Sesiones · Este espacio de trabajo",
         "Sessions · This repository" => "Sesiones · Este repositorio",
         "Sessions · All workspaces" => "Sesiones · Todos los espacios de trabajo",
