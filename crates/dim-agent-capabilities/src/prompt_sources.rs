@@ -778,7 +778,11 @@ impl DynPlugin for PromptSourcesBranchPlugin {
                     if !changed.is_empty() {
                         tokio::select! {
                             _ = lifecycle.cancelled() => return,
-                            result = crate::prompt::configure_loaded(configure.clone(), None, changed) => {
+                            result = crate::prompt::configure_loaded(
+                                configure.clone(),
+                                None,
+                                changed,
+                            ) => {
                                 if let Err(error) = result {
                                     tracing::warn!(%error, "changed prompt sources were not adopted");
                                 }
