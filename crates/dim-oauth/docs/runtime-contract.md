@@ -33,6 +33,9 @@ The TypeScript plugin (0.2.0) wrote this file as a PluginFiles record `{"version
 
 JSON or root errors and an unknown schema remain errors and are never shown as signed out. Only an explicit login or logout resets a corrupt schema-1 record: the complete original bytes are first written exclusively to `auth.json.dim-reset-backup`, then only the Dim fields are replaced by a new signed-out state. An existing backup blocks another reset and is never overwritten or removed. Explicit recovery (`account.recover`) accepts a legacy grant or a digest mismatch, confirms the identity online and starts a new epoch at generation 1.
 
+Sign-out acknowledges the committed local account state without waiting for remote
+revocation. The account owner attempts revocation in the background.
+
 Login captures the record's revision before starting and compares it when committing. Logout advances the signed-out generation, including when already signed out, and revokes the refresh token on a best-effort basis. Credentials are refreshed within a 30-second freshness window, under the account lock, and a rotated grant is persisted before the lock is released; 408, 429, 5xx and network failures keep the stored grant, and an explicit rejection signs out only the grant that holds the lock. Requests resolve their credential under this window, which is the correctness boundary: a fresh grant answers from the atomic read, and only a grant inside the window waits for the lock and refreshes. While the process runs, a background task also renews the grant as it enters the window, so an idle process does not let its refresh token lapse. It renews and persists a rotated grant and signs out a rejected one, but it never normalizes the record it reads; write-on-normalize stays with the explicit account operations. It retries a transient failure after 60 seconds, and stops after a sign-out or an unusable record until this process signs in again. Quiesce ends it.
 
 The public host contract (`ManagedProvider`, its DTOs, leases, quiesce and error mapping) is in the [App Server README](../../dim-app-server/README.md#managed-provider-contract).
@@ -44,6 +47,15 @@ The provider implements the host's usage, referral, reset-batch and reset-apply 
 Usage projects the subscription ID, plan terms, credit bucket, rolling windows, feature meters and reset-credit summary. Referral projects the campaign and eligibility flags, invite code, counts, reward and rebate basis points; its invite URL is built with an encoded `aff` query under the grant's issuer. Subscription and pricing links use that issuer's `/console/subscription` and `/console/pricing` paths. Missing optional server fields stay absent. Invalid required referral, batch or apply fields fail the operation rather than manufacturing balances.
 
 Reset apply sends `subscription_id`, `reset_type` and the caller's stable `idempotency_key` to the account service. It never selects a grant batch: the service owns consumption order and replay detection. The provider owns an accepted operation until it settles, even if the calling connection goes away. Retrying after an uncertain outcome uses the same key; a new confirmed action uses a new key. The typed result includes refreshed credits, windows, reset counts, the replay flag and apply time. The host contract describes these DTOs and the login directory metadata.
+
+The account owner confirms expiration from a successful usage response: explicit `expired`, no current term and an `ended` previous term, or a valid term end at or before the current time. With a present current term, even an incomplete one, use only its end; otherwise prefer the previous term's end, then the subscription bucket's end. Missing or invalid evidence, zero balance, and HTTP failures are not expiration. Both `account.usage` (`planExpired`) and the [Home account diagnostic](../../../docs/design/model-configuration.md#model-preview-before-creation) use this decision.
+
+The diagnostic reads only usage for a signed-in account. Per daemon and signed-in account generation, concurrent attempts share one in-flight read, and fresh results are reused. Automatically starting a usage read is limited to once per five minutes, including failures and timeouts; a longer server `Retry-After` takes precedence where supplied. There is no polling, prefetch, or automatic diagnostic retry beyond the existing single 401 recovery. The read stops when no caller remains. Account changes discard results from the old generation. Explicit usage reads are not rate-limited by the diagnostic and their successful results can refresh it.
+
+An automatic usage read checks the initiating deadline after credential
+resolution and before sending or replaying the usage request. An already started
+token rotation still settles in the account store. An explicit usage read can
+join the in-flight work without inheriting the automatic deadline.
 
 ## On-demand model directory
 
