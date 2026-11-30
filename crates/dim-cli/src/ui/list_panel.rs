@@ -448,18 +448,20 @@ impl ListPanel {
         p: &Palette,
         footer: &[String],
     ) -> Vec<String> {
-        self.render_list(width, rows, p, footer, false)
+        self.render_list(width, rows, p, footer, false, None)
     }
 
     /// Fill the row budget without moving the query when the results or footer change.
+    /// If the footer is clipped, keep its focused row when one is supplied.
     pub fn render_filled(
         &self,
         width: usize,
         rows: usize,
         p: &Palette,
         footer: &[String],
+        focused_footer_row: Option<usize>,
     ) -> Vec<String> {
-        self.render_list(width, rows, p, footer, true)
+        self.render_list(width, rows, p, footer, true, focused_footer_row)
     }
 
     fn render_list(
@@ -469,6 +471,7 @@ impl ListPanel {
         p: &Palette,
         footer: &[String],
         fill: bool,
+        focused_footer_row: Option<usize>,
     ) -> Vec<String> {
         if rows < 2 {
             self.query_row.set(None);
@@ -631,7 +634,9 @@ impl ListPanel {
             content.push(String::new());
             content.extend(notes.into_iter().take(fitted.notes));
         }
-        content.extend_from_slice(&footer[footer.len() - fitted.footer..]);
+        let footer_end =
+            focused_footer_row.map_or(footer.len(), |row| footer.len().min(row + fitted.footer));
+        content.extend_from_slice(&footer[footer_end - fitted.footer..footer_end]);
         if fitted.hint_above
             && let Some(hint) = &hint_above
         {

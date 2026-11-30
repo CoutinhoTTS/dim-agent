@@ -1547,7 +1547,8 @@ the batches loaded so far. Typing searches on the server and starts a new list;
 closing the picker releases its results. In fullscreen, the conversation and
 fixed subagent model searches keep the same border and search field rows while
 loading or showing results, including no matches. The row budget follows the
-available terminal height, not the number of matches.
+available terminal height, not the number of matches. When the footer is
+clipped, the focused action takes priority over trailing diagnostics.
 
 ```text
 +-- Models ----------+    +-- Models ----------+    +-- Models ----------+

@@ -550,11 +550,12 @@ impl ModelsPanel {
             .collect()
     }
 
-    fn footer(&self, inner: usize, rows: usize, p: &Palette) -> Vec<String> {
+    fn footer(&self, inner: usize, rows: usize, p: &Palette) -> (Vec<String>, Option<usize>) {
         if rows < 12 {
-            return self.compact_footer(inner, p);
+            return (self.compact_footer(inner, p), None);
         }
         let mut lines = Vec::new();
+        let mut focused_row = None;
         if let Some(model) = self.selected_model() {
             let mut summary = self.summary(model);
             if model.provider_id == crate::login::CHATGPT_PROVIDER_ID {
@@ -565,13 +566,11 @@ impl ModelsPanel {
         if let Some(policy) = &self.policy {
             lines.push(title_plain(t("Subagent models"), inner, p));
             let label = self.label(policy.current.as_ref());
-            lines.push(action_row(
-                &label,
-                "Enter",
-                self.section == Section::Policy,
-                inner,
-                p,
-            ));
+            let focused = self.section == Section::Policy;
+            if focused {
+                focused_row = Some(lines.len());
+            }
+            lines.push(action_row(&label, "Enter", focused, inner, p));
         }
         let guidance = self.management_guidance();
         if self.manages() || !guidance.is_empty() {
@@ -587,13 +586,11 @@ impl ModelsPanel {
                     let count = count.to_string();
                     tf("{count} providers", &[("count", &count)])
                 };
-                lines.push(action_row(
-                    t("Manage models"),
-                    &detail,
-                    self.section == Section::Management,
-                    inner,
-                    p,
-                ));
+                let focused = self.section == Section::Management;
+                if focused {
+                    focused_row = Some(lines.len());
+                }
+                lines.push(action_row(t("Manage models"), &detail, focused, inner, p));
                 let parts = self.diagnostics();
                 if !parts.is_empty() {
                     for row in wrap_words(&parts.join(" / "), inner.saturating_sub(2).max(1)) {
@@ -608,7 +605,7 @@ impl ModelsPanel {
                 }
             }
         }
-        lines
+        (lines, focused_row)
     }
 
     /// The footer a terminal too short for the section titles keeps: the
@@ -903,13 +900,14 @@ impl ModelsPanel {
             }
             return self.list.render_with_footer(width, rows, p, &footer);
         }
-        let footer = if self.view == View::Models {
+        let (footer, focused_row) = if self.view == View::Models {
             self.footer(inner, rows, p)
         } else {
-            Vec::new()
+            (Vec::new(), None)
         };
         if fullscreen && matches!(self.view, View::Models | View::Fixed) {
-            self.list.render_filled(width, rows, p, &footer)
+            self.list
+                .render_filled(width, rows, p, &footer, focused_row)
         } else {
             self.list.render_with_footer(width, rows, p, &footer)
         }
@@ -2061,6 +2059,73 @@ mod tests {
                 assert_eq!(check(&panel, query, expected), row);
             }
         }
+    }
+
+    #[test]
+    fn fullscreen_search_keeps_the_focused_policy_visible_with_wrapped_diagnostics() {
+        let mut panel = managed();
+        policy(&mut panel);
+        let mut page = panel.listed.as_ref().unwrap().as_ref().unwrap().clone();
+        page.empty.extend([
+            EmptyProvider {
+                provider_id: "mixed".into(),
+                provider_name: "Mixed".into(),
+                reason: EmptyReason::Mixed {
+                    unavailable: 4,
+                    disabled: 3,
+                },
+            },
+            EmptyProvider {
+                provider_id: "unreadable".into(),
+                provider_name: "Unreadable".into(),
+                reason: EmptyReason::Unreadable,
+            },
+        ]);
+        panel.set_models(Ok(page.clone()));
+
+        let p = terminal_palette(ColorMode::TrueColor, Appearance::Dark);
+        let draw = |panel: &ModelsPanel| {
+            panel
+                .render(42, 12, &p, true)
+                .iter()
+                .map(|row| crate::ui::render::panel::strip_escapes(row))
+                .collect::<Vec<_>>()
+        };
+        let initial = draw(&panel);
+        let query_row = panel.cursor(42).unwrap().0;
+        assert!(initial.iter().any(|row| row.contains("1 unreadable")));
+        let check_policy = |panel: &mut ModelsPanel, query, expected| {
+            panel.handle_key(key_of(KeyCode::Tab));
+            let focused = draw(panel);
+            assert_eq!(focused.len(), 12);
+            assert_eq!(focused[0], initial[0]);
+            assert!(
+                focused[query_row].contains(&format!("> {query} ")),
+                "{focused:?}"
+            );
+            assert!(
+                focused.iter().any(|row| row.contains(expected)),
+                "{focused:?}"
+            );
+            assert!(
+                focused
+                    .iter()
+                    .any(|row| row.contains("› Agent choice") && row.contains("Enter")),
+                "{focused:?}"
+            );
+            assert!(focused[11].starts_with('╰'), "{focused:?}");
+            panel.handle_key(key_of(KeyCode::BackTab));
+        };
+        check_policy(&mut panel, "", "Dim OAuth /");
+        panel.paste("fz");
+        check_policy(&mut panel, "fz", "Loading models...");
+        page.query = "fz".into();
+        page.models.clear();
+        panel.page("fz", None, Ok(vec![page]));
+        check_policy(&mut panel, "fz", "No matching models.");
+        panel.handle_key(key_of(KeyCode::Tab));
+        panel.handle_key(key_of(KeyCode::Enter));
+        assert!(draw(&panel)[0].contains("Subagent models"));
     }
 
     /// The management entry opens the Provider list; the Providers with no
