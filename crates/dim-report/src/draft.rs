@@ -31,7 +31,6 @@ const INPUT_LIMIT: usize = 1024;
 pub(super) struct Session {
     pub(super) lifecycle: Arc<SessionLifecycle>,
     pub(super) tree: Arc<TimelineTree>,
-    pub(super) scope: Arc<dim_agent_runtime::SessionScope>,
 }
 
 pub(super) fn register(
@@ -219,12 +218,9 @@ impl Reports {
         }
         let Prepare { error } = params(value)?;
         let tree = self.session.as_ref().map(|session| &*session.tree);
-        let scope = self.session.as_ref().map(|session| &*session.scope);
         let (snapshot, default_model) = match (tree, error) {
-            (_, Some(error)) => error.capture(tree, scope).await?,
-            (Some(tree), None) => {
-                Snapshot::capture_session(tree, scope.expect("a Session report has its scope")).await
-            }
+            (_, Some(error)) => error.capture(tree).await?,
+            (Some(tree), None) => Snapshot::capture_session(tree).await,
             (None, None) => return Err(RpcError::invalid("Expected an observed error")),
         };
         let plan = Plan::local(&snapshot, true, "");

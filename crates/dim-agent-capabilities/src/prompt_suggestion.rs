@@ -10,7 +10,6 @@
 //! The `prompt-suggestion` Settings source belongs to the App Server
 //! ([`PromptSuggestionSettingsHost`]); the part reads it at each decision and
 //! stays idle while it is off.
-use crate::context_preparation::ContextPreparation;
 use crate::history::fold_output_parts;
 use crate::host::{
     HostError, ModelChunk, ModelConnection, ModelHost, ModelStream, ProviderConnectionResolver,
@@ -25,7 +24,7 @@ use crate::session_broadcast::{
 use crate::settings::{SettingsChanged, settings_changes};
 use crate::timeline_tree::TimelineTree;
 use dim_agent_runtime::{
-    AgentBuilder, CollaborationRole, Feature, Names, SessionLifecycle, SessionScope, line_face,
+    AgentBuilder, CollaborationRole, Feature, LineCall, Names, SessionLifecycle, SessionScope,
 };
 use dim_agent_types::{
     EventKind, Message, MessageContent, MessagePart, ModelRequest, Role, TurnOutcome,
@@ -1180,10 +1179,21 @@ impl Part {
     /// admission read, never a default re-read that a move could have
     /// changed (design §9, §15).
     async fn compaction_due(&self, max_chars: u32, line: &str, cancel: CancellationToken) -> bool {
-        let Ok(preparation) = line_face::<ContextPreparation>(&self.hosts.scope, line) else {
+        let reply = tokio::select! {
+            reply = self.hosts.scope.line_call(LineCall::new(
+                line,
+                "contextPreparation",
+                "usageNow",
+                vec![],
+            )) => reply,
+            _ = cancel.cancelled() => return false,
+        };
+        let Ok(Some(reply)) = reply else {
             return false;
         };
-        let Ok(usage) = preparation.usage(cancel).await else {
+        let Ok(usage) =
+            serde_json::from_value::<crate::context_preparation::ContextUsage>(reply)
+        else {
             return false;
         };
         compaction_due(

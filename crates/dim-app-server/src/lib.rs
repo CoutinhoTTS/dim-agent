@@ -1716,7 +1716,6 @@ pub fn register_faces(builder: &mut dim_agent_runtime::AgentBuilder) {
     for (name, reason) in [
         ("promptSourcesBranch", "hot-path"),
         ("agentIndex", "owner-api"),
-        ("agentLoop", "hot-path"),
         ("compactionStrategyHost", "hot-path"),
         ("configurationPublisher", "hot-path"),
         ("configureControl", "hot-path"),
@@ -1737,7 +1736,6 @@ pub fn register_faces(builder: &mut dim_agent_runtime::AgentBuilder) {
         ("openAICodexOAuthService", "secret"),
         ("prepareContextHost", "hot-path"),
         ("prepareModelHost", "hot-path"),
-        ("prompt", "hot-path"),
         ("providerConnectionResolver", "host-resource"),
         ("providerService", "secret"),
         ("serverControl", "control"),

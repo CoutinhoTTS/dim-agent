@@ -1,9 +1,9 @@
 use dim_agent_capabilities::{
-    methods::RpcError, prompt::Prompt, timeline_tree::TimelineTree,
+    methods::RpcError, timeline_tree::TimelineTree,
 };
 use dim_agent_runtime::{
     AgentError, QueryEvent, QueryFilter, QueryOperand, QueryOutput, QueryPage, QuerySelect,
-    QuerySpec, SessionScope, TimelineQuery, TimelineQueryScope,
+    QuerySpec, TimelineQuery, TimelineQueryScope,
 };
 use dim_agent_types::{
     AgentEvent, BranchCreateFailedData, ContentBlock, DEFAULT_BRANCH_ID, EventKind, FinishReason,
@@ -51,7 +51,6 @@ impl ErrorReference {
     pub(super) async fn capture(
         self,
         tree: Option<&TimelineTree>,
-        scope: Option<&SessionScope>,
     ) -> Result<(Snapshot, Option<ModelId>), RpcError> {
         let (observed, branch, timeline) = match self {
             Self::Observed { observed } => {
@@ -81,9 +80,10 @@ impl ErrorReference {
             return Err(RpcError::invalid("Client version is required"));
         }
         let client_version = Some(observed.client_version.clone());
-        let default_model = tree
-            .and_then(|tree| scope.map(|scope| (tree, scope)))
-            .and_then(|(_, scope)| adopted_model(scope, &branch));
+        let default_model = match tree {
+            Some(tree) => adopted_model(tree, &branch).await,
+            None => None,
+        };
         Ok((
             Snapshot {
                 error: Some(observed.into()),
@@ -200,10 +200,7 @@ pub(super) struct Snapshot {
 }
 
 impl Snapshot {
-    pub(super) async fn capture_session(
-        tree: &TimelineTree,
-        scope: &SessionScope,
-    ) -> (Self, Option<ModelId>) {
+    pub(super) async fn capture_session(tree: &TimelineTree) -> (Self, Option<ModelId>) {
         let default = Some(tree.directory().default);
         let conversation_through = default
             .as_deref()
@@ -219,9 +216,10 @@ impl Snapshot {
                 .map_err(|_| Missing::ReadFailed),
             _ => Err(Missing::ReadFailed),
         };
-        let model = default
-            .as_deref()
-            .and_then(|id| adopted_model(scope, id));
+        let model = match default.as_deref() {
+            Some(line) => adopted_model(tree, line).await,
+            None => None,
+        };
         (
             Self {
                 error: None,
@@ -405,10 +403,11 @@ fn eligible_line(line: &str) -> bool {
     .any(|pattern| lower.contains(pattern))
 }
 
-fn adopted_model(scope: &SessionScope, line: &str) -> Option<ModelId> {
-    let configuration = dim_agent_runtime::line_face::<Prompt>(scope, line)
+async fn adopted_model(tree: &TimelineTree, line: &str) -> Option<ModelId> {
+    let configuration = tree
+        .adopted_configuration(line.to_owned(), None)
+        .await
         .ok()?
-        .snapshot()
         .configuration?;
     Some(ModelId {
         provider_id: configuration.provider_id,

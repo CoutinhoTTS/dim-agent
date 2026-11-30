@@ -4,13 +4,12 @@ use crate::protocol::BranchCursor;
 use dim_agent_capabilities::{
     host::ModelSelectionRequest,
     methods::{Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, params, reply},
-    prompt::Prompt,
     prompt_sources,
     timeline_tree::TimelineTree,
 };
 use dim_agent_runtime::{
-    Names, PromptSourceTarget, QueryOutput, QueryPick, Session, SessionConfig, SessionScope,
-    TimelineQueryScope, line_face,
+    LineCall, Names, PromptSourceTarget, QueryOutput, QueryPick, Session, SessionConfig,
+    SessionScope, TimelineQueryScope,
 };
 use dim_agent_types::{
     AgentEvent, EventKind, ModelSelection, PromptScope, SessionConfigExpectation,
@@ -184,7 +183,7 @@ impl DynPlugin for AgentsSessionPlugin {
                     let scope = scope.clone();
                     Box::pin(async move {
                         match method.as_str() {
-                            "session.agent.get" => configured_agent(&scope, value),
+                            "session.agent.get" => configured_agent(&tree, value).await,
                             _ => adopt_profile(index, tree, scope, value, cancel).await,
                         }
                     })
@@ -198,7 +197,10 @@ impl DynPlugin for AgentsSessionPlugin {
 /// `session.agent.get`: the profile recorded on the branch's adopted
 /// configuration. It reads the branch's published Prompt snapshot, which
 /// projects the configuration inherited from the branch's ancestry.
-fn configured_agent(scope: &SessionScope, value: Value) -> Result<Value, RpcError> {
+async fn configured_agent(
+    tree: &TimelineTree,
+    value: Value,
+) -> Result<Value, RpcError> {
     #[derive(serde::Deserialize)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
     struct Params {
@@ -213,8 +215,9 @@ fn configured_agent(scope: &SessionScope, value: Value) -> Result<Value, RpcErro
         agent_id: Option<String>,
     }
     let Params { branch_id, .. } = params(value)?;
-    let agent_id = line_face::<Prompt>(scope, &branch_id)?
-        .snapshot()
+    let agent_id = tree
+        .adopted_configuration(branch_id.clone(), None)
+        .await?
         .configuration
         .and_then(|configuration| configuration.metadata)
         .and_then(|metadata| metadata.agent_id);
@@ -280,8 +283,9 @@ async fn adopt_profile(
         }),
         // A profile without a model keeps the adopted configuration; it is
         // materialized so the configuration can carry the profile's record.
-        None => line_face::<Prompt>(&scope, &branch_id)?
-            .snapshot()
+        None => tree
+            .adopted_configuration(branch_id.clone(), None)
+            .await?
             .configuration
             .map(|configuration| ModelSelection {
                 provider_id: configuration.provider_id,
@@ -307,8 +311,28 @@ async fn adopt_profile(
         scope: prompt_scope.clone(),
     };
     let entry = prompt_sources::session_entry(profile.system_prompt, prompt_scope);
-    let adoption = line_face::<Prompt>(&scope, &branch_id)?
-        .configure_loaded(model, vec![(target, entry)]);
+    let adopted = scope
+        .line_call(LineCall::new(
+            branch_id.clone(),
+            "prompt",
+            "adoptSources",
+            vec![
+                serde_json::to_value(dim_agent_capabilities::prompt::PromptAdoption {
+                    model,
+                    sources: vec![dim_agent_capabilities::prompt::PromptSourceAdoption {
+                        target,
+                        entry,
+                    }],
+                })
+                .expect("a prompt adoption is data"),
+            ],
+        ))
+        .await;
+    let adoption = async {
+        let reply = adopted.map_err(RpcError::from)?;
+        serde_json::from_value::<dim_agent_runtime::ConfigureOutcome>(reply.unwrap_or_default())
+            .map_err(|error| RpcError::app(-32603, "configure", error.to_string()))
+    };
     tokio::select! {
         result = adoption => reply(json!({"outcome": configuration_outcome(result?)?})),
         _ = cancel.cancelled() => Err(RpcError::interrupted()),

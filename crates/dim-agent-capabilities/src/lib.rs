@@ -109,7 +109,13 @@ fn register_names_in(catalog: &mut dim_agent_runtime::names::ServiceCatalog) {
     register::<input_queue::InputQueue>(catalog, branch);
     register::<agent_loop::AgentLoop>(catalog, branch);
     register::<prompt::Prompt>(catalog, branch);
+    catalog.register_shared_instance("prompt", BRANCH_GROUP);
     register::<context_preparation::ContextPreparation>(catalog, branch);
+    catalog.register_shared_instance("contextPreparation", BRANCH_GROUP);
+    catalog.register_shared_instance(
+        dim_agent_runtime::names::name_of::<agent_loop::AgentLoop>(),
+        BRANCH_GROUP,
+    );
     register::<context_usage::ContextUsage>(catalog, branch);
     register::<context_preparation::ConfigurationPublisher>(catalog, branch);
     register::<tool_executor::ToolExecutor>(catalog, branch);

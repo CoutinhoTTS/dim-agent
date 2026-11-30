@@ -33,7 +33,7 @@ use dim_agent_capabilities::{
 use dim_agent_runtime::{
     AgentBuilder, AgentError, BranchLifecycle, CollaborationRole, Dispatcher, Names, QueryFilter,
     QueryOperand, QueryOutput, QueryPage, QuerySelect, QuerySpec, QueryValue, RouteError, Session,
-    SessionHold, SessionLifecycle, SessionScope, Timeline, TimelineContext, TimelineQuery,
+    SessionHold, SessionLifecycle, SessionScope, Timeline, TimelineQuery,
     TimelineQueryScope, LineCall,
 };
 use dim_agent_types::*;

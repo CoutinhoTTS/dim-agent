@@ -155,6 +155,14 @@ pub struct AgentLoop {
     lifecycle: CancellationToken,
     dispatcher: Arc<Dispatcher>,
 }
+#[rutis::service]
+impl AgentLoop {
+    /// [`Self::compact`] for a caller that reaches this line by id.
+    pub fn compact_command(&self) -> Result<u64> {
+        self.compact()
+    }
+}
+
 impl AgentLoop {
     fn publish(&self, slot: &Option<Turn>) {
         let open = slot.as_ref().filter(|turn| turn.opened_at.is_some());

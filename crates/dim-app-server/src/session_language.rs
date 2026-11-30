@@ -8,7 +8,7 @@ use dim_agent_capabilities::{
     prompt_sources::{self, PromptSourcesBranch},
     timeline_tree::TimelineTree,
 };
-use dim_agent_runtime::{Names, ReplyLanguage, RouteError, SessionScope, line_face};
+use dim_agent_runtime::{LineCall, Names, ReplyLanguage, RouteError, SessionScope};
 use dim_agent_types::ROOT_BRANCH_ID;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use rutis::{Ctx, Error};
@@ -146,8 +146,7 @@ async fn change(
             .map_err(|error| RpcError::app(-32000, FAILED, error.to_string()))?;
     }
     let applied = language_cell.replace(language);
-    let adoption = line_face::<dyn dim_agent_runtime::ConfigureControl>(scope, ROOT_BRANCH_ID)?
-        .configure(prompt_sources::language_update());
+    let adoption = adopt_language(scope, ROOT_BRANCH_ID);
     let outcome = tokio::select! {
         result = adoption => {
             crate::connection::configuration_outcome(result.map_err(RpcError::from)?)?
@@ -163,18 +162,14 @@ async fn change(
         if info.info.id == ROOT_BRANCH_ID {
             continue;
         }
-        let Ok(side) = line_face::<dyn dim_agent_runtime::ConfigureControl>(scope, &info.info.id)
-        else {
-            continue;
-        };
-        let adoption = side.configure(prompt_sources::language_update());
+        let adoption = adopt_language(scope, &info.info.id);
         let result = tokio::select! {
             result = adoption => result,
             _ = cancel.cancelled() => return Err(RpcError::interrupted()),
         };
         if let Err(error) = result {
             tracing::warn!(
-                %error,
+                error = ?error,
                 branch = %info.info.id,
                 "the reply language was not adopted on a loaded branch"
             );
@@ -189,7 +184,7 @@ async fn change(
 /// PromptSources has none, which is an explicit unavailable result and never a
 /// default language.
 fn cell(scope: &SessionScope) -> Result<Arc<PromptSourcesBranch>, RpcError> {
-    match line_face::<PromptSourcesBranch>(scope, ROOT_BRANCH_ID) {
+    match dim_agent_runtime::line_face::<PromptSourcesBranch>(scope, ROOT_BRANCH_ID) {
         Ok(service) => Ok(service),
         Err(RouteError::SessionClosing(_)) => Err(RpcError::closed()),
         Err(_) => Err(RpcError::app(
@@ -198,6 +193,36 @@ fn cell(scope: &SessionScope) -> Result<Arc<PromptSourcesBranch>, RpcError> {
             "This Session's prompt sources are unavailable",
         )),
     }
+}
+
+/// Has `line`'s Prompt adopt the Session's language source, through the
+/// line's own face.
+async fn adopt_language(
+    scope: &SessionScope,
+    line: &str,
+) -> Result<dim_agent_runtime::ConfigureOutcome, RpcError> {
+    let update = prompt_sources::language_update();
+    let adoption = dim_agent_capabilities::prompt::PromptAdoption {
+        model: update.model,
+        sources: update
+            .sources
+            .into_iter()
+            .map(|target| dim_agent_capabilities::prompt::PromptSourceAdoption {
+                target,
+                entry: None,
+            })
+            .collect(),
+    };
+    let reply = scope
+        .line_call(LineCall::new(
+            line,
+            "prompt",
+            "adoptSources",
+            vec![serde_json::to_value(&adoption).expect("an adoption is data")],
+        ))
+        .await?;
+    serde_json::from_value(reply.unwrap_or_default())
+        .map_err(|error| RpcError::app(-32603, "configure", error.to_string()))
 }
 
 fn language_value(language: Option<ReplyLanguage>) -> Value {

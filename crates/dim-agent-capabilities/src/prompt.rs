@@ -142,6 +142,9 @@ pub struct Prompt {
     snapshot: Arc<StateCell<PromptSnapshot>>,
     projection: Mutex<recovery::Projection>,
     adoption: tokio::sync::mpsc::UnboundedSender<Adoption>,
+    /// This line's own Prompt, for the operations that adopt through it: a
+    /// caller that reaches the line by id calls the same instance.
+    this: std::sync::OnceLock<std::sync::Weak<Self>>,
 }
 
 impl Prompt {
@@ -785,6 +788,7 @@ impl DynPlugin for PromptPlugin {
             let (adoption, mut adoptions) = tokio::sync::mpsc::unbounded_channel();
             let state = Arc::new(StateCell::new(PromptSnapshot::default()));
             let service = Arc::new(Prompt {
+                this: std::sync::OnceLock::new(),
                 host,
                 initial,
                 publisher,
@@ -803,6 +807,7 @@ impl DynPlugin for PromptPlugin {
                 adoption,
             });
 
+            let _ = service.this.set(std::sync::Arc::downgrade(&service));
             let owner = service.clone();
             ctx.effect(move || async move {
                 {
@@ -1062,6 +1067,48 @@ impl DynPlugin for PromptPlugin {
         })
     }
 }
+/// One adoption a caller asks a line's Prompt for: the model it adopts and the
+/// sources it delivers, by target.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PromptAdoption {
+    #[serde(default)]
+    pub model: Option<ModelSelection>,
+    #[serde(default)]
+    pub sources: Vec<PromptSourceAdoption>,
+}
+
+/// One source an adoption delivers, and the entry it delivers or retires.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PromptSourceAdoption {
+    pub target: PromptSourceTarget,
+    #[serde(default)]
+    pub entry: Option<PromptEntry>,
+}
+
+#[rutis::service]
+impl Prompt {
+    /// Adopts `adoption` on this line: the same operation the `configure`
+    /// control performs, as data, for a caller that reaches the line by id.
+    pub async fn adopt_sources(
+        &self,
+        adoption: PromptAdoption,
+    ) -> std::result::Result<ConfigureOutcome, AgentError> {
+        let this = self
+            .this
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+            .ok_or_else(|| AgentError::Closed("Prompt".into()))?;
+        let sources = adoption
+            .sources
+            .into_iter()
+            .map(|source| (source.target, source.entry))
+            .collect();
+        this.configure_loaded(adoption.model, sources).await
+    }
+}
+
 impl Prompt {
     /// The configuration this line adopted, with the cutoff it is read at.
     /// The read waits for the Dispatcher to reach the committed sequence

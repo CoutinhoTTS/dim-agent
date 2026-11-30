@@ -1,14 +1,12 @@
 //! `sessionMethods["session.context"]`: manual compaction and the usage
 //! query, exposed from their owners (ContextCompaction §4.1).
 use crate::{
-    agent_loop::AgentLoop,
-    context_preparation::{ContextOpError, ContextPreparation},
     methods::{Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, params, reply},
     timeline_tree::TimelineTree,
 };
 use dim_agent_runtime::{
-    Names, QueryFilter, QueryOperand, QueryOutput, QueryPage, QuerySelect, QuerySpec, QueryValue,
-    SessionScope, Timeline, TimelineQuery, TimelineQueryScope, line_face,
+    LineCall, Names, QueryFilter, QueryOperand, QueryOutput, QueryPage, QuerySelect, QuerySpec,
+    QueryValue, RouteError, SessionScope, TimelineQuery, TimelineQueryScope,
 };
 use dim_agent_types::*;
 use rutis::Ctx;
@@ -88,12 +86,21 @@ async fn compact(
     branch_id: &str,
     cancel: &CancellationToken,
 ) -> Result<Value, RpcError> {
-    let command = line_face::<AgentLoop>(scope, branch_id)?.compact()?;
-    let publication = line_face::<Timeline>(scope, branch_id)?;
-    let mut watch = publication.watch();
+    let command: u64 = serde_json::from_value(
+        scope
+            .line_call(LineCall::new(
+                branch_id,
+                "agentLoop",
+                "compactCommand",
+                vec![],
+            ))
+            .await?
+            .unwrap_or_default(),
+    )
+    .map_err(|error| RpcError::app(-32603, "compaction", error.to_string()))?;
     let mut after = command;
     loop {
-        let head = watch.borrow_and_update().0;
+        let head = published_head(scope, branch_id).await?;
         if head > after {
             let result = tree
                 .read(
@@ -193,8 +200,13 @@ async fn compact(
             after = head;
         }
         tokio::select! {
-            changed = watch.changed() => {
-                if changed.is_err() {
+            result = scope.line_call(LineCall::new(
+                branch_id,
+                "timelineContext",
+                "waitPublished",
+                vec![json!(after.saturating_add(1))],
+            )) => {
+                if result.is_err() {
                     return Err(RpcError::closed());
                 }
             }
@@ -203,31 +215,68 @@ async fn compact(
     }
 }
 
+/// The line's published head, through the line's own Timeline face.
+async fn published_head(scope: &SessionScope, branch_id: &str) -> Result<u64, RpcError> {
+    Ok(serde_json::from_value(
+        scope
+            .line_call(LineCall::new(branch_id, "timeline", "sequence", vec![]))
+            .await?
+            .unwrap_or_default(),
+    )
+    .map_err(|error| RpcError::app(-32603, "sequence", error.to_string()))?)
+}
+
 async fn usage(
     scope: &SessionScope,
     branch_id: &str,
     cancel: CancellationToken,
 ) -> Result<Value, RpcError> {
-    match line_face::<ContextPreparation>(scope, branch_id)?
-        .usage(cancel)
+    let cancel = cancel;
+    let _ = &cancel;
+    match scope
+        .line_call(LineCall::new(
+            branch_id,
+            "contextPreparation",
+            "usageNow",
+            vec![],
+        ))
         .await
+        .and_then(|reply| {
+            serde_json::from_value::<crate::context_preparation::ContextUsage>(
+                reply.unwrap_or_default(),
+            )
+            .map_err(|error| {
+                dim_agent_runtime::RouteError::Owner {
+                    name: "contextUsage".into(),
+                    code: None,
+                    message: error.to_string(),
+                    data: None,
+                    reloading: false,
+                }
+            })
+        })
     {
         Ok(usage) => reply(usage),
-        Err(ContextOpError::NotReady) => Err(RpcError::app(
-            -32000,
-            "context_usage_unavailable",
-            ContextOpError::NotReady.to_string(),
-        )),
-        Err(ContextOpError::NotConfigured) => Err(RpcError::app(
-            -32000,
-            "context_not_configured",
-            ContextOpError::NotConfigured.to_string(),
-        )),
-        Err(ContextOpError::Model(error)) => Err(RpcError::app(
-            -32000,
-            "context_model_failed",
-            error.to_string(),
-        )),
-        Err(ContextOpError::Read(error)) => Err(error.into()),
+        Err(RouteError::Owner {
+            data: Some(data), ..
+        }) => {
+            use crate::context_preparation::ContextUsageErrorKind as Kind;
+            let error: crate::context_preparation::ContextUsageError =
+                serde_json::from_value((*data).clone())
+                    .map_err(|error| RpcError::app(-32603, "context_usage", error.to_string()))?;
+            Err(match error.kind {
+                Kind::NotReady => RpcError::app(
+                    -32000,
+                    "context_usage_unavailable",
+                    error.message,
+                ),
+                Kind::NotConfigured => {
+                    RpcError::app(-32000, "context_not_configured", error.message)
+                }
+                Kind::Model => RpcError::app(-32000, "context_model_failed", error.message),
+                Kind::Read => RpcError::app(-32603, "context_read_failed", error.message),
+            })
+        }
+        Err(error) => Err(error.into()),
     }
 }

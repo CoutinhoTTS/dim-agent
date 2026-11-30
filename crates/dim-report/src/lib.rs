@@ -51,7 +51,6 @@ struct ReportSession {
     methods: Key<SessionMethods>,
     lifecycle: Key<SessionLifecycle>,
     tree: Key<TimelineTree>,
-    scope: Key<dim_agent_runtime::SessionScope>,
 }
 
 impl ReportSession {
@@ -60,7 +59,6 @@ impl ReportSession {
             methods: names.key()?,
             lifecycle: names.key()?,
             tree: names.key()?,
-            scope: names.key()?,
         })
     }
 }
@@ -75,7 +73,6 @@ impl DynPlugin for ReportSession {
             self.methods.erase(),
             self.lifecycle.erase(),
             self.tree.erase(),
-            self.scope.erase(),
         ]
     }
 
@@ -85,7 +82,6 @@ impl DynPlugin for ReportSession {
             let session = draft::Session {
                 lifecycle: ctx.require_at(&self.lifecycle)?,
                 tree: ctx.require_at(&self.tree)?,
-                scope: ctx.require_at(&self.scope)?,
             };
             draft::register(ctx, &methods, "session.report", Some(session))?;
             Ok(Effect::Done)

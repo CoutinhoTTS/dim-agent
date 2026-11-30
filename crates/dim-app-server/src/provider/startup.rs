@@ -1,6 +1,5 @@
 use super::*;
 use crate::session_tree::lines;
-use dim_agent_runtime::session_line_face;
 use dim_agent_runtime::Session;
 use dim_agent_types::{ModelConfiguration, StartupAuth, StartupConnectionSource};
 
@@ -730,11 +729,8 @@ impl ProviderService {
                 .or_default()
                 .insert(session.id().to_owned());
             for branch in lines(&session).unwrap_or_default().into_iter().filter(|_| !scoped) {
-                if let Ok(state) = session_line_face::<dim_agent_capabilities::prompt::Prompt>(
-                    &session,
-                    &branch.id,
-                )
-                .map(|prompt| prompt.snapshot())
+                if let Ok(Some(state)) =
+                    session.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>(&branch.id)
                     && let Some(previous) = state
                         .configuration
                         .as_ref()
@@ -770,11 +766,8 @@ impl ProviderService {
     pub(super) fn restore_startup(self: &Arc<Self>, session: Session) {
         let mut bindings = self.startup.lock().unwrap();
         for branch in lines(&session).unwrap_or_default() {
-            if let Ok(state) = session_line_face::<dim_agent_capabilities::prompt::Prompt>(
-                &session,
-                &branch.id,
-            )
-            .map(|prompt| prompt.snapshot())
+            if let Ok(Some(state)) =
+                session.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>(&branch.id)
                 && let Some(source) = state
                     .configuration
                     .as_ref()

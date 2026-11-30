@@ -2,7 +2,6 @@ use super::*;
 use dim_agent_runtime::LineCall;
 use dim_agent_capabilities::{
     approval::{Approval, ApprovalRespondError},
-    input_queue::InputQueue,
     methods::{Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, params, reply},
     session_broadcast::{SessionNotice, notify},
 };

@@ -394,7 +394,7 @@ struct PreparationState {
 /// `context/budget`, plus the compaction threshold. Token counts are
 /// estimates that travel as JSON numbers and may carry a fraction, so
 /// clients decode them as `f64`.
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ContextUsage {
     pub through: u64,
@@ -404,6 +404,40 @@ pub struct ContextUsage {
     pub estimated_input_tokens: f64,
     pub baseline_source: BaselineSource,
 }
+/// Why a usage read answered nothing, as data: the caller maps the kind to the
+/// code its own protocol reports.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, thiserror::Error)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[error("{message}")]
+pub struct ContextUsageError {
+    pub kind: ContextUsageErrorKind,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ContextUsageErrorKind {
+    NotConfigured,
+    NotReady,
+    Model,
+    Read,
+}
+
+impl From<ContextOpError> for ContextUsageError {
+    fn from(error: ContextOpError) -> Self {
+        let kind = match &error {
+            ContextOpError::NotConfigured => ContextUsageErrorKind::NotConfigured,
+            ContextOpError::NotReady => ContextUsageErrorKind::NotReady,
+            ContextOpError::Model(_) => ContextUsageErrorKind::Model,
+            ContextOpError::Read(_) => ContextUsageErrorKind::Read,
+        };
+        Self {
+            kind,
+            message: error.to_string(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum ContextOpError {
     /// No `context/configured` in the branch's history.
@@ -867,6 +901,16 @@ impl ContextPreparation {
         }
     }
 
+    /// The current head's budget for a caller that reaches this line by id:
+    /// the same read as [`Self::usage`], ended when the caller drops the call.
+    pub async fn usage_now(&self) -> std::result::Result<ContextUsage, ContextUsageError> {
+        let cancel = CancellationToken::new();
+        let _dropped = cancel.clone().drop_guard();
+        self.usage(cancel).await.map_err(ContextUsageError::from)
+    }
+}
+
+impl ContextPreparation {
     /// The current head's budget; writes nothing.
     pub async fn usage(
         &self,
