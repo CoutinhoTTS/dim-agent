@@ -66,7 +66,11 @@ async function settleWithout(model, predicate, {timeout = 1500, after = 0} = {})
 
 async function exitWith(terminal, expected = 0) {
   terminal.send('/exit');
-  terminal.key('Enter');
+  for (let attempt = 0; attempt < 3; attempt++) {
+    terminal.key('Enter');
+    await sleep(100);
+    if (terminal.capture().includes('Bye!')) break;
+  }
   await terminal.waitFor('Bye!');
   const status = await terminal.waitForExit();
   assert.equal(status.status, expected, `the CLI exits with ${expected}`);
@@ -76,14 +80,12 @@ async function exitWith(terminal, expected = 0) {
 /// A command selected from the palette can leave the palette restored after
 /// the prompt it opened: close it before a test reaches the composer again.
 async function closeCommandPalette(terminal) {
-  for (let attempt = 0; attempt < 4; attempt++) {
-    const screen = terminal.capture();
-    if (!screen.includes('Commands') && !screen.includes('Suggestions')) break;
+  const open = () => terminal.capture().includes('closes at /');
+  for (let attempt = 0; attempt < 4 && open(); attempt++) {
     terminal.key('Escape');
     await sleep(50);
   }
-  await terminal.waitForAbsent('Commands');
-  await terminal.waitForAbsent('Suggestions');
+  await terminal.waitForAbsent('closes at /');
 }
 
 /// The exit path's own output: everything the process wrote after its goodbye
@@ -1373,6 +1375,12 @@ const scenarios = [
           assert(!userText(local.body).includes('[... 5 lines]'), 'the draft retained its paste content');
           await terminal.waitFor(ANSWER);
           await checkDeviceDraftDestination(terminal, devicesOverDraft);
+          if (terminal.capture().includes('Esc close')) {
+            terminal.key('Escape');
+            await sleep(100);
+          }
+          await closeCommandPalette(terminal);
+          await terminal.waitFor('Ask anything');
           await exitWith(terminal);
           await exitWith(owner);
         }

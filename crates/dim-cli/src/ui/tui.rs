@@ -409,7 +409,12 @@ fn run_terminal(
                 let saved = DeviceDraft {
                     line: old.snapshot.as_ref().map(|s| s.focus.clone()),
                     opening: old.line_draft.take(),
-                    composer: old.composer.take_draft(),
+                    // The palette's command input is not the target's draft:
+                    // when it replaced one, that draft is what returns.
+                    composer: old
+                        .palette_stash
+                        .take()
+                        .or_else(|| old.composer.take_draft()),
                     question: old.question_stash.take(),
                 };
                 if saved.composer.is_some() || saved.opening.is_some() || saved.question.is_some() {
