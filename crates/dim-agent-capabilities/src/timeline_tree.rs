@@ -5028,8 +5028,15 @@ impl BranchLine {
     /// write entrance of the line a part of it holds, refusing a line whose
     /// own `branch/end` committed.
     async fn write_own(&self, data: InputMessageData) -> Result<Arc<AgentEvent>> {
-        let own = self.own.clone();
-        self.write_line(&own, data).await
+        // The line writes into its own Timeline, in the branch scope it runs
+        // in: no Session-wide line selection, so a close never waits on one.
+        if self
+            .line()
+            .is_some_and(|entry| entry.state != BranchDirectoryState::Open)
+        {
+            return Err(AgentError::BranchEnded(self.own.clone()));
+        }
+        crate::branch_input::append_own(&self.timeline, data, Vec::new())
     }
     /// Writes `data` to another line of this Session: the line's own entrance
     /// takes the write and decides its result (ADR 027 D1, D2).
