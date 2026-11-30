@@ -1,5 +1,9 @@
 pub fn lookup(english: &str) -> Option<&'static str> {
     Some(match english {
+        "Your Dim plan has expired; Dim-hosted models are unavailable" => {
+            "Dein Dim-Abo ist abgelaufen. Von Dim gehostete Modelle sind nicht verfügbar."
+        }
+        "Renew your Dim plan: {url}" => "Verlängere dein Dim-Abo: {url}",
         "Computers" => "Computer",
         "Reconnect {name}" => "Erneut mit {name} verbinden",
         "Resume this view" => "Ansicht wiederherstellen",

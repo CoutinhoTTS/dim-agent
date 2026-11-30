@@ -1,5 +1,9 @@
 pub fn lookup(english: &str) -> Option<&'static str> {
     Some(match english {
+        "Your Dim plan has expired; Dim-hosted models are unavailable" => {
+            "你的 Dim 方案已到期，無法使用 Dim 託管的模型。"
+        }
+        "Renew your Dim plan: {url}" => "續訂 Dim 方案：{url}",
         "Computers" => "電腦",
         "Reconnect {name}" => "重新連線至 {name}",
         "Resume this view" => "恢復目前畫面",

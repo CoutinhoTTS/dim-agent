@@ -1344,6 +1344,7 @@ struct App {
     tail_groups: Vec<(usize, ToolGroup)>,
     tail_thoughts: Vec<(std::ops::Range<usize>, String)>,
     notices: Vec<String>,
+    expired_dim_plan_url: Option<String>,
     reports: Vec<Block>,
     report_error: Option<crate::report::Captured>,
     report_sequence: u64,
@@ -1895,6 +1896,7 @@ impl App {
             tail_thoughts: Vec::new(),
             home,
             notices: Vec::new(),
+            expired_dim_plan_url: None,
             reports: Vec::new(),
             report_error: None,
             report_sequence: 0,
@@ -3801,6 +3803,9 @@ impl App {
             }
             Update::Notice(text) => {
                 self.notices.push(t(&text).to_owned());
+            }
+            Update::DimSubscriptionExpired(url) => {
+                self.expired_dim_plan_url = url;
             }
             Update::Upgrade(offer) => {
                 self.upgrade = Some(UpgradeDialog::new(offer));
@@ -7220,6 +7225,23 @@ impl App {
         }
 
         let mut live = tail;
+        if self.session_id.is_empty()
+            && self.prompt.is_none()
+            && let Some(url) = &self.expired_dim_plan_url
+        {
+            live.extend(gutter_text(
+                STATUS_MARK,
+                t("Your Dim plan has expired; Dim-hosted models are unavailable"),
+                width,
+                &self.palette.warning,
+            ));
+            live.extend(gutter_text(
+                STATUS_MARK,
+                &tf("Renew your Dim plan: {url}", &[("url", url)]),
+                width,
+                &self.palette.muted,
+            ));
+        }
         if let Some(running) = self.shell.as_ref().filter(|_| self.prompt.is_none()) {
             let (output, total) = running.tail(SHELL_PREVIEW_LINES);
             let status = if self.failure.is_some() {

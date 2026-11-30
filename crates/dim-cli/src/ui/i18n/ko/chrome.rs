@@ -1,5 +1,9 @@
 pub fn lookup(english: &str) -> Option<&'static str> {
     Some(match english {
+        "Your Dim plan has expired; Dim-hosted models are unavailable" => {
+            "Dim 요금제가 만료되어 Dim에서 호스팅하는 모델을 사용할 수 없습니다."
+        }
+        "Renew your Dim plan: {url}" => "Dim 요금제 갱신: {url}",
         "Computers" => "컴퓨터",
         "Reconnect {name}" => "{name}에 다시 연결",
         "Resume this view" => "이 화면 복원",

@@ -473,6 +473,10 @@ pub fn lookup(english: &str) -> Option<&'static str> {
 
         "Default for new sessions in {folder}: {model}" => "新会话在 {folder} 的默认模型：{model}",
         "Default for new sessions: {model}" => "新会话的默认模型：{model}",
+        "Your Dim plan has expired; Dim-hosted models are unavailable" => {
+            "套餐已到期，Dim 托管模型暂不可用"
+        }
+        "Renew your Dim plan: {url}" => "续订 Dim 套餐：{url}",
         "Enter select · Esc clear/close" => "Enter 选择 · Esc 清除/关闭",
         "esc close" => "Esc 关闭",
         "Suggestions" => "建议",
