@@ -1,5 +1,6 @@
 //! The Loop's compaction step and the record contract (ContextCompaction
 //! §5.3–§5.8, acceptance 3–6 and 8 at the capability level).
+use dim_agent_capabilities::timeline_tree::{SessionTreeExt, TimelineTree, TreeTestExt};
 use super::context_reads::{CountContextReads, TASK_READS};
 use super::*;
 use dim_agent_capabilities::{

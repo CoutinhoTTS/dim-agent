@@ -113,19 +113,19 @@ impl SessionTreeExt for Session {
 
 /// The tree's operations under the names the flow tests read them by.
 pub trait TreeTestExt {
-    fn query(
+    fn line_query(
         &self,
         line: String,
         query: dim_agent_runtime::TimelineQuery,
     ) -> BoxFuture<'_, Result<dim_agent_runtime::TimelineQueryReply>>;
-    fn page(
+    fn line_page(
         &self,
         line: String,
         after: u64,
         limit: usize,
         through: u64,
     ) -> BoxFuture<'_, Result<Vec<std::sync::Arc<dim_agent_types::AgentEvent>>>>;
-    fn end_with_final(
+    fn line_end_with_final(
         &self,
         line: String,
         source: BranchSource,
@@ -140,7 +140,7 @@ pub trait TreeTestExt {
         line: String,
         source: BranchSource,
     ) -> BoxFuture<'_, Result<String>>;
-    fn open_line(
+    fn line_create(
         &self,
         parent: String,
         at: u64,
@@ -153,14 +153,14 @@ pub trait TreeTestExt {
 }
 
 impl TreeTestExt for TimelineTree {
-    fn query(
+    fn line_query(
         &self,
         line: String,
         query: dim_agent_runtime::TimelineQuery,
     ) -> BoxFuture<'_, Result<dim_agent_runtime::TimelineQueryReply>> {
         Box::pin(async move { self.read(line, query).await })
     }
-    fn page(
+    fn line_page(
         &self,
         line: String,
         after: u64,
@@ -196,7 +196,7 @@ impl TreeTestExt for TimelineTree {
             Ok(events.into_iter().map(|row| row.event).collect())
         })
     }
-    fn end_with_final(
+    fn line_end_with_final(
         &self,
         line: String,
         source: BranchSource,
@@ -223,7 +223,7 @@ impl TreeTestExt for TimelineTree {
     ) -> BoxFuture<'_, Result<String>> {
         Box::pin(async move { TimelineTree::set_default(self, line, source).await })
     }
-    fn open_line(
+    fn line_create(
         &self,
         parent: String,
         at: u64,
