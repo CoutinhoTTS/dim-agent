@@ -1,7 +1,7 @@
 //! `write` (TS `write.ts`) and staged replacement shared with `edit`.
 
 use super::super::file_reads::{
-    Bom, EncodingSource, Reads, TextEncoding, TextFileBinding, WriteBinding,
+    Bom, EncodingSource, FileReads, TextEncoding, TextFileBinding, WriteBinding,
 };
 #[cfg(unix)]
 use super::NewFile;
@@ -48,7 +48,7 @@ pub(super) fn definition() -> Value {
 pub(super) async fn run(
     tools: &FileTools,
     input: &JsonObject,
-    reads: &Reads<'_>,
+    reads: &FileReads,
     cancel: CancellationToken,
 ) -> Result<ToolResult, HostError> {
     let Some(Value::String(display)) =
@@ -59,7 +59,7 @@ pub(super) async fn run(
     let Some(Value::String(content)) = field(input, "content") else {
         return Ok(invalid_input("write requires a string content."));
     };
-    let established = reads.established().await?;
+    let established = reads.established();
     let (cwd, home, requested, boundary) = (
         tools.cwd.clone(),
         tools.home.clone(),
@@ -109,7 +109,7 @@ pub(super) async fn run(
     .await?;
     let (result, binding) = written.map_err(|Cancelled| cancelled())?;
     if let Some(binding) = binding {
-        reads.set(path, binding, established).await?;
+        reads.set(path, binding, established);
     }
     Ok(result)
 }

@@ -31,7 +31,7 @@ use dim_agent_runtime::{
     SessionScope, line_face,
 };
 use dim_agent_types::*;
-use file_reads::{FileReadsPlugin, Reads};
+use file_reads::{FileReads, FileReadsPlugin};
 use files::{FileTools, FileWriteCoordinator};
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
@@ -211,7 +211,9 @@ impl WorkspaceTools {
                     .map_err(|error| HostError::from_agent(error.into()))?;
                 exec::stop(&background, &call, &combined).await
             } else if FileTools::handles(&call.name) {
-                let reads = Reads::new(&self.scope, &context.branch_id);
+                let reads = line_face::<FileReads>(&self.scope, &context.branch_id)
+                    
+                    .map_err(|error| HostError::from_agent(error.into()))?;
                 self.files.execute(&call, &reads, combined.clone()).await
             } else {
                 Ok(ToolResult::error(format!("Unknown tool: {}", call.name)))

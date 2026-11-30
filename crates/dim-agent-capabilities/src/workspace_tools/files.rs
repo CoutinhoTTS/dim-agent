@@ -15,7 +15,7 @@ mod read;
 mod search;
 mod write;
 
-use super::file_reads::Reads;
+use super::file_reads::FileReads;
 use crate::host::HostError;
 use dim_agent_types::{JsonObject, ToolCall, ToolDefinition, ToolEffect, ToolResult};
 use serde_json::{Value, json};
@@ -188,7 +188,7 @@ impl FileTools {
     pub async fn execute(
         &self,
         call: &ToolCall,
-        reads: &Reads<'_>,
+        reads: &FileReads,
         cancel: CancellationToken,
     ) -> Result<ToolResult, HostError> {
         if cancel.is_cancelled() {
@@ -1708,7 +1708,6 @@ impl Drop for PathLock {
 #[cfg(all(test, unix))]
 mod mutation_tests {
     use super::*;
-    use crate::workspace_tools::file_reads::FileReads;
     use dim_agent_runtime::{MemoryTimelineStore, Timeline, TimelineKey};
     use rutis::host::CtxHost;
 
@@ -1732,7 +1731,6 @@ mod mutation_tests {
         input: Value,
         cancel: CancellationToken,
     ) -> Result<ToolResult, HostError> {
-        let reads = &crate::workspace_tools::file_reads::Reads::local(reads);
         tools
             .execute(
                 &ToolCall {
@@ -2845,7 +2843,6 @@ mod mutation_tests {
 #[cfg(all(test, unix))]
 mod queued_boundary_tests {
     use super::*;
-    use crate::workspace_tools::file_reads::FileReads;
     use crate::workspace_tools::files::{FileToolBoundary, FileTools};
     use dim_agent_runtime::{MemoryTimelineStore, Timeline, TimelineKey};
     use rutis::host::CtxHost;
@@ -2903,7 +2900,6 @@ mod queued_boundary_tests {
     }
 
     async fn call(tools: &FileTools, reads: &FileReads, name: &str, input: Value) -> ToolResult {
-        let reads = &crate::workspace_tools::file_reads::Reads::local(reads);
         tools
             .execute(
                 &ToolCall {
@@ -3023,7 +3019,6 @@ mod queued_boundary_tests {
 #[cfg(all(test, unix))]
 mod bounded_search_tests {
     use super::*;
-    use crate::workspace_tools::file_reads::FileReads;
     use crate::workspace_tools::files::{FileToolBoundary, FileTools};
     use dim_agent_runtime::{MemoryTimelineStore, Timeline, TimelineKey};
     use rutis::host::CtxHost;
@@ -3048,7 +3043,7 @@ mod bounded_search_tests {
                     name: "grep".into(),
                     input: input.as_object().unwrap().clone(),
                 },
-                &crate::workspace_tools::file_reads::Reads::local(&reads()),
+                &reads(),
                 CancellationToken::new(),
             )
             .await

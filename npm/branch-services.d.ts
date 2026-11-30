@@ -1654,15 +1654,6 @@ export interface BackgroundExec {
   stop(taskId: string): Promise<ExecEndedData>
 }
 
-/** Bindings keyed by canonical path; lives as long as the branch instance. */
-export interface FileReads {
-  /**
-   * The line's last committed sequence: the operation starting now is cut
-   * out by every later compaction whose `retain_from` is a later event.
-   */
-  establishedAt(): Promise<number | bigint>
-}
-
 export interface Questions {
   /** Counts answerable `ask_user` calls across the Session, with the oldest registration time. */
   pendingSummary(): Promise<PendingRequestSummary>
@@ -2442,7 +2433,6 @@ export interface Services {
   toolchainSourceHost: ToolchainSourceHost
   wait: Wait
   backgroundExec: BackgroundExec
-  fileReads: FileReads
   questions: Questions
   branchLifecycle: BranchLifecycle
   sessionLifecycle: SessionLifecycle
@@ -2469,7 +2459,6 @@ export type LineFaces = {
   backgroundExec: BackgroundExec
   branchLine: BranchLine
   dispatcher: Omit<Dispatcher, 'consume' | 'listen'>
-  fileReads: FileReads
   inputQueue: InputQueue
   permission: Omit<Permission, 'check'>
   prompt: Prompt

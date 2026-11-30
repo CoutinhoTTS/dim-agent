@@ -5236,7 +5236,6 @@ async fn file_call(
         name: name.into(),
         input: input.as_object().unwrap().clone(),
     };
-    let reads = &dim_agent_capabilities::workspace_tools::file_reads::Reads::local(reads);
     tools
         .execute(&call, reads, CancellationToken::new())
         .await

@@ -1,6 +1,6 @@
 //! `read` (TS `read.ts`), and its image results.
 
-use super::super::file_reads::{Reads, TextEncoding, TextFileBinding};
+use super::super::file_reads::{FileReads, TextEncoding, TextFileBinding};
 use super::codec::{self, CodecError};
 use super::{
     Access, Cancelled, FileTools, NotRegular, PathError, Target, TargetError, blocking, cancelled,
@@ -131,14 +131,14 @@ pub(super) async fn run(
     tools: &FileTools,
     call_id: &str,
     input: &JsonObject,
-    reads: &Reads<'_>,
+    reads: &FileReads,
     cancel: CancellationToken,
 ) -> Result<ToolResult, HostError> {
     let input = match parse(input) {
         Ok(input) => input,
         Err(result) => return Ok(result),
     };
-    let established = reads.established().await?;
+    let established = reads.established();
     let (cwd, home, boundary) = (
         tools.cwd.clone(),
         tools.home.clone(),
@@ -164,7 +164,7 @@ pub(super) async fn run(
     let (result, binding) = outcome;
     let result = offload(tools, call_id, result).await?;
     if let Some((path, binding)) = binding {
-        reads.set(path, binding, established).await?;
+        reads.set(path, binding, established);
     }
     Ok(result)
 }

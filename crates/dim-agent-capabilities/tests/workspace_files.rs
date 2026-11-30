@@ -75,7 +75,6 @@ impl Workspace {
             name: name.into(),
             input: input.as_object().unwrap().clone(),
         };
-        let reads = &dim_agent_capabilities::workspace_tools::file_reads::Reads::local(reads);
         self.tools.execute(&call, reads, cancel).await
     }
     async fn read(&self, reads: &FileReads, name: &str) -> ToolResult {
@@ -375,7 +374,6 @@ async fn coordinated_sessions_reject_stale_mutations() {
     );
     workspace.put("shared", b"before\r\n");
     let (a, b) = (branch(), branch());
-    let reads_b = dim_agent_capabilities::workspace_tools::file_reads::Reads::local(&b);
     workspace.read(&a, "shared").await;
     let call = |name: &str, input: Value| ToolCall {
         id: "other".into(),
@@ -385,7 +383,7 @@ async fn coordinated_sessions_reject_stale_mutations() {
     other
         .execute(
             &call("read", json!({"path": "shared"})),
-            &reads_b,
+            &b,
             CancellationToken::new(),
         )
         .await
@@ -393,11 +391,7 @@ async fn coordinated_sessions_reject_stale_mutations() {
     let second_call = call("write", json!({"path": "shared", "content": "two\n"}));
     let (first, second) = tokio::join!(
         workspace.call(&a, "write", json!({"path": "shared", "content": "one\n"})),
-        other.execute(
-            &second_call,
-            &reads_b,
-            CancellationToken::new(),
-        )
+        other.execute(&second_call, &b, CancellationToken::new())
     );
     let second = second.unwrap();
     assert_ne!(first.is_error, second.is_error);
@@ -963,7 +957,7 @@ async fn a_new_file_takes_the_group_of_an_out_of_group_setgid_parent() {
             .clone(),
     };
     ok(&tools
-        .execute(&call, &dim_agent_capabilities::workspace_tools::file_reads::Reads::local(&reads), CancellationToken::new())
+        .execute(&call, &reads, CancellationToken::new())
         .await
         .unwrap());
     let mut options = fs::OpenOptions::new();
@@ -1031,7 +1025,7 @@ async fn a_new_file_falls_back_where_tmpfile_is_unsupported() {
             .clone(),
     };
     ok(&tools
-        .execute(&call, &dim_agent_capabilities::workspace_tools::file_reads::Reads::local(&reads), CancellationToken::new())
+        .execute(&call, &reads, CancellationToken::new())
         .await
         .unwrap());
     let mut options = fs::OpenOptions::new();
@@ -1626,7 +1620,7 @@ async fn a_failed_offload_does_not_bind_the_file() {
     let read = tools
         .execute(
             &call("read", json!({ "path": "big.txt" })),
-            &dim_agent_capabilities::workspace_tools::file_reads::Reads::local(&reads),
+            &reads,
             CancellationToken::new(),
         )
         .await;
@@ -1634,7 +1628,7 @@ async fn a_failed_offload_does_not_bind_the_file() {
     let write = tools
         .execute(
             &call("write", json!({ "path": "big.txt", "content": "replaced" })),
-            &dim_agent_capabilities::workspace_tools::file_reads::Reads::local(&reads),
+            &reads,
             CancellationToken::new(),
         )
         .await
@@ -2026,7 +2020,7 @@ async fn glob_matches_the_ripgrep_runner() {
         input: json!({ "pattern": "*.ts" }).as_object().unwrap().clone(),
     };
     let open_ended = home
-        .execute(&call, &dim_agent_capabilities::workspace_tools::file_reads::Reads::local(&reads), CancellationToken::new())
+        .execute(&call, &reads, CancellationToken::new())
         .await
         .unwrap();
     assert_eq!(
@@ -3030,7 +3024,6 @@ mod boundary {
         name: &str,
         input: Value,
     ) -> Result<ToolResult, HostError> {
-        let reads = &dim_agent_capabilities::workspace_tools::file_reads::Reads::local(reads);
         tools
             .execute(
                 &ToolCall {
