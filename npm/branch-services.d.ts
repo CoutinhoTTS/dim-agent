@@ -1382,9 +1382,10 @@ export interface TimelineTree {
    */
   directory(): Promise<BranchDirectory>
   /**
-   * One line's directory record, from its reservation on, so a part that
-   * loads with its own line reads it during its replay. An ended line keeps
-   * its record at its fixed head.
+   * One line's directory record. An ended line keeps its record at its
+   * fixed head; a line still reserved for its build is not one of the
+   * Session's lines yet, so it answers [`AgentError::UnknownBranch`] here and
+   * only to its own part through [`TimelineTree::own_record`].
    * @throws {AgentErrorThrown}
    */
   line(id: string): Promise<BranchDirectoryEntry>
