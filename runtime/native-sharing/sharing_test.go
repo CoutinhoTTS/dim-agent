@@ -2,7 +2,10 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -187,4 +190,24 @@ func groupToken(compact string) string {
 		}
 	}
 	return grouped.String()
+}
+
+func TestTerminalHandoffRejectsPublishedEndpointAfterExitOrDeadline(t *testing.T) {
+	dir := t.TempDir()
+	if err := save(filepath.Join(dir, "target.json"), targetInfo{"Desk", dir}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "ready"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	h := linkHost{dir: dir, done: make(chan struct{})}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := h.waitForTerminal(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expired route accepted: %v", err)
+	}
+	close(h.done)
+	if _, err := h.waitForTerminal(t.Context()); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("closed route accepted: %v", err)
+	}
 }

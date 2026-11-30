@@ -55,19 +55,33 @@ type rowStatus struct {
 	LastError    string `json:"lastError"`
 }
 
+func (h *linkHost) active(ctx context.Context) error {
+	select {
+	case <-h.done:
+		return errors.Join(net.ErrClosed, h.err)
+	default:
+		return ctx.Err()
+	}
+}
+
 func (h *linkHost) waitForTerminal(ctx context.Context) (targetInfo, error) {
 	deadline, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	tick := time.NewTicker(20 * time.Millisecond)
 	defer tick.Stop()
 	for {
-		if _, err := os.Stat(filepath.Join(h.dir, "ready")); err == nil {
-			var info targetInfo
-			err = load(filepath.Join(h.dir, "target.json"), &info)
-			return info, err
-		}
 		if _, err := os.Stat(filepath.Join(h.dir, "refused.json")); err == nil {
 			return targetInfo{}, errCredential
+		}
+		if err := h.active(deadline); err != nil {
+			return targetInfo{}, err
+		}
+		if _, err := os.Stat(filepath.Join(h.dir, "ready")); err == nil {
+			var info targetInfo
+			if err = load(filepath.Join(h.dir, "target.json"), &info); err != nil {
+				return targetInfo{}, err
+			}
+			return info, h.active(deadline)
 		}
 		select {
 		case <-deadline.Done():
