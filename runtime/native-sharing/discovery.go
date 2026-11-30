@@ -10,7 +10,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"sort"
 	"strconv"
 	"time"
@@ -134,14 +133,8 @@ type device struct {
 
 func savedDevices(k known) []device {
 	devices := []device{}
-	for id, saved := range k.Tokens {
-		d := device{Name: saved.Name, Verified: true}
-		for address, owner := range k.Routes {
-			if owner == id {
-				d.Addresses = append(d.Addresses, address)
-			}
-		}
-		slices.Sort(d.Addresses)
+	for _, saved := range k.Devices {
+		d := device{Name: saved.Name, Verified: true, Addresses: saved.lanEndpoints()}
 		if len(d.Addresses) > 0 {
 			devices = append(devices, d)
 		}
@@ -174,9 +167,14 @@ func browse(ctx context.Context, dir string) error {
 		}
 	}
 	devices := savedDevices(k)
+	seen := make(map[string]bool)
+	for _, d := range devices {
+		for _, endpoint := range d.Addresses {
+			seen[endpoint] = true
+		}
+	}
 	for _, c := range candidates {
-		d := device{Name: c.Instance}
-		if !validName(d.Name) {
+		if !validName(c.Instance) {
 			continue
 		}
 		for _, address := range c.Addresses {
@@ -187,13 +185,11 @@ func browse(ctx context.Context, dir string) error {
 			if ip.IsLinkLocalUnicast() && ip.To4() == nil {
 				address += "%" + c.Interface
 			}
-			route := net.JoinHostPort(address, strconv.Itoa(int(c.Port)))
-			if k.Routes[route] == "" {
-				d.Addresses = append(d.Addresses, route)
+			endpoint := net.JoinHostPort(address, strconv.Itoa(int(c.Port)))
+			if !seen[endpoint] {
+				seen[endpoint] = true
+				devices = append(devices, device{Name: c.Instance, Addresses: []string{endpoint}})
 			}
-		}
-		if len(d.Addresses) > 0 {
-			devices = append(devices, d)
 		}
 	}
 	return json.NewEncoder(os.Stdout).Encode(devices)

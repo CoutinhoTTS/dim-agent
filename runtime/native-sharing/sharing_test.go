@@ -6,7 +6,9 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"net"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -50,12 +52,12 @@ func TestPairingSurvivesRouteAndNameChangesButNotTokenReset(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, route := range []string{"office.local:7443", "office.test:7443"} {
-		if err = remember(client, route, original, "Office", proof); err != nil {
+		if err = remember(client, route, "Office", proof); err != nil {
 			t.Fatal(err)
 		}
 	}
 	saved, err := readKnown(client)
-	if err != nil || len(saved.Tokens) != 1 || len(saved.Routes) != 2 {
+	if err != nil || len(saved.Devices) != 1 || len(saved.Devices[encoding.EncodeToString(proof.pin)].Routes) != 2 {
 		t.Fatal("two verified routes must share one credential", err)
 	}
 	renamed, err := mutate(server, "rename", "Desk")
@@ -85,6 +87,49 @@ func TestPairingSurvivesRouteAndNameChangesButNotTokenReset(t *testing.T) {
 	}
 	if err = dial(reset.Identity, current); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestAmbiguousOrUnrecognizedRememberedDevicesCannotBeUsedOrOverwritten(t *testing.T) {
+	id, err := newIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := parseCredential(id.token())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pin := encoding.EncodeToString(c.pin)
+	legacy := func(routes string) string {
+		return fmt.Sprintf(`{"tokens":{%q:{"name":"Desk","token":%q}},"routes":{%s}}`, pin, c.token(), routes)
+	}
+	for label, data := range map[string]string{
+		"conflicting legacy owners": legacy(fmt.Sprintf(`"desk:7443":"missing","desk:7443":%q`, pin)),
+		"missing legacy owner":      legacy(`"desk:7443":"missing"`),
+		"wrong stored pin":          fmt.Sprintf(`{"tokens":{"wrong":{"name":"Desk","token":%q}},"routes":{"desk:7443":"wrong"}}`, c.token()),
+		"unsupported version":       `{"version":3,"devices":{}}`,
+	} {
+		t.Run(label, func(t *testing.T) {
+			home := t.TempDir()
+			dir := filepath.Join(home, "sharing")
+			if err := os.Mkdir(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(dir, "known.json")
+			if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := run(t.Context(), []string{"--home", home, "known"}); err == nil {
+				t.Fatal("invalid stored identities became available")
+			}
+			if err := remember(dir, "desk:7443", "Desk", c); err == nil {
+				t.Fatal("a new pairing overwrote an unreadable store")
+			}
+			after, err := os.ReadFile(path)
+			if err != nil || string(after) != data {
+				t.Fatal("invalid stored identities were modified", err)
+			}
+		})
 	}
 }
 
@@ -237,14 +282,18 @@ func TestRememberedTokensStayInTheCompactFormat(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%q: %v", entered, err)
 		}
-		if err = remember(dir, "192.0.2.10:7443", cred.token(), "office-pc", cred); err != nil {
+		if err = remember(dir, "192.0.2.10:7443", "office-pc", cred); err != nil {
 			t.Fatal(err)
 		}
-		known, err := readKnown(dir)
-		if err != nil {
+		var disk struct {
+			Devices map[string]struct {
+				Token string `json:"token"`
+			} `json:"devices"`
+		}
+		if err := load(filepath.Join(dir, "known.json"), &disk); err != nil {
 			t.Fatal(err)
 		}
-		saved := known.Tokens[encoding.EncodeToString(cred.pin)].Token
+		saved := disk.Devices[encoding.EncodeToString(cred.pin)].Token
 		if saved != compact {
 			t.Fatalf("entered %q, saved %q, want %q", entered, saved, compact)
 		}

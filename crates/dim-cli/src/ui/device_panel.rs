@@ -12,7 +12,8 @@ use std::{future::Future, sync::Arc};
 use tokio::sync::oneshot;
 
 enum Page {
-    Computers,
+    Computers(Vec<Device>),
+    Addresses,
     Sessions(Vec<OverviewSession>),
     Directories,
 }
@@ -77,7 +78,7 @@ impl DevicePanel {
             )
             .with_inline_rows()
             .without_filter(),
-            page: Page::Computers,
+            page: Page::Computers(Vec::new()),
             field: None,
             remember: true,
             resume_current: false,
@@ -102,7 +103,6 @@ impl DevicePanel {
     }
     fn computers(&mut self) {
         self.pending = None;
-        self.page = Page::Computers;
         self.resume_current = false;
         self.target = None;
         self.pairing = None;
@@ -132,10 +132,10 @@ impl DevicePanel {
                 ""
             },
         ));
-        for device in found {
+        for device in &found {
             if let Some(addr) = device.addresses.first() {
                 items.push(Item::new(
-                    format!("remote:{addr}"),
+                    format!("device:{addr}"),
                     crate::sanitize::safe_line(&device.name),
                     format!(
                         "{}  {addr}",
@@ -155,6 +155,44 @@ impl DevicePanel {
         ));
         let selected = self.list.selected_id();
         self.list.set_items(Ok(items), selected.as_deref());
+        self.page = Page::Computers(found);
+    }
+    fn select_device(&mut self, address: &str) {
+        let Page::Computers(devices) = &self.page else {
+            return;
+        };
+        let Some(device) = devices.iter().find(|device| {
+            device
+                .addresses
+                .first()
+                .is_some_and(|first| first == address)
+        }) else {
+            return;
+        };
+        if device.addresses.len() == 1 {
+            self.connect(Some(address.into()), String::new());
+            return;
+        }
+        self.pending = None;
+        self.list.set_title(format!(
+            "{} · {}",
+            crate::sanitize::safe_line(&device.name),
+            t("Addresses")
+        ));
+        let items = device
+            .addresses
+            .iter()
+            .map(|addr| {
+                Item::new(
+                    format!("remote:{addr}"),
+                    crate::sanitize::safe_line(addr),
+                    "",
+                )
+            })
+            .collect();
+        self.list
+            .set_items(Ok(items), Some(&format!("remote:{address}")));
+        self.page = Page::Addresses;
     }
     fn connect(&mut self, address: Option<String>, token: String) {
         let runtime = self.devices.clone();
@@ -348,7 +386,7 @@ impl DevicePanel {
                     self.field = None;
                     self.error.clear();
                     self.pairing = None;
-                    if matches!(self.page, Page::Computers) {
+                    if matches!(self.page, Page::Computers(_)) {
                         self.computers();
                     }
                 }
@@ -373,8 +411,8 @@ impl DevicePanel {
         if key.code == KeyCode::Esc {
             self.pending = None;
             match self.page {
-                Page::Computers => return Effect::Close,
-                Page::Sessions(_) => self.computers(),
+                Page::Computers(_) => return Effect::Close,
+                Page::Addresses | Page::Sessions(_) => self.computers(),
                 Page::Directories => {
                     let target = self.target.as_ref().unwrap().clone();
                     self.request(async move {
@@ -404,7 +442,9 @@ impl DevicePanel {
                     }
                 }
                 _ => {
-                    if let Some(a) = id.strip_prefix("remote:") {
+                    if let Some(a) = id.strip_prefix("device:") {
+                        self.select_device(a);
+                    } else if let Some(a) = id.strip_prefix("remote:") {
                         self.connect(Some(a.into()), String::new());
                     } else if let Some(id) = id.strip_prefix("session:")
                         && let Page::Sessions(sessions) = &self.page

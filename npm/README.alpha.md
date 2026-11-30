@@ -62,7 +62,15 @@ Sharing token: _
     +-- Enter --> remote TUI
 ```
 
-**Run one remote CLI command.** Put the command after `--`. For example, `dima share connect <address> -- mcp list` prints the target's MCP configuration and returns to the shell. A previous successful pairing lets you run this without another token prompt. For a specific target directory, use `dima share connect <address> -- --cwd /srv/project mcp list`. To reopen a known session in the TUI, use `dima share connect <address> -- --resume <session-id>`.
+**Run one remote CLI command.** Put the command after `--`. For example, `dima share connect <address> -- mcp list` prints the target's MCP configuration and returns to the shell. A previous successful pairing lets you run this without another token prompt. Connecting by computer name tries its last successfully remembered address first. Entering a saved address tries that address first, then the other verified addresses for the same computer. For a specific target directory, use `dima share connect <address> -- --cwd /srv/project mcp list`. To reopen a known session in the TUI, use `dima share connect <address> -- --resume <session-id>`.
+
+In **Computers**, selecting a computer with several remembered addresses opens its address list. The last successful address is selected. Use the arrow keys and Enter to choose another.
+
+```text
+Computers               Office · Addresses
+> Office    Remembered  > office.local:7443
+                          192.168.1.42:7443
+```
 
 Use `--no-remember` for a one-time pairing. After a token reset, enter the new one with `dima share connect <address> --pair`. Resetting the token or turning sharing off disconnects existing remote terminals. Remote access in Settings always controls the computer at the keyboard.
 

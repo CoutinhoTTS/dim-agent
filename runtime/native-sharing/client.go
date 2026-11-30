@@ -14,7 +14,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"sort"
 	"strings"
 	"time"
 
@@ -82,52 +81,16 @@ func connect(ctx context.Context, dir, address string, saveToken, fresh bool, ar
 	if err != nil {
 		return err
 	}
-	var identity string
-	var routes []string
-	for id, computer := range known.Tokens {
-		if computer.Name == address && known.Routes[address] == "" {
-			if identity != "" {
-				return errors.New("multiple saved computers have this name; enter an address")
-			}
-			identity = id
-		}
+	confirmed, routes, err := known.destinations(address)
+	if err != nil {
+		return err
 	}
-	if identity != "" {
-		for route, id := range known.Routes {
-			if id == identity {
-				routes = append(routes, route)
-			}
-		}
-		sort.Strings(routes)
-		if len(routes) == 0 {
-			return errors.New("no saved address for this computer")
-		}
-		address = routes[0]
-	}
-	if _, _, err := net.SplitHostPort(address); err != nil {
-		address = net.JoinHostPort(strings.Trim(address, "[]"), "7443")
-	}
-	if len(routes) == 0 {
-		routes = []string{address}
-		if id := known.Routes[address]; id != "" {
-			for other, owner := range known.Routes {
-				if other != address && owner == id {
-					routes = append(routes, other)
-				}
-			}
-			sort.Strings(routes[1:])
-		}
-	}
-	var token string
+	address = routes[0]
 	var cred credential
-	confirmed := identity
-	if confirmed == "" {
-		confirmed = known.Routes[address]
-	}
 	if !fresh {
-		token = known.Tokens[confirmed].Token
+		cred = known.Devices[confirmed].Token
 	}
-	if token == "" && !fresh && confirmed == "" && len(known.Tokens) > 0 {
+	if !fresh && confirmed == "" && len(known.Devices) > 0 {
 		raw, err := (&net.Dialer{Timeout: 8 * time.Second}).DialContext(ctx, "tcp", address)
 		if err != nil {
 			return err
@@ -135,7 +98,10 @@ func connect(ctx context.Context, dir, address string, saveToken, fresh bool, ar
 		probe := tls.Client(raw, &tls.Config{MinVersion: tls.VersionTLS13, NextProtos: []string{protocol}, InsecureSkipVerify: true, VerifyConnection: func(state tls.ConnectionState) error {
 			if len(state.PeerCertificates) == 1 {
 				if key, ok := state.PeerCertificates[0].PublicKey.(ed25519.PublicKey); ok {
-					token = known.Tokens[encoding.EncodeToString(fingerprint(key))].Token
+					computer := known.Devices[encoding.EncodeToString(fingerprint(key))]
+					if len(computer.Routes) != 0 {
+						cred = computer.Token
+					}
 				}
 			}
 			return errors.New("identity lookup complete")
@@ -145,24 +111,26 @@ func connect(ctx context.Context, dir, address string, saveToken, fresh bool, ar
 		cancel()
 		raw.Close()
 	}
-	if request != nil && fresh {
-		token = request.Token
-	}
-	if token == "" && request != nil {
-		return errPairingRequired
-	}
-	if token == "" {
-		token, err = tokenInput()
+	if cred.pin == nil {
+		var token string
+		if request == nil {
+			token, err = tokenInput()
+			if err != nil {
+				return err
+			}
+		} else {
+			token = request.Token
+			if token == "" {
+				return errPairingRequired
+			}
+		}
+		cred, err = parseCredential(token)
 		if err != nil {
 			return err
 		}
-	}
-	cred, err = parseCredential(token)
-	if err != nil {
-		return err
-	}
-	if confirmed != "" && confirmed != encoding.EncodeToString(cred.pin) && !fresh {
-		return errors.New("the computer at this address changed; use --pair to confirm its new token")
+		if confirmed != "" && confirmed != encoding.EncodeToString(cred.pin) {
+			routes = routes[:1]
+		}
 	}
 	tlsConn, info, address, err := dialTarget(ctx, routes, cred)
 	if err != nil {
@@ -170,7 +138,7 @@ func connect(ctx context.Context, dir, address string, saveToken, fresh bool, ar
 	}
 	defer tlsConn.Close()
 	if saveToken {
-		if err = remember(dir, address, cred.token(), info.Name, cred); err != nil {
+		if err = remember(dir, address, info.Name, cred); err != nil {
 			return err
 		}
 	}

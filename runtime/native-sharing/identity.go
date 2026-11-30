@@ -58,6 +58,18 @@ func (c credential) token() string {
 	return "DIM1-" + encoding.EncodeToString(c.pin) + "-" + encoding.EncodeToString(c.secret)
 }
 
+func (c credential) MarshalText() ([]byte, error) {
+	return []byte(c.token()), nil
+}
+
+func (c *credential) UnmarshalText(text []byte) error {
+	parsed, err := parseCredential(string(text))
+	if err == nil {
+		*c = parsed
+	}
+	return err
+}
+
 // parseCredential reads a token typed by hand: the separators the settings
 // page inserts every four characters are optional, so the grouped form on
 // screen and the compact form on the wire both parse.

@@ -1294,7 +1294,7 @@ const scenarios = [
           }
           await terminal.waitFor('OfficeFixture · Sessions');
           terminal.key('End', 'Enter');
-          await terminal.waitFor('bin');
+          await terminal.waitFor('Enter a path…');
           terminal.key('End', 'Enter');
           await terminal.waitFor('Directory path');
           terminal.send(project);
@@ -1398,10 +1398,29 @@ const scenarios = [
         await named.waitFor('Press Ctrl+C again to exit');
         named.key('C-c');
         assert.equal((await named.waitForExit()).status, 130);
+        const alternate = shared.addresses[0].replace('127.0.0.1', 'localhost');
+        execFileSync(tui.binary, ['--home', tui.home, 'share', 'connect', alternate, '--', 'mcp', 'list'],
+          {env, timeout: 20000, stdio: ['ignore', 'pipe', 'pipe']});
+        const picker = await tui.launch([], {env, waitForComposer: true});
+        picker.send('/devices');
+        picker.key('Enter');
+        await picker.waitFor('Remembered');
+        picker.key('Home', 'Down', 'Enter');
+        await picker.waitFor('OfficeFixture · Addresses');
+        await picker.waitFor(alternate);
+        await picker.waitFor(shared.addresses[0]);
+        picker.key('Down', 'Enter');
+        await picker.waitFor('OfficeFixture · Sessions');
+        const remembered = JSON.parse(fs.readFileSync(path.join(tui.home, 'rust', 'sharing', 'known.json')));
+        assert.equal(Object.values(remembered.devices)[0].routes[0].endpoint, shared.addresses[0]);
+        picker.key('C-c');
+        await picker.waitFor('Press Ctrl+C again to exit');
+        picker.key('C-c');
+        assert.equal((await picker.waitForExit()).status, 130);
         const disconnected = await tui.launch(['--target', 'OfficeFixture'], {env});
         await disconnected.waitFor('OfficeFixture · Sessions');
         disconnected.key('End', 'Enter');
-        await disconnected.waitFor('bin');
+        await disconnected.waitFor('Enter a path…');
         disconnected.key('End', 'Up');
         await disconnected.waitFor('Start a session here');
         disconnected.key('Enter');
