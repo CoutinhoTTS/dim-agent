@@ -1212,12 +1212,21 @@ impl Connection {
             Call::Create(params) => self.create(rpc, *params).await,
             Call::ModelPreview(params) => rpc.preview_model(params).await,
             Call::AccountExpiration(params) => {
+                use std::time::{Duration, SystemTime, UNIX_EPOCH};
+                let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+                let remaining = Duration::from_millis(params.deadline_unix_ms)
+                    .saturating_sub(now)
+                    .min(Duration::from_secs(5));
                 let provider = rpc.ctx.get::<crate::provider::ProviderService>();
-                let expiration = if let Some(provider) = provider {
+                let expiration = if let Some(provider) = provider
+                    && !remaining.is_zero()
+                {
+                    let lookup = provider.expired_subscription(params.provider_id, &rpc.unloading);
                     tokio::select! {
                         biased;
                         _ = self.closed.cancelled() => None,
-                        result = tokio::time::timeout(std::time::Duration::from_secs(5), provider.expired_subscription(params.provider_id, &rpc.unloading)) => result.ok().flatten(),
+                        _ = tokio::time::sleep(remaining) => None,
+                        result = lookup => result,
                     }
                 } else {
                     None

@@ -1365,6 +1365,7 @@ pub struct AccountExpiration {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AccountExpirationRequest {
     pub provider_id: String,
+    pub deadline_unix_ms: u64,
 }
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]

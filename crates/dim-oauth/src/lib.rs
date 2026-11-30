@@ -766,16 +766,16 @@ impl Inner {
         self.forget_catalog();
         self.leases.lock().unwrap().clear();
         if let Some(tokens) = tokens {
-            // Revocation is best effort; the local sign-out already committed.
-            let _ = self
+            let revoke = self
                 .client
                 .post(format!("{}/oauth/revoke", trimmed(tokens.str("issuer"))))
                 .form(&[
                     ("token", tokens.str("refresh")),
                     ("client_id", tokens.str("clientId")),
-                ])
-                .send()
-                .await;
+                ]);
+            self.tasks.spawn(async move {
+                let _ = revoke.send().await;
+            });
         }
         Ok(account)
     }
@@ -1033,7 +1033,8 @@ impl Inner {
             _ = cancel.cancelled() => Err(ManagedError::Cancelled),
             _ = self.stop.cancelled() => Err(ManagedError::ServiceReloading),
             result = result.wait_for(Option::is_some) => {
-                result.map_err(|_| ManagedError::ServiceReloading)?.as_ref().unwrap().clone().map(|usage| Some((account, usage)))
+                let result = result.map_err(|_| ManagedError::ServiceReloading)?;
+                result.as_ref().unwrap().clone().map(|usage| Some((account, usage)))
             }
         }
     }

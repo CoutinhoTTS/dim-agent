@@ -40,6 +40,9 @@ pub struct Service {
     pub refresh_started: tokio::sync::Notify,
     pub refresh_release: tokio::sync::Notify,
     pub reject_refresh: AtomicBool,
+    pub revoke_wait: AtomicBool,
+    pub revoke_started: tokio::sync::Notify,
+    pub revoke_release: tokio::sync::Notify,
     /// `expires_in` of the next issued token only; absent means one hour.
     pub expires_in: Mutex<Option<Value>>,
     pub models: Mutex<Option<Value>>,
@@ -194,6 +197,10 @@ pub async fn start() -> Fixture {
             post(|State(s): State<Svc>, body: String| async move {
                 let form = form(&body);
                 s.record(format!("POST /oauth/revoke {}", form["token"]));
+                s.revoke_started.notify_one();
+                if s.revoke_wait.load(Ordering::SeqCst) {
+                    s.revoke_release.notified().await;
+                }
                 StatusCode::OK
             }),
         )

@@ -533,9 +533,22 @@ async fn device_login_publishes_identity_catalog_usage_and_leases() {
     assert_eq!(searched.results[1].snippet, "Fallback description");
     assert_eq!(fixture.service.calls("POST /v1/web-search dim query:5"), 1);
 
-    let out = providers.logout(PROVIDER, &cancel()).await.unwrap();
+    fixture.service.revoke_wait.store(true, Ordering::SeqCst);
+    let out = tokio::time::timeout(
+        Duration::from_secs(2),
+        providers.logout(PROVIDER, &cancel()),
+    )
+    .await
+    .expect("local sign-out must not wait for remote revocation")
+    .unwrap();
     assert!(out.account.is_none());
     assert_eq!(out.generation, account.generation + 1);
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        fixture.service.revoke_started.notified(),
+    )
+    .await
+    .expect("best-effort revocation still starts");
     assert_eq!(fixture.service.calls("POST /oauth/revoke refresh-0"), 1);
     let required = providers
         .credential(PROVIDER, "fixture-model", &cancel())
@@ -543,6 +556,7 @@ async fn device_login_publishes_identity_catalog_usage_and_leases() {
         .err()
         .unwrap();
     assert_eq!(required.code, "account_required");
+    fixture.service.revoke_release.notify_one();
     drop(lease);
     root.shutdown().await.unwrap();
     std::fs::remove_dir_all(home).unwrap();
@@ -966,6 +980,14 @@ async fn exhausted_preview_leaves_expiration_to_the_shared_account_read() {
     let count = || fixture.service.calls("GET /api/me/usage");
     let preview = json!({"cwd":home});
     let account_request = json!({"providerId":PROVIDER});
+    let expiring_request = || {
+        let deadline = std::time::SystemTime::now() + Duration::from_secs(5);
+        let millis = deadline
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        json!({"providerId":PROVIDER, "deadlineUnixMs":millis})
+    };
     assert!(first.offers("account.plan.expiration"));
     let signed_out = first
         .rpc("session.model.preview", preview.clone())
@@ -974,7 +996,7 @@ async fn exhausted_preview_leaves_expiration_to_the_shared_account_read() {
     assert_eq!(dim_client::app_error(&signed_out), Some("provider_failed"));
     assert_eq!(
         first
-            .rpc("account.plan.expiration", account_request.clone())
+            .rpc("account.plan.expiration", expiring_request())
             .await
             .unwrap(),
         json!({})
@@ -984,7 +1006,7 @@ async fn exhausted_preview_leaves_expiration_to_the_shared_account_read() {
     login(provider, &fixture.base).await;
     assert_eq!(
         first
-            .rpc("account.plan.expiration", account_request.clone())
+            .rpc("account.plan.expiration", expiring_request())
             .await
             .unwrap(),
         json!({}),
@@ -1010,6 +1032,17 @@ async fn exhausted_preview_leaves_expiration_to_the_shared_account_read() {
         true
     );
     assert_eq!(count(), 0, "preview must not wait for or request usage");
+    assert_eq!(
+        first
+            .rpc(
+                "account.plan.expiration",
+                json!({"providerId":PROVIDER,"deadlineUnixMs":1})
+            )
+            .await
+            .unwrap(),
+        json!({})
+    );
+    assert_eq!(count(), 0, "an elapsed deadline cannot start a usage read");
     fixture
         .service
         .rejected
@@ -1017,8 +1050,8 @@ async fn exhausted_preview_leaves_expiration_to_the_shared_account_read() {
         .unwrap()
         .push("access-0".into());
     let (left, right) = tokio::join!(
-        first.rpc("account.plan.expiration", account_request.clone()),
-        second.rpc("account.plan.expiration", account_request.clone()),
+        first.rpc("account.plan.expiration", expiring_request()),
+        second.rpc("account.plan.expiration", expiring_request()),
     );
     let confirmed = left.unwrap();
     assert_eq!(right.unwrap(), confirmed);
@@ -1054,7 +1087,7 @@ async fn exhausted_preview_leaves_expiration_to_the_shared_account_read() {
         assert_eq!(usage["planExpired"], false);
         assert_eq!(
             second
-                .rpc("account.plan.expiration", account_request.clone())
+                .rpc("account.plan.expiration", expiring_request())
                 .await
                 .unwrap(),
             json!({})
@@ -1070,7 +1103,7 @@ async fn exhausted_preview_leaves_expiration_to_the_shared_account_read() {
     login(provider, &fixture.base).await;
     assert_eq!(
         second
-            .rpc("account.plan.expiration", account_request.clone())
+            .rpc("account.plan.expiration", expiring_request())
             .await
             .unwrap(),
         json!({}),
@@ -1086,7 +1119,7 @@ async fn exhausted_preview_leaves_expiration_to_the_shared_account_read() {
     for _ in 0..2 {
         assert_eq!(
             second
-                .rpc("account.plan.expiration", account_request.clone())
+                .rpc("account.plan.expiration", expiring_request())
                 .await
                 .unwrap(),
             json!({})
