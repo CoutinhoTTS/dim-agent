@@ -124,7 +124,7 @@ func sharing(ctx context.Context, dir, endpoint string) error {
 			if err != nil {
 				return err
 			}
-			listener, err = startLAN(ctx, runtimeDir, listen, terminalSessionConfig{Endpoint: endpoint, SettingsDir: dir, WorkingDirectory: cwd}, &s.Identity, credential{})
+			listener, err = startLAN(ctx, ctx, runtimeDir, listen, terminalSessionConfig{Endpoint: endpoint, SettingsDir: dir, WorkingDirectory: cwd}, &s.Identity, credential{})
 			if err != nil {
 				st.Error = err.Error()
 			}

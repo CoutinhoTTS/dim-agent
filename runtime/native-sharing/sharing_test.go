@@ -50,6 +50,33 @@ func TestPairingSurvivesRouteAndNameChangesButNotTokenReset(t *testing.T) {
 	}
 }
 
+func TestReassignedAddressResolvesToItsCurrentComputer(t *testing.T) {
+	dir := t.TempDir()
+	var current string
+	for range 2 {
+		id, err := newIdentity()
+		if err != nil {
+			t.Fatal(err)
+		}
+		token, err := parseCredential(id.token())
+		if err != nil {
+			t.Fatal(err)
+		}
+		current = encoding.EncodeToString(token.pin)
+		if err := remember(dir, "desk:7443", "Desk", token); err != nil {
+			t.Fatal(err)
+		}
+	}
+	k, err := readKnown(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pin, _, err := k.destinations("Desk")
+	if err != nil || pin != current || len(k.Devices) != 1 {
+		t.Fatalf("name must select the current address owner: %q, %v", pin, err)
+	}
+}
+
 func TestAmbiguousOrUnrecognizedRememberedDevicesCannotBeUsedOrOverwritten(t *testing.T) {
 	id, err := newIdentity()
 	if err != nil {

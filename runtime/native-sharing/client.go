@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"time"
 
 	"golang.org/x/term"
 )
@@ -40,9 +41,12 @@ func tokenInput() (string, error) {
 	return token.String(), nil
 }
 
+const lanConnectTimeout = 22 * time.Second
+
 var errPairingRequired = errors.New("Enter the sharing token shown on the other computer")
 
 type tunnelRequest struct {
+	Identity string `json:"identity,omitempty"`
 	Token    string `json:"token"`
 	Remember bool   `json:"remember"`
 }
@@ -83,6 +87,12 @@ func connect(ctx context.Context, dir, address string, saveToken, fresh bool, ar
 	if err != nil {
 		return err
 	}
+	if request != nil && request.Identity != "" {
+		if confirmed != "" && confirmed != request.Identity {
+			return errors.New("the selected computer identity changed; reopen Computers")
+		}
+		confirmed = request.Identity
+	}
 	tmp, err := os.MkdirTemp("", "dim-link-")
 	if err != nil {
 		return err
@@ -104,17 +114,20 @@ func connect(ctx context.Context, dir, address string, saveToken, fresh bool, ar
 	var cred credential
 	var lan *linkHost
 	var info targetInfo
-	if !fresh && confirmed != "" {
+	deadline := time.Now().Add(lanConnectTimeout)
+	if !fresh && known.Devices[confirmed].Token.pin != nil {
 		cred = known.Devices[confirmed].Token
-		lan, info, address, err = dialLAN(ctx, tmp, routes, cfg, cred)
-	} else if !fresh {
-		for _, pin := range slices.Sorted(maps.Keys(known.Devices)) {
+		lan, info, address, err = dialLAN(ctx, deadline, tmp, routes, cfg, cred)
+	} else if !fresh && confirmed == "" {
+		pins := slices.Sorted(maps.Keys(known.Devices))
+		for index, pin := range pins {
 			computer := known.Devices[pin]
-			if len(computer.Routes) == 0 {
+			if len(computer.lanEndpoints()) == 0 {
 				continue
 			}
 			cred = computer.Token
-			lan, info, address, err = dialLAN(ctx, tmp, routes, cfg, cred)
+			pinDeadline := time.Now().Add(time.Until(deadline) / time.Duration(len(pins)-index))
+			lan, info, address, err = dialLAN(ctx, pinDeadline, tmp, routes, cfg, cred)
 			if err == nil || !errors.Is(err, errPinMismatch) {
 				break
 			}
@@ -146,10 +159,13 @@ func connect(ctx context.Context, dir, address string, saveToken, fresh bool, ar
 		if err != nil {
 			return err
 		}
+		if request != nil && request.Identity != "" && request.Identity != encoding.EncodeToString(cred.pin) {
+			return errors.New("sharing token belongs to a different computer")
+		}
 		if confirmed != "" && confirmed != encoding.EncodeToString(cred.pin) {
 			routes = routes[:1]
 		}
-		lan, info, address, err = dialLAN(ctx, tmp, routes, cfg, cred)
+		lan, info, address, err = dialLAN(ctx, time.Now().Add(lanConnectTimeout), tmp, routes, cfg, cred)
 		if err != nil {
 			return err
 		}
@@ -178,21 +194,24 @@ func connect(ctx context.Context, dir, address string, saveToken, fresh bool, ar
 	return cmd.Run()
 }
 
-func dialLAN(ctx context.Context, dir string, routes []string, cfg terminalSessionConfig, cred credential) (*linkHost, targetInfo, string, error) {
+func dialLAN(ctx context.Context, deadline time.Time, dir string, routes []string, cfg terminalSessionConfig, cred credential) (*linkHost, targetInfo, string, error) {
 	var failures []error
-	for _, address := range routes {
+	for index, address := range routes {
 		if ctx.Err() != nil {
 			return nil, targetInfo{}, "", ctx.Err()
 		}
-		lan, err := startLAN(ctx, dir, address, cfg, nil, cred)
+		attempt, cancel := context.WithTimeout(ctx, time.Until(deadline)/time.Duration(len(routes)-index))
+		lan, err := startLAN(ctx, attempt, dir, address, cfg, nil, cred)
 		if err == nil {
 			var info targetInfo
-			info, err = lan.waitForTerminal(ctx, cfg.Ready)
+			info, err = lan.waitForTerminal(attempt, cfg.Ready)
 			if err == nil {
+				cancel()
 				return lan, info, address, nil
 			}
 			lan.close()
 		}
+		cancel()
 		failures = append(failures, err)
 	}
 	return nil, targetInfo{}, "", errors.Join(failures...)

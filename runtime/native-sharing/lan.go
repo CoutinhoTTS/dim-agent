@@ -81,7 +81,7 @@ func (h *linkHost) waitForTerminal(ctx context.Context, ready string) (targetInf
 	}
 }
 
-func startLAN(ctx context.Context, dir, address string, cfg terminalSessionConfig, identity *identity, cred credential) (*linkHost, error) {
+func startLAN(ctx, startup context.Context, dir, address string, cfg terminalSessionConfig, identity *identity, cred credential) (*linkHost, error) {
 	host, portText, err := net.SplitHostPort(address)
 	if err != nil {
 		return nil, err
@@ -176,7 +176,7 @@ func startLAN(ctx context.Context, dir, address string, cfg terminalSessionConfi
 		h.err = errors.Join(decodeErr, cmd.Wait())
 		close(h.done)
 	}()
-	deadline, cancel := context.WithTimeout(ctx, 15*time.Second)
+	deadline, cancel := context.WithTimeout(startup, 15*time.Second)
 	defer cancel()
 	select {
 	case state := <-ready:

@@ -129,12 +129,13 @@ type device struct {
 	Name      string   `json:"name"`
 	Addresses []string `json:"addresses"`
 	Verified  bool     `json:"verified"`
+	Identity  string   `json:"identity,omitempty"`
 }
 
 func savedDevices(k known) []device {
 	devices := []device{}
-	for _, saved := range k.Devices {
-		d := device{Name: saved.Name, Verified: true, Addresses: saved.lanEndpoints()}
+	for pin, saved := range k.Devices {
+		d := device{Name: saved.Name, Identity: pin, Verified: true, Addresses: saved.lanEndpoints()}
 		if len(d.Addresses) > 0 {
 			devices = append(devices, d)
 		}
@@ -177,6 +178,7 @@ func browse(ctx context.Context, dir string) error {
 		if !validName(c.Instance) {
 			continue
 		}
+		candidate := device{Name: c.Instance}
 		for _, address := range c.Addresses {
 			ip := net.ParseIP(address)
 			if ip == nil {
@@ -188,8 +190,11 @@ func browse(ctx context.Context, dir string) error {
 			endpoint := net.JoinHostPort(address, strconv.Itoa(int(c.Port)))
 			if !seen[endpoint] {
 				seen[endpoint] = true
-				devices = append(devices, device{Name: c.Instance, Addresses: []string{endpoint}})
+				candidate.Addresses = append(candidate.Addresses, endpoint)
 			}
+		}
+		if len(candidate.Addresses) > 0 {
+			devices = append(devices, candidate)
 		}
 	}
 	return json.NewEncoder(os.Stdout).Encode(devices)

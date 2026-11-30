@@ -245,27 +245,46 @@ test('a remembered shared link carries independent native streams, large frames 
   const reconnected = await run([...clientArgs, '--', 'mcp', 'list']);
   assert.equal(reconnected.code, 0, reconnected.err);
   assert.doesNotMatch(reconnected.err, /Sharing token: /);
+  const selected = await run(['--home', path.join(a, 'rust'), 'known'], '', helper);
+  assert.equal(JSON.parse(selected.out).find(device => device.verified).identity, pin);
+  const beforeSelection = await readFile(knownFile, 'utf8');
+  const otherPin = (pin[0] === 'a' ? 'b' : 'a') + pin.slice(1);
+  const changed = await run(['--home', path.join(a, 'rust'), 'tunnel', address],
+    JSON.stringify({ identity: otherPin, token: current.token, remember: true }) + '\n', helper);
+  assert.notEqual(changed.code, 0);
+  assert.match(changed.err, /selected computer identity changed/);
+  assert.equal(await readFile(knownFile, 'utf8'), beforeSelection);
   let staleDials = 0;
-  const withdrawn = createServer(socket => { staleDials++; socket.destroy(); });
-  withdrawn.listen(0, '127.0.0.1');
-  await once(withdrawn, 'listening');
-  t.after(() => withdrawn.close());
-  const staleAddress = `127.0.0.1:${withdrawn.address().port}`;
+  const staleRoutes = [];
+  for (let i = 0; i < 3; i++) {
+    const withdrawn = createServer(socket => {
+      staleDials++;
+      socket.on('error', () => {});
+      socket.resume();
+    });
+    withdrawn.listen(0, '127.0.0.1');
+    await once(withdrawn, 'listening');
+    t.after(() => withdrawn.close());
+    staleRoutes.push({ type: 'lan', endpoint: `127.0.0.1:${withdrawn.address().port}` });
+  }
+  const staleAddress = staleRoutes[0].endpoint;
   const saved = JSON.parse(await readFile(knownFile, 'utf8'));
-  saved.devices[pin].routes.unshift({ type: 'lan', endpoint: staleAddress });
+  saved.devices[pin].routes.unshift(...staleRoutes);
   await writeFile(knownFile, JSON.stringify(saved));
+  const fallbackStarted = Date.now();
   const fallback = await run(['--home', a, 'share', 'connect', staleAddress, '--', 'mcp', 'list']);
   assert.equal(fallback.code, 0, fallback.err);
-  assert.equal(staleDials, 1);
+  assert.ok(Date.now() - fallbackStarted < 30_000, 'the next route connects within the picker deadline');
+  assert.equal(staleDials, staleRoutes.length);
   const afterFallback = JSON.parse(await readFile(knownFile, 'utf8'));
   assert.equal(afterFallback.devices[pin].preferred, 'lan');
   assert.deepEqual(afterFallback.devices[pin].routes, [
-    { type: 'lan', endpoint: address }, { type: 'lan', endpoint: staleAddress },
+    { type: 'lan', endpoint: address }, ...staleRoutes,
   ]);
   const named = await run(['--home', a, '--target', current.name, '--cwd', folder, 'mcp', 'list']);
   assert.equal(named.code, 0, named.err);
   assert.equal(named.out, reconnected.out);
-  assert.equal(staleDials, 1, 'a named reconnect starts with the last successful route');
+  assert.equal(staleDials, staleRoutes.length, 'a named reconnect starts with the last successful route');
   const alternateAddress = address.replace('127.0.0.1', 'localhost');
   const alternate = await run(['--home', a, 'share', 'connect', alternateAddress, '--', 'mcp', 'list']);
   assert.equal(alternate.code, 0, alternate.err);
