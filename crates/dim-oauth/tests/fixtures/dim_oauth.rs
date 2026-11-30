@@ -188,7 +188,7 @@ pub async fn start() -> Fixture {
                 if bearer(&headers).is_empty() {
                     return unauthorized();
                 }
-                Json(json!({"sub":"fixture-subject","email":" fixture@example.com ","name":"Fixture"}))
+                Json(json!({"sub":"fixture-subject","uid":" u_fixture ","email":" fixture@example.com ","name":"Fixture"}))
                     .into_response()
             }),
         )
