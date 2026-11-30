@@ -1,6 +1,6 @@
 # Branch TypeScript binding
 
-The [target Session tree binding](contracts/runtime-owner-operations.md) moves calls from `treeCommands` to `timelineTree` with the same arguments and replies. The catalog entry and consumer injections change together. References to `treeCommands` below describe the pre-migration binding.
+The [target Session tree binding](contracts/runtime-owner-operations.md) moves calls from `timelineTree` to `timelineTree` with the same arguments and replies. The catalog entry and consumer injections change together. References to `timelineTree` below describe the pre-migration binding.
 
 Status: implemented for [C5 / #64](https://github.com/arcships/dim/issues/64), the branch portion of
 [#4](https://github.com/arcships/dim/issues/4), on rutis 0.16.0 `build::Exports`
@@ -32,9 +32,9 @@ ordered consumption.
 | --- | --- |
 | Branch instance and typed keys | The `branch` group instance, nested in its Session's; the catalog keys each name for it (`Names`) |
 | Ordered consumption, handler failures, committed reads | Branch `Dispatcher` (over its `Timeline`) |
-| Input validation and commitment | `Branch::input`, reached by branch id through Session `TreeCommands` |
+| Input validation and commitment | `Branch::input`, reached by branch id through Session `TimelineTree` |
 | Event writes, including extension events | Branch `Timeline` |
-| Branch directory and creation | Session `TreeCommands` / `TimelineTree` |
+| Branch directory and creation | Session `TimelineTree` / `TimelineTree` |
 | Activation and closing | `BranchLifecycle` |
 | Branch identity | `timelineContext.identity()` |
 
@@ -46,7 +46,7 @@ every instance of that group; a row gets the nearest enclosing instance. Its met
 
 | Name | Group | Rust type | Methods used by parts |
 | --- | --- | --- | --- |
-| `treeCommands` | `session` | `TreeCommands` | `list()`, `info(id)`, `input(id, input)`, `inputIfHead(id, input, head)`, `create(parent, at, options, cancelled)`, `end(id, source)`, `page(id, after, limit)` |
+| `timelineTree` | `session` | `TimelineTree` | `list()`, `info(id)`, `input(id, input)`, `inputIfHead(id, input, head)`, `create(parent, at, options, cancelled)`, `end(id, source)`, `page(id, after, limit)` |
 | `dispatcher` | `branch` | `Dispatcher` | `consume(name, keys, rebuild, handler)`, `listen(name, keys, handler)`, `committed()`, `notify()`, `sequence()`, `changed()` |
 | `branchLifecycle` | `branch` | `BranchLifecycle` | `activated()`, `closing()` |
 | `timeline` | `branch` | `Timeline` | `append({type, name, data, tags?})` → the committed event; `query(query)` (the one bounded read, `include_publishing` for the branch's not-yet-published facts), `ancestors()`, `sequence()`, `committed()`, `hasPending()` |
@@ -55,7 +55,7 @@ every instance of that group; a row gets the nearest enclosing instance. Its met
 The data methods were added for this purpose; the existing ones that return handles or take Rust
 closures stay as they are for Rust callers:
 
-- `TreeCommands::info`, `input`, `input_if_head`, `create`, `end` and `page` address branches by
+- `TimelineTree::info`, `input`, `input_if_head`, `create`, `end` and `page` address branches by
   id and return data: `TimelineInfo` (with `source`, and answered for an ended line as well), the
   committed `AgentEvent`, `null` when a fact committed behind `input_if_head`'s `head` (an
   already committed submission id included), the new branch's id, and one page of an open or
@@ -149,7 +149,7 @@ same-module snapshots, online metadata, disablement and Pending apply unchanged.
 5. Input written from a handler is committed to the Timeline tail and consumed later; its reply
    proves commitment, not dispatch or adoption.
 6. One branch never receives another branch's Dispatcher. Cross-branch communication is input by
-   id through `treeCommands`, asynchronous.
+   id through `timelineTree`, asynchronous.
 
 ## Open
 
@@ -202,7 +202,7 @@ Existing C4 tools, methods, observation and Settings flows keep their own `node_
 ## Source references
 
 - [Dispatcher](../../crates/dim-agent-runtime/src/core/dispatcher.rs), [Timeline](../../crates/dim-agent-runtime/src/core/timeline.rs), [TimelineContext and BranchLifecycle](../../crates/dim-agent-runtime/src/config.rs)
-- [TimelineTree / TreeCommands](../../crates/dim-agent-capabilities/src/timeline_tree.rs)
+- [TimelineTree / TimelineTree](../../crates/dim-agent-capabilities/src/timeline_tree.rs)
 - [InputQueue rebuild](../../crates/dim-agent-capabilities/src/input_queue.rs)
 - [Declaration generator](../../xtask/check/src/types.rs) and [row placement](../../crates/dim-app-server/src/session_typescript.rs)
 - [Goal consumer contracts](plugins/Goal.md)

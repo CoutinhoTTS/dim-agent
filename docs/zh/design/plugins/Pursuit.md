@@ -53,7 +53,7 @@
 
 | 消费的事件 | 条件 | 动作 |
 | --- | --- | --- |
-| `turn/end` N | Goal 的 C1–C4 满足（目标 active、未中断、回合 `completed`、是最新的且未决定），裁判为 `evaluator`，当前执行存在一个未被后续目标变更取代、尚未为它发起评审的干活模型 `completed` 请求，且没有待消费的驱动输入 | 取代 Goal 的续跑决定：`treeCommands.create(B, N, {prompt, source: {kind: "host", operation_id: "goal:evaluate:N"}}, cancelled)`。Goal 的 `decided` 把该 `branch/create` 算作 `N` 的决定（§3），所以重载不会再次创建 |
+| `turn/end` N | Goal 的 C1–C4 满足（目标 active、未中断、回合 `completed`、是最新的且未决定），裁判为 `evaluator`，当前执行存在一个未被后续目标变更取代、尚未为它发起评审的干活模型 `completed` 请求，且没有待消费的驱动输入 | 取代 Goal 的续跑决定：`timelineTree.create({parent: B, at: N, options: {prompt, source: {kind: "host", operation_id: "goal:evaluate:N"}}}, cancelled)`。Goal 的 `decided` 把该 `branch/create` 算作 `N` 的决定（§3），所以重载不会再次创建 |
 | `goal:evaluate:N` 的 `branch/create-failed`，或在 `N` 的任何 `branch/create` 提交之前 `create` 抛出 | `N` 仍是当前评审 | 暂停（`evaluation_failed`），与 Goal 的暂停一样标记 `after="N"`；两者中先写出暂停的一个使 `N` 对另一个而言已被取代。已提交的创建会记录自己的结果（子分支或 `branch/create-failed`），由那个事实决定；因任务被取消而抛出时不写任何东西 |
 | 评审 `N` 的结论输入 | 是 `N` 的第一份结论，来自 `goal:evaluate:N` 的 `branch/create` 所记录的分支，且 `N` 仍是当前评审：`N` 之后没有更新的变更：`set`、`edit`、`clear`、`pause` 或 `resume` 触发器、干活模型新的 `completed`，或旧历史中带 key 的块；且 `N` 仍是最新的回合结束、没有更新的回合打开、`N` 之后没有回合级中断。Goal 为回答 `N` 自己回合内的变更而写的 `goal:state` 记录是那个变更的陈述，不是新的变更，因此不会让 `N` 过期；暂停目标的记录通过状态本身停止结论 | `done`：评审者判定的 `completed`。`blocked`：评审者判定的 `blocked`。`continue`：Goal 的续跑决定（[Goal A.4](Goal.md#a4-续跑决策) 的 C1、C5 和 C6；只有设置了 `maxContinuations` 时 C6 才生效；以及后台等待），然后写使用 Pursuit 文本的续跑，或暂停（`limit`）；与任何回合结束时一样，有待处理的驱动输入就不续跑（C5），有后台任务仍开放时也不决策：折叠保留该结论，关闭最后一个开放任务的 cancelled 结束会执行它。`failed`：暂停（`evaluation_failed`） |
 
@@ -172,15 +172,15 @@ Goal 从分支的第一条本地 Queue 输入识别这个角色（Prompt 在 `br
 
 | # | 改动 |
 | --- | --- |
-| E1 | **从线的来源识别。** 当 `treeCommands.info(自己的 id)` 的 `source = {kind: "host", operation_id: "goal:evaluate:N"}` 且 `parent = B` 时，这条线上的 Goal 担任评审者角色，不再读 prompt 的第一行。prompt 保留 `<dim-goal kind="evaluate" …>` 这一首行，只给模型看（§5） |
-| E2 | **Goal 结束它的评审者。** 评审 `N` 的结论或失败已经决定（§4.1），之后的目标变更已经取代了 `N`，或者目标已经不再运行，`N` 就在 `B` 上了结。了结之后，`B` 上的 Goal 通过一个写入前复核的自有任务，以 `treeCommands.end(E, {kind: "host", operation_id: "goal:evaluate:N"})` 结束 `E`。如果 `B` 的历史里已经有 `E` 的 `branch/ended`，Goal 什么也不做。加载时用同样的检查补齐：已记录的评审者，若它的 `N` 已了结、而 `B` 上没有它的 `branch/ended`，就结束它 |
+| E1 | **从线的来源识别。** 当 `timelineTree.line(自己的 id)` 的 `source = {kind: "host", operation_id: "goal:evaluate:N"}` 且 `parent = B` 时，这条线上的 Goal 担任评审者角色，不再读 prompt 的第一行。prompt 保留 `<dim-goal kind="evaluate" …>` 这一首行，只给模型看（§5） |
+| E2 | **Goal 结束它的评审者。** 评审 `N` 的结论或失败已经决定（§4.1），之后的目标变更已经取代了 `N`，或者目标已经不再运行，`N` 就在 `B` 上了结。了结之后，`B` 上的 Goal 通过一个写入前复核的自有任务，以 `timelineTree.end(E, {kind: "host", operation_id: "goal:evaluate:N"}, null)` 结束 `E`。如果 `B` 的历史里已经有 `E` 的 `branch/ended`，Goal 什么也不做。加载时用同样的检查补齐：已记录的评审者，若它的 `N` 已了结、而 `B` 上没有它的 `branch/ended`，就结束它 |
 | E3 | **结论之前的外部结束算 `failed`。** `N` 仍是当前评审时，如果 `B` 上 `E` 的 `branch/ended` 出现在 `E` 的结论之前，就判为 `failed`：暂停（`evaluation_failed`），与 §4.1 相同 |
 
 接口：
 
 - Goal 的分支部件新增 Dispatcher key `branch/ended`。
 - Goal 的分支部件注入 `sessionLifecycle`（`activated()`）：加载时的结束要等 Session 发布其恢复打开的各条线（E2）。
-- Goal 的分支部件经 Rust 导出使用 `TreeCommands` 的 `create`、`input`、`end` 与 `info`，并读 `TimelineInfo.source` 识别评审线。
+- Goal 的分支部件经 Rust 导出使用 `TimelineTree` 的 `create`、`input`、`end` 与 `info`，并读 `TimelineInfo.source` 识别评审线。
 
 验收，使用假模型，放在 `crates/dim-goal/tests` 的流程测试中：
 

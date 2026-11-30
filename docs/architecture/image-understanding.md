@@ -17,7 +17,7 @@ the format rule of the route that serves the target now. The tool is risk
 | Service | Purpose |
 | --- | --- |
 | `S:ToolRegistry` | Register the tool for this generation. |
-| `S:TreeCommands` | Query published inherited images and own-line tool facts. |
+| `S:TimelineTree` | Query published inherited images and own-line tool facts. |
 | `P:SessionFiles` | Materialize immutable image bytes within the Session. |
 | `S:SessionIdentity` | Scope file reads to the calling Session. |
 | `P:ModalityTargets` | Resolve `image.understand` on every call, including reuse. |
