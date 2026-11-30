@@ -32,8 +32,7 @@ func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 	if err := run(ctx, os.Args[1:]); err != nil {
-		var exit *exec.ExitError
-		if errors.As(err, &exit) && exit.ExitCode() > 0 {
+		if exit, ok := err.(*exec.ExitError); ok && exit.ExitCode() > 0 {
 			os.Exit(exit.ExitCode())
 		}
 		fmt.Fprintln(os.Stderr, err)
@@ -42,7 +41,7 @@ func main() {
 }
 func run(ctx context.Context, args []string) error {
 	if len(args) > 0 && args[0] != "--home" {
-		return advanced.ServeArgs(args, mdns.Plugin, tcp.Dial, tcp.Listen, terminalSessionRow)
+		return advanced.ServeArgs(args, mdns.Plugin, tcp.Dial, tcp.Listen, terminalSessionRow, registrationRow)
 	}
 	if len(args) < 3 {
 		return errors.New("usage: dim-sharing --home DIR status|enable|disable|rename NAME|reset|discover|connect ADDRESS [--pair] [--no-remember] [-- CLI_ARGS...]")

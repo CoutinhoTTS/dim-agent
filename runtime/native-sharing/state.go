@@ -22,6 +22,16 @@ type settings struct {
 	Revision uint64   `json:"revision"`
 }
 
+func (s settings) admissionError(generation string) string {
+	if !s.Enabled {
+		return "sharing-disabled"
+	}
+	if s.Identity.generation() != generation {
+		return "revoked"
+	}
+	return ""
+}
+
 func load(path string, dst any) error {
 	info, err := os.Lstat(path)
 	if err != nil {

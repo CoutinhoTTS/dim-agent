@@ -51,7 +51,9 @@ The lower composer border shows the selected computer beside the project path, f
 
 For a remembered computer, `dima --target "Office PC"` opens its active sessions directly. Add `--resume SESSION_ID` or `--cwd /srv/project` to open a specific conversation or directory. Use the same target option for scripts, for example `dima --target "Office PC" --cwd /srv/project exec -p "Run the tests"`.
 
-On the computer at the keyboard, run `dima share discover` to see LAN candidates, or use an address from the other computer directly. A Tailscale IP or DNS name works too. The default port is 7443.
+On the computer at the keyboard, run `dima share discover` to see LAN candidates, or use an address from the other computer directly. A Tailscale IP or DNS name works too.
+
+For LAN sharing, allow TCP ports 7443 and 7444 on the sharing computer by default. Enter the registration address (port 7443 by default) in Computers. Dim uses it to verify the computer, enroll a client certificate on first contact and locate the terminal port. Resetting the sharing token disconnects clients and requires them to pair again.
 
 **Open the remote TUI from a shell.** Run the following in your terminal. At the first prompt, type the token from the computer you want to control and press Enter. Input is hidden. Successful pairing opens an interactive TUI on that computer.
 

@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"os"
@@ -17,11 +16,38 @@ import (
 )
 
 type terminalSessionConfig struct {
-	Ready            string `json:"ready,omitempty"`
-	Endpoint         string `json:"endpoint"`
-	SettingsDir      string `json:"settingsDir,omitempty"`
-	WorkingDirectory string `json:"workingDirectory,omitempty"`
-	PairingFile      string `json:"pairingFile,omitempty"`
+	TLS              *tlsFiles `json:"tls,omitempty"`
+	Ready            string    `json:"ready,omitempty"`
+	Endpoint         string    `json:"endpoint"`
+	SettingsDir      string    `json:"settingsDir,omitempty"`
+	WorkingDirectory string    `json:"workingDirectory,omitempty"`
+	Generation       string    `json:"generation,omitempty"`
+}
+
+type tlsMaterial struct {
+	CA   []byte `json:"ca"`
+	Cert []byte `json:"cert"`
+	Key  []byte `json:"key"`
+}
+
+type listenerCredentials struct {
+	settingsDir string
+	generation  string
+	material    tlsMaterial
+}
+
+func (c *listenerCredentials) Acquire(_ context.Context, role string) (tlsMaterial, error) {
+	if role != "listen" {
+		return tlsMaterial{}, errors.New("listener credentials require the listen role")
+	}
+	st, err := readSettings(c.settingsDir)
+	if err != nil {
+		return tlsMaterial{}, err
+	}
+	if reason := st.admissionError(c.generation); reason != "" {
+		return tlsMaterial{}, errors.New(reason)
+	}
+	return c.material, nil
 }
 
 type terminalSessions struct {
@@ -31,10 +57,24 @@ type terminalSessions struct {
 
 var terminalSessionRow = rutis.Define(rutis.Plugin[terminalSessionConfig]{
 	Name:     "dim-terminal-sessions",
-	Provides: rutis.Provides{"rutis/sessions": rutis.MethodsOf[*terminalSessions]()},
+	Provides: rutis.Provides{"rutis/sessions": rutis.MethodsOf[*terminalSessions](), "lanCredentials": rutis.MethodsOf[*listenerCredentials]()},
 	Apply: func(row *rutis.Ctx, cfg terminalSessionConfig) error {
-		if cfg.Endpoint == "" || (cfg.SettingsDir == "") == (cfg.PairingFile == "") {
+		if cfg.Endpoint == "" || (cfg.SettingsDir == "") == (cfg.Ready == "") {
 			return errors.New("terminal sessions require a local endpoint and one sharing role")
+		}
+		if cfg.TLS != nil {
+			creds := &listenerCredentials{settingsDir: cfg.SettingsDir, generation: cfg.Generation}
+			var err error
+			if creds.material.CA, err = os.ReadFile(cfg.TLS.CA); err != nil {
+				return err
+			}
+			if creds.material.Cert, err = os.ReadFile(cfg.TLS.Cert); err != nil {
+				return err
+			}
+			if creds.material.Key, err = os.ReadFile(cfg.TLS.Key); err != nil {
+				return err
+			}
+			row.Provide("lanCredentials", creds)
 		}
 		row.Provide("rutis/sessions", &terminalSessions{row, cfg})
 		return nil
@@ -43,84 +83,54 @@ var terminalSessionRow = rutis.Define(rutis.Plugin[terminalSessionConfig]{
 
 func (s *terminalSessions) Open(_ context.Context, far tcp.Far) (tcp.Near, error) {
 	cfg := s.config
-	var deliver func(context.Context, []byte) error
 	ctx, cancel := context.WithCancel(s.row)
-	timer := time.AfterFunc(10*time.Second, func() { cancel(); far.Close(tcp.CloseReason{Kind: "timeout"}) })
-	if cfg.PairingFile != "" {
-		var cred credential
-		if err := load(cfg.PairingFile, &cred); err != nil {
-			timer.Stop()
+	var deliver func(context.Context, []byte) error
+	if cfg.SettingsDir != "" {
+		st, err := readSettings(cfg.SettingsDir)
+		if err != nil {
 			cancel()
 			return tcp.Near{}, err
 		}
-		if err := os.Remove(cfg.PairingFile); err != nil {
-			timer.Stop()
-			cancel()
-			return tcp.Near{}, err
+		decision := terminalAdmission{Error: st.admissionError(cfg.Generation)}
+		if decision.Error == "" {
+			decision.Target = &targetInfo{st.Name, cfg.WorkingDirectory}
 		}
-		if err := far.Send(cred.secret); err != nil {
-			timer.Stop()
+		info, err := json.Marshal(decision)
+		if err == nil {
+			err = far.Send(info)
+		}
+		if err == nil && decision.Error != "" {
+			err = errors.New(decision.Error)
+		}
+		if err == nil {
+			deliver, err = s.startPeer(ctx, cancel, far, "serve", cfg.Endpoint)
+		}
+		if err != nil {
 			cancel()
 			return tcp.Near{}, err
 		}
 	}
-	return tcp.Near{
-		Receive: func(receiving context.Context, frame []byte) error {
-			if deliver != nil {
-				return deliver(receiving, frame)
-			}
-			if !timer.Stop() {
-				return context.DeadlineExceeded
-			}
-			var args []string
-			if cfg.SettingsDir != "" {
-				settings, err := readSettings(cfg.SettingsDir)
-				if err != nil {
-					return err
-				}
-				if !settings.Enabled || len(settings.Identity.Secret) != secretSize || subtle.ConstantTimeCompare(frame, settings.Identity.Secret) != 1 {
-					deliver = func(context.Context, []byte) error { return errCredential }
-					timer.Reset(3 * time.Second)
-					return far.Send([]byte("denied"))
-				}
-				info, err := json.Marshal(targetInfo{settings.Name, cfg.WorkingDirectory})
-				if err != nil {
-					return err
-				}
-				if err = far.Send(info); err != nil {
-					return err
-				}
-				args = []string{"serve", cfg.Endpoint}
-			} else {
-				if bytes.Equal(frame, []byte("denied")) {
-					if err := save(filepath.Join(filepath.Dir(cfg.PairingFile), "refused.json"), true); err != nil {
-						return err
-					}
-					return errCredential
-				}
-				var info targetInfo
-				if err := json.Unmarshal(frame, &info); err != nil {
-					return err
-				}
-				if !validName(info.Name) || info.WorkingDirectory == "" {
-					return errors.New("invalid target information")
-				}
-				dir := filepath.Dir(cfg.PairingFile)
-				if err := save(filepath.Join(dir, "target.json"), info); err != nil {
-					return err
-				}
-				args = []string{"connect", cfg.Endpoint, cfg.Ready}
-			}
-			var err error
-			deliver, err = s.startPeer(ctx, cancel, far, args...)
+	return tcp.Near{Receive: func(receiving context.Context, frame []byte) error {
+		if deliver != nil {
+			return deliver(receiving, frame)
+		}
+		var decision terminalAdmission
+		if err := json.Unmarshal(frame, &decision); err != nil {
 			return err
-		},
-		End: func(_ context.Context, _ tcp.CloseReason) error {
-			timer.Stop()
-			cancel()
-			return nil
-		},
-	}, nil
+		}
+		if decision.Error == "" && (decision.Target == nil || !validName(decision.Target.Name) || decision.Target.WorkingDirectory == "") {
+			return errors.New("invalid target information")
+		}
+		if err := save(filepath.Join(filepath.Dir(cfg.Ready), "target.json"), decision); err != nil {
+			return err
+		}
+		if decision.Error != "" {
+			return errors.New(decision.Error)
+		}
+		var err error
+		deliver, err = s.startPeer(ctx, cancel, far, "connect", cfg.Endpoint, cfg.Ready)
+		return err
+	}, End: func(context.Context, tcp.CloseReason) error { cancel(); return nil }}, nil
 }
 
 func (s *terminalSessions) startPeer(ctx context.Context, cancel context.CancelFunc, far tcp.Far, args ...string) (func(context.Context, []byte) error, error) {
@@ -171,4 +181,9 @@ const maxFrame = 16 << 20
 type targetInfo struct {
 	Name             string `json:"name"`
 	WorkingDirectory string `json:"workingDirectory"`
+}
+
+type terminalAdmission struct {
+	Target *targetInfo `json:"target,omitempty"`
+	Error  string      `json:"error,omitempty"`
 }

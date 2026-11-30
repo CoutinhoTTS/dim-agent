@@ -8,7 +8,6 @@ import (
 	"crypto/x509"
 	"encoding/base32"
 	"errors"
-	"math/big"
 	"strings"
 	"time"
 )
@@ -102,7 +101,11 @@ func (i identity) certificate() (tls.Certificate, error) {
 	key := ed25519.NewKeyFromSeed(i.Seed)
 	pub := key.Public().(ed25519.PublicKey)
 	now := time.Now()
-	cert := &x509.Certificate{SerialNumber: new(big.Int).SetBytes(fingerprint(pub)), NotBefore: now.Add(-time.Hour), NotAfter: now.AddDate(1, 0, 0), KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
+	cert := &x509.Certificate{
+		DNSNames:  []string{lanServerName(fingerprint(pub))},
+		NotBefore: now.Add(-time.Hour), NotAfter: now.AddDate(1, 0, 0),
+		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
 	der, err := x509.CreateCertificate(rand.Reader, cert, cert, pub, key)
 	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}, err
 }
