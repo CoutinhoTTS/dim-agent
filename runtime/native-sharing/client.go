@@ -248,5 +248,9 @@ func dialRoute(ctx context.Context, route string, cfg *tls.Config, cred credenti
 		raw.Close()
 		return nil, targetInfo{}, err
 	}
+	if !stop() || ctx.Err() != nil {
+		raw.Close()
+		return nil, targetInfo{}, ctx.Err()
+	}
 	return conn, info, nil
 }
