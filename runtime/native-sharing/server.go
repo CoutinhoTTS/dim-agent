@@ -3,10 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/tls"
 	"errors"
 	"fmt"
-	"github.com/fsnotify/fsnotify"
 	"net"
 	"os"
 	"path/filepath"
@@ -15,20 +13,28 @@ import (
 	"sync"
 	"time"
 
+	"github.com/fsnotify/fsnotify"
 	"github.com/gofrs/flock"
 )
 
 type status struct {
-	Name      string   `json:"name"`
-	Enabled   bool     `json:"enabled"`
-	Token     string   `json:"token,omitempty"`
-	Addresses []string `json:"addresses"`
-	Revision  uint64   `json:"revision"`
-	Error     string   `json:"error,omitempty"`
+	Name      string           `json:"name"`
+	Enabled   bool             `json:"enabled"`
+	Token     string           `json:"token,omitempty"`
+	Addresses []string         `json:"addresses"`
+	Revision  uint64           `json:"revision"`
+	Error     string           `json:"error,omitempty"`
+	Types     []linkTypeStatus `json:"types"`
 }
 
-func addresses(l net.Listener) []string {
-	bound := l.Addr().(*net.TCPAddr)
+type linkTypeStatus struct {
+	ID     string   `json:"id"`
+	State  string   `json:"state"`
+	Routes []string `json:"routes"`
+	Error  string   `json:"error,omitempty"`
+}
+
+func addresses(bound *net.TCPAddr) []string {
 	if !bound.IP.IsUnspecified() {
 		return []string{bound.String()}
 	}
@@ -58,6 +64,14 @@ func sharing(ctx context.Context, dir, endpoint string) error {
 		return errors.New("sharing supervisor already running")
 	}
 	defer owner.Unlock()
+	runtimeDir := filepath.Join(dir, "lan-runtime")
+	if err = os.RemoveAll(runtimeDir); err != nil {
+		return err
+	}
+	if err = os.Mkdir(runtimeDir, 0700); err != nil {
+		return err
+	}
+	defer os.RemoveAll(runtimeDir)
 	statusFile := filepath.Join(dir, "listener.json")
 	defer os.Remove(statusFile)
 	watcher, err := fsnotify.NewWatcher()
@@ -68,22 +82,18 @@ func sharing(ctx context.Context, dir, endpoint string) error {
 	if err = watcher.Add(dir); err != nil {
 		return err
 	}
-	var active, announce context.CancelFunc
-	var peersDone <-chan struct{}
+	var stopAnnouncing func()
 	var announcements sync.WaitGroup
-	var listener net.Listener
+	var listener *linkHost
 	stopAnnouncement := func() {
-		if announce != nil {
-			announce()
-			announcements.Wait()
-			announce = nil
+		if stopAnnouncing != nil {
+			stopAnnouncing()
+			stopAnnouncing = nil
 		}
 	}
 	stop := func() {
-		if active != nil {
-			active()
-			<-peersDone
-			active = nil
+		if listener != nil {
+			listener.close()
 			listener = nil
 		}
 		stopAnnouncement()
@@ -104,38 +114,31 @@ func sharing(ctx context.Context, dir, endpoint string) error {
 			listen = ":7443"
 		}
 		if listener != nil {
-			listen = listener.Addr().String()
+			listen = listener.bound
 		}
 		if !s.Enabled || !bytes.Equal(applied.Identity.Secret, s.Identity.Secret) {
 			stop()
 		}
 		if s.Enabled && listener == nil {
-			cert, err := s.Identity.certificate()
+			cwd, err := os.Getwd()
 			if err != nil {
 				return err
 			}
-			l, err := net.Listen("tcp", listen)
+			listener, err = startLAN(ctx, ctx, runtimeDir, listen, terminalSessionConfig{Endpoint: endpoint, SettingsDir: dir, WorkingDirectory: cwd}, &s.Identity, credential{})
 			if err != nil {
 				st.Error = err.Error()
-			} else {
-				var generation context.Context
-				generation, active = context.WithCancel(context.WithoutCancel(ctx))
-				listener = l
-				done := make(chan struct{})
-				peersDone = done
-				go func() {
-					defer close(done)
-					acceptLinks(generation, l, &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS13, NextProtos: []string{protocol}}, s.Identity.Secret, endpoint, dir)
-				}()
 			}
 		}
 		if listener != nil {
-			st.Addresses = addresses(listener)
-			if announce == nil || applied.Name != s.Name || !slices.Equal(st.Addresses, previous.Addresses) {
+			bound, err := net.ResolveTCPAddr("tcp", listener.bound)
+			if err != nil {
+				return err
+			}
+			st.Addresses = addresses(bound)
+			if stopAnnouncing == nil || applied.Name != s.Name || !slices.Equal(st.Addresses, previous.Addresses) {
 				stopAnnouncement()
-				var generation context.Context
-				generation, announce = context.WithCancel(ctx)
-				bound := listener.Addr().(*net.TCPAddr)
+				generation, cancel := context.WithCancel(ctx)
+				stopAnnouncing = func() { cancel(); announcements.Wait() }
 				announcements.Go(func() { advertise(generation, s.Name, bound) })
 			}
 		}
@@ -146,18 +149,24 @@ func sharing(ctx context.Context, dir, endpoint string) error {
 		}
 		applied = s
 		previous = st
+		var exited <-chan struct{}
+		if listener != nil {
+			exited = listener.done
+		}
 	waiting:
 		for {
 			select {
 			case <-ctx.Done():
-				if listener != nil {
-					listener.Close()
-					select {
-					case <-peersDone:
-					case <-time.After(10 * time.Second):
-					}
-				}
 				return nil
+			case <-exited:
+				st.Addresses = []string{}
+				st.Error = "LAN listener stopped"
+				if err := save(statusFile, st); err != nil {
+					return err
+				}
+				previous = st
+				stop()
+				break waiting
 			case err := <-watcher.Errors:
 				return err
 			case event := <-watcher.Events:
@@ -173,51 +182,9 @@ func sharing(ctx context.Context, dir, endpoint string) error {
 	}
 
 }
-func acceptLinks(ctx context.Context, l net.Listener, cfg *tls.Config, secret []byte, endpoint, dir string) {
-	defer l.Close()
-	finished := context.AfterFunc(ctx, func() { l.Close() })
-	defer finished()
-	var links sync.WaitGroup
-	defer links.Wait()
-	slots := make(chan struct{}, 32)
-	for {
-		conn, err := l.Accept()
-		if err != nil {
-			return
-		}
-		select {
-		case slots <- struct{}{}:
-		default:
-			conn.Close()
-			continue
-		}
-		links.Go(func() {
-			defer func() { <-slots }()
-			defer conn.Close()
-			stop := context.AfterFunc(ctx, func() { conn.Close() })
-			defer stop()
-			admitted, err := authenticate(ctx, conn, cfg, true, secret)
-			if err != nil {
-				return
-			}
-			current, err := readSettings(dir)
-			if err != nil || !validName(current.Name) {
-				return
-			}
-			cwd, err := os.Getwd()
-			if err != nil {
-				return
-			}
-			if err = (targetInfo{current.Name, cwd}).write(admitted); err != nil {
-				return
-			}
-			_ = runPeer(ctx, admitted, sibling("dim-terminal-transport"), "serve", endpoint)
-		})
-	}
-}
 func localStatus(dir string, s settings, wait bool) (status, error) {
 	st := status{Name: s.Name, Enabled: s.Enabled, Revision: s.Revision, Addresses: []string{}}
-	deadline := time.Now().Add(4 * time.Second)
+	deadline := time.Now().Add(15 * time.Second)
 	for {
 		var live status
 		err := load(filepath.Join(dir, "listener.json"), &live)
@@ -248,6 +215,14 @@ func localStatus(dir string, s settings, wait bool) (status, error) {
 	}
 	if s.Enabled && len(s.Identity.Secret) > 0 {
 		st.Token = s.Identity.token()
+	}
+	st.Types = []linkTypeStatus{}
+	if s.Enabled {
+		state := "ready"
+		if st.Error != "" {
+			state = "unavailable"
+		}
+		st.Types = append(st.Types, linkTypeStatus{ID: "lan", State: state, Routes: st.Addresses, Error: st.Error})
 	}
 	if st.Error != "" && wait {
 		return st, fmt.Errorf("%s", st.Error)

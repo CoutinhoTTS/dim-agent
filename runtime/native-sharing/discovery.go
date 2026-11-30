@@ -36,10 +36,10 @@ type discoveryOptions struct {
 type goBinaries struct {
 	Binaries []string `json:"binaries"`
 }
-type manifest struct {
+type manifest[R any] struct {
 	ID       string                `json:"id"`
 	Runtimes map[string]goBinaries `json:"runtimes"`
-	Rows     []discoveryRow        `json:"rows"`
+	Rows     []R                   `json:"rows"`
 }
 
 const serviceType = "_dim-alpha._tcp"
@@ -86,7 +86,7 @@ func discovery(ctx context.Context, publish *advertisement, bound net.IP, out io
 		return nil
 	}
 	file := filepath.Join(tmp, "rutis.json")
-	if err = save(file, manifest{"dim-discovery", map[string]goBinaries{"go": {[]string{sibling("dim-sharing")}}}, rows}); err != nil {
+	if err = save(file, manifest[discoveryRow]{"dim-discovery", map[string]goBinaries{"go": {[]string{sibling("dim-sharing")}}}, rows}); err != nil {
 		return err
 	}
 	mode := "announce"
