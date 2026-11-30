@@ -544,6 +544,9 @@ impl TimelineTree {
         if !plain {
             return self.query(&line, query).await;
         }
+        // A public read sees a line that published; a reservation still
+        // building is not one of the Session's lines yet.
+        self.line(line.clone())?;
         let head = self
             .head(&line)
             .ok_or_else(|| AgentError::UnknownBranch(line.clone()))?;
@@ -566,6 +569,11 @@ impl TimelineTree {
         };
         let through = query.through.unwrap_or(head);
         let events = self.page(&line, after, limit, through).await?;
+        // A page that stopped before the frozen cutoff leaves the rest to the
+        // property query, which answers a continuation the next read can use.
+        if events.last().map(|event| event.sequence).unwrap_or(after) < through {
+            return self.query(&line, query).await;
+        }
         Ok(TimelineQueryReply {
             through,
             result: QueryOutput::Events {

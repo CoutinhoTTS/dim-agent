@@ -7984,6 +7984,63 @@ async fn a_host_lines_end_says_nothing_to_main() {
     soon(agent.close()).await.unwrap();
 }
 
+/// A plain event page that stops before the frozen cutoff hands the reader a
+/// continuation; following it reaches the cutoff without losing events.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_event_page_before_its_cutoff_answers_a_continuation() {
+    let probe = Arc::new(Probe::default());
+    let agent = setup(&probe).await;
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
+        .await
+        .unwrap();
+    let timeline = probe.main_timeline.lock().unwrap().clone().unwrap();
+    for text in ["one", "two", "three"] {
+        timeline
+            .append(
+                EventKind::InputMessage(InputMessageData::text(text, Some(InputMode::Append)))
+                    .into(),
+            )
+            .unwrap();
+    }
+    let through = timeline.sequence();
+    let tree = session.session_service::<TimelineTree>().unwrap();
+    let mut query = TimelineQuery {
+        scope: TimelineQueryScope::Branch,
+        from: None,
+        through: Some(through),
+        include_publishing: false,
+        query: QuerySpec {
+            filter: None,
+            select: QuerySelect::Events,
+            group_by: vec![],
+            pick: None,
+            order_by: vec![],
+        },
+        page: Some(QueryPage {
+            limit: std::num::NonZeroU64::new(1).unwrap(),
+            after: None,
+        }),
+    };
+    let mut seen = Vec::new();
+    let mut first = true;
+    loop {
+        let reply = tree.read("main".into(), query.clone()).await.unwrap();
+        assert_eq!(reply.through, through, "the frozen cutoff stays");
+        let QueryOutput::Events { events } = reply.result else {
+            panic!("expected events")
+        };
+        seen.extend(events.iter().map(|row| row.position.sequence));
+        let Some(next) = reply.next else {
+            assert!(!first, "a short page answers a continuation");
+            break;
+        };
+        first = false;
+        query.page.as_mut().unwrap().after = Some(next);
+    }
+    assert_eq!(seen, (1..=through).collect::<Vec<_>>());
+    soon(agent.close()).await.unwrap();
+}
+
 /// The tree's page never cuts an atomic batch: `through` must end one, for an
 /// open line and for an ended one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

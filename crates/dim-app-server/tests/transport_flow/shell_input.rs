@@ -1983,6 +1983,60 @@ async fn a_closed_branch_refuses_the_write_but_not_the_run() {
     shell.shutdown().await;
 }
 
+/// An output read names the line's own task: a line this Session knows and
+/// that ended answers `branch_ended`, while a branch id that names no line is
+/// an invalid request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_output_read_tells_an_ended_line_from_an_unknown_one() {
+    let mut shell = Shell::launch_with(
+        json!({"tools": ["branch"], "permissionPolicy": {"allowedTools": ["branch"]}}),
+    )
+    .await;
+    let sid = shell.sid.clone();
+    let at = shell.through().await;
+    let created = shell
+        .client
+        .rpc(
+            "session.branch_create",
+            json!({"sessionId": sid, "parentBranchId": "main", "at": at, "prompt": "child"}),
+        )
+        .await;
+    let child = created["result"]["branch"]["branchId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{created}"))
+        .to_owned();
+    shell
+        .client
+        .rpc(
+            "session.branch_end",
+            json!({"sessionId": sid, "branchId": child}),
+        )
+        .await;
+    let ended = shell
+        .client
+        .rpc(
+            "session.exec.output",
+            json!({"sessionId": sid, "branchId": child, "taskId": "exec-1"}),
+        )
+        .await;
+    assert_eq!(
+        ended["error"]["data"]["appError"], "branch_ended",
+        "{ended}"
+    );
+    let unknown = shell
+        .client
+        .rpc(
+            "session.exec.output",
+            json!({"sessionId": sid, "branchId": "no-such-line", "taskId": "exec-1"}),
+        )
+        .await;
+    assert_eq!(
+        unknown["error"]["data"]["appError"], "session_invalid_input",
+        "{unknown}"
+    );
+    shell.shutdown().await;
+}
+
 /// A line that ended takes no new run: the owner refuses before the process
 /// starts, so an ended line never launches anything.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
