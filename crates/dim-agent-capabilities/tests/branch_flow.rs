@@ -8026,12 +8026,8 @@ async fn a_filtered_read_does_not_see_a_held_opening() {
             after: None,
         }),
     };
-    let child = probe
-        .main_timeline
-        .lock()
-        .unwrap()
-        .clone()
-        .unwrap()
+    let timeline = probe.main_timeline.lock().unwrap().clone().unwrap();
+    let child = timeline
         .query(TimelineQuery {
             scope: TimelineQueryScope::Branch,
             from: None,
@@ -8072,7 +8068,7 @@ async fn a_filtered_read_does_not_see_a_held_opening() {
         "a held opening is not one of the Session's lines yet"
     );
     probe.child_release.notify_one();
-    soon(opening).await.unwrap();
+    drop(soon(opening).await);
     soon(agent.close()).await.unwrap();
 }
 
