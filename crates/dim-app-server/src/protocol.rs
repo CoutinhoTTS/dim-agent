@@ -1569,6 +1569,12 @@ pub struct ActiveSession {
     pub cwd: String,
     pub title: Option<String>,
     pub running: bool,
+    /// The Session's last activity from the catalog projection, when this
+    /// daemon has a native store and the Session has a projection row. The
+    /// picker sorts it with the recent Sessions; `running` above describes
+    /// the active state.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<u64>,
 }
 
 #[derive(Debug, Serialize)]
