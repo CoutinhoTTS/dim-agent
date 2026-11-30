@@ -16,8 +16,8 @@ use crate::{
 };
 use dim_agent_runtime::{
     AgentBuilder, CAPABILITY_RELOADING, Dispatcher, Names, QueryFilter, QueryOperand, QueryOutput,
-    QueryPage, QueryPick, QuerySelect, QuerySpec, QueryValue, SessionScope, Timeline, TimelineQuery,
-    TimelineQueryScope, line_face,
+    LineCall, QueryPage, QueryPick, QuerySelect, QuerySpec, QueryValue, SessionScope, Timeline,
+    TimelineQuery, TimelineQueryScope,
 };
 use dim_agent_types::*;
 use rutis::Ctx;
@@ -55,7 +55,7 @@ enum Arrival {
     Steer,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(
     tag = "reason",
     rename_all = "snake_case",
@@ -122,6 +122,16 @@ impl State {
     }
 }
 
+/// What one `wait` call asks: the task it waits for, and the longest it may
+/// wait.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WaitRequest {
+    #[serde(default)]
+    pub task_id: Option<String>,
+    pub timeout_ms: u64,
+}
+
 pub struct Wait {
     state: Mutex<State>,
     arrived: Notify,
@@ -142,6 +152,22 @@ impl Wait {
     /// caller must signal `cancelled` before abandoning its reply. An ended
     /// service generation refuses new calls and ends active calls with
     /// [`WaitCallError::Reloading`].
+    /// [`Self::wait`] for a caller that reaches this line by id: the same wait,
+    /// cancelled when the caller drops the call rather than by a callback.
+    pub async fn wait_for(
+        &self,
+        request: WaitRequest,
+    ) -> Result<WaitResult, WaitCallError> {
+        let cancel = CancellationToken::new();
+        let _dropped = cancel.clone().drop_guard();
+        self.arrival(
+            request.task_id.as_deref(),
+            Duration::from_millis(request.timeout_ms),
+            cancel,
+        )
+        .await
+    }
+
     pub async fn wait(
         &self,
         task_id: Option<String>,
@@ -420,23 +446,32 @@ impl WaitTool {
                 }
             },
         };
-        let wait = line_face::<Wait>(&self.scope, &context.branch_id)
-            .map_err(|error| HostError::from_agent(error.into()))?;
-        let result = match wait
-            .arrival(
-                task_id.as_deref(),
-                Duration::from_millis(timeout_ms),
-                cancel,
-            )
-            .await
-        {
+        let request = WaitRequest {
+            task_id,
+            timeout_ms,
+        };
+        let call = self.scope.line_call(LineCall::new(
+            context.branch_id.clone(),
+            "wait",
+            "waitFor",
+            vec![serde_json::to_value(&request).expect("a wait request is data")],
+        ));
+        let result = match tokio::select! {
+            reply = call => match reply {
+                Ok(reply) => serde_json::from_value::<WaitResult>(reply.unwrap_or_default())
+                    .map_err(|error| HostError::failed(error.to_string())),
+                Err(error) => Err(HostError::failed(error.to_string())),
+            },
+            _ = cancel.cancelled() => return Err(HostError::Cancelled("wait cancelled".into())),
+        } {
             Ok(result) => result,
-            Err(WaitCallError::AlreadyWaiting) => {
+            Err(error) if error.to_string() == WaitCallError::AlreadyWaiting.to_string() => {
                 return Ok(ToolResult::error(WaitCallError::AlreadyWaiting.to_string()));
             }
-            Err(WaitCallError::Reloading) => {
+            Err(error) if error.to_string() == WaitCallError::Reloading.to_string() => {
                 return Err(HostError::Cancelled(CAPABILITY_RELOADING.into()));
             }
+            Err(error) => return Err(error),
         };
         let content = match &result {
             WaitResult::Notification { task_ids, .. } => {

@@ -8,8 +8,8 @@ use crate::{
     timeline_tree::TimelineTree,
 };
 use dim_agent_runtime::{
-    AgentError, Dispatcher, InputSnapshot, Names, Registrations, Result, SessionScope, StateCell,
-    Timeline, TimelineContext, line_face,
+    AgentError, Dispatcher, InputSnapshot, LineCall, Names, Registrations, Result, SessionScope,
+    StateCell, Timeline,
 };
 use dim_agent_types::*;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
@@ -685,7 +685,12 @@ impl DynPlugin for InputMethodsPlugin {
                             return pending::read(&tree, value, &cancel).await;
                         }
                         let p: WithdrawParams = params(value)?;
-                        let queue = line_face::<InputQueue>(&scope, &p.branch_id)?;
+                        let command = InputWithdrawData {
+                            input_id: p.input_id.clone(),
+                            reason: p.reason.clone(),
+                            steer: None,
+                        };
+                        let _ = command;
                         let mut steer = p.steer.map(|user| InputMessageData {
                             user: Some(user),
                             mode: Some(InputMode::Steer),
@@ -731,26 +736,36 @@ impl DynPlugin for InputMethodsPlugin {
                                 }
                             }
                         }
-                        let outcome = queue
-                            .withdraw_checked(
-                                InputWithdrawData {
-                                    input_id: p.input_id,
-                                    reason: p.reason,
-                                    steer,
-                                },
-                            )
-                            .await?;
+                        let outcome: WithdrawalOutcome = serde_json::from_value(
+                            scope
+                                .line_call(LineCall::new(
+                                    p.branch_id.clone(),
+                                    "inputQueue",
+                                    "withdrawChecked",
+                                    vec![
+                                        serde_json::to_value(InputWithdrawData {
+                                            input_id: p.input_id,
+                                            reason: p.reason,
+                                            steer,
+                                        })
+                                        .expect("a withdrawal is data"),
+                                    ],
+                                ))
+                                .await?
+                                .unwrap_or_default(),
+                        )
+                        .map_err(|error| RpcError::app(-32603, "withdrawal", error.to_string()))?;
                         let replacement = outcome.replacement;
                         let mut result = match outcome.withdrawal {
                             Withdrawal::Deleted { sequence } => {
                                 if replacement.is_some() {
-                                    let line = &p.branch_id;
-                                    let confirmed = async {
-                                        line_face::<TimelineContext>(&scope, line)?
-                                            .wait_published(sequence)
-                                            .await
-                                            .map_err(RpcError::from)
-                                    };
+                                    let line = p.branch_id.clone();
+                                    let confirmed = scope.line_call(LineCall::new(
+                                        line.clone(),
+                                        "timelineContext",
+                                        "waitPublished",
+                                        vec![serde_json::json!(sequence)],
+                                    ));
                                     tokio::select! {
                                         result = confirmed => {
                                             if result.is_err() { /* answered below */ }
@@ -758,7 +773,21 @@ impl DynPlugin for InputMethodsPlugin {
                                         _ = cancel.cancelled() =>
                                             return Err(RpcError::interrupted()),
                                     }
-                                    if line_face::<Timeline>(&scope, line)?.sequence() < sequence {
+                                    let published: u64 = serde_json::from_value(
+                                        scope
+                                            .line_call(LineCall::new(
+                                                line,
+                                                "timeline",
+                                                "sequence",
+                                                vec![],
+                                            ))
+                                            .await?
+                                            .unwrap_or_default(),
+                                    )
+                                    .map_err(|error| {
+                                        RpcError::app(-32603, "publication", error.to_string())
+                                    })?;
+                                    if published < sequence {
                                         return Err(RpcError::app(
                                             -32000,
                                             "publication_unknown",

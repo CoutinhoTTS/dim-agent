@@ -23,8 +23,8 @@ use crate::{
     timeline_tree::TimelineTree,
 };
 use dim_agent_runtime::{
-    AgentError, AgentBuilder, Names, SessionHold, SessionLifecycle, SessionPhase, SessionScope,
-    TimelineContext, line_face,
+    AgentError, AgentBuilder, InputWrite, LineCall, Names, SessionHold, SessionLifecycle,
+    SessionPhase, SessionScope,
 };
 use dim_agent_types::{InputMessageData, InputMode};
 use rutis::Ctx;
@@ -728,15 +728,25 @@ impl ShellInput {
             &attributes,
             &text(&format!("$ {}\n{output}", run.command)),
         );
-        let event = line_face::<TimelineContext>(&self.identity, &run.branch_id)
-            .map_err(AgentError::from)?
-            .input(InputMessageData {
-                blocks: vec![raw(marker, None)],
-                mode: Some(InputMode::Append),
-                ..InputMessageData::default()
-            })
+        let reply = self
+            .identity
+            .line_call(LineCall::new(
+                run.branch_id.clone(),
+                "timelineContext",
+                "input",
+                vec![
+                    serde_json::to_value(InputMessageData {
+                        blocks: vec![raw(marker, None)],
+                        mode: Some(InputMode::Append),
+                        ..InputMessageData::default()
+                    })
+                    .expect("an input is data"),
+                ],
+            ))
             .await?;
-        Ok(event.event.sequence)
+        let write: InputWrite = serde_json::from_value(reply.unwrap_or_default())
+            .map_err(|error| AgentError::fault("shellInput", error.to_string()))?;
+        Ok(write.event.sequence)
     }
 
     async fn stop(&self, value: Value, cancel: CancellationToken) -> Result<Value, RpcError> {

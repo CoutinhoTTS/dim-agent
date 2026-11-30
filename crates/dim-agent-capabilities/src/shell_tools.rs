@@ -6,10 +6,10 @@
 use crate::{
     host::{HostError, HostFuture, ToolExecutionContext},
     host_platform::{HostInfo, HostPlatform, ISOLATION_SUMMARY},
-    shell_session::{CallContext, ShellSession},
+    shell_session::{CallContext, ShellCommandRequest},
     tool_registry::{ToolContribution, ToolHandler, ToolRegistry},
 };
-use dim_agent_runtime::{AgentBuilder, Names, SessionScope, line_face};
+use dim_agent_runtime::{AgentBuilder, LineCall, Names, SessionScope};
 use dim_agent_types::{ToolCall, ToolResult};
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
@@ -55,9 +55,7 @@ impl ToolHandler for ShellTool {
         context: ToolExecutionContext,
         cancel: tokio_util::sync::CancellationToken,
     ) -> HostFuture<'_, ToolResult> {
-        let session = line_face::<ShellSession>(&self.scope, &context.branch_id);
         Box::pin(async move {
-            let session = session.map_err(|e| HostError::failed(e.to_string()))?;
             let input = call.input;
             let command = input
                 .get("command")
@@ -77,10 +75,23 @@ impl ToolHandler for ShellTool {
                 request_id: context.request_id,
                 call_id: call.id,
             };
-            session
-                .run(command, call_context, timeout_ms, run_in_background, cancel)
-                .await
-                .map_err(|e| HostError::failed(e.to_string()))
+            let request = ShellCommandRequest {
+                command,
+                context: call_context,
+                timeout_ms,
+                run_in_background,
+            };
+            let reply = tokio::select! {
+                reply = self.scope.line_call(LineCall::new(
+                    context.branch_id.clone(),
+                    "shellSession",
+                    "runCommand",
+                    vec![serde_json::to_value(&request).expect("a shell request is data")],
+                )) => reply.map_err(|error| HostError::failed(error.to_string()))?,
+                _ = cancel.cancelled() => return Err(HostError::Cancelled("shell command cancelled".into())),
+            };
+            serde_json::from_value::<ToolResult>(reply.unwrap_or_default())
+                .map_err(|error| HostError::failed(error.to_string()))
         })
     }
 }
