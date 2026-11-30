@@ -202,17 +202,17 @@ async fn adopt_language(
     line: &str,
 ) -> Result<dim_agent_runtime::ConfigureOutcome, RpcError> {
     let update = prompt_sources::language_update();
+    let language = cell(scope)?.language();
+    let value = language.get().language;
     let adoption = dim_agent_capabilities::prompt::PromptAdoption {
         model: update.model,
         sources: update
             .sources
             .into_iter()
-            .map(
-                |target| dim_agent_capabilities::prompt::PromptSourceAdoption {
-                    target,
-                    entry: None,
-                },
-            )
+            .map(|target| {
+                let entry = prompt_sources::language_entry(value, target.scope.clone());
+                dim_agent_capabilities::prompt::PromptSourceAdoption { target, entry }
+            })
             .collect(),
     };
     let reply = scope

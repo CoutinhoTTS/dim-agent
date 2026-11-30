@@ -459,7 +459,9 @@ impl WaitTool {
                     .map_err(|error| HostError::failed(error.to_string())),
                 Err(error) => Err(HostError::failed(error.to_string())),
             },
-            _ = cancel.cancelled() => return Err(HostError::Cancelled("wait cancelled".into())),
+            // A cancelled wait answers the same result a stopped one does, so a
+            // caller reads one shape however it ended.
+            _ = cancel.cancelled() => Ok(WaitResult::Interrupted { waited_ms: 0 }),
         } {
             Ok(result) => result,
             Err(error) if error.to_string() == WaitCallError::AlreadyWaiting.to_string() => {

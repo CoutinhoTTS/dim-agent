@@ -764,7 +764,10 @@ impl DynPlugin for InputMethodsPlugin {
                         let replacement = outcome.replacement;
                         let mut result = match outcome.withdrawal {
                             Withdrawal::Deleted { sequence } => {
-                                if replacement.is_some() {
+                                // Every deletion confirms its publication here:
+                                // a write that committed behind a failing store
+                                // still owes its caller that answer.
+                                {
                                     let line = p.branch_id.clone();
                                     let confirmed = scope.line_call(LineCall::new(
                                         line.clone(),
@@ -779,6 +782,18 @@ impl DynPlugin for InputMethodsPlugin {
                                         _ = cancel.cancelled() =>
                                             return Err(RpcError::interrupted()),
                                     }
+                                    // The write committed; a read that cannot
+                                    // say where publication stands leaves the
+                                    // caller the same answer as a late one.
+                                    let unknown = |reason: String| {
+                                        RpcError::app(
+                                            -32000,
+                                            "publication_unknown",
+                                            format!(
+                                                "committed, but publication was not confirmed ({reason}); query history after recovery"
+                                            ),
+                                        )
+                                    };
                                     let published: u64 = serde_json::from_value(
                                         scope
                                             .line_call(LineCall::new(
@@ -787,12 +802,11 @@ impl DynPlugin for InputMethodsPlugin {
                                                 "sequence",
                                                 vec![],
                                             ))
-                                            .await?
+                                            .await
+                                            .map_err(|error| unknown(error.to_string()))?
                                             .unwrap_or_default(),
                                     )
-                                    .map_err(|error| {
-                                        RpcError::app(-32603, "publication", error.to_string())
-                                    })?;
+                                    .map_err(|error| unknown(error.to_string()))?;
                                     if published < sequence {
                                         return Err(RpcError::app(
                                             -32000,

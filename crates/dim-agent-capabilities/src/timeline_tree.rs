@@ -5013,10 +5013,7 @@ impl BranchLine {
             .scope
             .line_call(LineCall::new(line, "timelineContext", "input", vec![arg]))
             .await
-            .map_err(|error| match error {
-                RouteError::NoLine { line, .. } => AgentError::BranchEnded(line),
-                error => AgentError::Closed(error.to_string()),
-            })?;
+            .map_err(input_refusal)?;
         let write: InputWrite = serde_json::from_value(reply.unwrap_or_default())
             .map_err(|error| AgentError::fault("BranchLine", error.to_string()))?;
         Ok(write.event)
@@ -5301,6 +5298,21 @@ impl BranchLine {
         self.write_load_note(role, parent.as_deref()).await
     }
 }
+/// A refused input write, as its callers already read it: a line that ended —
+/// or one that is gone, which is the same answer to the writer — refuses as
+/// ended, and anything else keeps its own error.
+fn input_refusal(error: RouteError) -> AgentError {
+    match &error {
+        RouteError::NoLine { line, .. } => AgentError::BranchEnded(line.clone()),
+        RouteError::Owner {
+            code: Some(code),
+            message,
+            ..
+        } if code == "branch_ended" => AgentError::BranchEnded(message.clone()),
+        _ => AgentError::Closed(error.to_string()),
+    }
+}
+
 /// The block under `key` in a block query's last row.
 fn block_row(key: &str, reply: TimelineQueryReply) -> Option<(String, String, bool)> {
     let QueryOutput::Rows { rows } = reply.result else {
@@ -5536,10 +5548,7 @@ impl BranchTool {
             .line_call(LineCall::new(line, "timelineContext", "input", vec![arg]))
             .await
             .map(|_| ())
-            .map_err(|error| match error {
-                RouteError::NoLine { line, .. } => AgentError::BranchEnded(line),
-                error => AgentError::Closed(error.to_string()),
-            })
+            .map_err(input_refusal)
     }
     /// The calling line's cut and its head.
     fn line_record(&self, id: &str) -> Option<BranchDirectoryEntry> {
