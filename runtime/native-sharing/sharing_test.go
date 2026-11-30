@@ -6,12 +6,20 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/x509"
+	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/arcships/rutis-network/link/tcp"
 )
 
 func TestPairingSurvivesRouteAndNameChangesButNotTokenReset(t *testing.T) {
@@ -256,7 +264,7 @@ func TestLANEnrollmentChecksProofKeyIssuerAndReset(t *testing.T) {
 
 func TestTerminalHandoffRejectsPublishedEndpointAfterExitOrDeadline(t *testing.T) {
 	dir := t.TempDir()
-	if err := save(filepath.Join(dir, "target.json"), targetInfo{"Desk", dir}); err != nil {
+	if err := save(filepath.Join(dir, "target.json"), terminalAdmission{Target: &targetInfo{"Desk", dir}}); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "ready"), nil, 0600); err != nil {
@@ -272,4 +280,87 @@ func TestTerminalHandoffRejectsPublishedEndpointAfterExitOrDeadline(t *testing.T
 	if _, err := h.waitForTerminal(t.Context(), dir); !errors.Is(err, net.ErrClosed) {
 		t.Fatalf("closed route accepted: %v", err)
 	}
+}
+
+type liveRegistrationRow struct {
+	context.Context
+	done chan struct{}
+}
+
+func (row liveRegistrationRow) Done() <-chan struct{} { return row.done }
+
+func TestRegistrationSessionsReleaseResourcesWhileTheRowRemainsLive(t *testing.T) {
+	dir := t.TempDir()
+	st, err := mutate(dir, "enable", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		row := liveRegistrationRow{context.Background(), make(chan struct{})}
+		s := registrationSessions{row, registrationConfig{SettingsDir: dir, Generation: st.Identity.generation(), Port: 7444}}
+		open := func() (net.Conn, <-chan error) {
+			t.Helper()
+			peer, listener := net.Pipe()
+			done, err := tcp.Open(row, listener, tcp.Sessions{Open: s.Open})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return peer, done
+		}
+		exchange := func(peer net.Conn, request enrollmentRequest) enrollmentReply {
+			t.Helper()
+			frame, err := json.Marshal(request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err = peer.Write(binary.BigEndian.AppendUint32(nil, uint32(len(frame)))); err != nil {
+				t.Fatal(err)
+			}
+			if _, err = peer.Write(frame); err != nil {
+				t.Fatal(err)
+			}
+			var size uint32
+			if err := binary.Read(peer, binary.BigEndian, &size); err != nil {
+				t.Fatal(err)
+			}
+			reply := enrollmentReply{}
+			if err := json.NewDecoder(io.LimitReader(peer, int64(size))).Decode(&reply); err != nil {
+				t.Fatal(err)
+			}
+			return reply
+		}
+		idle, expired := open()
+		defer idle.Close()
+		left, ended := open()
+		left.Close()
+		if err := <-ended; err != nil {
+			t.Fatal(err)
+		}
+		rejected, ended := open()
+		if reply := exchange(rejected, enrollmentRequest{Operation: "enroll"}); reply.Error != "admission-denied" || reply.Port != 0 {
+			t.Fatalf("unexpected enrollment refusal: %+v", reply)
+		}
+		rejected.Close()
+		if err := <-ended; err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(9 * time.Second)
+		other, ended := open()
+		time.Sleep(2 * time.Second)
+		select {
+		case err := <-expired:
+			if err != nil {
+				t.Fatal(err)
+			}
+		default:
+			t.Fatal("idle enrollment stayed open after its deadline")
+		}
+		if reply := exchange(other, enrollmentRequest{Operation: "locate"}); reply.Error != "" || reply.Port != 7444 {
+			t.Fatalf("another enrollment was interrupted: %+v", reply)
+		}
+		other.Close()
+		if err := <-ended; err != nil {
+			t.Fatal(err)
+		}
+	})
 }

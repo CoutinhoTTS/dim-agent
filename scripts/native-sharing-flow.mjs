@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { randomUUID, X509Certificate } from 'node:crypto';
+import { createPrivateKey, randomUUID, X509Certificate } from 'node:crypto';
 import tls from 'node:tls';
 import { once } from 'node:events';
-import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { rpc } from './tui-tmux/native-rpc.mjs';
 import { createConnection, createServer } from 'node:net';
 import os from 'node:os';
@@ -89,7 +89,7 @@ test('a remembered shared link carries independent native streams, large frames 
   await writeFile(replacement, [
     '#!/bin/sh', 'if [ ! -e "$2/restart-check" ]; then',
     '  touch "$2/restart-check"', '  exit 1', 'fi',
-    'echo "starting repaired helper" >&2', 'exec "$DIM_TEST_SHARING_HELPER" "$@"', '',
+    'echo $$ > "$2/sharing-supervisor.pid"', 'echo "starting repaired helper" >&2', 'exec "$DIM_TEST_SHARING_HELPER" "$@"', '',
   ].join('\n'));
   await chmod(replacement, 0o700);
   await waitForDiagnostic('starting repaired helper');
@@ -148,10 +148,41 @@ test('a remembered shared link carries independent native streams, large frames 
   parts[2] = (parts[2][0] === 'A' ? 'B' : 'A') + parts[2].slice(1);
   paired.devices[pin].token = parts.join('-');
   await writeFile(knownFile, JSON.stringify(paired));
+  const invalidEnrollment = await run([...clientArgs, '--pair', '--', 'mcp', 'list'], parts.join('-') + '\n');
+  assert.notEqual(invalidEnrollment.code, 0);
+  assert.match(invalidEnrollment.err, /admission-denied/);
+  assert.equal(invalidEnrollment.out, '');
+  assert.equal(await readFile(knownFile, 'utf8'), JSON.stringify(paired));
   const certOnly = await run([...clientArgs, '--no-remember', '--', 'mcp', 'list']);
   assert.equal(certOnly.code, 0, certOnly.err);
   paired.devices[pin].token = savedToken;
   await writeFile(knownFile, JSON.stringify(paired));
+  const sharingDir = path.join(b, 'rust', 'sharing');
+  const settingsFile = path.join(sharingDir, 'sharing.json');
+  const originalSettings = await readFile(settingsFile, 'utf8');
+  const supervisor = Number(await readFile(path.join(b, 'rust', 'sharing-supervisor.pid'), 'utf8'));
+  const setSettings = async contents => {
+    await writeFile(settingsFile + '.new', contents, {mode: 0o600});
+    await rename(settingsFile + '.new', settingsFile);
+  };
+  process.kill(supervisor, 'SIGSTOP');
+  try {
+    await setSettings(JSON.stringify({...JSON.parse(originalSettings), enabled: false}));
+    const disabled = await run([...clientArgs, '--', 'mcp', 'list']);
+    assert.notEqual(disabled.code, 0);
+    assert.match(disabled.err, /sharing-disabled/);
+    assert.equal(disabled.out, '');
+    assert.equal(await readFile(knownFile, 'utf8'), JSON.stringify(paired));
+    const cert = `-----BEGIN CERTIFICATE-----\n${clientCert.leaf}\n-----END CERTIFICATE-----`;
+    const key = createPrivateKey({key: {...leaf.publicKey.export({format: 'jwk'}),
+      d: Buffer.from(clientCert.seed, 'base64').toString('base64url')}, format: 'jwk'});
+    const directBusiness = tls.connect({host: '127.0.0.1', port: terminalPort, ca, cert,
+      key: key.export({format: 'pem', type: 'pkcs8'}), servername: new X509Certificate(ca).subjectAltName.slice(4),
+      ALPNProtocols: ['rutis-admit/1']});
+    await assert.rejects(once(directBusiness, 'secureConnect'));
+  } finally {
+    try { await setSettings(originalSettings); } finally { process.kill(supervisor, 'SIGCONT'); }
+  }
   const guest = path.join(temp, 'guest');
   const guestCommand = await run(['--home', guest, 'share', 'connect', address, '--no-remember', '--', 'mcp', 'list'], token + '\n');
   assert.equal(guestCommand.code, 0, guestCommand.err);
@@ -252,12 +283,15 @@ test('a remembered shared link carries independent native streams, large frames 
     handshake.once('close', resolve);
     handshake.resume();
   });
+  const beforeReset = await readFile(knownFile, 'utf8');
   await share('reset');
   await Promise.all([pendingClose, interrupted]);
   hold.stdin.end();
   const stale = await run([...clientArgs, '--', 'mcp', 'list']);
   assert.notEqual(stale.code, 0);
-  assert.match(stale.err, /--pair.*invalid sharing token/);
+  assert.match(stale.err, /--pair.*invalid sharing token.*revoked/);
+  assert.equal(stale.out, '');
+  assert.equal(await readFile(knownFile, 'utf8'), beforeReset);
   assert.doesNotMatch(stale.err, /Sharing token: /, 'reconnect must try its saved credential');
   const current = await share('status');
   assert.notEqual(current.token, token);

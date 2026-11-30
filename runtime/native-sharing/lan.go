@@ -20,24 +20,30 @@ import (
 	"github.com/arcships/rutis-network/link/tcp"
 )
 
+type tlsFiles struct {
+	CA   string `json:"ca,omitempty"`
+	Cert string `json:"cert,omitempty"`
+	Key  string `json:"key,omitempty"`
+}
+
 type linkConfig struct {
-	Host           string               `json:"host,omitempty"`
-	BindHost       string               `json:"bindHost,omitempty"`
-	Port           int                  `json:"port"`
-	Security       *tcp.SecurityPolicy  `json:"security,omitempty"`
-	CA             string               `json:"ca,omitempty"`
-	Cert           string               `json:"cert,omitempty"`
-	Key            string               `json:"key,omitempty"`
-	ServerName     string               `json:"servername,omitempty"`
-	Admission      *tcp.AdmissionPolicy `json:"admission,omitempty"`
-	ControlService string               `json:"controlService"`
-	Reconnect      *bool                `json:"reconnect,omitempty"`
+	tlsFiles
+	Host              string               `json:"host,omitempty"`
+	BindHost          string               `json:"bindHost,omitempty"`
+	Port              int                  `json:"port"`
+	Security          *tcp.SecurityPolicy  `json:"security,omitempty"`
+	ServerName        string               `json:"servername,omitempty"`
+	Admission         *tcp.AdmissionPolicy `json:"admission,omitempty"`
+	CredentialService string               `json:"credentialService,omitempty"`
+	ControlService    string               `json:"controlService"`
+	Reconnect         *bool                `json:"reconnect,omitempty"`
 }
 type linkRow struct {
 	ID      string            `json:"id"`
 	Name    string            `json:"name"`
 	Config  any               `json:"config"`
 	Isolate map[string]string `json:"isolate"`
+	Inject  []string          `json:"inject,omitempty"`
 }
 type linkHost struct {
 	endpoint string
@@ -62,6 +68,15 @@ type rowStatus struct {
 	LastError    string `json:"lastError"`
 }
 
+func admissionFailure(reason string) error {
+	switch reason {
+	case "revoked", "certificate-rejected", "admission-denied":
+		return fmt.Errorf("%w: %s", errCredential, reason)
+	default:
+		return fmt.Errorf("LAN admission: %s", reason)
+	}
+}
+
 func (h *linkHost) active(ctx context.Context) error {
 	select {
 	case <-h.done:
@@ -72,23 +87,27 @@ func (h *linkHost) active(ctx context.Context) error {
 }
 
 func (h *linkHost) waitForTerminal(ctx context.Context, dir string) (targetInfo, error) {
+	var decision terminalAdmission
+	if err := h.waitFile(ctx, filepath.Join(dir, "target.json"), &decision); err != nil {
+		return targetInfo{}, err
+	}
+	if decision.Error != "" {
+		return targetInfo{}, admissionFailure(decision.Error)
+	}
 	if err := h.active(ctx); err != nil {
 		return targetInfo{}, err
 	}
 	if err := h.waitFile(ctx, filepath.Join(dir, "ready"), nil); err != nil {
 		return targetInfo{}, err
 	}
-	var info targetInfo
-	if err := load(filepath.Join(dir, "target.json"), &info); err != nil {
-		return targetInfo{}, err
-	}
-	return info, h.active(ctx)
+	return *decision.Target, h.active(ctx)
 }
 
 func (h *linkHost) waitFile(ctx context.Context, path string, value any) error {
 	tick := time.NewTicker(20 * time.Millisecond)
 	defer tick.Stop()
 	for {
+		ended := h.active(ctx)
 		var err error
 		if value == nil {
 			_, err = os.Stat(path)
@@ -98,11 +117,12 @@ func (h *linkHost) waitFile(ctx context.Context, path string, value any) error {
 		if !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
+		if ended != nil {
+			return ended
+		}
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
 		case <-h.done:
-			return errors.Join(net.ErrClosed, h.err)
 		case <-tick.C:
 		}
 	}
@@ -121,8 +141,12 @@ func mountLAN(ctx, startup context.Context, dir, name, provider string, link lin
 	}()
 	link.ControlService = "lanControl"
 	isolate := map[string]string{"rutis/sessions": "dim-terminal"}
+	rows := []linkRow{{ID: "terminal", Name: provider, Config: config, Isolate: isolate}, {ID: "lan", Name: name, Config: link, Isolate: isolate}}
+	if link.CredentialService != "" {
+		isolate[link.CredentialService] = "dim-terminal"
+		rows[1].Inject = []string{"rutis/sessions", link.CredentialService}
+	}
 	file := filepath.Join(tmp, "rutis.json")
-	rows := []linkRow{{"terminal", provider, config, isolate}, {"lan", name, link, isolate}}
 	if err = save(file, manifest[linkRow]{"dim-lan", map[string]goBinaries{"go": {[]string{sibling("dim-sharing")}}}, rows}); err != nil {
 		return nil, err
 	}
@@ -170,7 +194,7 @@ func mountLAN(ctx, startup context.Context, dir, name, provider string, link lin
 		<-h.done
 
 		if state.LastError == "certificate-rejected" || state.LastError == "admission-denied" || state.LastError == "revoked" {
-			return nil, fmt.Errorf("%w: %s", errCredential, state.LastError)
+			return nil, admissionFailure(state.LastError)
 		}
 		if state.LastError == "pin-mismatch" {
 			return nil, errPinMismatch
@@ -186,18 +210,18 @@ func mountLAN(ctx, startup context.Context, dir, name, provider string, link lin
 	}
 }
 
-func writeTLSFiles(dir string, ca, cert []byte, key ed25519.PrivateKey) (linkConfig, error) {
-	cfg := linkConfig{
+func writeTLSFiles(dir string, ca, cert []byte, key ed25519.PrivateKey) (tlsFiles, error) {
+	cfg := tlsFiles{
 		CA: filepath.Join(dir, "ca.pem"), Cert: filepath.Join(dir, "cert.pem"),
-		Key: filepath.Join(dir, "key.pem"), Admission: &tcp.AdmissionPolicy{Mode: "open"},
+		Key: filepath.Join(dir, "key.pem"),
 	}
 	private, err := privateKeyPEM(key)
 	if err != nil {
-		return linkConfig{}, err
+		return tlsFiles{}, err
 	}
 	for path, data := range map[string][]byte{cfg.CA: certificatePEM(ca), cfg.Cert: certificatePEM(cert), cfg.Key: private} {
 		if err := os.WriteFile(path, data, 0600); err != nil {
-			return linkConfig{}, err
+			return tlsFiles{}, err
 		}
 	}
 	return cfg, nil
@@ -244,11 +268,13 @@ func listenLAN(ctx context.Context, parent, address string, terminalPort int, te
 			os.RemoveAll(dir)
 		}
 	}()
-	config, err := writeTLSFiles(dir, ca.cert.Raw, server.Certificate[0], server.PrivateKey.(ed25519.PrivateKey))
+	files, err := writeTLSFiles(dir, ca.cert.Raw, server.Certificate[0], server.PrivateKey.(ed25519.PrivateKey))
 	if err != nil {
 		return nil, err
 	}
-	config.BindHost = bind
+	terminal.TLS = &files
+	entryTLS := &tcp.SecurityPolicy{Mode: "tls", ClientAuth: "none", Cert: files.Cert, Key: files.Key}
+	config := linkConfig{BindHost: bind, Admission: &tcp.AdmissionPolicy{Mode: "open"}, CredentialService: "lanCredentials"}
 	if terminalPort != 0 {
 		config.Port = terminalPort
 	} else if bound.Port == 65535 {
@@ -270,7 +296,7 @@ func listenLAN(ctx context.Context, parent, address string, terminalPort int, te
 		SettingsDir: terminal.SettingsDir, Generation: terminal.Generation,
 		Issuer: ca.cert.Raw, Port: addr.Port, ServerCert: server.Certificate[0],
 	}
-	cfg := linkConfig{BindHost: bind, Port: bound.Port, Security: &tcp.SecurityPolicy{Mode: "tls", ClientAuth: "none", Cert: config.Cert, Key: config.Key}}
+	cfg := linkConfig{BindHost: bind, Port: bound.Port, Security: entryTLS}
 	entry, err := mountLAN(ctx, ctx, dir, "go:link-tcp-listen", "go:dim-lan-registration", cfg, reg)
 	if err != nil {
 		data.close()
@@ -325,11 +351,8 @@ func connectLAN(ctx, startup context.Context, dir, address string, cfg terminalS
 	if err != nil {
 		return nil, targetInfo{}, err
 	}
-	if reply.Error == "admission-denied" || reply.Error == "revoked" {
-		return nil, targetInfo{}, fmt.Errorf("%w: %s", errCredential, reply.Error)
-	}
 	if reply.Error != "" {
-		return nil, targetInfo{}, fmt.Errorf("LAN registration: %s", reply.Error)
+		return nil, targetInfo{}, admissionFailure(reply.Error)
 	}
 	if reply.Port <= 0 || reply.Port > 65535 {
 		return nil, targetInfo{}, errors.New("invalid LAN service port")
@@ -344,15 +367,27 @@ func connectLAN(ctx, startup context.Context, dir, address string, cfg terminalS
 	}
 	if cert == nil {
 		cert = &lanCertificate{Issuer: reply.Issuer, Leaf: reply.Certificate, Seed: seed}
+	} else {
+		current, err := x509.ParseCertificate(reply.Issuer)
+		if err != nil {
+			return nil, targetInfo{}, err
+		}
+		previous, err := x509.ParseCertificate(cert.Issuer)
+		if err != nil {
+			return nil, targetInfo{}, fmt.Errorf("%w: %v", errCredential, err)
+		}
+		if !bytes.Equal(previous.RawSubjectPublicKeyInfo, current.RawSubjectPublicKeyInfo) {
+			return nil, targetInfo{}, fmt.Errorf("%w: revoked", errCredential)
+		}
 	}
 	if err = cert.validate(); err != nil {
 		return nil, targetInfo{}, fmt.Errorf("%w: %v", errCredential, err)
 	}
-	dataConfig, err := writeTLSFiles(attempt, server.Raw, cert.Leaf, ed25519.NewKeyFromSeed(cert.Seed))
+	files, err := writeTLSFiles(attempt, server.Raw, cert.Leaf, ed25519.NewKeyFromSeed(cert.Seed))
 	if err != nil {
 		return nil, targetInfo{}, err
 	}
-	dataConfig.Host, dataConfig.Port, dataConfig.ServerName, dataConfig.Reconnect = host, reply.Port, lanServerName(cred.pin), &retry
+	dataConfig := linkConfig{tlsFiles: files, Host: host, Port: reply.Port, ServerName: lanServerName(cred.pin), Reconnect: &retry, Admission: &tcp.AdmissionPolicy{Mode: "open"}}
 	cfg.Ready = filepath.Join(attempt, "ready")
 	data, err := mountLAN(ctx, startup, dir, "go:link-tcp-dial", "go:dim-terminal-sessions", dataConfig, cfg)
 	if err != nil {

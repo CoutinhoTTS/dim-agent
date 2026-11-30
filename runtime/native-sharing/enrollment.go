@@ -29,7 +29,7 @@ func (i identity) generation() string {
 }
 
 type registrationSessions struct {
-	row *rutis.Ctx
+	row context.Context
 	cfg registrationConfig
 }
 
@@ -47,6 +47,7 @@ var registrationRow = rutis.Define(rutis.Plugin[registrationConfig]{
 
 func (s *registrationSessions) Open(_ context.Context, far tcp.Far) (tcp.Near, error) {
 	cfg := s.cfg
+	var outbound []byte
 	if cfg.ExchangeDir != "" {
 		var request enrollmentRequest
 		file := filepath.Join(cfg.ExchangeDir, "request.json")
@@ -56,16 +57,21 @@ func (s *registrationSessions) Open(_ context.Context, far tcp.Far) (tcp.Near, e
 		if err := os.Remove(file); err != nil {
 			return tcp.Near{}, err
 		}
-		wire, err := json.Marshal(request)
+		var err error
+		outbound, err = json.Marshal(request)
 		if err != nil {
 			return tcp.Near{}, err
 		}
-		if err = far.Send(wire); err != nil {
+	}
+	deadline, cancel := context.WithTimeout(s.row, 10*time.Second)
+	stop := context.AfterFunc(deadline, func() { far.Close(tcp.CloseReason{Kind: "timeout"}) })
+	release := func() { stop(); cancel() }
+	if outbound != nil {
+		if err := far.Send(outbound); err != nil {
+			release()
 			return tcp.Near{}, err
 		}
 	}
-	timer := time.AfterFunc(10*time.Second, func() { far.Close(tcp.CloseReason{Kind: "timeout"}) })
-	stop := context.AfterFunc(s.row, func() { timer.Stop() })
 	received := false
 	return tcp.Near{Receive: func(_ context.Context, frame []byte) error {
 		if received || len(frame) > 8192 {
@@ -85,9 +91,9 @@ func (s *registrationSessions) Open(_ context.Context, far tcp.Far) (tcp.Near, e
 		if err != nil {
 			return err
 		}
+		reply.Error = st.admissionError(cfg.Generation)
 		switch {
-		case !st.Enabled || st.Identity.generation() != cfg.Generation:
-			reply.Error = "revoked"
+		case reply.Error != "":
 		case json.Unmarshal(frame, &request) != nil:
 			reply.Error = "admission-malformed"
 		case request.Operation == "locate" && len(request.CSR) == 0 && len(request.Secret) == 0:
@@ -102,11 +108,12 @@ func (s *registrationSessions) Open(_ context.Context, far tcp.Far) (tcp.Near, e
 		if reply.Error == "" {
 			reply.Port = cfg.Port
 			reply.ServerCert = cfg.ServerCert
+			reply.Issuer = cfg.Issuer
 		}
 		wire, err := json.Marshal(reply)
 		if err != nil {
 			return err
 		}
 		return far.Send(wire)
-	}, End: func(context.Context, tcp.CloseReason) error { timer.Stop(); stop(); return nil }}, nil
+	}, End: func(context.Context, tcp.CloseReason) error { release(); return nil }}, nil
 }
