@@ -298,7 +298,6 @@ impl InputQueue {
     /// optional checked Steer candidate, atomically with the deletion.
     /// A Steer result is committed; callers confirm publication before exposing a receipt.
     /// Plain withdrawals wait for publication here.
-    #[service(skip)]
     pub async fn withdraw_checked(&self, command: InputWithdrawData) -> Result<WithdrawalOutcome> {
         let (withdrawal, replacement) = self.withdraw_commit(command).await?;
         Ok(WithdrawalOutcome {

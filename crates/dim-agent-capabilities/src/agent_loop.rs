@@ -159,7 +159,7 @@ pub struct AgentLoop {
 impl AgentLoop {
     /// [`Self::compact`] for a caller that reaches this line by id.
     pub fn compact_command(&self) -> Result<u64> {
-        self.compact()
+        self.compact_inner()
     }
 }
 
@@ -192,7 +192,7 @@ impl AgentLoop {
     /// (written and without a result) it writes nothing and returns that
     /// command's sequence, so every caller waits for the same result;
     /// otherwise it appends the command and returns its sequence.
-    pub fn compact(&self) -> Result<u64> {
+    fn compact_inner(&self) -> Result<u64> {
         let mut compaction = self.compaction.lock().unwrap();
         if let Some(command) = &compaction.command {
             return Ok(command.sequence);
@@ -213,7 +213,7 @@ impl AgentLoop {
     /// scope and effect, decided under the lock that opens and closes turns.
     /// A turn that already ended, or an id that is not the open turn's,
     /// writes nothing and answers `None`.
-    pub fn stop_turn(&self, turn_id: &str, reason: String) -> Result<Option<u64>> {
+    fn stop_turn_inner(&self, turn_id: &str, reason: String) -> Result<Option<u64>> {
         let slot = self.turn.lock().unwrap();
         if !slot
             .as_ref()
@@ -1969,4 +1969,16 @@ fn a_new_request_can_help(kind: ModelFailureKind) -> bool {
         | ModelFailureKind::ContentFiltered
         | ModelFailureKind::ContextTooLong => false,
     }
+}
+
+
+/// [`AgentLoop`]'s compaction command, for a caller that reaches the line by
+/// id.
+pub fn compact(agent: &AgentLoop) -> Result<u64> {
+    agent.compact_inner()
+}
+
+/// [`AgentLoop`]'s interrupt of one turn, for a caller outside its module.
+pub fn stop_turn(agent: &AgentLoop, turn_id: &str, reason: String) -> Result<Option<u64>> {
+    agent.stop_turn_inner(turn_id, reason)
 }

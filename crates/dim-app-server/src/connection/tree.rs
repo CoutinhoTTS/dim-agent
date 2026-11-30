@@ -754,7 +754,7 @@ impl Connection {
             // or waiting.
             None if tree.end_committed(branch.clone()).map_err(RpcError::from)? => None,
             None => match session.service::<Prompt>(&branch) {
-                Ok(prompt) => match prompt.adopted_configuration().await {
+                Ok(prompt) => match dim_agent_capabilities::prompt::adopted_configuration(&prompt).await {
                     // The line ended or began closing after the check above:
                     // its own facts still answer at its fixed head.
                     Err(AgentError::BranchEnded(_))

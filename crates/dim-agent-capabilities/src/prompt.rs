@@ -391,7 +391,7 @@ impl Prompt {
     /// the same serial queue as configure and prompt adoptions. Returns once
     /// `context/configured` is committed, without waiting for its dispatch:
     /// ToolBinding adopts while its branch applies, before dispatch starts.
-    pub(crate) async fn adopt_tools(
+    async fn adopt_tools_inner(
         &self,
         tools: ToolSetAdoption,
         cancel: CancellationToken,
@@ -669,7 +669,7 @@ impl Prompt {
 
     /// Adopts frozen source values and an optional model through the existing
     /// configure command. Each entry has its target's source and scope.
-    pub async fn configure_loaded(
+    async fn configure_loaded_inner(
         self: Arc<Self>,
         model: Option<ModelSelection>,
         sources: Vec<(PromptSourceTarget, Option<PromptEntry>)>,
@@ -1105,7 +1105,7 @@ impl Prompt {
             .into_iter()
             .map(|source| (source.target, source.entry))
             .collect();
-        this.configure_loaded(adoption.model, sources).await
+        this.configure_loaded_inner(adoption.model, sources).await
     }
 }
 
@@ -1124,11 +1124,11 @@ impl Prompt {
     /// close may hold back.
     /// The configuration this line runs with as its own Prompt fold holds
     /// it: the one a profile read reports, without a history read.
-    pub fn snapshot(&self) -> crate::prompt_state::PromptSnapshot {
+    fn snapshot_inner(&self) -> crate::prompt_state::PromptSnapshot {
         self.snapshot.get()
     }
 
-    pub async fn adopted_configuration(&self) -> Result<(Option<ModelConfiguration>, u64)> {
+    async fn adopted_configuration_inner(&self) -> Result<(Option<ModelConfiguration>, u64)> {
         let captured = self.timeline.committed();
         #[cfg(feature = "testing")]
         testing::read_captured(
@@ -1154,7 +1154,7 @@ impl Prompt {
         Ok((configuration, projection.source_through.max(through)))
     }
 
-    pub(crate) async fn initial_completion(&self) -> Result<()> {
+    async fn initial_completion_inner(&self) -> Result<()> {
         let mut opened = self.opened.subscribe();
         loop {
             if let Some(result) = opened.borrow_and_update().clone() {
@@ -1386,4 +1386,41 @@ fn scope_text(scope: &PromptScope) -> String {
         PromptScope::Turn { id, .. } => format!("turn {id}"),
         PromptScope::Task { id, .. } => format!("task {id}"),
     }
+}
+
+
+/// [`Prompt`]'s tool-set adoption, for the part that adopts tools while its
+/// branch applies.
+pub fn adopt_tools<'a>(
+    prompt: &'a Prompt,
+    tools: ToolSetAdoption,
+    cancel: CancellationToken,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<ToolAdoptOutcome>> + Send + 'a>> {
+    Box::pin(prompt.adopt_tools_inner(tools, cancel))
+}
+
+/// [`Prompt`]'s configured adoption, by value: the binding other parts call.
+pub async fn configure_loaded(
+    prompt: std::sync::Arc<Prompt>,
+    model: Option<ModelSelection>,
+    sources: Vec<(PromptSourceTarget, Option<PromptEntry>)>,
+) -> Result<ConfigureOutcome> {
+    prompt.configure_loaded_inner(model, sources).await
+}
+
+/// The line's first context, once its Prompt finished opening.
+pub async fn initial_completion(prompt: &Prompt) -> Result<()> {
+    prompt.initial_completion_inner().await
+}
+
+/// The configuration the line runs with, as its own Prompt fold holds it.
+pub fn snapshot(prompt: &Prompt) -> crate::prompt_state::PromptSnapshot {
+    prompt.snapshot_inner()
+}
+
+/// The configuration the line adopted and the cutoff it is read at.
+pub async fn adopted_configuration(
+    prompt: &Prompt,
+) -> Result<(Option<ModelConfiguration>, u64)> {
+    prompt.adopted_configuration_inner().await
 }

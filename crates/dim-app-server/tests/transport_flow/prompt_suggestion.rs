@@ -426,10 +426,9 @@ impl Held {
             .unwrap();
         let mut metadata = settings.metadata.unwrap_or_default();
         metadata.trace_id = Some(uuid::Uuid::new_v4().to_string());
-        session
-            .service::<dim_agent_capabilities::prompt::Prompt>("main")
-            .unwrap()
-            .configure_loaded(
+        dim_agent_capabilities::prompt::configure_loaded(
+            session.service::<dim_agent_capabilities::prompt::Prompt>("main").unwrap(),
+            
                 Some(dim_agent_types::ModelSelection {
                     provider_id: settings.provider_id,
                     model_id: settings.model_id,

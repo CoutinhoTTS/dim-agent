@@ -33,7 +33,8 @@ InputQueue decides conditional acceptance in sequence order
 
 | Service | Purpose |
 | --- | --- |
-| `S:TreeCommands` | Find the branch named by a call and read its InputQueue. |
+| `S:TimelineTree` | The Session's lines, read through the tree that owns them. |
+| `S:SessionScope` | Reach the target line's queue by id. |
 | `S:SessionMethods` | Register `session.input` from `apply`, until this part unloads. |
 
 ### Events and lifetime

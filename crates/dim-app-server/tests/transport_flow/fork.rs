@@ -1816,9 +1816,9 @@ async fn a_fork_of_a_branch_awaiting_prompt_migration_answers_its_instruction() 
             order: 0,
         };
         assert_eq!(
-            prompt
-                .clone()
-                .configure_loaded(None, vec![(target.clone(), Some(entry))])
+            dim_agent_capabilities::prompt::configure_loaded(
+            prompt.clone(),
+            None, vec![(target.clone(), Some(entry))])
                 .await
                 .unwrap(),
             ConfigureOutcome::Adopted

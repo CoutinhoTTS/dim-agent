@@ -721,6 +721,12 @@ export type Withdrawal =
   | /** The input was held: `input/deleted` at this sequence, never applied. */ { status: "deleted"; sequence: number | bigint }
   | /** Unknown, already applied or already deleted: nothing was written. */ { status: "notHeld" }
 
+/** A committed withdrawal, and the input its `steer` wrote in the same commit. */
+export type WithdrawalOutcome = {
+  withdrawal: Withdrawal
+  replacement?: import('./plugin.js').BranchEvent | null
+}
+
 /**
  * Consumes `input/message` and decides by its mode when Loop may consume
  * it, writing `input/applied` with the mode then: steer and append inputs
@@ -739,6 +745,15 @@ export interface InputQueue {
    * @throws {AgentErrorThrown}
    */
   withdraw(command: InputWithdrawData): Promise<Withdrawal>
+  /**
+   * Withdraws an input by its `input_id` and replies with this queue's
+   * decision for the command. Only an accepted withdrawal adopts its
+   * optional checked Steer candidate, atomically with the deletion.
+   * A Steer result is committed; callers confirm publication before exposing a receipt.
+   * Plain withdrawals wait for publication here.
+   * @throws {AgentErrorThrown}
+   */
+  withdrawChecked(command: InputWithdrawData): Promise<WithdrawalOutcome>
 }
 
 /**
@@ -1374,9 +1389,6 @@ export interface TimelineTree {
    */
   line(id: string): Promise<BranchDirectoryEntry>
   /**
-   * The data methods below spell out `std::result::Result` for rutis'
-   * export generator, which resolves an alias's item type where the alias
-   * is defined (arcships/rutis#463).
    * Ends the line `id` with `source`; only the target is checked. A tool
    * end's `final_message` rides on the line's `branch/end`, and the parent
    * receives it once the end is admitted (design §10).

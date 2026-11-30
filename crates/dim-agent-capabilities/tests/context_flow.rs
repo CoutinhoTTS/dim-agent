@@ -1061,10 +1061,10 @@ async fn a_final_request_transform_does_not_calibrate_the_canonical_context() {
         .create_session(SessionConfig::default(), Default::default())
         .await
         .unwrap();
-    session
-        .service::<dim_agent_capabilities::prompt::Prompt>("main")
-        .unwrap()
-        .configure_loaded(
+    dim_agent_capabilities::prompt::configure_loaded(
+            session.service::<dim_agent_capabilities::prompt::Prompt>("main")
+                .unwrap(),
+            
             Some(ModelSelection {
                 provider_id: "test".into(),
                 model_id: "test".into(),

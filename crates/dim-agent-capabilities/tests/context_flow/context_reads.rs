@@ -527,10 +527,9 @@ async fn prepared_requests_use_saved_boundaries_and_growth_after_compaction_and_
         .create_session(SessionConfig::default(), Default::default())
         .await
         .unwrap();
-    session
-        .service::<Prompt>("main")
-        .unwrap()
-        .configure_loaded(
+    dim_agent_capabilities::prompt::configure_loaded(
+            session.service::<Prompt>("main").unwrap(),
+            
             Some(ModelSelection {
                 provider_id: "fixture".into(),
                 model_id: "counter".into(),
@@ -881,10 +880,10 @@ async fn persisted_usage_reads_and_restores_without_projecting_history() {
             .await
             .unwrap();
         let session_id = session.id().to_owned();
-        session
-            .service::<dim_agent_capabilities::prompt::Prompt>("main")
-            .unwrap()
-            .configure_loaded(
+        dim_agent_capabilities::prompt::configure_loaded(
+            session.service::<dim_agent_capabilities::prompt::Prompt>("main")
+                .unwrap(),
+            
                 Some(ModelSelection {
                     provider_id: "test".into(),
                     model_id: "test".into(),
@@ -1088,10 +1087,10 @@ async fn closing_during_usage_result_publication_is_not_a_statistics_fault() {
             .create_session(SessionConfig::default(), Default::default())
             .await
             .unwrap();
-        session
-            .service::<dim_agent_capabilities::prompt::Prompt>("main")
-            .unwrap()
-            .configure_loaded(
+        dim_agent_capabilities::prompt::configure_loaded(
+            session.service::<dim_agent_capabilities::prompt::Prompt>("main")
+                .unwrap(),
+            
                 Some(ModelSelection {
                     provider_id: "test".into(),
                     model_id: "test".into(),
@@ -1180,10 +1179,10 @@ async fn unavailable_usage_counter_does_not_fault_resume_and_can_recover() {
         .await
         .unwrap();
     let id = session.id().to_owned();
-    session
-        .service::<dim_agent_capabilities::prompt::Prompt>("main")
-        .unwrap()
-        .configure_loaded(
+    dim_agent_capabilities::prompt::configure_loaded(
+            session.service::<dim_agent_capabilities::prompt::Prompt>("main")
+                .unwrap(),
+            
             Some(ModelSelection {
                 provider_id: "test".into(),
                 model_id: "test".into(),
@@ -1267,10 +1266,10 @@ async fn unsupported_usage_counter_does_not_fall_back_to_history_projection() {
         .create_session(SessionConfig::default(), Default::default())
         .await
         .unwrap();
-    session
-        .service::<dim_agent_capabilities::prompt::Prompt>("main")
-        .unwrap()
-        .configure_loaded(
+    dim_agent_capabilities::prompt::configure_loaded(
+            session.service::<dim_agent_capabilities::prompt::Prompt>("main")
+                .unwrap(),
+            
             Some(ModelSelection {
                 provider_id: "test".into(),
                 model_id: "test".into(),
@@ -3607,10 +3606,9 @@ async fn resuming_a_replacement_only_context_defers_missing_usage_until_a_reques
         .await
         .unwrap();
     let id = session.id().to_owned();
-    session
-        .service::<Prompt>("main")
-        .unwrap()
-        .configure_loaded(
+    dim_agent_capabilities::prompt::configure_loaded(
+            session.service::<Prompt>("main").unwrap(),
+            
             Some(ModelSelection {
                 provider_id: "test".into(),
                 model_id: "test".into(),
@@ -3725,10 +3723,9 @@ async fn usage_upgrades_saved_numbers_or_initializes_once_without_historical_res
         .await
         .unwrap();
     let id = session.id().to_owned();
-    session
-        .service::<Prompt>("main")
-        .unwrap()
-        .configure_loaded(
+    dim_agent_capabilities::prompt::configure_loaded(
+            session.service::<Prompt>("main").unwrap(),
+            
             Some(ModelSelection {
                 provider_id: "test".into(),
                 model_id: "test".into(),
@@ -4173,10 +4170,9 @@ async fn child_tool_results_do_not_change_usage_live_after_reload_or_compaction(
         .create_session(SessionConfig::default(), Default::default())
         .await
         .unwrap();
-    session
-        .service::<Prompt>("main")
-        .unwrap()
-        .configure_loaded(
+    dim_agent_capabilities::prompt::configure_loaded(
+            session.service::<Prompt>("main").unwrap(),
+            
             Some(ModelSelection {
                 provider_id: "test".into(),
                 model_id: "test".into(),
@@ -4534,10 +4530,9 @@ async fn a_restore_asks_for_consumptions_only_for_the_inputs_it_adopts() {
         let scope = PromptScope::Branch {
             timeline: "main".into(),
         };
-        session
-            .service::<Prompt>("main")
-            .unwrap()
-            .configure_loaded(
+        dim_agent_capabilities::prompt::configure_loaded(
+            session.service::<Prompt>("main").unwrap(),
+            
                 Some(ModelSelection {
                     provider_id: "fixture".into(),
                     model_id: "counter".into(),
@@ -4751,10 +4746,9 @@ async fn a_change_naming_two_inputs_waits_for_both() {
         };
         // Two Context-delivered sources in one adoption: one change naming the
         // two blocks that deliver them.
-        session
-            .service::<Prompt>("main")
-            .unwrap()
-            .configure_loaded(
+        dim_agent_capabilities::prompt::configure_loaded(
+            session.service::<Prompt>("main").unwrap(),
+            
                 Some(ModelSelection {
                     provider_id: "fixture".into(),
                     model_id: "counter".into(),
@@ -4893,10 +4887,9 @@ async fn a_restore_reads_a_v1_checkpoints_boundary_from_source_through() {
     let scope = PromptScope::Branch {
         timeline: "main".into(),
     };
-    session
-        .service::<Prompt>("main")
-        .unwrap()
-        .configure_loaded(
+    dim_agent_capabilities::prompt::configure_loaded(
+            session.service::<Prompt>("main").unwrap(),
+            
             None,
             vec![(
                 PromptSourceTarget {

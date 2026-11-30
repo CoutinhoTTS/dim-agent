@@ -615,10 +615,7 @@ async fn prepared_model_call_keeps_its_configuration_while_later_turn_uses_refre
             Reply::Entry(entry("rules", "2", "rules two")),
         );
         if frozen {
-            session
-                .service::<dim_agent_capabilities::prompt::Prompt>("main")
-                .unwrap()
-                .configure_loaded(
+            dim_agent_capabilities::prompt::configure_loaded(session.service::<dim_agent_capabilities::prompt::Prompt>("main").unwrap(), 
                     Some(configuration("two")),
                     vec![(target, Some(entry("rules", "2", "rules two")))],
                 )
@@ -889,10 +886,7 @@ async fn configuration_is_atomic_failure_safe_and_inherited() {
             Some(entry("rules", "1", "rules one")),
         )];
         let adopted = if frozen {
-            session
-                .service::<dim_agent_capabilities::prompt::Prompt>("main")
-                .unwrap()
-                .configure_loaded(Some(configuration("one")), frozen_sources.clone())
+            dim_agent_capabilities::prompt::configure_loaded(session.service::<dim_agent_capabilities::prompt::Prompt>("main").unwrap(), Some(configuration("one")), frozen_sources.clone())
                 .await
                 .unwrap()
         } else {
@@ -912,10 +906,7 @@ async fn configuration_is_atomic_failure_safe_and_inherited() {
         };
         assert_eq!(adopted, ConfigureOutcome::Adopted);
         assert_eq!(
-            session
-                .service::<dim_agent_capabilities::prompt::Prompt>("main")
-                .unwrap()
-                .configure_loaded(Some(configuration("one")), frozen_sources)
+            dim_agent_capabilities::prompt::configure_loaded(session.service::<dim_agent_capabilities::prompt::Prompt>("main").unwrap(), Some(configuration("one")), frozen_sources)
                 .await
                 .unwrap(),
             ConfigureOutcome::Unchanged
@@ -1136,10 +1127,7 @@ async fn overlapping_load_is_superseded_and_close_joins_cancellation() {
             let session = session.clone();
             async move {
                 if frozen {
-                    session
-                        .service::<dim_agent_capabilities::prompt::Prompt>("main")
-                        .unwrap()
-                        .configure_loaded(
+                    dim_agent_capabilities::prompt::configure_loaded(session.service::<dim_agent_capabilities::prompt::Prompt>("main").unwrap(), 
                             Some(configuration("one")),
                             vec![(target, Some(entry("rules", "new", "new")))],
                         )
@@ -2987,10 +2975,7 @@ async fn frozen_configuration_rejects_mismatched_identity_and_nonbranch_system_e
         ),
     ] {
         assert!(matches!(
-            session
-                .service::<dim_agent_capabilities::prompt::Prompt>("main")
-                .unwrap()
-                .configure_loaded(Some(configuration("invalid")), vec![(target, Some(value))])
+            dim_agent_capabilities::prompt::configure_loaded(session.service::<dim_agent_capabilities::prompt::Prompt>("main").unwrap(), Some(configuration("invalid")), vec![(target, Some(value))])
                 .await,
             Err(AgentError::InvalidInput(_))
         ));

@@ -3255,9 +3255,12 @@ fn stop_member_turn(
     turn: &str,
     reason: &str,
 ) -> dim_agent_runtime::Result<()> {
-    session
-        .service::<dim_agent_capabilities::agent_loop::AgentLoop>(branch)?
-        .stop_turn(turn, reason.into())?;
+    let agent = session.service::<dim_agent_capabilities::agent_loop::AgentLoop>(branch)?;
+    dim_agent_capabilities::agent_loop::stop_turn(
+        &agent,
+        turn,
+        reason.into(),
+    )?;
     Ok(())
 }
 
