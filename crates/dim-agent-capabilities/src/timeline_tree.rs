@@ -479,9 +479,10 @@ impl TimelineTree {
             lines: self.complete_directory(entries),
         }
     }
-    /// One line's directory record, from its reservation on, so a part that
-    /// loads with its own line reads it during its replay. An ended line keeps
-    /// its record at its fixed head.
+    /// One line's directory record. An ended line keeps its record at its
+    /// fixed head; a line still reserved for its build is not one of the
+    /// Session's lines yet, so it answers [`AgentError::UnknownBranch`] here and
+    /// only to its own part through [`TimelineTree::own_record`].
     pub fn line(&self, id: String) -> std::result::Result<BranchDirectoryEntry, AgentError> {
         let entry = self
             .directory()
@@ -2894,6 +2895,37 @@ impl TimelineTree {
     /// lines' heads left at 0: every reader completes them after dropping the
     /// lock, and both directory reads build on this one collection (design
     /// §14).
+    /// One line's record, reserved or published: the record the line's own
+    /// part reads while it loads, before the tree publishes the line.
+    fn own_record(&self, id: &str) -> Option<BranchDirectoryEntry> {
+        let state = self.state.lock().unwrap();
+        if let Some(ended) = state.ended.get(id) {
+            return Some(BranchDirectoryEntry {
+                info: ended.info.clone(),
+                head: ended.head,
+                state: BranchDirectoryState::Ended,
+                end_event: ended.end_event,
+            });
+        }
+        let node = state.nodes.get(id)?;
+        let end_event = node
+            .context
+            .as_ref()
+            .and_then(|context| context.end_event());
+        Some(BranchDirectoryEntry {
+            info: node.info.clone(),
+            head: node
+                .context
+                .as_ref()
+                .map(|context| context.timeline().sequence())
+                .unwrap_or(0),
+            state: match end_event {
+                Some(_) => BranchDirectoryState::Ending,
+                None => BranchDirectoryState::Open,
+            },
+            end_event,
+        })
+    }
     fn directory_records(state: &TreeState) -> Vec<BranchDirectoryEntry> {
         let mut entries: Vec<BranchDirectoryEntry> = state
             .nodes
@@ -4464,10 +4496,11 @@ impl BranchLine {
             .upgrade()
             .ok_or_else(|| AgentError::Closed("TimelineTree".into()))
     }
-    /// The line's directory record, `None` before the tree registers it and
-    /// after it is gone.
+    /// This line's record, including while it is still a reservation: the part
+    /// that loads with its own line reads it during its replay, before the tree
+    /// publishes the line to anyone else (design §6.1).
     fn line(&self) -> Option<BranchDirectoryEntry> {
-        self.tree().ok()?.line(self.own.clone()).ok()
+        self.tree().ok()?.own_record(&self.own)
     }
     /// Fills in the cursors a reloaded generation holds none of: the targets
     /// this line read, each continuing where the line's own facts say its last
