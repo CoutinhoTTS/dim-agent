@@ -887,7 +887,7 @@ impl ModelsPanel {
         self.list.cursor(width)
     }
 
-    pub fn render(&self, width: usize, rows: usize, p: &Palette) -> Vec<String> {
+    pub fn render(&self, width: usize, rows: usize, p: &Palette, fullscreen: bool) -> Vec<String> {
         let inner = width.saturating_sub(4).max(1);
         if self.view == View::Manage {
             let mut footer = Vec::new();
@@ -903,11 +903,16 @@ impl ModelsPanel {
             }
             return self.list.render_with_footer(width, rows, p, &footer);
         }
-        if self.view == View::Models {
-            let footer = self.footer(inner, rows, p);
-            return self.list.render_with_footer(width, rows, p, &footer);
+        let footer = if self.view == View::Models {
+            self.footer(inner, rows, p)
+        } else {
+            Vec::new()
+        };
+        if fullscreen && matches!(self.view, View::Models | View::Fixed) {
+            self.list.render_filled(width, rows, p, &footer)
+        } else {
+            self.list.render_with_footer(width, rows, p, &footer)
         }
-        self.list.render(width, rows, p)
     }
 }
 
@@ -1422,6 +1427,7 @@ mod tests {
                     80,
                     24,
                     &terminal_palette(ColorMode::TrueColor, Appearance::Dark),
+                    false,
                 )
                 .join("\n"),
         )
@@ -1537,6 +1543,7 @@ mod tests {
                     160,
                     24,
                     &terminal_palette(ColorMode::TrueColor, Appearance::Dark),
+                    false,
                 )
                 .join("\n")
         };
@@ -2005,6 +2012,57 @@ mod tests {
         assert!(screen.contains("Manage models"), "{screen}");
     }
 
+    #[test]
+    fn fullscreen_search_keeps_the_borders_and_query_row_in_place() {
+        let p = terminal_palette(ColorMode::TrueColor, Appearance::Dark);
+        for (width, budget) in [(100, 21), (48, 6)] {
+            let mut panel = managed();
+            policy(&mut panel);
+            let model = panel.models()[0].clone();
+            let check = |panel: &ModelsPanel, query: &str, expected: &str| {
+                let lines: Vec<_> = panel
+                    .render(width, budget, &p, true)
+                    .iter()
+                    .map(|line| crate::ui::render::panel::strip_escapes(line))
+                    .collect();
+                assert_eq!(lines.len(), budget, "{lines:?}");
+                assert!(lines[0].starts_with('╭') && lines[budget - 1].starts_with('╰'));
+                assert!(
+                    lines.iter().any(|line| line.contains(expected)),
+                    "{lines:?}"
+                );
+                let (row, _) = panel.cursor(width).expect("visible search field");
+                assert!(lines[row].contains(&format!("> {query} ")), "{lines:?}");
+                row
+            };
+            let row = check(&panel, "", "flash");
+            for (query, key, models, expected) in [
+                ("f", 'f', vec![model], "flash"),
+                ("fz", 'z', Vec::new(), "No matching models."),
+            ] {
+                assert_eq!(
+                    panel.handle_key(key_of(KeyCode::Char(key))),
+                    Effect::QueryModels {
+                        query: query.into(),
+                        after: None
+                    }
+                );
+                assert_eq!(check(&panel, query, "Loading models..."), row);
+                panel.page(
+                    query,
+                    None,
+                    Ok(vec![ModelList {
+                        query: query.into(),
+                        models,
+                        manage: true,
+                        ..Default::default()
+                    }]),
+                );
+                assert_eq!(check(&panel, query, expected), row);
+            }
+        }
+    }
+
     /// The management entry opens the Provider list; the Providers with no
     /// selectable model are reachable, and their state is the row's detail.
     #[test]
@@ -2148,6 +2206,7 @@ mod tests {
             80,
             15,
             &terminal_palette(ColorMode::TrueColor, Appearance::Dark),
+            false,
         );
         let screen = crate::ui::render::panel::strip_escapes(&rows.join("\n"));
         assert!(rows.len() <= 15, "{screen}");
@@ -2173,6 +2232,7 @@ mod tests {
                 80,
                 7,
                 &terminal_palette(ColorMode::TrueColor, Appearance::Dark),
+                false,
             );
             assert!(rows.len() <= 7, "{}", rows.join("\n"));
             crate::ui::render::panel::strip_escapes(&rows.join("\n"))
