@@ -96,7 +96,7 @@ async fn assert_line_state(
     assert_eq!(
         state,
         json!({
-            "resolved": view.role, "ending": view.ending, "cursor": view.cursors.get("main").copied(),
+            "resolved": [view.role, view.parent], "ending": view.ending, "cursor": view.cursors.get("main").copied(),
         })
     );
     assert_eq!(

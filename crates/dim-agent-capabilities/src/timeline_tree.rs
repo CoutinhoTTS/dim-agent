@@ -531,9 +531,17 @@ impl TimelineTree {
                 "a line read stops at the published head".into(),
             ));
         }
-        if !matches!(query.query.select, QuerySelect::Events)
-            || query.scope == TimelineQueryScope::Chain
-        {
+        // A plain event page reads at the batch boundary; every other shape —
+        // a filter, an order, a continuation, selected fields — is the
+        // property query's, which keeps them.
+        let plain = matches!(query.query.select, QuerySelect::Events)
+            && query.scope != TimelineQueryScope::Chain
+            && query.query.filter.is_none()
+            && query.query.group_by.is_empty()
+            && query.query.pick.is_none()
+            && query.query.order_by.is_empty()
+            && query.page.as_ref().is_none_or(|page| page.after.is_none());
+        if !plain {
             return self.query(&line, query).await;
         }
         let head = self

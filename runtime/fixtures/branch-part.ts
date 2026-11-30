@@ -11,9 +11,12 @@ export const part = definePlugin({
     const timeline = ctx.use<Services['timeline']>('timeline')
     const context = ctx.use<Services['timelineContext']>('timelineContext')
     const line = ctx.use<Services['branchLine']>('branchLine')
-    const lineState = async () => JSON.stringify({
-      resolved: await line.resolved(), ending: await line.ending(), cursor: await line.cursor('main'),
-    })
+    const lineState = async () => {
+      const view = await line.view()
+      return JSON.stringify({
+        resolved: [view.role, view.parent], ending: view.ending, cursor: view.cursors['main'] ?? null,
+      })
+    }
     const { branchId } = await ctx.use<Services['timelineContext']>('timelineContext').identity()
     const seen: string[] = []
     let written = false

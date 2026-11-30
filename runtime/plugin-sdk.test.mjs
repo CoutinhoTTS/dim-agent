@@ -324,8 +324,8 @@ const referencedEntry = await branch.timeline.query({
 void referencedEntry;
 void branch.timelineContext.input({ blocks: [{ type: 'raw', text: 'source marker' }], mode: 'queue' });
 void branch.timelineTree.create({ parent: 'main', at: cutoff, options: { prompt: 'child', source: { kind: 'host', operation_id: 'create-id' } }, open: null }, cancelled);
-const info = await branch.timelineTree.line('main');
-const parentCut: number | bigint | null | undefined = info.branch_point;
+const record = await branch.timelineTree.line('main');
+const parentCut: number | bigint | null | undefined = record.info.branch_point;
 const active: boolean = await branch.branchLifecycle.activated();
 const closing: Promise<void> = branch.branchLifecycle.closing();
 const identity: { sessionId: string; branchId: string } = await branch.timelineContext.identity();
