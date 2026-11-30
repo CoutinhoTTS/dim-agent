@@ -7984,6 +7984,98 @@ async fn a_host_lines_end_says_nothing_to_main() {
     soon(agent.close()).await.unwrap();
 }
 
+/// A read that is not a plain event page sees only a line that published: a
+/// held opening stays invisible to it too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_filtered_read_does_not_see_a_held_opening() {
+    let probe = Arc::new(Probe::default());
+    let agent = setup(&probe).await;
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
+        .await
+        .unwrap();
+    probe.delay_child.store(true, Ordering::SeqCst);
+    soon(session.idle("main")).await.unwrap();
+    let cut = session.sequence("main").unwrap();
+    let caller = session.clone();
+    let opening =
+        tokio::spawn(async move { caller.branch("main".into(), cut, options("held")).await });
+    soon(probe.child_entered.notified()).await;
+    let tree = session.session_service::<TimelineTree>().unwrap();
+    let query = TimelineQuery {
+        scope: TimelineQueryScope::Branch,
+        from: None,
+        through: None,
+        include_publishing: false,
+        query: QuerySpec {
+            filter: Some(QueryFilter::Compare {
+                left: QueryOperand::Field {
+                    path: "kind".into(),
+                },
+                comparison: QueryComparison::Eq,
+                right: QueryOperand::Value {
+                    value: serde_json::json!("input/message"),
+                },
+            }),
+            select: QuerySelect::Events,
+            group_by: vec![],
+            pick: None,
+            order_by: vec![],
+        },
+        page: Some(QueryPage {
+            limit: std::num::NonZeroU64::new(1).unwrap(),
+            after: None,
+        }),
+    };
+    let child = probe
+        .main_timeline
+        .lock()
+        .unwrap()
+        .clone()
+        .unwrap()
+        .query(TimelineQuery {
+            scope: TimelineQueryScope::Branch,
+            from: None,
+            through: None,
+            include_publishing: false,
+            query: QuerySpec {
+                filter: None,
+                select: QuerySelect::Events,
+                group_by: vec![],
+                pick: None,
+                order_by: vec![],
+            },
+            page: Some(QueryPage {
+                limit: std::num::NonZeroU64::new(256).unwrap(),
+                after: None,
+            }),
+        })
+        .await
+        .map(|reply| {
+            let QueryOutput::Events { events } = reply.result else {
+                unreachable!("events")
+            };
+            events
+                .into_iter()
+                .rev()
+                .find_map(|row| match &row.event.kind {
+                    EventKind::BranchCreate(data) => Some(data.branch.clone()),
+                    _ => None,
+                })
+                .expect("the create is committed")
+        })
+        .unwrap();
+    assert!(
+        matches!(
+            tree.read(child.clone(), query.clone()).await,
+            Err(AgentError::UnknownBranch(line)) if line == child
+        ),
+        "a held opening is not one of the Session's lines yet"
+    );
+    probe.child_release.notify_one();
+    soon(opening).await.unwrap();
+    soon(agent.close()).await.unwrap();
+}
+
 /// A plain event page that stops before the frozen cutoff hands the reader a
 /// continuation; following it reaches the cutoff without losing events.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

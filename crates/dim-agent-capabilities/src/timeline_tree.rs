@@ -531,6 +531,10 @@ impl TimelineTree {
                 "a line read stops at the published head".into(),
             ));
         }
+        // A public read sees a line that published; a reservation still
+        // building is not one of the Session's lines yet, whatever shape the
+        // read has.
+        self.line(line.clone())?;
         // A plain event page reads at the batch boundary; every other shape —
         // a filter, an order, a continuation, selected fields — is the
         // property query's, which keeps them.
@@ -544,9 +548,6 @@ impl TimelineTree {
         if !plain {
             return self.query(&line, query).await;
         }
-        // A public read sees a line that published; a reservation still
-        // building is not one of the Session's lines yet.
-        self.line(line.clone())?;
         let head = self
             .head(&line)
             .ok_or_else(|| AgentError::UnknownBranch(line.clone()))?;
@@ -567,15 +568,33 @@ impl TimelineTree {
                 ));
             }
         };
-        let through = query.through.unwrap_or(head);
-        let events = self.page(&line, after, limit, through).await?;
-        // A page that stopped before the frozen cutoff leaves the rest to the
-        // property query, which answers a continuation the next read can use.
-        if events.last().map(|event| event.sequence).unwrap_or(after) < through {
+        // The read ends on an atomic batch boundary: the page and any
+        // continuation it hands over share that cutoff.
+        let frozen = query.through.unwrap_or(head);
+        // The page stops on an atomic batch boundary; the reply keeps the
+        // cutoff the caller froze, so the continuation reads the rest of it.
+        let page_through = self
+            .page_end(
+                line.clone(),
+                after,
+                u64::try_from(limit).unwrap_or(u64::MAX),
+                frozen,
+            )
+            .await?;
+        let events = self.page(&line, after, limit, page_through).await?;
+        // A page that stopped before the cutoff leaves the rest to the property
+        // query, which answers a continuation the next read can use.
+        let stopped_early = page_through < frozen
+            || events.last().map(|event| event.sequence).unwrap_or(after) < page_through;
+        if stopped_early {
+            let query = TimelineQuery {
+                through: Some(frozen),
+                ..query
+            };
             return self.query(&line, query).await;
         }
         Ok(TimelineQueryReply {
-            through,
+            through: frozen,
             result: QueryOutput::Events {
                 events: events
                     .into_iter()
