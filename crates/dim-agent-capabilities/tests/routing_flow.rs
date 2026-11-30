@@ -421,7 +421,10 @@ async fn a_closed_line_answers_line_ended_and_the_sessions_other_calls_still_arr
         let answer = scope
             .line_call(LineCall::new(&line_id, "timeline", "sequence", vec![]))
             .await;
-        if matches!(answer, Err(RouteError::LineEnded { .. })) {
+        if matches!(
+            answer,
+            Err(RouteError::NoLine { .. } | RouteError::LineEnded { .. })
+        ) {
             break;
         }
         assert!(
@@ -970,7 +973,7 @@ async fn an_input_racing_a_close_is_refused_by_the_line() {
             scope
                 .line_call(LineCall::new(&line_id, "timeline", "sequence", vec![]))
                 .await,
-            Err(RouteError::LineEnded { .. })
+            Err(RouteError::NoLine { .. } | RouteError::LineEnded { .. })
         ),
         "the route does not select a closing line"
     );

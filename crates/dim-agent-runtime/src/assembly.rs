@@ -1165,12 +1165,9 @@ impl SessionAssembly {
     /// published, has ended, or is already closing. The tree's own view decides
     /// publication, so the process path and a Session part see the same state
     /// (ADR 027 D2).
-    pub(crate) fn line(&self, id: &str) -> crate::Result<Arc<BranchRuntime>> {
-        let line = self.published_result(id)?;
-        if line.is_closing() {
-            return Err(crate::AgentError::BranchEnded(id.to_owned()));
-        }
-        Ok(line)
+    pub(crate) fn line(&self, id: &str) -> Option<Arc<BranchRuntime>> {
+        let line = self.published_line(id)?;
+        (!line.is_closing()).then_some(line)
     }
 
     /// The published line `id` of this Session, closing or not: the holder
@@ -1182,6 +1179,11 @@ impl SessionAssembly {
     /// The line `id` as its holder selects it, keeping why a line the Session
     /// knows is not selectable: an ended line and a line this Session does not
     /// hold are different answers.
+    /// The published line `id` of this Session, closing or not.
+    pub(crate) fn published_line(&self, id: &str) -> Option<Arc<BranchRuntime>> {
+        self.published_result(id).ok()
+    }
+
     pub(crate) fn published_result(&self, id: &str) -> crate::Result<Arc<BranchRuntime>> {
         // The one tree lookup a selection makes, where a flow test holds it.
         #[cfg(feature = "testing")]

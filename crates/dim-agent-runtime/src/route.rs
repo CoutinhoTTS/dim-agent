@@ -168,9 +168,9 @@ pub fn line_owner<T: ?Sized + Send + Sync + 'static>(
 impl From<RouteError> for crate::AgentError {
     fn from(error: RouteError) -> Self {
         match error {
-            RouteError::LineEnded { line, .. } => crate::AgentError::BranchEnded(line),
-            // A line the Session does not hold is not a line that ended.
-            RouteError::NoLine { line, .. } => crate::AgentError::UnknownBranch(line),
+            RouteError::LineEnded { line, .. } | RouteError::NoLine { line, .. } => {
+                crate::AgentError::BranchEnded(line)
+            }
             RouteError::NoSession(session) | RouteError::SessionClosing(session) => {
                 crate::AgentError::Closed(session)
             }
@@ -361,16 +361,7 @@ impl SessionScope {
     /// `NoLine`: closing the Session closes its lines.
     fn line_context(&self, line_id: &str) -> Routed<Arc<BranchRuntime>> {
         let session = self.live()?;
-        let line = session.line(line_id).map_err(|error| match error {
-            crate::AgentError::BranchEnded(_) => RouteError::LineEnded {
-                session: self.session_id.clone(),
-                line: line_id.to_owned(),
-            },
-            _ => RouteError::NoLine {
-                session: self.session_id.clone(),
-                line: line_id.to_owned(),
-            },
-        });
+        let line = session.line(line_id);
         // A Session that started closing while the line was being selected —
         // or whose loaded scope went with that close — answers `SessionClosing`:
         // its lines close with it.
@@ -378,9 +369,9 @@ impl SessionScope {
             Ok(_) => {}
             Err(closing) => return Err(closing),
         }
-        line.and_then(|line| match self.live() {
-            Err(closing @ RouteError::SessionClosing(_)) => Err(closing),
-            _ => Ok(line),
+        line.ok_or_else(|| RouteError::NoLine {
+            session: self.session_id.clone(),
+            line: line_id.to_owned(),
         })
     }
 }

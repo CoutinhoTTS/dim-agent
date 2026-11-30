@@ -655,6 +655,7 @@ fn held_line(
     line: &str,
 ) -> dim_agent_runtime::Result<dim_agent_runtime::Line> {
     routed.line(line).map_err(|error| match error {
+        dim_agent_runtime::RouteError::LineEnded { line, .. } => AgentError::BranchEnded(line),
         dim_agent_runtime::RouteError::NoLine { line, .. } => {
             if ended_head(routed.session(), &line)
                 .unwrap_or(None)
