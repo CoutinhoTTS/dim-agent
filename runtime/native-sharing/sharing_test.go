@@ -6,7 +6,9 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"net"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -50,12 +52,12 @@ func TestPairingSurvivesRouteAndNameChangesButNotTokenReset(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, route := range []string{"office.local:7443", "office.test:7443"} {
-		if err = remember(client, route, original, "Office", proof); err != nil {
+		if err = remember(client, route, "Office", proof); err != nil {
 			t.Fatal(err)
 		}
 	}
 	saved, err := readKnown(client)
-	if err != nil || len(saved.Tokens) != 1 || len(saved.Routes) != 2 {
+	if err != nil || len(saved.Devices) != 1 || len(saved.Devices[encoding.EncodeToString(proof.pin)].Routes) != 2 {
 		t.Fatal("two verified routes must share one credential", err)
 	}
 	renamed, err := mutate(server, "rename", "Desk")
@@ -85,6 +87,71 @@ func TestPairingSurvivesRouteAndNameChangesButNotTokenReset(t *testing.T) {
 	}
 	if err = dial(reset.Identity, current); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestReassignedAddressResolvesToItsCurrentComputer(t *testing.T) {
+	dir := t.TempDir()
+	var current string
+	for range 2 {
+		id, err := newIdentity()
+		if err != nil {
+			t.Fatal(err)
+		}
+		token, err := parseCredential(id.token())
+		if err != nil {
+			t.Fatal(err)
+		}
+		current = encoding.EncodeToString(token.pin)
+		if err := remember(dir, "desk:7443", "Desk", token); err != nil {
+			t.Fatal(err)
+		}
+	}
+	k, err := readKnown(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pin, _, err := k.destinations("Desk")
+	if err != nil || pin != current || len(k.Devices) != 1 {
+		t.Fatalf("name must select the current address owner: %q, %v", pin, err)
+	}
+}
+
+func TestAmbiguousOrUnrecognizedRememberedDevicesCannotBeUsedOrOverwritten(t *testing.T) {
+	id, err := newIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := parseCredential(id.token())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for label, data := range map[string]string{
+		"repeated route":      fmt.Sprintf(`{"version":2,"devices":{%q:{"name":"Desk","token":%q,"routes":[{"type":"lan","endpoint":"desk:7443"},{"type":"lan","endpoint":"desk:7443"}]}}}`, encoding.EncodeToString(c.pin), c.token()),
+		"wrong stored pin":    fmt.Sprintf(`{"version":2,"devices":{"wrong":{"name":"Desk","token":%q}}}`, c.token()),
+		"unsupported version": `{"version":3,"devices":{}}`,
+	} {
+		t.Run(label, func(t *testing.T) {
+			home := t.TempDir()
+			dir := filepath.Join(home, "sharing")
+			if err := os.Mkdir(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(dir, "devices.json")
+			if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := run(t.Context(), []string{"--home", home, "known"}); err == nil {
+				t.Fatal("invalid stored identities became available")
+			}
+			if err := remember(dir, "desk:7443", "Desk", c); err == nil {
+				t.Fatal("a new pairing overwrote an unreadable store")
+			}
+			after, err := os.ReadFile(path)
+			if err != nil || string(after) != data {
+				t.Fatal("invalid stored identities were modified", err)
+			}
+		})
 	}
 }
 
@@ -218,9 +285,6 @@ func TestParseCredentialAcceptsTheGroupedTokenTheSettingsPageShows(t *testing.T)
 	}
 }
 
-// TestRememberedTokensStayInTheCompactFormat keeps a remembered computer
-// readable by versions that only split the token on hyphens: what the panel
-// shows may be grouped, what is stored may not.
 func TestRememberedTokensStayInTheCompactFormat(t *testing.T) {
 	created, err := newIdentity()
 	if err != nil {
@@ -237,23 +301,20 @@ func TestRememberedTokensStayInTheCompactFormat(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%q: %v", entered, err)
 		}
-		if err = remember(dir, "192.0.2.10:7443", cred.token(), "office-pc", cred); err != nil {
+		if err = remember(dir, "192.0.2.10:7443", "office-pc", cred); err != nil {
 			t.Fatal(err)
 		}
-		known, err := readKnown(dir)
-		if err != nil {
+		var disk struct {
+			Devices map[string]struct {
+				Token string `json:"token"`
+			} `json:"devices"`
+		}
+		if err := load(filepath.Join(dir, "devices.json"), &disk); err != nil {
 			t.Fatal(err)
 		}
-		saved := known.Tokens[encoding.EncodeToString(cred.pin)].Token
+		saved := disk.Devices[encoding.EncodeToString(cred.pin)].Token
 		if saved != compact {
 			t.Fatalf("entered %q, saved %q, want %q", entered, saved, compact)
-		}
-		previous, err := parseCompactCredential(saved)
-		if err != nil {
-			t.Fatalf("a previous version cannot reopen %q: %v", saved, err)
-		}
-		if !bytes.Equal(previous.pin, cred.pin) || !bytes.Equal(previous.secret, cred.secret) {
-			t.Fatal("the saved token must name the same credential")
 		}
 	}
 }
@@ -273,19 +334,4 @@ func groupToken(compact string) string {
 		}
 	}
 	return grouped.String()
-}
-
-// parseCompactCredential is the format a previous version reads: exactly three
-// hyphen-separated parts.
-func parseCompactCredential(text string) (credential, error) {
-	parts := strings.Split(text, "-")
-	if len(parts) != 3 || parts[0] != "DIM1" {
-		return credential{}, errCredential
-	}
-	pin, e1 := encoding.DecodeString(parts[1])
-	secret, e2 := encoding.DecodeString(parts[2])
-	if e1 != nil || e2 != nil || len(pin) != pinSize || len(secret) != secretSize {
-		return credential{}, errCredential
-	}
-	return credential{pin, secret}, nil
 }

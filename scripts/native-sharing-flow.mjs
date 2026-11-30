@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { rpc } from './tui-tmux/native-rpc.mjs';
+import { createServer } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
@@ -92,9 +93,24 @@ test('a remembered shared link carries independent native streams, large frames 
   await chmod(replacement, 0o700);
   await waitForDiagnostic('starting repaired helper');
   assert.equal((await share('status')).enabled, false);
-  const { token, addresses: [address] } = await share('enable');
+  const { token, name, addresses: [address] } = await share('enable');
+  const clientDir = path.join(a, 'rust', 'sharing');
+  const retired = path.join(clientDir, 'known.json');
+  const knownFile = path.join(clientDir, 'devices.json');
+  const pin = token.split('-')[1];
+  await mkdir(clientDir, { recursive: true, mode: 0o700 });
+  await writeFile(retired, JSON.stringify({
+    tokens: { [pin]: { name, token } }, routes: { [address]: pin },
+  }), { mode: 0o600 });
+  const discovered = await run(['--home', a, 'share', 'discover']);
+  assert.equal(discovered.code, 0, discovered.err);
+  assert.deepEqual(JSON.parse(discovered.out).filter(device => device.verified), []);
+  await assert.rejects(readFile(retired), { code: 'ENOENT' });
   const clientArgs = ['--home', a, 'share', 'connect', address];
-  assert.notEqual((await run([...clientArgs, '--', 'mcp', 'list'], 'incorrect\n')).code, 0);
+  const unpaired = await run([...clientArgs, '--', 'mcp', 'list'], 'incorrect\n');
+  assert.notEqual(unpaired.code, 0);
+  assert.match(unpaired.err, /Sharing token: /);
+  await assert.rejects(readFile(knownFile), { code: 'ENOENT' });
 
   const hold = start([...clientArgs, '--', '--no-tui']);
   hold.stdin.write(token + '\n');
@@ -210,13 +226,52 @@ test('a remembered shared link carries independent native streams, large frames 
   const reconnected = await run([...clientArgs, '--', 'mcp', 'list']);
   assert.equal(reconnected.code, 0, reconnected.err);
   assert.doesNotMatch(reconnected.err, /Sharing token: /);
+  const selected = await run(['--home', path.join(a, 'rust'), 'known'], '', helper);
+  assert.equal(JSON.parse(selected.out).find(device => device.verified).identity, pin);
+  const beforeSelection = await readFile(knownFile, 'utf8');
+  const otherPin = (pin[0] === 'a' ? 'b' : 'a') + pin.slice(1);
+  const changed = await run(['--home', path.join(a, 'rust'), 'tunnel', address],
+    JSON.stringify({ identity: otherPin, token: current.token, remember: true }) + '\n', helper);
+  assert.notEqual(changed.code, 0);
+  assert.match(changed.err, /selected computer identity changed/);
+  assert.equal(await readFile(knownFile, 'utf8'), beforeSelection);
+  let staleDials = 0;
+  const staleRoutes = [];
+  for (let i = 0; i < 3; i++) {
+    const withdrawn = createServer(socket => {
+      staleDials++;
+      socket.on('error', () => {});
+      socket.resume();
+    });
+    withdrawn.listen(0, '127.0.0.1');
+    await once(withdrawn, 'listening');
+    t.after(() => withdrawn.close());
+    staleRoutes.push({ type: 'lan', endpoint: `127.0.0.1:${withdrawn.address().port}` });
+  }
+  const staleAddress = staleRoutes[0].endpoint;
+  const saved = JSON.parse(await readFile(knownFile, 'utf8'));
+  saved.devices[pin].routes.unshift(...staleRoutes);
+  await writeFile(knownFile, JSON.stringify(saved));
+  const fallbackStarted = Date.now();
+  const fallback = await run(['--home', a, 'share', 'connect', staleAddress, '--', 'mcp', 'list']);
+  assert.equal(fallback.code, 0, fallback.err);
+  assert.ok(Date.now() - fallbackStarted < 30_000, 'the next route connects within the picker deadline');
+  assert.equal(staleDials, staleRoutes.length);
+  const afterFallback = JSON.parse(await readFile(knownFile, 'utf8'));
+  assert.equal(afterFallback.devices[pin].preferred, 'lan');
+  assert.deepEqual(afterFallback.devices[pin].routes, [
+    { type: 'lan', endpoint: address }, ...staleRoutes,
+  ]);
   const named = await run(['--home', a, '--target', current.name, '--cwd', folder, 'mcp', 'list']);
   assert.equal(named.code, 0, named.err);
   assert.equal(named.out, reconnected.out);
+  assert.equal(staleDials, staleRoutes.length, 'a named reconnect starts with the last successful route');
   const alternateAddress = address.replace('127.0.0.1', 'localhost');
   const alternate = await run(['--home', a, 'share', 'connect', alternateAddress, '--', 'mcp', 'list']);
   assert.equal(alternate.code, 0, alternate.err);
   assert.doesNotMatch(alternate.err, /Sharing token: /, 'a different route to the same authenticated instance can reconnect');
+  const remembered = JSON.parse(await readFile(knownFile, 'utf8'));
+  assert.deepEqual(remembered.devices[pin].routes[0], { type: 'lan', endpoint: alternateAddress });
   assert.deepEqual((await share('disable')).addresses, []);
 });
 
