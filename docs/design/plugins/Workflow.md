@@ -473,7 +473,7 @@ const draft = await workflow.stage({ id: "draft", prompt: input.task });
 
 `workflow.stage` validates `target` at the host boundary. A member target with no provider installed rejects `member_target_unavailable`; a target outside the run's admitted set rejects `target_not_admitted`. The script cannot widen the run's admitted targets.
 
-A stage call persists its intent in the run record before launching. The launch, input, history and completion path is §3.1/A.6, unchanged: a local stage runs in its own non-interactive Session, and its result is that turn's last response text, bounded by A.6. A failed stage rejects the promise with a stable code. The script's return value is the run result: it is serialized once at the script boundary to JSON text under §10.6's result bound, and a value over that bound fails the run with `limit_exceeded` before the terminal record is written. A thrown value fails the run with its code and a bounded message; a non-JSON value is a script error, not a coercion.
+A stage call persists its intent in the run record before launching. The launch, input, history and completion path is §3.1/A.6, unchanged: a local stage runs in its own non-interactive Session, and its result is that turn's last response text, bounded by A.6. A failed stage rejects the promise with a stable code. The script's return value is the run result: it is serialized once at the script boundary to JSON text and checked against §10.6's result bound. A value over the bound is not stored; the run settles as `failed` with `limit_exceeded` and a bounded reason in the terminal transaction. A thrown value fails the run with its code and a bounded message; a non-JSON value is a script error, not a coercion.
 
 For a script run the report body carries the script's result where a steps run carries the last step's results; the marker, guide entry and trust class are §5's.
 
@@ -489,7 +489,7 @@ For a script run the report body carries the script's result where a steps run c
 
 The run record is A.4 plus the admitted `execution` snapshot, a script run's source snapshot and terminal `result_text`, and its dynamic `Stage` entries. A stage's `id` is the script's id or the declarative step id. A script run has one step: every script-created stage records `step: 0`, while declarative stages keep the 1-based step index. The store becomes **inner version 3**.
 
-The terminal transaction (§3.4 step 1) stores `result_text`, the script result serialized once as JSON text, together with the terminal state and the pending report. The report renders its A.16 preview from that stored text; after a restart between settlement and report, status returns the same result and the pending report retries with the same submission id and body, without rerunning the script. A result over §10.6's bound fails the run before that transaction and leaves the store's previous bytes.
+The terminal transaction (§3.4 step 1) stores `result_text`, the script result serialized once as JSON text, together with the terminal state and the pending report. The report renders its A.16 preview from that stored text; after a restart between settlement and report, status returns the same result and the pending report retries with the same submission id and body, without rerunning the script. A result over §10.6's bound is not stored; the same transaction settles the run as `failed` with `limit_exceeded` and a bounded reason, without the result text, so a restart keeps that terminal state and a configured destination receives the same failure body under the same submission id. A failed store write follows A.4's storage-failure boundary instead.
 
 Inner v2 remains readable: a v2 record decodes as `execution.kind: steps` with no script, and the first committed write after load persists v3. A failed migration preserves the original bytes and surfaces `invalid_data`; a read never rewrites. The definition and script snapshot is fixed at start, so source edits affect later runs only.
 
@@ -505,7 +505,7 @@ Host bounds, fixed and not script-configurable:
 | `max_total_memory_bytes` | 1 GiB across runs | run admission; a run waits until its share fits |
 | `max_stack_bytes` | 1 MiB per run | `Runtime::set_max_stack_size` |
 | Script source | 256 KiB UTF-8 | §10.2's definition boundary |
-| Script result | 64 KiB of committed JSON, depth 32 | terminal transition; over the bound fails the run before the record is written |
+| Script result | 64 KiB of committed JSON, depth 32 | terminal transition; over the bound is not stored and the run settles `failed` with `limit_exceeded` |
 | `max_script_ms` | 600 s of cumulative script execution, excluding time waiting on a stage | interrupt handler armed with the remaining budget at each script resumption |
 | `max_stages_per_run` | 64 | stage admission; exceeding it rejects |
 | `max_concurrent_stages_per_run` | 8 | stage admission; the effective bound is the smaller of A.11's captured `max_concurrent_stages` and this row; excess admitted stages queue |
@@ -539,7 +539,7 @@ The capability is tracked in [#2382](https://github.com/arcships/dim/issues/2382
 3. A script really uses `await`, a loop, a branch and `Promise.all`; a test proves an intermediate result changes the number or choice of later stages, rather than a plan fixed before launch.
 4. Both entries share stage admission, policy cap, errors, stop and status; every dynamic stage is traceable by run and id.
 5. Errors: an ordinary exception, a caught failure, an unawaited call at return, an infinite loop without `await` that hits `max_script_ms`, a recursive script that hits `max_stack_bytes`, memory/output/concurrency limits, and cancellation while queued and while running.
-6. Stop races a stage's `turn/end`; reload and restart settle `interrupted`; a persistence failure stops new effects; reports deduplicate by submission id and nothing is replayed. After a restart between terminal settlement and report, status returns the same script result and the pending report keeps its body and submission id without rerunning the script.
+6. Stop races a stage's `turn/end`; reload and restart settle `interrupted`; a persistence failure stops new effects; reports deduplicate by submission id and nothing is replayed. After a restart between terminal settlement and report, status returns the same script result and the pending report keeps its body and submission id without rerunning the script. A result over the bound is not stored; after restart status keeps `failed`/`limit_exceeded` and the pending report retries the same failure body and submission id.
 7. Project definitions stay disabled until the user enables them; a model-started run obeys Permission/Approval; a member target without a provider is rejected before any stage.
 8. Rust binding and wire agree; `xtask check`/`graph`/`types` and the affected public flows are run; generated artifacts are not hand-edited.
 9. If TypeScript input is delivered, its transpilation range, source positions and no-Node rule are verified; otherwise the contract states JavaScript only.
