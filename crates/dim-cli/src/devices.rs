@@ -358,7 +358,9 @@ fn merge_overview(
             .then_with(|| left.session_id.cmp(&right.session_id)),
         (Some(_), None) => std::cmp::Ordering::Less,
         (None, Some(_)) => std::cmp::Ordering::Greater,
-        (None, None) => left.session_id.cmp(&right.session_id),
+        // The active reply already orders these by workspace and Session id;
+        // a stable sort keeps that order after the timed rows.
+        (None, None) => std::cmp::Ordering::Equal,
     });
     Overview {
         sessions,
@@ -438,5 +440,68 @@ impl Directories {
                 serde_json::to_value(Request { path })?,
             )
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn open(session_id: &str, cwd: &str, updated_at: Option<u64>) -> Session {
+        Session {
+            session_id: session_id.into(),
+            title: None,
+            cwd: cwd.into(),
+            updated_at,
+        }
+    }
+
+    fn recent(session_id: &str, cwd: &str, updated_at: u64) -> RecentSession {
+        RecentSession {
+            session_id: session_id.into(),
+            title: None,
+            preview: None,
+            cwd: cwd.into(),
+            updated_at,
+        }
+    }
+
+    #[test]
+    fn untimed_active_rows_keep_the_active_reply_order() {
+        let overview = merge_overview(
+            vec![open("z", "/a", None), open("a", "/b", None)],
+            Vec::new(),
+            None,
+        );
+        assert_eq!(
+            overview
+                .sessions
+                .iter()
+                .map(|session| session.session_id.as_str())
+                .collect::<Vec<_>>(),
+            ["z", "a"]
+        );
+        assert!(overview.sessions.iter().all(|session| session.active));
+    }
+
+    #[test]
+    fn timed_rows_precede_untimed_active_rows_in_active_order() {
+        let overview = merge_overview(
+            vec![
+                open("b", "/a", None),
+                open("a", "/b", Some(20)),
+                open("c", "/c", None),
+            ],
+            vec![recent("d", "/d", 30)],
+            None,
+        );
+        assert_eq!(
+            overview
+                .sessions
+                .iter()
+                .map(|session| session.session_id.as_str())
+                .collect::<Vec<_>>(),
+            ["d", "a", "b", "c"]
+        );
     }
 }
