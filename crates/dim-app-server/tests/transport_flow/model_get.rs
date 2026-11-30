@@ -1149,11 +1149,21 @@ async fn a_rebuild_cancelled_by_shutdown_is_not_an_error() {
     // gate opens; publication is what the restore's replay reads.
     let change = pending_prompt_change(&timeline, "main");
     let mut publication = timeline.watch();
-    while publication.borrow_and_update().0 < change.sequence {
-        publication
-            .changed()
-            .await
-            .expect("the line's publication feed");
+    if tokio::time::timeout(FLOW_GUARD, async {
+        while publication.borrow_and_update().0 < change.sequence {
+            publication
+                .changed()
+                .await
+                .expect("the line's publication feed");
+        }
+    })
+    .await
+    .is_err()
+    {
+        gate.notify_one();
+        held.release();
+        held_close.release();
+        panic!("the line's publication never advanced past the replayed change");
     }
 
     gate.notify_one();
