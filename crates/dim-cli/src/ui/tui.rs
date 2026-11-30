@@ -2123,8 +2123,14 @@ impl App {
         )
     }
 
-    /// Puts the command list back as the closed panel found it.
+    /// Puts the command list back as the closed panel found it, unless the
+    /// composer holds a draft the panel restored; that draft wins over the
+    /// query, and the palette stash remains available.
     fn restore_command_menu(&mut self) {
+        if self.composer.has_draft() {
+            self.palette_return = None;
+            return;
+        }
         if let Some((query, selected)) = self.palette_return.take() {
             self.composer.restore_palette(&query, selected);
         }
@@ -22720,6 +22726,20 @@ mod tests {
         );
         assert!(app.palette_stash.is_some());
         assert!(app.switch_would_strand_drafts());
+    }
+
+    #[test]
+    fn dismissing_a_picker_keeps_a_restored_draft() {
+        let (mut app, _sent, _home) = session_with_queue(false, &[]);
+        app.session_id = "s1".into();
+        app.composer.set_draft("second draft");
+        app.palette_stash = app.composer.take_draft();
+        app.composer.set_draft("first draft");
+        app.palette_return = Some(("devices".into(), 0));
+        app.restore_command_menu();
+        assert_eq!(app.composer.text(), "first draft");
+        assert!(app.palette_stash.is_some());
+        assert!(app.palette_return.is_none());
     }
 
     #[test]
