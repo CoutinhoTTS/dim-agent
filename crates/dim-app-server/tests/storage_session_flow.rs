@@ -161,16 +161,10 @@ async fn storage_failure_during_generic_cleanup_supersedes_the_session_fault() {
             prompt: "idle sibling".into(), source: BranchSource::Host { operation_id: "idle sibling".into() },
         }).await.unwrap();
         session.idle(&idle).await.unwrap();
-        session
-            .end_branch(
-                &idle,
-                BranchSource::Host {
-                    operation_id: "close idle sibling".into(),
-                },
-            )
-            .await
-            .unwrap();
-        assert!(session.state(&idle).unwrap().closed);
+        // The holder closes the idle sibling without ending it, which is the
+        // close this test exercises.
+        session.line_of(&idle).unwrap().close().await.unwrap();
+        assert!(session.line_of(&idle).unwrap().is_closing());
         session.idle("main").await.unwrap();
         let connection = Connection::open(&path).unwrap();
         connection.execute_batch("CREATE TRIGGER fail_cleanup BEFORE INSERT ON timeline_events WHEN NEW.kind = 'permission/changed' BEGIN SELECT RAISE(ABORT, 'cleanup storage failure'); END").unwrap();
