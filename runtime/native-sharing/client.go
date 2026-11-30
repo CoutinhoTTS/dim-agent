@@ -45,6 +45,7 @@ func tokenInput() (string, error) {
 var errPairingRequired = errors.New("Enter the sharing token shown on the other computer")
 
 type tunnelRequest struct {
+	Identity string `json:"identity,omitempty"`
 	Token    string `json:"token"`
 	Remember bool   `json:"remember"`
 }
@@ -84,6 +85,12 @@ func connect(ctx context.Context, dir, address string, saveToken, fresh bool, ar
 	confirmed, routes, err := known.destinations(address)
 	if err != nil {
 		return err
+	}
+	if request != nil && request.Identity != "" {
+		if confirmed != "" && confirmed != request.Identity {
+			return errors.New("the selected computer identity changed; reopen Computers")
+		}
+		confirmed = request.Identity
 	}
 	address = routes[0]
 	var cred credential
@@ -127,6 +134,9 @@ func connect(ctx context.Context, dir, address string, saveToken, fresh bool, ar
 		cred, err = parseCredential(token)
 		if err != nil {
 			return err
+		}
+		if request != nil && request.Identity != "" && request.Identity != encoding.EncodeToString(cred.pin) {
+			return errors.New("sharing token belongs to a different computer")
 		}
 		if confirmed != "" && confirmed != encoding.EncodeToString(cred.pin) {
 			routes = routes[:1]
@@ -199,11 +209,14 @@ func connect(ctx context.Context, dir, address string, saveToken, fresh bool, ar
 func dialTarget(ctx context.Context, routes []string, cred credential) (net.Conn, targetInfo, string, error) {
 	cfg := &tls.Config{MinVersion: tls.VersionTLS13, NextProtos: []string{protocol}, InsecureSkipVerify: true, VerifyConnection: cred.verify}
 	var failures []error
-	for _, route := range routes {
+	deadline := time.Now().Add(12 * time.Second)
+	for index, route := range routes {
 		if ctx.Err() != nil {
 			return nil, targetInfo{}, "", ctx.Err()
 		}
-		conn, info, err := dialRoute(ctx, route, cfg, cred)
+		attempt, cancel := context.WithTimeout(ctx, time.Until(deadline)/time.Duration(len(routes)-index))
+		conn, info, err := dialRoute(attempt, route, cfg, cred)
+		cancel()
 		if err == nil {
 			return conn, info, route, nil
 		}
@@ -217,6 +230,8 @@ func dialRoute(ctx context.Context, route string, cfg *tls.Config, cred credenti
 	if err != nil {
 		return nil, targetInfo{}, err
 	}
+	stop := context.AfterFunc(ctx, func() { raw.Close() })
+	defer stop()
 	conn, err := authenticate(ctx, raw, cfg, false, cred.secret)
 	if err != nil {
 		raw.Close()

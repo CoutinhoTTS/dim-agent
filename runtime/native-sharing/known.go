@@ -97,7 +97,7 @@ func (k known) destinations(target string) (string, []string, error) {
 	}
 	var pin string
 	for id, c := range k.Devices {
-		if c.Name == target {
+		if c.Name == target && len(c.lanEndpoints()) != 0 {
 			if pin != "" {
 				return "", nil, errors.New("multiple saved computers have this name; enter an address")
 			}
@@ -108,9 +108,6 @@ func (k known) destinations(target string) (string, []string, error) {
 		return "", []string{endpoint}, nil
 	}
 	endpoints := k.Devices[pin].lanEndpoints()
-	if len(endpoints) == 0 {
-		return "", nil, errors.New("no available address for this computer")
-	}
 	return pin, endpoints, nil
 }
 
@@ -129,7 +126,11 @@ func remember(dir, address, name string, cred credential) error {
 	if previous := k.owner(r); previous != "" && previous != pin {
 		c := k.Devices[previous]
 		c.Routes = slices.DeleteFunc(c.Routes, func(other route) bool { return other == r })
-		k.Devices[previous] = c
+		if len(c.Routes) == 0 {
+			delete(k.Devices, previous)
+		} else {
+			k.Devices[previous] = c
+		}
 	}
 	c := k.Devices[pin]
 	c.Name, c.Token, c.Preferred = name, cred, r.Type
