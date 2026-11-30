@@ -48,7 +48,7 @@ async function environment(t) {
 }
 
 test('a remembered shared link carries independent native streams, large frames and revocation', { skip: windows, timeout: 90_000 }, async (t) => {
-  const { temp, a, b, tmp, env, start, run } = await environment(t);
+  const { temp, a, b, env, start, run } = await environment(t);
   for (const flag of ['--help', '--version']) {
     const local = await run([flag]);
     const targeted = await run(['--target', '127.0.0.1:1', flag]);
@@ -118,19 +118,14 @@ test('a remembered shared link carries independent native streams, large frames 
   assert.match(rejected.err, /pin-mismatch/);
   await assert.rejects(readFile(knownFile), { code: 'ENOENT' });
 
-  const hold = start([...clientArgs, '--', '--no-tui']);
-  hold.stdin.write(token + '\n');
-  let proxy;
-  for (let i = 0; i < 200 && !proxy; i++) {
-    for (const entry of await readdir(tmp, { withFileTypes: true })) {
-      if (entry.isDirectory() && entry.name.startsWith('dim-link-')) {
-        const dir = path.join(tmp, entry.name);
-        if ((await readdir(dir)).includes('ready')) proxy = path.join(dir, 'rpc.sock');
-      }
-    }
-    if (!proxy) await delay(50);
-  }
-  assert.ok(proxy, 'the authenticated client must publish its private socket');
+  const hold = start(['--home', path.join(a, 'rust'), 'tunnel', address], helper);
+  let tunnelError = '';
+  hold.stderr.on('data', chunk => { tunnelError += chunk; });
+  const ready = createInterface({ input: hold.stdout })[Symbol.asyncIterator]();
+  hold.stdin.write(JSON.stringify({ token, remember: true }) + '\n');
+  const { value, done } = await ready.next();
+  assert.equal(done, false, tunnelError || 'the authenticated tunnel reports its private endpoint');
+  const { endpoint: proxy } = JSON.parse(value);
   const guest = path.join(temp, 'guest');
   const guestCommand = await run(['--home', guest, 'share', 'connect', address, '--no-remember', '--', 'mcp', 'list'], token + '\n');
   assert.equal(guestCommand.code, 0, guestCommand.err);

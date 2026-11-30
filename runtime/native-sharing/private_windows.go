@@ -15,7 +15,8 @@ func secureDirectory(path string) error {
 	if !info.IsDir() {
 		return errors.New("expected a private sharing directory")
 	}
-	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	token := windows.GetCurrentProcessToken()
+	user, err := token.GetTokenUser()
 	if err != nil {
 		return err
 	}
@@ -27,7 +28,7 @@ func secureDirectory(path string) error {
 	if err != nil {
 		return err
 	}
-	if !owner.Equals(user.User.Sid) {
+	if !owner.Equals(user.User.Sid) && !(token.IsElevated() && owner.IsWellKnown(windows.WinBuiltinAdministratorsSid)) {
 		return errors.New("sharing directory has a different owner")
 	}
 	security, err := windows.SecurityDescriptorFromString("D:P(A;OICI;FA;;;" + user.User.Sid.String() + ")")
@@ -38,5 +39,11 @@ func secureDirectory(path string) error {
 	if err != nil {
 		return err
 	}
-	return windows.SetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, acl, nil)
+	flags := windows.SECURITY_INFORMATION(windows.DACL_SECURITY_INFORMATION | windows.PROTECTED_DACL_SECURITY_INFORMATION)
+	var newOwner *windows.SID
+	if !owner.Equals(user.User.Sid) {
+		flags |= windows.OWNER_SECURITY_INFORMATION
+		newOwner = user.User.Sid
+	}
+	return windows.SetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, flags, newOwner, nil, acl, nil)
 }

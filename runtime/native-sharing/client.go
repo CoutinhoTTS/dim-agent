@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -109,8 +110,7 @@ func connect(ctx context.Context, dir, address string, saveToken, fresh bool, ar
 		}
 		endpoint = `\\.\pipe\dim-link-` + encoding.EncodeToString(suffix)
 	}
-	ready := filepath.Join(tmp, "ready")
-	cfg := terminalSessionConfig{Endpoint: endpoint, Ready: ready}
+	cfg := terminalSessionConfig{Endpoint: endpoint}
 	var cred credential
 	var lan *linkHost
 	var info targetInfo
@@ -171,6 +171,7 @@ func connect(ctx context.Context, dir, address string, saveToken, fresh bool, ar
 		}
 	}
 	defer lan.close()
+	endpoint = lan.endpoint
 	if saveToken {
 		if err = remember(dir, address, info.Name, cred); err != nil {
 			return err
@@ -201,10 +202,16 @@ func dialLAN(ctx context.Context, deadline time.Time, dir string, routes []strin
 			return nil, targetInfo{}, "", ctx.Err()
 		}
 		attempt, cancel := context.WithTimeout(ctx, time.Until(deadline)/time.Duration(len(routes)-index))
-		lan, err := startLAN(ctx, attempt, dir, address, cfg, nil, cred)
+		candidate := cfg
+		if runtime.GOOS == "windows" {
+			candidate.Endpoint += "-" + strconv.Itoa(index)
+		} else {
+			candidate.Endpoint = filepath.Join(dir, strconv.Itoa(index)+".sock")
+		}
+		lan, err := startLAN(ctx, attempt, dir, address, candidate, nil, cred)
 		if err == nil {
 			var info targetInfo
-			info, err = lan.waitForTerminal(attempt, cfg.Ready)
+			info, err = lan.waitForTerminal(attempt)
 			if err == nil {
 				cancel()
 				return lan, info, address, nil

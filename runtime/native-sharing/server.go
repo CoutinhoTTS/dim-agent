@@ -159,6 +159,12 @@ func sharing(ctx context.Context, dir, endpoint string) error {
 			case <-ctx.Done():
 				return nil
 			case <-exited:
+				st.Addresses = []string{}
+				st.Error = "LAN listener stopped"
+				if err := save(statusFile, st); err != nil {
+					return err
+				}
+				previous = st
 				stop()
 				break waiting
 			case err := <-watcher.Errors:

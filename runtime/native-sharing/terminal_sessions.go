@@ -45,7 +45,7 @@ func (s *terminalSessions) Open(_ context.Context, far tcp.Far) (tcp.Near, error
 	cfg := s.config
 	var deliver func(context.Context, []byte) error
 	ctx, cancel := context.WithCancel(s.row)
-	timer := time.AfterFunc(10*time.Second, func() { far.Close(tcp.CloseReason{Kind: "timeout"}) })
+	timer := time.AfterFunc(10*time.Second, func() { cancel(); far.Close(tcp.CloseReason{Kind: "timeout"}) })
 	if cfg.PairingFile != "" {
 		var cred credential
 		if err := load(cfg.PairingFile, &cred); err != nil {
@@ -112,7 +112,7 @@ func (s *terminalSessions) Open(_ context.Context, far tcp.Far) (tcp.Near, error
 				args = []string{"connect", cfg.Endpoint, cfg.Ready}
 			}
 			var err error
-			deliver, err = s.startPeer(ctx, far, args...)
+			deliver, err = s.startPeer(ctx, cancel, far, args...)
 			return err
 		},
 		End: func(_ context.Context, _ tcp.CloseReason) error {
@@ -123,7 +123,7 @@ func (s *terminalSessions) Open(_ context.Context, far tcp.Far) (tcp.Near, error
 	}, nil
 }
 
-func (s *terminalSessions) startPeer(ctx context.Context, far tcp.Far, args ...string) (func(context.Context, []byte) error, error) {
+func (s *terminalSessions) startPeer(ctx context.Context, cancel context.CancelFunc, far tcp.Far, args ...string) (func(context.Context, []byte) error, error) {
 	cmd := exec.CommandContext(ctx, sibling("dim-terminal-transport"), args...)
 	cmd.Stderr = os.Stderr
 	input, err := cmd.StdinPipe()
@@ -148,6 +148,7 @@ func (s *terminalSessions) startPeer(ctx context.Context, far tcp.Far, args ...s
 				break
 			}
 		}
+		cancel()
 		input.Close()
 		output.Close()
 		far.Close(tcp.CloseReason{Kind: "done"})
@@ -158,7 +159,9 @@ func (s *terminalSessions) startPeer(ctx context.Context, far tcp.Far, args ...s
 		if bytes.IndexByte(frame, '\n') >= 0 {
 			return errors.New("invalid rutis frame")
 		}
+		timeout := time.AfterFunc(10*time.Second, cancel)
 		_, err := input.Write(append(frame, '\n'))
+		timeout.Stop()
 		return err
 	}, nil
 }

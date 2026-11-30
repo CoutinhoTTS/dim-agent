@@ -33,11 +33,12 @@ type linkRow struct {
 	Isolate map[string]string `json:"isolate"`
 }
 type linkHost struct {
-	dir   string
-	bound string
-	stop  context.CancelFunc
-	done  chan struct{}
-	err   error
+	endpoint string
+	dir      string
+	bound    string
+	stop     context.CancelFunc
+	done     chan struct{}
+	err      error
 }
 
 func (h *linkHost) close() {
@@ -54,13 +55,13 @@ type rowStatus struct {
 	LastError    string `json:"lastError"`
 }
 
-func (h *linkHost) waitForTerminal(ctx context.Context, ready string) (targetInfo, error) {
+func (h *linkHost) waitForTerminal(ctx context.Context) (targetInfo, error) {
 	deadline, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	tick := time.NewTicker(20 * time.Millisecond)
 	defer tick.Stop()
 	for {
-		if _, err := os.Stat(ready); err == nil {
+		if _, err := os.Stat(filepath.Join(h.dir, "ready")); err == nil {
 			var info targetInfo
 			err = load(filepath.Join(h.dir, "target.json"), &info)
 			return info, err
@@ -134,6 +135,7 @@ func startLAN(ctx, startup context.Context, dir, address string, cfg terminalSes
 		reconnect := false
 		link.Reconnect = &reconnect
 		link.Security.Pin = &tcp.ServerPin{Algorithm: "dim-ed25519-sha256-160", Hex: hex.EncodeToString(cred.pin)}
+		cfg.Ready = filepath.Join(tmp, "ready")
 		cfg.PairingFile = filepath.Join(tmp, "pair.json")
 		if err = save(cfg.PairingFile, cred); err != nil {
 			return nil, err
@@ -167,7 +169,7 @@ func startLAN(ctx, startup context.Context, dir, address string, cfg terminalSes
 		stop()
 		return nil, err
 	}
-	h := &linkHost{dir: tmp, stop: stop, done: make(chan struct{})}
+	h := &linkHost{dir: tmp, endpoint: cfg.Endpoint, stop: stop, done: make(chan struct{})}
 	ready := make(chan rowStatus, 1)
 	go func() {
 		var state rowStatus
