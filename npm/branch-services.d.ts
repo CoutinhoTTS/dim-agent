@@ -759,6 +759,16 @@ export type Withdrawal =
   | /** The input was held: `input/deleted` at this sequence, never applied. */ { status: "deleted"; sequence: number | bigint }
   | /** Unknown, already applied or already deleted: nothing was written. */ { status: "notHeld" }
 
+/**
+ * A withdrawal the caller marked as checked by the Session's submit checks.
+ * Only `session.input.withdraw` sets the marker; a Steer candidate without it
+ * is refused, because the checks belong to another scope.
+ */
+export type CheckedWithdrawal = {
+  withdrawal: InputWithdrawData
+  checked?: boolean
+}
+
 /** A committed withdrawal, and the input its `steer` wrote in the same commit. */
 export type WithdrawalOutcome = {
   withdrawal: Withdrawal
@@ -786,12 +796,19 @@ export interface InputQueue {
   /**
    * Withdraws an input by its `input_id` and replies with this queue's
    * decision for the command. Only an accepted withdrawal adopts its
-   * optional checked Steer candidate, atomically with the deletion.
+   * optional Steer candidate, atomically with the deletion.
    * A Steer result is committed; callers confirm publication before exposing a receipt.
    * Plain withdrawals wait for publication here.
+   *
+   * A Steer candidate must carry [`CheckedWithdrawal::checked`]: this
+   * operation cannot run the Session's submit checks, which live in the
+   * Session scope, so it refuses one that no checked caller marked. The
+   * marker states that `session.input.withdraw` ran the checks; it is a
+   * contract between the trusted in-process parts, not a guard against a
+   * part that forges it.
    * @throws {AgentErrorThrown}
    */
-  withdrawChecked(command: InputWithdrawData): Promise<WithdrawalOutcome>
+  withdrawChecked(request: CheckedWithdrawal): Promise<WithdrawalOutcome>
 }
 
 /**

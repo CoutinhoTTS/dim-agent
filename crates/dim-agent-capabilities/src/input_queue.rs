@@ -237,9 +237,8 @@ impl InputQueue {
                 "Steer must use session.input.withdraw".into(),
             ));
         }
-        self.withdraw_checked(command)
-            .await
-            .map(|outcome| outcome.withdrawal)
+        // A plain withdrawal carries no Steer candidate, so it needs no marker.
+        self.withdraw_commit(command).await.map(|answer| answer.0)
     }
 
     fn publish(&self, through: u64, queued: usize) {
@@ -295,11 +294,23 @@ impl InputQueue {
 
     /// Withdraws an input by its `input_id` and replies with this queue's
     /// decision for the command. Only an accepted withdrawal adopts its
-    /// optional checked Steer candidate, atomically with the deletion.
+    /// optional Steer candidate, atomically with the deletion.
     /// A Steer result is committed; callers confirm publication before exposing a receipt.
     /// Plain withdrawals wait for publication here.
-    pub async fn withdraw_checked(&self, command: InputWithdrawData) -> Result<WithdrawalOutcome> {
-        let (withdrawal, replacement) = self.withdraw_commit(command).await?;
+    ///
+    /// A Steer candidate must carry [`CheckedWithdrawal::checked`]: this
+    /// operation cannot run the Session's submit checks, which live in the
+    /// Session scope, so it refuses one that no checked caller marked. The
+    /// marker states that `session.input.withdraw` ran the checks; it is a
+    /// contract between the trusted in-process parts, not a guard against a
+    /// part that forges it.
+    pub async fn withdraw_checked(&self, request: CheckedWithdrawal) -> Result<WithdrawalOutcome> {
+        if request.withdrawal.steer.is_some() && !request.checked {
+            return Err(AgentError::InvalidInput(
+                "Steer must use session.input.withdraw".into(),
+            ));
+        }
+        let (withdrawal, replacement) = self.withdraw_commit(request.withdrawal).await?;
         Ok(WithdrawalOutcome {
             withdrawal,
             replacement,
@@ -500,6 +511,17 @@ pub enum SubmitDecision {
     },
     /// The input must not be written; the message is the caller's error.
     Block { message: String },
+}
+
+/// A withdrawal the caller marked as checked by the Session's submit checks.
+/// Only `session.input.withdraw` sets the marker; a Steer candidate without it
+/// is refused, because the checks belong to another scope.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CheckedWithdrawal {
+    pub withdrawal: InputWithdrawData,
+    #[serde(default)]
+    pub checked: bool,
 }
 
 /// A check of operator input, registered with [`SubmitChecks`] by the part
@@ -749,12 +771,17 @@ impl DynPlugin for InputMethodsPlugin {
                                     "inputQueue",
                                     "withdrawChecked",
                                     vec![
-                                        serde_json::to_value(InputWithdrawData {
-                                            input_id: p.input_id,
-                                            reason: p.reason,
-                                            steer,
+                                        serde_json::to_value(CheckedWithdrawal {
+                                            withdrawal: InputWithdrawData {
+                                                input_id: p.input_id,
+                                                reason: p.reason,
+                                                steer,
+                                            },
+                                            // The submit checks above ran for
+                                            // this Steer candidate.
+                                            checked: true,
                                         })
-                                        .expect("a withdrawal is data"),
+                                        .expect("a checked withdrawal is data"),
                                     ],
                                 ))
                                 .await?
@@ -841,6 +868,7 @@ impl DynPlugin for InputMethodsPlugin {
 mod tests {
     use super::*;
     use crate::host::HostError;
+
     use rutis::Plugin;
     use rutis::host::{CtxHost, FiberState, FiberView};
     use std::sync::Mutex;
