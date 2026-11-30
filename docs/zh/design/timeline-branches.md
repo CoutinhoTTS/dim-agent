@@ -81,7 +81,7 @@
   - **用户线**由客户端经 `session.branch_create` 开出。它的开线方是用户，它同样是对话线：可以成为默认分支。它由用户结束，不能结束自己。
   - **插件线**由插件（`TimelineTree.create`）开出。它的协议归创建者，永远不能成为默认分支。它也不开线。
 
-  来源可以从 `TimelineInfo.source` 读到，由 `TimelineTree.list` 和 `info` 返回，根上没有（§5）。已结束的目录条目可以不带它；打开显示详情时按已知位置读取创建来源。插件线的来源是 `{kind: "host", operation_id}`：开线一方的不透明标签，核心从不解释它。用户线有它自己的种类 `{kind: "user", operation_id}`，所以需要分辨对话线与插件线的读者不用去解析 `operation_id`。开线一方按自己的 operation id 约定找到自己的线，例如 Goal 的 `goal:evaluate:` 前缀。种类只说明这条线从哪里开出来，不携带角色。
+  来源可以从 `TimelineInfo.source` 读到，由 `TimelineTree.directory` 和 `info` 返回，根上没有（§5）。已结束的目录条目可以不带它；打开显示详情时按已知位置读取创建来源。插件线的来源是 `{kind: "host", operation_id}`：开线一方的不透明标签，核心从不解释它。用户线有它自己的种类 `{kind: "user", operation_id}`，所以需要分辨对话线与插件线的读者不用去解析 `operation_id`。开线一方按自己的 operation id 约定找到自己的线，例如 Goal 的 `goal:evaluate:` 前缀。种类只说明这条线从哪里开出来，不携带角色。
 - **升级前已经存在的线。** 今天 `session.branch_create` 写的是 `{kind: "host", operation_id}`（[connection/tree.rs](../../crates/dim-app-server/src/connection/tree.rs)），本设计不改写任何已存的行。用户在升级前经客户端开出的线，包括 `FORMAT` 52 下用 Web `/branch` 开的线，升级后仍是 `host`，因此不再是合法的切换目标；升级后新开的同样一条线则可以。本次接受这个限制，而不迁移这条事实：`FORMAT` 53 只是升标记、不写数据（§15、§16），并且有一条验收用例写明它（§20）。
 - **工具的作用范围。** 一条线读、也发消息给它被切出来的那条线和它开过的每条未结束的工具线。用户开出的线同时站在这条规则的两侧：它给被切出来的那条线发消息、也从自己的切点读它，并协调开在它下面的工具线；而被它切出来的那条线既不给它发消息、也不读它，因为它是用户开出的（§6）。`end {content}` 不接受目标，所以它只结束调用方自己，不结束别的线（§6、§10、§11）。插件线不在任何名册上，工具不给它发消息，也不结束它。
 - **父线块。** 一条线的 BranchLine 在父线结束一轮、且父线在 `max(读取游标, 上次告知的头部, 开启点)` 之后有新活动时，在这条线自己身上写一个带 key 的 `<dim-branch-parent>` 块（§7.1.1、§12.1）。块只报位置，是状态而不是请求；内容仍留在读取返回的页里。
@@ -105,7 +105,7 @@
 | TimelineTree | Session | 否 | 线的生命周期：每个子分支开启输入里的身份块、`TimelineInfo.source`、一条线的结束（`branch/end` → `branch/ended`）、线进入结束后拒绝输入、恢复规则、读已结束线的历史、默认分支及其 `branch/default` 事实，以及分支目录（§14） |
 | TreeTimeline | 分支 | 是 | 把 `branch/end` 转给 TimelineTree，就像现在转 `branch/create`。对由工具调用发出的结束，它还转交关闭要等的那一轮结束 |
 | BranchTool | Session | 否 | 按动作区分的 `branch` 工具（§11）。它每次调用时取调用方那条线的 BranchLine，与 WorkspaceTools 取 FileReads 的方式相同 |
-| **BranchLine**（新） | 分支 | 是 | 一条线对自己相关各线的视图。它的角色（根、工具线、用户线或插件线）和父分支来自 `TimelineTree.info(自己的 id)`。它从自己的事实折叠出未结束的工具线和当前这一轮的状态。它写名册、空闲通知和结束通知，以及线成为默认分支或不再是默认分支时它收到的那条状态说明。名册是它自己的 key `branch:roster`，只列它开出的工具线（§7.1） |
+| **BranchLine**（新） | 分支 | 是 | 一条线对自己相关各线的视图。它的角色（根、工具线、用户线或插件线）和父分支来自 `TimelineTree.line(自己的 id)`。它从自己的事实折叠出未结束的工具线和当前这一轮的状态。它写名册、空闲通知和结束通知，以及线成为默认分支或不再是默认分支时它收到的那条状态说明。名册是它自己的 key `branch:roster`，只列它开出的工具线（§7.1） |
 
 BranchLine 注入 `B:Dispatcher`、`B:TimelineIdentity`、`B:BranchLifecycle` 和 `S:TimelineTree`，提供 `B:BranchLine`。
 
@@ -138,7 +138,7 @@ BranchLine 注入 `B:Dispatcher`、`B:TimelineIdentity`、`B:BranchLifecycle` �
   | 其他任何组合：兄弟分支、相隔两代的线 | 不行 | 不行 | `branch_not_kin` |
 
   用户开的线是像工具线一样的对话线，它落在哪一行由它所处的那条边决定：作为被开出的线，它属于第二行，那一行的开线方是用户，不是它被切出来的那条线；作为工具线的开线方，它与其他开线方一样属于第一行。已结束的工具线保留它原来的那一行，只是发消息被拒：开线方仍然读它，开线方就是这样拿到它没来得及发出的结果。已结束的插件线仍归插件那一行，没有哪条线经工具读它。`end` 不属于任何组合：`end {content}` 不接受目标，所以它永远结束调用方自己（§10、§11）。协调沿父子关系走，所以它留在开线的那条线上，默认分支移动时它不跟着动；曾经的默认分支保留它开出的工具线，并继续与它们互发消息、互读。
-- **读取。** `read {branch, after?, limit?}` 返回目标已提交历史的一页，未结束或已结束都可以，经 `TimelineTree.page` 从存储读取，呈现为条目：输入、文本、工具调用与结果、每轮结束，带 `nextCursor`；工具结果条目携带其工具在该结果上声明的效果（[工具契约 A.6](contracts/session-boundary.md#a6-工具效果)），仅当结果至少声明了一个时才存在，路径原样，命令在第 200 个字符处截断并标出截断。目标是被调用方切出来的那条线，或调用方开过的线。两个方向共用一条游标规则：
+- **读取。** `read {branch, after?, limit?}` 返回目标已提交历史的一页，未结束或已结束都可以，经 `TimelineTree.pageEnd` 从存储读取，呈现为条目：输入、文本、工具调用与结果、每轮结束，带 `nextCursor`；工具结果条目携带其工具在该结果上声明的效果（[工具契约 A.6](contracts/session-boundary.md#a6-工具效果)），仅当结果至少声明了一个时才存在，路径原样，命令在第 200 个字符处截断并标出截断。目标是被调用方切出来的那条线，或调用方开过的线。两个方向共用一条游标规则：
   - 不带 `after` 时，读取从调用方上一次成功读取该线的位置继续：最后一次返回了页的读取的 `nextCursor`。此前没有读过时，读被切出来的那条线从调用方的切点开始，读调用方开过的线从那条线的第一个事件开始。
   - 显式 `after` 从该点读取。读被切出来的那条线时，低于切点的值会抬到切点，因为切点之前的事件已经是这条线自己的历史。读自己开过的线时，值原样使用，所以 `after: 0` 会从一条线的开头重读。
   - 每次成功读取都把游标移到它的 `nextCursor`，显式 `after` 的读取也一样；以最后一次为准。游标是调用方自己那条线的事实：BranchLine 从调用方自己的 `step/tool-use` 和 `step/tool-result` 折叠得到，所以重载和压缩都能重建它。
@@ -353,7 +353,7 @@ WorkspaceTools 不变。
 
 `ancestor` 指向用自己那次结束发起连锁的线：也就是本身不带 `ancestor` 的那次结束。连锁结束的每条后代都带这条线，`source` 也从同一次结束复制，于是（source, ancestor）这对值指明一次结束操作：谁要求的，在哪条线上。自己要求结束的线有 `source`、没有 `ancestor`；已被连锁结束之前就提交了自己结束的后代，保留它自己的那对值。`branch/ended` 从这条线的 `branch/end` 复制 `source` 和 `ancestor`，并且总是写在结束的那条线自己的父分支上，取自目录。
 
-**一个通用操作。** `TimelineTree.end(id, source)` 和 `Session::end_branch(id, source)` 只检查目标：它存在、未结束、不是根、不是默认分支，也不在默认分支的祖先链上。结束根就等于关闭 Session，而结束一条线会连带结束它下面的每一条，所以默认分支整条链都受保护。这些检查都是关于目标的，不是关于调用方的。它们从不检查是谁在调用：用户、开线方和插件遇到同样的守卫，要结束默认分支，永远得先把默认分支移走。
+**一个通用操作。** `TimelineTree.end(id, source)` 和 `TimelineTree.end(id, source, final)` 只检查目标：它存在、未结束、不是根、不是默认分支，也不在默认分支的祖先链上。结束根就等于关闭 Session，而结束一条线会连带结束它下面的每一条，所以默认分支整条链都受保护。这些检查都是关于目标的，不是关于调用方的。它们从不检查是谁在调用：用户、开线方和插件遇到同样的守卫，要结束默认分支，永远得先把默认分支移走。
 
 这项检查在调用那一刻、在移动默认分支同样要拿的树锁下，从目录里读出这条链，所以移动和结束不会交错出一个规则不允许的状态。因此只有两种次序被接纳：要么结束被接纳、移动被拒绝，因为目标或它的某个祖先正在结束或已经结束；要么移动被接纳、之后对新的默认分支链上某条线的结束被拒绝。目标或它的任一祖先仍处于 `ending` 时，移动以 `branch_target_protected` 被拒绝，所以一条线不会在某个祖先的连锁已经在写它的后代时被选为默认分支。被拒绝时什么也不写。
 
@@ -611,10 +611,10 @@ WorkspaceTools 不变。
 | 模块 | 改动 | 原因 |
 | --- | --- | --- |
 | [设计规则 §2](../../architecture/rust-agent/principles.md#2-作用域的含义) | 改写：同一主体的多条线、共享事实、父子是唯一的通信和读取关系、共用交互面。关系表一行改为"只在父子之间"，读取父线已提交的事件经工具结果；Session 一行加上"结束" | 现在的文本是"平等的线，父子只记录来源"，没有通信关系 |
-| TimelineTree | 对每种来源都在 `first_input` 里写身份块。新增 `TimelineTree.end(id, source)` 和 `TimelineTree.page(id, after, limit)`。`TimelineInfo.source`，依据父分支的 `branch/create` 填写（§5）。结束流程及其守卫、线进入结束后拒绝输入、`branch/ended`、恢复规则、读已结束的线，以及默认分支：根上的 `branch/default`、它的恢复读取，和一次移动写下的那条事实。它的 `directory()` 报告未结束、结束中和已结束的线：结束中的线从工具、用户或级联写入它自己的 `branch/end` 起，到它的已结束记录被写入为止，带该事件与活头部，并带当前的 `defaultBranchId`。它的节点把这条线最新轮次结束的序号发布给它开出的线（§7.1.1）。它还送达工具结束记下的最终消息：工具结束的 `branch/end` 带着它（§10、§16），所以恢复在父线上没有带该指令推出的 id 的输入时写一条，已有则什么也不写 | 它拥有线的生命周期、开启输入，以及默认分支唯一的那条权威事实 |
+| TimelineTree | 对每种来源都在 `first_input` 里写身份块。新增 `TimelineTree.end(id, source)` 和 `TimelineTree.pageEnd(id, after, limit)`。`TimelineInfo.source`，依据父分支的 `branch/create` 填写（§5）。结束流程及其守卫、线进入结束后拒绝输入、`branch/ended`、恢复规则、读已结束的线，以及默认分支：根上的 `branch/default`、它的恢复读取，和一次移动写下的那条事实。它的 `directory()` 报告未结束、结束中和已结束的线：结束中的线从工具、用户或级联写入它自己的 `branch/end` 起，到它的已结束记录被写入为止，带该事件与活头部，并带当前的 `defaultBranchId`。它的节点把这条线最新轮次结束的序号发布给它开出的线（§7.1.1）。它还送达工具结束记下的最终消息：工具结束的 `branch/end` 带着它（§10、§16），所以恢复在父线上没有带该指令推出的 id 的输入时写一条，已有则什么也不写 | 它拥有线的生命周期、开启输入，以及默认分支唯一的那条权威事实 |
 | TreeTimeline | 消费 `branch/end`，以及由工具调用发出的结束时这条线的下一次轮次结束，并转给 TimelineTree。它把每一次 `turn/end` 报告给 TimelineTree，后者为这条线的子线发布 | 它现在就这样转 `branch/create` |
 | BranchTool | 按动作区分的工具，加上新的 BranchLine 分支部件。`read` 和 `message` 读、写调用方被切出来的那条线和它开出的工具线，共用一条游标规则。`create` 接受根和当前默认分支，其余线以 `branch_not_opener` 拒绝，然后检查 Session 上限，超过时以 `branch_limit_reached` 拒绝 | 工具的各个动作，以及一条线对自己相关各线的视图 |
-| Session 门面 | `Session::end_branch(id, source)`、`Session::default_branch(id)` 和 `Session::set_default_branch(id, source)`。已结束线的头部由 `Session::sequence` 给出；其历史在固定的头部经 `TimelineTree.page` 读取 | §17 |
+| Session 门面 | `TimelineTree.end(id, source, null)`、`TimelineTree.directory().default` 和 `TimelineTree.setDefault(id, source)`。已结束线的头部由 `Session::sequence` 给出；其历史在固定的头部经 `TimelineTree.pageEnd` 读取 | §17 |
 | App Server | `session.branch_end`（v3，用户来源，带生成的 `operation_id`；`session_execution` 打开、且连接的入口不是裸入口或守护进程 profile 未受保护时，`hello.features` 把它和其他会话方法一起列出）。`session.branch_set_default`（v3，同样的准入）。对已结束的线，`session.history` 立即返回，截到它存储的头部。`session.branches` 读树的目录并带 `defaultBranchId`（§14）。今天写死 `main` 的每个 Session 级缺省目标改读默认分支：`session.submit`、`session.stop`、`session.idle`、`session.goal.*` 和 `shell.run`，以及新建的排期任务。`session.model.update`、`session.agent.update` 和 `session.prompt.refresh` 作用于默认分支，而不是拒绝除根以外的每条线。`approval.respond` 仍用它通知里带的 `branchId`，所以已挂起的请求留在提问的那条线上。在投影只带根的连接（v1）上，省略 `branchId` 仍指向根；v2 及以后可以命名线，v3 连接的缺省调用跟随默认分支。`session.attach` 保持 `sequence` 为根的，并新增 `defaultBranch {branchId, sequence}`；目录行的 `sequence` 在两种投影里都是根的，而 `running` 与活动跟随默认分支，持久化的移动在自己的事务里刷新该活动。`session.branches` 在同一份树快照下读默认分支与目录。Collaboration 把一次请求的输入投递到的那条成员线存在请求上，空闲等待、结算和每次停止都读它；读取页曾报告它读的线，续读必须带上它，否则被拒绝；Collaboration 的 `read` 改为成员当前线的叙事后，这一条已不再存在（[Collaboration](plugins/Collaboration.md#读取成员的线)）。PromptSuggestion 把缓存的轮次、offer 和进行中的生成绑定到一条线，移动时清掉。EventHub 先回答准入、来源归属和类型，再解析缺省的目标分支。`ProductEvent::new` 在 v3 里带上新的事件种类，v1、v2 里不带 | 一个入口和三条读取路径，没有业务逻辑 |
 | dim-agent-types | 在 `EventKind` 和 v1 排除列表里加入 `branch/end`、`branch/ended`，再加入 `branch/default`，并在契约测试中登记。`BranchSource` 增加一个变体，表示用户开的线，与插件的区分开。冻结样本不变 | 核心事实（§16） |
 | 存储 | `FORMAT` 52 → 53，只升标记的升级 `(52, &[])`：不扫表、不迁移数据，所以旧 daemon 会直接拒绝这个库，而不是在第一次解码时失败。`SqliteTimelineStore` 的写线程为会话目录的最近活动缓存每个 Session 的默认分支，初值来自恢复用的同一条索引点查 | 新的事件种类和新的 `BranchSource` 变体，是 52 版 daemon 解不出的行 |
@@ -627,7 +627,7 @@ WorkspaceTools 不变。
 
 - 三种事件：`branch/end`、`branch/ended` 和 `branch/default`；
 - 一个 RPC 方法，`session.branch_set_default`；
-- 一次 TimelineTree 读和一次写，`default_branch()` 与 `set_default_branch(id, source)`；
+- 一次 TimelineTree 读和一次写，`directory().default` 与 `setDefault(id, source)`；
 - 目录回复上的 `defaultBranchId`；
 - `session.attach` 回复上的 `defaultBranch {branchId, sequence}`，与根的 `sequence` 并列，而 `session.summaries` 的条目不带它；
 - Collaboration 读取页曾报告、续读时带回的 `branchId`，已随该页面移除（[Collaboration](plugins/Collaboration.md#读取成员的线)）；
@@ -637,7 +637,7 @@ WorkspaceTools 不变。
 - 两个拒绝码，`branch_not_opener` 与 `branch_limit_reached`；
 - 一个按分支读取的接口，`session.model.get`，回答一条线在它自己已提交截止位上的已采纳配置。
 
-BranchLine 的服务只由同一插件里的工具读取。轮次结束信号是 crate 内部的，与 `TimelineTree.page`、`head` 并列：它不导出，TypeScript 绑定不变。
+BranchLine 的服务只由同一插件里的工具读取。轮次结束信号是 crate 内部的，与 `TimelineTree.pageEnd`、`head` 并列：它不导出，TypeScript 绑定不变。
 
 ## 16. 格式
 
@@ -667,12 +667,12 @@ BranchLine 的服务只由同一插件里的工具读取。轮次结束信号是
   - 由 App Server 直接读存储会绕过门面。
 - **通用能力。** 不带业务含义：
   - 线上的指令 `branch/end {source, ancestor?}`，以及父分支上的结果 `branch/ended {branch, endEvent, source, ancestor?}`；
-  - `TimelineTree.end(id, source)`、工具结束用的 `TimelineTree.end(id, source, final)`，以及 `Session::end_branch(id, source)`，它们只检查目标；最终消息在指令提交之后送达（§10）；
+  - `TimelineTree.end(id, source)`、工具结束用的 `TimelineTree.end(id, source, final)`，以及 `TimelineTree.end(id, source, null)`，它们只检查目标；最终消息在指令提交之后送达（§10）；
   - `TimelineInfo.source`，依据父分支的 `branch/create` 填写；
   - `branch/end` 提交后不再接受新输入；
   - 先结束后代；
   - 恢复时把已结束的线视为不活跃，并为没有 `branch/ended` 的 `branch/end` 补完结束；
-  - 已结束线已提交的历史在固定的头部仍可读取，经 `TimelineTree.page`。
+  - 已结束线已提交的历史在固定的头部仍可读取，经 `TimelineTree.pageEnd`。
 - **对序号、批次、中断、重载的影响。**
   - 每个事件单独一个批次：线上的 `branch/end`，以及关闭之后父分支上的 `branch/ended`。工具结束的最终消息是父线上的第二个事件，写在 `branch/end` 之后、关闭之前，带由该指令推出的 id。
   - `host` 或 `user` 来源的结束，或因祖先而结束，经 `Branch::close()` 中断这条线。
@@ -757,7 +757,7 @@ Goal 流程，放在 `crates/dim-goal/tests` 的流程测试中（§7.4）：
 
 14. `TimelineTree.end` 结束守卫允许的任一条未结束的线，不管是谁调用。例如插件部件以 `host` 来源结束一条工具线，开它的那条线就收到结束通知。它拒绝根、默认分支、默认分支的祖先、还在打开的线和已结束的线，什么也不写。
 15. 结束一条有子分支的插件线时，先结束子分支（带 `ancestor`，复制 `source`），再结束这条线。结束任何后代就是默认分支的线时，在写任何东西之前就被拒绝。
-16. `TimelineTree.list` 和 `info` 对新建和恢复的子分支返回 `source`，对根不返回。已结束的目录条目只在显示详情时读取来源。存储的目录行逐字节不变。
+16. `TimelineTree.directory` 和 `info` 对新建和恢复的子分支返回 `source`，对根不返回。已结束的目录条目只在显示详情时读取来源。存储的目录行逐字节不变。
 
 分支目录：
 
