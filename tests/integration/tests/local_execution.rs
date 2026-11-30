@@ -11,16 +11,16 @@ use dim_agent_capabilities::{
     history::HistoryRenderer,
     host::*,
     host_platform::{
-        EXEC_SHELL_CONFIG_INVALID, EXEC_SHELL_UNAVAILABLE, ExecShellRuntime, HostPlatform,
-        HostPlatformConfig, HostPlatformPlugin, OutputEncoding, ShellEdition, ShellSource,
-        ShellStatus, resolve_shell,
+        Decoder, EXEC_SHELL_CONFIG_INVALID, EXEC_SHELL_UNAVAILABLE, ExecShellRuntime, HostFacts,
+        HostPlatform, HostPlatformConfig, HostPlatformPlugin, OutputEncoding, OutputPageError,
+        ShellEdition, ShellSource, ShellStatus, resolve_shell, testing as platform_testing,
+        truncate_preview,
     },
     timeline_tree::TreeCommands,
     wait,
     workspace_tools::{
         self, WorkspaceToolsConfig,
         background::{BackgroundExec, WAKE_RESULT_TAG, WAKE_TASK_TAG, testing},
-        exec::{Decoder, truncate_preview},
     },
 };
 use dim_agent_runtime::testing::MinimalHost;
@@ -303,36 +303,41 @@ fn scratch(name: &str) -> PathBuf {
     std::fs::canonicalize(path).unwrap()
 }
 
-async fn platform(extra: &[(&str, &str)]) -> HostPlatform {
+async fn platform(extra: &[(&str, &str)]) -> HostFacts {
     let mut env: Vec<_> = std::env::vars_os().collect();
     env.retain(|(key, _)| key != "SHELL");
     env.push(("SHELL".into(), "/bin/bash".into()));
-    let mut platform = HostPlatform::current(resolve_shell(Ok(None), &env).await)
-        .unwrap()
-        .with_execution_settings(ExecutionSettingsHost::fixed(ExecutionSettings::default()));
-    platform.env.extend(
+    let mut facts = HostFacts::from_process(resolve_shell(Ok(None), &env).await).unwrap();
+    facts.execution = Some(ExecutionSettingsHost::fixed(ExecutionSettings::default()));
+    facts.env.extend(
         extra
             .iter()
             .map(|(key, value)| (OsString::from(key), OsString::from(value))),
     );
-    platform
+    facts
 }
 
 impl Harness {
-    async fn new(platform: HostPlatform, hook: Hook) -> Self {
-        Self::with_context(platform, hook, false).await
+    async fn new(facts: HostFacts, hook: Hook) -> Self {
+        Self::with_context(facts, hook, false).await
     }
     /// The same assembly with a context model and a strategy bound, so a flow
     /// test can compact (`local_support/compaction.rs`).
-    async fn new_compacting(platform: HostPlatform, hook: Hook) -> Self {
-        Self::with_context(platform, hook, true).await
+    async fn new_compacting(facts: HostFacts, hook: Hook) -> Self {
+        Self::with_context(facts, hook, true).await
     }
-    async fn with_context(mut platform: HostPlatform, hook: Hook, compacting: bool) -> Self {
+    async fn with_context(mut facts: HostFacts, hook: Hook, compacting: bool) -> Self {
         let cwd = scratch("cwd");
-        platform.home = cwd.clone();
-        platform.env.retain(|(name, _)| name != "HOME");
-        platform.env.push(("HOME".into(), cwd.as_os_str().into()));
-        Self::with_platform_context(test_platform(platform), hook, cwd, compacting).await
+        facts.home = cwd.clone();
+        facts.env.retain(|(name, _)| name != "HOME");
+        facts.env.push(("HOME".into(), cwd.as_os_str().into()));
+        Self::with_platform_context(
+            test_platform(platform_testing::platform_with(facts)),
+            hook,
+            cwd,
+            compacting,
+        )
+        .await
     }
     async fn with_platform(
         platform: impl FnOnce(&mut AgentBuilder),
@@ -604,8 +609,7 @@ async fn exec_and_external_shell_callers_use_live_shell_preferences() {
     let platform = harness.root.get::<HostPlatform>().unwrap();
     let session = harness.session().await;
 
-    let refusal = platform
-        .build_process_spec("true", &harness.cwd)
+    let refusal = platform_testing::build_process_spec(&platform, "true", &harness.cwd)
         .await
         .err()
         .unwrap();
@@ -619,13 +623,12 @@ async fn exec_and_external_shell_callers_use_live_shell_preferences() {
         )
         .unwrap();
         let command = "printf '%s' \"$0\"";
-        let (spec, shell) = platform
-            .build_process_spec(command, &harness.cwd)
+        let (spec, shell) = platform_testing::build_process_spec(&platform, command, &harness.cwd)
             .await
             .unwrap();
         assert_eq!(spec.executable, PathBuf::from(executable));
         assert_eq!(shell.executable_path, spec.executable);
-        let mut process = platform.spawn_tree(spec).unwrap();
+        let mut process = platform_testing::spawn_tree(&platform, spec).unwrap();
         let mut output = Vec::new();
         process.stdout().read_to_end(&mut output).await.unwrap();
         assert!(process.wait().await.unwrap().success());
@@ -649,8 +652,7 @@ async fn exec_and_external_shell_callers_use_live_shell_preferences() {
     std::fs::write(&config, r#"{"version":1,"executablePath":"/missing/sh"}"#).unwrap();
     let marker = harness.cwd.join("must-not-run");
     let command = "touch must-not-run";
-    let refusal = platform
-        .build_process_spec(command, &harness.cwd)
+    let refusal = platform_testing::build_process_spec(&platform, command, &harness.cwd)
         .await
         .err()
         .unwrap();
@@ -939,7 +941,7 @@ fn exit_drains_output_even_when_offload_is_slow() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_unavailable_shell_or_a_missing_execution_port_refuses_the_payload() {
-    let unavailable = HostPlatform::current(ShellStatus::Unavailable {
+    let unavailable = HostFacts::from_process(ShellStatus::Unavailable {
         code: EXEC_SHELL_UNAVAILABLE,
         reason: "Selected command shell is unavailable: /opt/zsh".into(),
     })
@@ -965,7 +967,7 @@ async fn an_unavailable_shell_or_a_missing_execution_port_refuses_the_payload() 
     session.close().await.unwrap();
     harness.shutdown().await;
 
-    let without_port = HostPlatform::current(ShellStatus::Available(ExecShellRuntime {
+    let without_port = HostFacts::from_process(ShellStatus::Available(ExecShellRuntime {
         executable_path: "/bin/sh".into(),
         edition: ShellEdition::Sh,
         source: ShellSource::Fallback,
@@ -2090,7 +2092,7 @@ async fn idle_unload_waits_for_tasks_and_a_restart_wakes_for_every_unreported_en
             .unwrap()
             .output_page("exec-lost".into(), 0, 64)
             .await,
-        Err(workspace_tools::background::OutputPageError::Unavailable)
+        Err(OutputPageError::Unavailable)
     ));
     restored.idle("main").await.unwrap();
     let mut woken: Vec<_> = notifications(&local_events(&restored).await)
@@ -3115,7 +3117,7 @@ async fn background_exec_face_answers_as_the_typed_service() {
 
     assert!(matches!(
         background.output_page(task.clone(), 0, 0).await,
-        Err(workspace_tools::background::OutputPageError::InvalidLimit)
+        Err(OutputPageError::InvalidLimit)
     ));
     let error = face_error(
         &ctx,
@@ -3214,7 +3216,7 @@ async fn background_exec_face_answers_as_the_typed_service() {
 
     assert!(matches!(
         background.output_page("no-such-task".into(), 0, 64).await,
-        Err(workspace_tools::background::OutputPageError::Unknown)
+        Err(OutputPageError::Unknown)
     ));
     let error = face_error(
         &ctx,

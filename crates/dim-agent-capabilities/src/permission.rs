@@ -325,13 +325,17 @@ impl Permission {
     ) -> Result<Decision, HostError> {
         let category = Risk::of(risk);
         let write = category == Risk::Write;
-        let home = (write || category == Risk::Read)
-            .then(|| {
-                self.ctx
-                    .get_at(&self.platform)
-                    .map(|platform| platform.home.clone())
-            })
-            .flatten();
+        let needs_home = write || category == Risk::Read;
+        let home = match (needs_home, self.ctx.get_at(&self.platform)) {
+            (true, Some(platform)) => Some(PathBuf::from(
+                platform
+                    .info()
+                    .await
+                    .map_err(|error| HostError::failed(error.to_string()))?
+                    .home,
+            )),
+            _ => None,
+        };
         let read_facts = (category == Risk::Read)
             .then(|| self.ctx.get_at(&self.facts))
             .flatten();

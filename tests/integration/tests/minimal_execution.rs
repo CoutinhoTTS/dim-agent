@@ -11,8 +11,8 @@ use dim_agent_capabilities::{
     history::HistoryRenderer,
     host::*,
     host_platform::{
-        ExecShellRuntime, HostPlatform, HostPlatformConfig, HostPlatformPlugin, OutputEncoding,
-        ShellEdition, ShellSource, ShellStatus, resolve_shell,
+        ExecShellRuntime, HostFacts, HostPlatform, HostPlatformConfig, HostPlatformPlugin,
+        OutputEncoding, ShellEdition, ShellSource, ShellStatus, resolve_shell, testing,
     },
     model_provider::ModelProviderPlugin,
     permission::{CommandRules, NoCommandRules},
@@ -151,19 +151,18 @@ fn scratch(name: &str) -> PathBuf {
     std::fs::canonicalize(path).unwrap()
 }
 
-async fn platform(extra: &[(&str, &str)]) -> HostPlatform {
+async fn platform(extra: &[(&str, &str)]) -> HostFacts {
     let mut env: Vec<_> = std::env::vars_os().collect();
     env.retain(|(key, _)| key != "SHELL");
     env.push(("SHELL".into(), "/bin/bash".into()));
-    let mut platform = HostPlatform::current(resolve_shell(Ok(None), &env).await)
-        .unwrap()
-        .with_execution_settings(ExecutionSettingsHost::fixed(ExecutionSettings::default()));
-    platform.env.extend(
+    let mut facts = HostFacts::from_process(resolve_shell(Ok(None), &env).await).unwrap();
+    facts.execution = Some(ExecutionSettingsHost::fixed(ExecutionSettings::default()));
+    facts.env.extend(
         extra
             .iter()
             .map(|(key, value)| (OsString::from(key), OsString::from(value))),
     );
-    platform
+    facts
 }
 
 struct Harness {
@@ -176,22 +175,26 @@ struct Harness {
 }
 
 impl Harness {
-    async fn new(platform: HostPlatform) -> Self {
-        Self::with_context(platform, false).await
+    async fn new(facts: HostFacts) -> Self {
+        Self::with_context(facts, false).await
     }
     /// The same assembly with a context model and a strategy bound, so a flow
     /// test can compact (`local_support/compaction.rs`).
-    async fn new_compacting(platform: HostPlatform) -> Self {
-        Self::with_context(platform, true).await
+    async fn new_compacting(facts: HostFacts) -> Self {
+        Self::with_context(facts, true).await
     }
-    async fn with_context(mut platform: HostPlatform, compacting: bool) -> Self {
+    async fn with_context(mut facts: HostFacts, compacting: bool) -> Self {
         let home = scratch("home");
-        platform.home = home.clone();
+        facts.home = home.clone();
         let cwd = scratch("cwd");
-        platform.env.retain(|(name, _)| name != "HOME");
-        platform.env.push(("HOME".into(), cwd.as_os_str().into()));
-        let mut harness =
-            Self::with_platform_context(test_platform(platform), cwd, compacting).await;
+        facts.env.retain(|(name, _)| name != "HOME");
+        facts.env.push(("HOME".into(), cwd.as_os_str().into()));
+        let mut harness = Self::with_platform_context(
+            test_platform(testing::platform_with(facts)),
+            cwd,
+            compacting,
+        )
+        .await;
         harness.owned_dirs.push(home);
         harness
     }
@@ -1277,7 +1280,7 @@ done
     harness.shutdown().await;
 }
 
-fn zsh_platform() -> Option<HostPlatform> {
+fn zsh_platform() -> Option<HostFacts> {
     let zsh = "/bin/zsh";
     if !Path::new(zsh).is_file() {
         return None;
@@ -1288,11 +1291,9 @@ fn zsh_platform() -> Option<HostPlatform> {
         source: ShellSource::Fallback,
         output_encoding: OutputEncoding::Utf8,
     };
-    Some(
-        HostPlatform::current(ShellStatus::Available(runtime))
-            .unwrap()
-            .with_execution_settings(ExecutionSettingsHost::fixed(ExecutionSettings::default())),
-    )
+    let mut facts = HostFacts::from_process(ShellStatus::Available(runtime)).unwrap();
+    facts.execution = Some(ExecutionSettingsHost::fixed(ExecutionSettings::default()));
+    Some(facts)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

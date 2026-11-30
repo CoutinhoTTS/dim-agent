@@ -20,7 +20,7 @@ pub use pending::call_positions;
 
 use crate::{
     host::{HostError, HostFuture, SessionFiles, ToolDriver, ToolExecutionContext, ToolHost},
-    host_platform::HostPlatform,
+    host_platform::{HostInfo, HostPlatform, OutputPageError},
     methods::{Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, params, reply},
     timeline_tree::TreeCommands,
     tool_registry::ToolConcurrency,
@@ -146,6 +146,7 @@ pub(crate) struct WorkspaceTools {
     ctx: Ctx,
     facts: Key<crate::file_access::FileAccessFacts>,
     platform: Arc<HostPlatform>,
+    host: HostInfo,
     cwd: PathBuf,
     output_dir: PathBuf,
     /// SessionStore's output ownership (ADR 013); absent in hosts without
@@ -261,7 +262,7 @@ impl WorkspaceTools {
 impl ToolDriver for WorkspaceTools {
     fn definitions(&self) -> Vec<ToolDefinition> {
         let mut definitions = FileTools::definitions();
-        definitions.push(exec::definition_for(&self.platform));
+        definitions.push(exec::definition_for(&self.host));
         definitions.push(exec::stop_definition());
         definitions
     }
@@ -380,6 +381,10 @@ impl DynPlugin for WorkspaceToolsPlugin {
                 )));
             }
             let platform = ctx.require_at(&self.platform)?;
+            let host = platform
+                .info()
+                .await
+                .map_err(|error| rutis::Error::msg(error.to_string()))?;
             let config = Arc::new(
                 ctx.require_at(&self.session_config)?
                     .describe()
@@ -395,11 +400,10 @@ impl DynPlugin for WorkspaceToolsPlugin {
             let output_dir = self.config.output_root.join(identity.session_id());
             // A configured boundary is the file tools' home too: `~`
             // resolves against it, never against the platform home.
-            let home = self
-                .config
-                .boundary
-                .as_ref()
-                .map_or(platform.home.clone(), |boundary| boundary.home.clone());
+            let home = self.config.boundary.as_ref().map_or_else(
+                || PathBuf::from(&host.home),
+                |boundary| boundary.home.clone(),
+            );
             let tools = Arc::new(WorkspaceTools {
                 ctx: ctx.clone(),
                 facts: self.facts.clone(),
@@ -416,6 +420,7 @@ impl DynPlugin for WorkspaceToolsPlugin {
                 member: config.collaboration_role == CollaborationRole::Member,
                 cwd,
                 platform,
+                host,
                 tree,
                 lifecycle: CancellationToken::new(),
                 calls: TaskTracker::new(),
@@ -535,21 +540,21 @@ impl DynPlugin for WorkspaceToolsPlugin {
                                 .output_page(task_id, cursor.unwrap_or(0), limit)
                                 .await
                                 .map_err(|error| match error {
-                                    background::OutputPageError::Unknown => RpcError::app(
+                                    OutputPageError::Unknown => RpcError::app(
                                         -32000,
                                         "exec_task_unknown",
                                         "No such task is known on this branch",
                                     ),
-                                    background::OutputPageError::Unavailable => RpcError::app(
+                                    OutputPageError::Unavailable => RpcError::app(
                                         -32000,
                                         "exec_output_unavailable",
                                         "The task's output file is no longer available; it was removed or its Session was deleted",
                                     ),
-                                    background::OutputPageError::Closed => RpcError::reloading(),
-                                    background::OutputPageError::InvalidLimit => {
+                                    OutputPageError::Closed => RpcError::reloading(),
+                                    OutputPageError::InvalidLimit => {
                                         RpcError::invalid("limit must be at least 1")
                                     }
-                                    background::OutputPageError::Read(error) => error.into(),
+                                    OutputPageError::Read(error) => error.into(),
                                 })?;
                             return reply(page);
                         }

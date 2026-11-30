@@ -56,7 +56,7 @@ struct Turn {
     id: String,
     /// `turn/start` was dispatched; before that the turn only guards
     /// against a second start and is not published as running.
-    open: bool,
+    opened_at: Option<u64>,
     request: Option<Request>,
     ending: bool,
     interrupted: Option<String>,
@@ -157,10 +157,10 @@ pub struct AgentLoop {
 }
 impl AgentLoop {
     fn publish(&self, slot: &Option<Turn>) {
-        let open = slot.as_ref().filter(|turn| turn.open);
+        let open = slot.as_ref().filter(|turn| turn.opened_at.is_some());
         let phase = match slot {
             Some(turn) if turn.interrupted.is_some() => LoopPhase::Stopping,
-            Some(turn) if turn.open => LoopPhase::Running,
+            Some(turn) if turn.opened_at.is_some() => LoopPhase::Running,
             _ => LoopPhase::Idle,
         };
         self.observable.set(LoopSnapshot {
@@ -234,7 +234,7 @@ impl AgentLoop {
         let id = uuid::Uuid::new_v4().to_string();
         *slot = Some(Turn {
             id: id.clone(),
-            open: false,
+            opened_at: None,
             request: None,
             ending: false,
             interrupted: None,
@@ -538,7 +538,7 @@ impl AgentLoop {
     /// it already received model output; a tool batch carries the input with
     /// its results (ADR agent-029 decision 5).
     fn steer(&self, turn: &mut Turn) {
-        if !turn.open
+        if turn.opened_at.is_none()
             || turn.ending
             || turn.interrupted.is_some()
             || turn.failed.is_some()
@@ -937,7 +937,11 @@ impl AgentLoop {
             if kind == "turn/start" {
                 restored = Some(Turn {
                     id,
-                    open: true,
+                    opened_at: Some(
+                        sequence
+                            .as_u64()
+                            .expect("turn sequences are unsigned integers"),
+                    ),
                     request: None,
                     ending: false,
                     interrupted: None,
@@ -1199,6 +1203,7 @@ impl AgentLoop {
     fn start_preparation(
         self: &Arc<Self>,
         through: u64,
+        turn_start: u64,
         turn_id: String,
         request_id: String,
         recovery: Option<ContextPrepareData>,
@@ -1277,8 +1282,17 @@ impl AgentLoop {
                         settings
                     }
                 };
-                settings.metadata.get_or_insert_default().session_id =
-                    Some(owner.session_id.clone());
+                let metadata = settings.metadata.get_or_insert_default();
+                metadata.session_id = Some(owner.session_id.clone());
+                let current = entries.iter().rposition(|entry| {
+                    entry.operator && entry.position.branch_id == owner.branch
+                        && entry.position.sequence >= turn_start
+                });
+                let operator = match current {
+                    Some(index) => Some(history.len() - entries.len() + index),
+                    None => streamed.pinned_operator(&owner.timeline, through, &turn_id).await?,
+                };
+                metadata.turn_input = Some(TurnInput::from(operator));
                 Ok((ContextPrepareData {
                     turn_id: turn_id.clone(),
                     request_id: request_id.clone(),
@@ -1452,7 +1466,7 @@ impl AgentLoop {
                         turn.id == data.turn_id && turn.request.is_none() && !turn.ending
                     })
                     .ok_or_else(|| AgentError::fault("Loop", "invalid turn/start"))?;
-                turn.open = true;
+                turn.opened_at = Some(event.sequence);
                 let result = self.next_model(turn, None, None, event.sequence);
                 self.publish(&slot);
                 return result;
@@ -1545,7 +1559,7 @@ impl AgentLoop {
                     return Ok(());
                 }
                 return match slot.as_mut() {
-                    Some(turn) if turn.open && !turn.ending => {
+                    Some(turn) if turn.opened_at.is_some() && !turn.ending => {
                         let deferred = turn.deferred.take();
                         self.next_model(turn, None, deferred, event.sequence)
                     }
@@ -1612,6 +1626,7 @@ impl AgentLoop {
                 }
                 request.preparation = Some(self.start_preparation(
                     event.sequence,
+                    turn.opened_at.expect("only open turns prepare requests"),
                     turn.id.clone(),
                     request.id.clone(),
                     request.source.clone(),
