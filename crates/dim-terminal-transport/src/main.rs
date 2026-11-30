@@ -41,8 +41,8 @@ async fn run() -> Result<(), Error> {
     let mut args = std::env::args_os().skip(1);
     let mode = args.next().ok_or("missing terminal transport role")?;
     let target = PathBuf::from(args.next().ok_or("missing endpoint")?);
-    if mode == "discover" || mode == "announce" {
-        return discovery(&target, if mode == "discover" { Some(args) } else { None }).await;
+    if mode == "discover" || mode == "announce" || mode == "link" {
+        return run_rows(&target, &mode, args).await;
     }
     let root = Ctx::root()?;
     let serving = mode == "serve";
@@ -97,35 +97,37 @@ async fn run() -> Result<(), Error> {
     Ok(())
 }
 
-async fn discovery(
+async fn run_rows(
     path: &std::path::Path,
-    services: Option<impl Iterator<Item = std::ffi::OsString>>,
+    mode: &std::ffi::OsStr,
+    services: impl Iterator<Item = std::ffi::OsString>,
 ) -> Result<(), Error> {
     use rutis_host::{config::HostConfig, host::Host};
     let config = HostConfig::read(path)?;
     let host = Host::start(&config).await?;
     let run = async {
         host.start_rows(config.rows()).await?;
-        match services {
-            None => std::future::pending::<()>().await,
-            Some(names) => {
-                #[derive(serde::Deserialize, serde::Serialize)]
-                struct Snapshot {
-                    candidates: Vec<serde_json::Value>,
-                }
-                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-                let mut candidates = Vec::new();
-                for name in names {
-                    let name = name.to_str().ok_or("invalid discovery service")?;
-                    if host.service(name).is_some() {
-                        let snapshot: Snapshot =
-                            rutis_bridge::session::call_service(&host.root(), name, "snapshot", ())
-                                .await?;
-                        candidates.extend(snapshot.candidates);
-                    }
-                }
-                println!("{}", serde_json::to_string(&candidates)?);
+        if mode == "link" {
+            report_link(&host).await?;
+        } else if mode == "announce" {
+            std::future::pending::<()>().await;
+        } else {
+            #[derive(serde::Deserialize, serde::Serialize)]
+            struct Snapshot {
+                candidates: Vec<serde_json::Value>,
             }
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            let mut candidates = Vec::new();
+            for name in services {
+                let name = name.to_str().ok_or("invalid discovery service")?;
+                if host.service(name).is_some() {
+                    let snapshot: Snapshot =
+                        rutis_bridge::session::call_service(&host.root(), name, "snapshot", ())
+                            .await?;
+                    candidates.extend(snapshot.candidates);
+                }
+            }
+            println!("{}", serde_json::to_string(&candidates)?);
         }
         Ok::<_, Error>(())
     };
@@ -137,4 +139,47 @@ async fn discovery(
     let result = tokio::select! { r=run=>r, _=ended=>Ok(()) };
     host.root().shutdown().await?;
     result
+}
+
+async fn report_link(host: &rutis_host::host::Host) -> Result<(), Error> {
+    #[derive(serde::Deserialize, serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct LinkStatus {
+        cursor: String,
+        phase: String,
+        #[serde(default)]
+        local_address: String,
+        #[serde(default)]
+        last_error: String,
+    }
+
+    let root = host.root();
+    let service = "lanControl";
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while host.service(service).is_none() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await?;
+    let mut status: LinkStatus =
+        rutis_bridge::session::call_service(&root, service, "status", ()).await?;
+    let mut reported = false;
+    loop {
+        match status.phase.as_str() {
+            "listening" | "connected" if !reported => {
+                println!("{}", serde_json::to_string(&status)?);
+                reported = true;
+            }
+            "failed" => {
+                if !reported {
+                    println!("{}", serde_json::to_string(&status)?);
+                }
+                return Err(status.last_error.into());
+            }
+            _ => {}
+        }
+        status =
+            rutis_bridge::session::call_service(&root, service, "waitForChange", (status.cursor,))
+                .await?;
+    }
 }

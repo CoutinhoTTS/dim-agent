@@ -12,18 +12,9 @@
 
 本文件不涉及 App Server 的业务方法与会话目录（#2275/#2276 拥有）。#2369 的受限执行端不使用共享行；若将来复用这套传输，限制范围由该设计自己定义。
 
-## 2. 现状
+## 2. 构建与运行
 
-| 事实 | 位置 |
-| --- | --- |
-| 共享进程能以 rutis 宿主运行，已注册 `mdns.Plugin`、`tcp.Dial`、`tcp.Listen`；mDNS 发现就走这条路 | `runtime/native-sharing/main.go:44`、`discovery.go` |
-| 但 `serve` 自己 `net.Listen` + 自己 TLS + 自己校验 secret，`link/tcp` 只用了分帧 | `server.go:117`、`link.go:62` |
-| `tunnel` 自己拨号，不挂 `link-tcp-dial` | `client.go:231` |
-| 没有 `rutis/sessions` 的提供者，`link-*-listen` 行没有消费者 | 同文件 |
-| `status` 是平铺地址；发现只走局域网 mDNS，跳过点对点网卡 | `server.go:21`、`discovery.go:61` |
-| Token = `DIM1-` + base32(20B pin) + `-` + base32(24B secret)，77 字符 | `identity.go:49` |
-
-Tailscale 目前能连，只是因为监听在所有网卡上、tailnet IP 恰好是其中一块。
+共享程序及其随包发布的宿主和链路见[构建环境](../architecture/build.md)。已交付的用户流程见[原生共享排期](https://github.com/arcships/dim/issues/2356#issuecomment-7277567276)。
 
 ## 3. 产品设计
 
@@ -119,7 +110,7 @@ dim-sharing（本机共享进程）
 | 这是哪台 Dim | Dim 提供预期指纹，各链路按 §4.2 验证 | LAN 由拨号行在 TLS 握手时验证实例公钥 |
 | 有没有授权 | Dim | token secret；决定能不能注册，重置即全部失效 |
 | 身份材料 | Dim | 实例密钥、服务器证书、客户端证书 CA；运行时注入链路配置 |
-| 业务流复用 | Dim | `tcp.Open` |
+| 业务流复用 | Dim 的终端服务 | 每条已授权的连接拥有自己的终端会话，流随该会话关闭 |
 
 ### 4.4 连接方式的准入规则
 
@@ -198,6 +189,8 @@ Token 例外地保留在 `status` 里，因为本机面板要显示和照抄它�
 | `devices.json`（仅本机） | 客户端凭据（token、客户端证书与私钥）、每台设备的入口与上次成功的方式 | 同上；不进日志 |
 | 界面 | 每种方式的配置页由插件 schema 驱动；不可用时显示原因与修复建议 | 只读公开配置 |
 
+TCP 行从私有工作目录读取本次监听所用的证书和密钥文件；行停止时删除这些副本。
+
 服务端材料不是客户端凭据，但同样只在私有存储里：`sharing.json` 中的私钥不会被 `status`、发现结果或任何对端可见的输出带出。
 
 ## 6. 生命周期
@@ -226,7 +219,7 @@ Token 是 Dim 层的凭据，由两部分组成：
 - 共享进程改为宿主 + 行：`serve` 不再自己开 socket，`tunnel` 不再自己拨号（[#2367](https://github.com/arcships/dim/issues/2367)）。
 - Tailscale 通过 `link-tailscale` 建立加密连接并执行节点准入，Dim 在连接上验证实例签名。
 - 局域网通过 `link/tcp` 校验首次连接的服务端身份并注册客户端证书，后续使用双向 mTLS（[rutis-network#48](https://github.com/arcships/rutis-network/issues/48)）。
-- 业务协议不变（仍是 NDJSON 与 `tcp.Open` 的流）；`native-sharing` 与 `dimcode` 同版本发布。
+- 终端服务在已授权的 rutis 会话上转发 App Server 的 NDJSON。共享端和客户端的原生程序随同版 Dim 发布。
 
 ## 9. 验收
 

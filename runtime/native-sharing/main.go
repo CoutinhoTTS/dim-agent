@@ -42,12 +42,15 @@ func main() {
 }
 func run(ctx context.Context, args []string) error {
 	if len(args) > 0 && args[0] != "--home" {
-		return advanced.ServeArgs(args, mdns.Plugin, tcp.Dial, tcp.Listen)
+		return advanced.ServeArgs(args, mdns.Plugin, tcp.Dial, tcp.Listen, terminalSessionRow)
 	}
 	if len(args) < 3 {
 		return errors.New("usage: dim-sharing --home DIR status|enable|disable|rename NAME|reset|discover|connect ADDRESS [--pair] [--no-remember] [-- CLI_ARGS...]")
 	}
-	dir := filepath.Join(args[1], "sharing")
+	dir, err := filepath.Abs(filepath.Join(args[1], "sharing"))
+	if err != nil {
+		return err
+	}
 	op := args[2]
 	rest := args[3:]
 	if err := os.MkdirAll(dir, 0700); err != nil {
