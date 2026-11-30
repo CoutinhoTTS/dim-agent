@@ -170,16 +170,16 @@ Proposed target operations: [Session and branch operations](contracts/runtime-ow
 
 | 名字 | scope | provider | reason | 动作 |
 | --- | --- | --- | --- | --- |
-| `agentLoop` | branch | Loop | hot-path | 待迁移；按 #1292 定义操作面 |
+| `agentLoop` | branch | Loop | hot-path | 已提供 `compactCommand` 数据操作；其余方法待按 #1292 迁移 |
 | `loopState` | branch | Loop | hot-path | 待迁移；按 #1292 定义操作面 |
-| `prompt` | branch | Prompt | hot-path | 待迁移；按 #1292 定义操作面 |
-| `contextPreparation` | branch | ContextPreparation | hot-path | 待迁移；按 #1292 定义操作面 |
+| `prompt` | branch | Prompt | hot-path | 已提供 `adoptSources` 数据操作；其余方法待按 #1292 迁移 |
+| `contextPreparation` | branch | ContextPreparation | hot-path | 已提供 `usageNow` 数据操作；owner 标 `owner-api`，其余方法待按 #2027-B 迁移 |
 | `contextUsage` | branch | ContextUsage | hot-path | 本地请求计数器、请求引用与按序统计；`session.context.usage` 是 App Server RPC。按 #1292 确认是否需要独立插件操作。 |
 | `toolBinding` | branch | ToolBinding | hot-path | 待迁移；按 #1292 定义操作面 |
 | `toolExecutor` | branch | ToolExecutor | hot-path | 待迁移；按 #1292 定义操作面 |
 | `configurationPublisher` | branch | ContextPreparation | hot-path | 待迁移；按 #1292 定义操作面 |
 | `configureControl` | branch | Prompt | hot-path | 待迁移；按 #1292 定义操作面 |
-| `fileReads` | branch | FileReads | hot-path | 待迁移；按 #1292 定义操作面 |
+| `fileReads` | branch | FileReads | hot-path | 已提供 `establishedAt`/`binding`/`setBinding`/`writeBinding`；其余方法待按 #1292 迁移 |
 | `historyRenderer` | session | SessionScope | hot-path | 待迁移；按 #1292 定义操作面 |
 | `contextModelHost` | session | SessionScope | hot-path | 待迁移；按 #1292 定义操作面 |
 | `prepareModelHost` | session | PrepareModelHost | hot-path | 待迁移；按 #1292 定义操作面 |
