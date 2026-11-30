@@ -2801,11 +2801,12 @@ impl App {
         }
     }
 
-    /// A preparing attachment draft and a palette-stashed draft would collide
-    /// in the single composer the switch restores; keep both by refusing the
-    /// switch until one is settled.
+    /// A palette-stashed draft plus a composer draft, or a preparation that
+    /// would restore into it, would collide in the single composer the switch
+    /// restores; keep both by refusing the switch until one is settled.
     fn switch_would_strand_drafts(&self) -> bool {
-        self.preparing_draft.is_some() && self.palette_stash.is_some()
+        self.palette_stash.is_some()
+            && (self.composer.has_draft() || self.preparing_draft.is_some())
     }
 
     fn retain_preparing_draft(&mut self) {
@@ -22687,6 +22688,7 @@ mod tests {
     #[test]
     fn a_preparing_draft_and_a_palette_draft_block_a_switch() {
         let (mut app, _sent, _home) = session_with_queue(false, &[]);
+        app.session_id = "s1".into();
         app.composer.set_draft("second draft");
         app.palette_stash = app.composer.take_draft();
         assert!(!app.switch_would_strand_drafts());
@@ -22696,6 +22698,27 @@ mod tests {
             session: Origin::Session(app.session_id.clone()),
             cancel: tokio_util::sync::CancellationToken::new(),
         });
+        assert!(app.switch_would_strand_drafts());
+        let session = app.session_id.clone();
+        let line = app.target_line();
+        let parts = vec![DraftPart::Text("first draft".into())];
+        app.preparing_draft.as_mut().unwrap().cancel.cancel();
+        app.apply(Update::RemoteDraftPrepared {
+            session,
+            line,
+            mode: SubmitMode::Queue,
+            parts: parts.clone(),
+            error: None,
+        });
+        assert!(app.preparing_draft.is_none());
+        assert!(
+            app.composer.text().contains("first draft"),
+            "composer after settle: {:?}, retained: {:?}, notices: {:?}",
+            app.composer.text(),
+            app.retained_uploads.len(),
+            app.notices
+        );
+        assert!(app.palette_stash.is_some());
         assert!(app.switch_would_strand_drafts());
     }
 
