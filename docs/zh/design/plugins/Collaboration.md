@@ -33,7 +33,7 @@ leader 的 `agent` request schema 要求新生成的调用带有字符串 `title
 
 **message 的模式。** 不带 `mode` 的 `agent` message 是 `steer`：它在接收方的下一个边界被消费，接收方空闲时会启动一轮（[输入模式](../contracts/session-access.md)）。此前默认是 `append`，要等接收方的下一轮。message 承载的是接收方应立即处理的信息，所以默认唤醒接收方；可以等的上下文仍可用 `append`。message 不发起任务：它启动的一轮不写 `collaboration/result`，新的工作走 `request`。已存储的 `collaboration/message` 事件总是带着自己的模式，所以这项变更只影响省略模式的新调用。
 
-**leader 关于起名、tools 与 systemPrompt 的 policy 句。** 起名句与 systemPrompt 句沿用上一代 TypeScript 产品的做法：在那里，用人名给成员起名受到用户欢迎；不要求角色提示，是因为模型写出的角色提示常常没有帮助。tools 句的理由在 [§「request 与 message 的默认值」](#request-与-message-的默认值)：省略工具清单时挂载全集，leader 很少知道一项任务需要哪些工具，猜出来的列表会丢掉写错的名字。三句最初都写成偏好（「works well」「usually」）。偏好不会改变模型自己的默认做法；就起名而言，默认做法是用角色给成员起名。现在三句直接陈述要求，理由留在本节。对其中任一句的改动按 [model-prompts §8.1](../model-prompts.md#81-规则) 评判。维护者接受了本次候选而不做该对照（[PR #2386](https://github.com/arcships/dim/pull/2386)）：三句陈述的是同样的三条规则，改动在于陈述这些规则的语气。
+**leader 关于起名、tools 与 systemPrompt 的 policy 句。** 起名句与 systemPrompt 句沿用上一代 TypeScript 产品的做法：在那里，用人名给成员起名受到用户欢迎；不要求角色提示，是因为模型写出的角色提示常常没有帮助。tools 句的理由在 [§「request 与 message 的默认值」](#request-与-message-的默认值)：省略工具清单时挂载全集，leader 很少知道一项任务需要哪些工具，猜出来的列表会丢掉写错的名字。三句最初都写成偏好（「works well」「usually」）。偏好不会改变模型自己的默认做法；就起名而言，默认做法是用角色给成员起名。现在三句直接陈述要求，理由留在本节。对其中任一句的改动按 [model-prompts §8.1](../model-prompts.md#81-规则) 评判。
 
 ### 读取成员的线
 
