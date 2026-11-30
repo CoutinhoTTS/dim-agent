@@ -362,6 +362,7 @@ pub(super) async fn userinfo(
     Ok(Identity {
         issuer: tokens.str("issuer").to_owned(),
         subject: text(body.get("sub"), ManagedError::InvalidResponse)?,
+        uid: label("uid"),
         email: label("email"),
         name: label("name"),
     })
