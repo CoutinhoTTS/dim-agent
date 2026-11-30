@@ -37,7 +37,6 @@ pub trait SessionTreeExt {
     fn complete_directory(&self) -> BranchDirectory;
     fn default_and_directory(&self) -> (String, Vec<BranchDirectoryEntry>);
     fn default_branch(&self) -> Result<String>;
-    fn ended_head(&self, line: &str) -> Option<u64>;
     fn end_branch(&self, line: &str, source: BranchSource) -> BoxFuture<'_, Result<()>>;
     fn set_default_branch(
         &self,
@@ -98,14 +97,6 @@ impl SessionTreeExt for Session {
     fn default_branch(&self) -> Result<String> {
         Ok(self.complete_directory().default)
     }
-    fn ended_head(&self, line: &str) -> Option<u64> {
-        tree(self)
-            .ok()?
-            .line(line.to_owned())
-            .ok()
-            .filter(|entry| entry.state == BranchDirectoryState::Ended)
-            .map(|entry| entry.head)
-    }
     fn end_branch(&self, line: &str, source: BranchSource) -> BoxFuture<'_, Result<()>> {
         let line = line.to_owned();
         Box::pin(async move { tree(self)?.end(line, source, None).await })
@@ -117,5 +108,145 @@ impl SessionTreeExt for Session {
     ) -> BoxFuture<'_, Result<String>> {
         let line = line.to_owned();
         Box::pin(async move { tree(self)?.set_default(line, source).await })
+    }
+}
+
+/// The tree's operations under the names the flow tests read them by.
+pub trait TreeTestExt {
+    fn query(
+        &self,
+        line: String,
+        query: dim_agent_runtime::TimelineQuery,
+    ) -> BoxFuture<'_, Result<dim_agent_runtime::TimelineQueryReply>>;
+    fn page(
+        &self,
+        line: String,
+        after: u64,
+        limit: usize,
+        through: u64,
+    ) -> BoxFuture<'_, Result<Vec<std::sync::Arc<dim_agent_types::AgentEvent>>>>;
+    fn end_with_final(
+        &self,
+        line: String,
+        source: BranchSource,
+        final_message: Option<String>,
+    ) -> BoxFuture<'_, Result<()>>;
+    fn list(&self) -> Vec<TimelineInfo>;
+    fn info(&self, line: String) -> Result<TimelineInfo>;
+    fn head(&self, line: &str) -> Option<u64>;
+    fn default_branch(&self) -> Result<String>;
+    fn set_default_branch(
+        &self,
+        line: String,
+        source: BranchSource,
+    ) -> BoxFuture<'_, Result<String>>;
+    fn open_line(
+        &self,
+        parent: String,
+        at: u64,
+        options: BranchOptions,
+        cancelled: std::sync::Arc<
+            dyn Fn() -> BoxFuture<'static, std::result::Result<(), rutis::Error>> + Send + Sync,
+        >,
+    ) -> BoxFuture<'_, Result<String>>;
+    fn end(&self, line: String, source: BranchSource) -> BoxFuture<'_, Result<()>>;
+}
+
+impl TreeTestExt for TimelineTree {
+    fn query(
+        &self,
+        line: String,
+        query: dim_agent_runtime::TimelineQuery,
+    ) -> BoxFuture<'_, Result<dim_agent_runtime::TimelineQueryReply>> {
+        Box::pin(async move { self.read(line, query).await })
+    }
+    fn page(
+        &self,
+        line: String,
+        after: u64,
+        limit: usize,
+        through: u64,
+    ) -> BoxFuture<'_, Result<Vec<std::sync::Arc<dim_agent_types::AgentEvent>>>> {
+        Box::pin(async move {
+            let query = dim_agent_runtime::TimelineQuery {
+                scope: dim_agent_runtime::TimelineQueryScope::Branch,
+                from: Some(dim_agent_types::TimelinePosition {
+                    branch_id: line.clone(),
+                    sequence: after.saturating_add(1),
+                }),
+                through: Some(through),
+                include_publishing: false,
+                query: dim_agent_runtime::QuerySpec {
+                    filter: None,
+                    select: dim_agent_runtime::QuerySelect::Events,
+                    group_by: vec![],
+                    pick: None,
+                    order_by: vec![],
+                },
+                page: Some(dim_agent_runtime::QueryPage {
+                    limit: std::num::NonZeroU64::new(limit as u64)
+                        .unwrap_or(std::num::NonZeroU64::MIN),
+                    after: None,
+                }),
+            };
+            let reply = self.read(line, query).await?;
+            let dim_agent_runtime::QueryOutput::Events { events } = reply.result else {
+                unreachable!("an event read answers events")
+            };
+            Ok(events.into_iter().map(|row| row.event).collect())
+        })
+    }
+    fn end_with_final(
+        &self,
+        line: String,
+        source: BranchSource,
+        final_message: Option<String>,
+    ) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move { TimelineTree::end(self, line, source, final_message).await })
+    }
+    fn list(&self) -> Vec<TimelineInfo> {
+        self.directory().lines.into_iter().map(|e| e.info).collect()
+    }
+    fn info(&self, line: String) -> Result<TimelineInfo> {
+        Ok(self.line(line)?.info)
+    }
+    fn head(&self, line: &str) -> Option<u64> {
+        self.line(line.to_owned()).ok().map(|entry| entry.head)
+    }
+    fn default_branch(&self) -> Result<String> {
+        Ok(self.directory().default)
+    }
+    fn set_default_branch(
+        &self,
+        line: String,
+        source: BranchSource,
+    ) -> BoxFuture<'_, Result<String>> {
+        Box::pin(async move { TimelineTree::set_default(self, line, source).await })
+    }
+    fn open_line(
+        &self,
+        parent: String,
+        at: u64,
+        options: BranchOptions,
+        cancelled: std::sync::Arc<
+            dyn Fn() -> BoxFuture<'static, std::result::Result<(), rutis::Error>> + Send + Sync,
+        >,
+    ) -> BoxFuture<'_, Result<String>> {
+        Box::pin(async move {
+            TimelineTree::create(
+                self,
+                CreateLine {
+                    parent,
+                    at,
+                    options,
+                    open: None,
+                },
+                cancelled,
+            )
+            .await
+        })
+    }
+    fn end(&self, line: String, source: BranchSource) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move { TimelineTree::end(self, line, source, None).await })
     }
 }

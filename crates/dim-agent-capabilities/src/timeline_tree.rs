@@ -2,7 +2,7 @@ pub mod read;
 #[cfg(feature = "testing")]
 mod testing_ext;
 #[cfg(feature = "testing")]
-pub use testing_ext::{SessionTreeExt, tree as session_tree};
+pub use testing_ext::{SessionTreeExt, TreeTestExt, tree as session_tree};
 
 use crate::{
     host::{HostError, HostFuture, ToolExecutionContext},
