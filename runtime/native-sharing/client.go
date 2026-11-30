@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -94,14 +95,11 @@ func connect(ctx context.Context, dir, address string, saveToken, fresh bool, ar
 		}
 		confirmed = request.Identity
 	}
-	tmp, err := os.MkdirTemp("", "dim-link-")
-	if err != nil {
+	tmp := filepath.Join(os.TempDir(), "dim-link-"+rand.Text()[:12])
+	if err := mkdirPrivate(tmp); err != nil {
 		return err
 	}
 	defer os.RemoveAll(tmp)
-	if err = secureDirectory(tmp); err != nil {
-		return err
-	}
 	endpoint := filepath.Join(tmp, "rpc.sock")
 	if runtime.GOOS == "windows" {
 		suffix, err := randomBytes(24)

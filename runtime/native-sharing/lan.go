@@ -62,6 +62,29 @@ type rowStatus struct {
 	LastError    string `json:"lastError"`
 }
 
+func (h *linkHost) active(ctx context.Context) error {
+	select {
+	case <-h.done:
+		return errors.Join(net.ErrClosed, h.err)
+	default:
+		return ctx.Err()
+	}
+}
+
+func (h *linkHost) waitForTerminal(ctx context.Context, dir string) (targetInfo, error) {
+	if err := h.active(ctx); err != nil {
+		return targetInfo{}, err
+	}
+	if err := h.waitFile(ctx, filepath.Join(dir, "ready"), nil); err != nil {
+		return targetInfo{}, err
+	}
+	var info targetInfo
+	if err := load(filepath.Join(dir, "target.json"), &info); err != nil {
+		return targetInfo{}, err
+	}
+	return info, h.active(ctx)
+}
+
 func (h *linkHost) waitFile(ctx context.Context, path string, value any) error {
 	tick := time.NewTicker(20 * time.Millisecond)
 	defer tick.Stop()
@@ -335,11 +358,7 @@ func connectLAN(ctx, startup context.Context, dir, address string, cfg terminalS
 	if err != nil {
 		return nil, targetInfo{}, err
 	}
-	var info targetInfo
-	err = data.waitFile(startup, cfg.Ready, nil)
-	if err == nil {
-		err = load(filepath.Join(attempt, "target.json"), &info)
-	}
+	info, err := data.waitForTerminal(startup, attempt)
 	if err != nil {
 		data.close()
 		return nil, targetInfo{}, err

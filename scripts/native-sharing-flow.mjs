@@ -325,6 +325,36 @@ test('a remembered shared link carries independent native streams, large frames 
   await share('disable');
 });
 
+test('Windows status preserves the owner and permissions of an existing sharing directory', {skip: !windows}, async t => {
+  const {a, run} = await environment(t);
+  const status = () => run(['--home', a, 'status'], '', helper);
+  const dir = path.join(a, 'sharing');
+  const acl = async script => {
+    const result = await run(['-NoProfile', '-NonInteractive', '-Command', "$ErrorActionPreference = 'Stop'; " + script],
+      '', 'powershell.exe', { DIM_TEST_SHARING_DIR: dir });
+    assert.equal(result.code, 0, result.err);
+    return result.out.trim();
+  };
+  assert.equal((await status()).code, 0);
+  const descriptor = () => acl('(Get-Acl -LiteralPath $env:DIM_TEST_SHARING_DIR).Sddl');
+  const original = await descriptor();
+  const existing = await status();
+  assert.equal(existing.code, 0, existing.err);
+  assert.equal(await descriptor(), original);
+  const change = await run([dir, '/grant', '*S-1-1-0:(OI)(CI)R'], '', 'icacls.exe');
+  assert.equal(change.code, 0, change.err);
+  const elevated = await acl('([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)');
+  if (elevated === 'True') {
+    const otherOwner = await run([dir, '/setowner', '*S-1-5-32-544'], '', 'icacls.exe');
+    assert.equal(otherOwner.code, 0, otherOwner.err);
+  }
+  const before = await descriptor();
+  const refusal = await status();
+  assert.notEqual(refusal.code, 0);
+  assert.match(refusal.err, elevated === 'True' ? /different owner/ : /private inheritable access list/);
+  assert.equal(await descriptor(), before);
+});
+
 test('a native file receipt arrives before the client closes the socket or named pipe', { timeout: 30_000 }, async (t) => {
   const { temp, b, start } = await environment(t);
   const native = path.join(b, 'rust');

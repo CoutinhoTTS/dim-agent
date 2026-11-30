@@ -2,9 +2,11 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -249,5 +251,25 @@ func TestLANEnrollmentChecksProofKeyIssuerAndReset(t *testing.T) {
 	client.Issuer = ca.cert.Raw
 	if client.validate() == nil {
 		t.Fatal("new issuer accepted an old certificate")
+	}
+}
+
+func TestTerminalHandoffRejectsPublishedEndpointAfterExitOrDeadline(t *testing.T) {
+	dir := t.TempDir()
+	if err := save(filepath.Join(dir, "target.json"), targetInfo{"Desk", dir}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "ready"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	h := linkHost{dir: dir, done: make(chan struct{})}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := h.waitForTerminal(ctx, dir); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expired route accepted: %v", err)
+	}
+	close(h.done)
+	if _, err := h.waitForTerminal(t.Context(), dir); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("closed route accepted: %v", err)
 	}
 }
