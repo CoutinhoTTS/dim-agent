@@ -261,7 +261,7 @@ pub const LIFECYCLE_METHODS: [(&str, &str); 8] = [
     ("dispatcher", "listen"),
     ("permission", "check"),
     ("toolHost", "execute"),
-    ("treeCommands", "create"),
+    ("timelineTree", "create"),
     ("uiResources", "publishFile"),
     ("uiResources", "withdraw"),
     ("wait", "wait"),

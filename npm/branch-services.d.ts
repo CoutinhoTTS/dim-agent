@@ -7,6 +7,14 @@ export interface RustError<Name extends string = string, Code extends string = s
   readonly data: Data
 }
 
+export interface AgentLoop {
+  /**
+   * [`Self::compact`] for a caller that reaches this line by id.
+   * @throws {AgentErrorThrown}
+   */
+  compactCommand(): Promise<number | bigint>
+}
+
 export type BranchSource =
   | { kind: "tool"; turn_id: string; request_id: string; call_id: string }
   | /** A host operation: a client's own entry, or a plugin's id. */ { kind: "host"; operation_id: string }
@@ -956,6 +964,46 @@ export interface InitialPromptConfiguration {
   get(): Promise<ConfigureUpdate | null>
 }
 
+export type PromptDelivery =
+  | /** Part of the system prompt. */ "system"
+  | /** A rule delivered as a `dim-rule` input. */ "context"
+  | /** State delivered as a `dim-state` input. */ "state"
+
+export type PromptEntry = {
+  source: string
+  version: string
+  body: string
+  scope: PromptScope
+  delivery: PromptDelivery
+  order: number
+}
+
+/** One source an adoption delivers, and the entry it delivers or retires. */
+export type PromptSourceAdoption = {
+  target: PromptSourceTarget
+  entry?: PromptEntry | null
+}
+
+/**
+ * One adoption a caller asks a line's Prompt for: the model it adopts and the
+ * sources it delivers, by target.
+ */
+export type PromptAdoption = {
+  model?: ModelSelection | null
+  sources?: PromptSourceAdoption[]
+}
+
+export type ConfigureOutcome = "unchanged" | "adopted" | "superseded"
+
+export interface Prompt {
+  /**
+   * Adopts `adoption` on this line: the same operation the `configure`
+   * control performs, as data, for a caller that reaches the line by id.
+   * @throws {AgentErrorThrown}
+   */
+  adoptSources(adoption: PromptAdoption): Promise<ConfigureOutcome>
+}
+
 /**
  * The operator's reply-language choices, by their stable wire codes. The
  * names are the ones the operator selects, named in English for the prompt
@@ -989,6 +1037,36 @@ export interface SessionLanguage {
   get(): Promise<SessionLanguageReply>
 }
 
+/** Identifies the call an event belongs to. */
+export type CallContext = {
+  turnId: string
+  requestId: string
+  callId: string
+}
+
+/** One command a caller runs on a line, through that line's shell. */
+export type ShellCommandRequest = {
+  command: string
+  context: CallContext
+  timeoutMs: number | bigint
+  runInBackground: boolean
+}
+
+/** Why a shell command did not run: the session it belonged to is gone. */
+export type ShellCommandError = {
+  reason: string
+}
+
+export interface ShellSession {
+  /**
+   * Runs one command for a caller that reaches this line by id: the same
+   * queue and timeout as [`Self::run`], cancelled when the caller drops the
+   * call rather than by a token.
+   * @throws {ShellCommandErrorThrown}
+   */
+  runCommand(request: ShellCommandRequest): Promise<import('./plugin.js').ToolResult>
+}
+
 /** The `get` reply: the factory instructions text, when the assembly set one. */
 export type SkillsConfigReply = {
   instructions?: string | null
@@ -1012,6 +1090,35 @@ export type TimelineInfo = {
   branch_point?: number | bigint | null
   create_anchor?: number | bigint | null
   source?: BranchSource | null
+}
+
+/** Whether a line takes input, is finishing a committed end, or has ended. */
+export type BranchDirectoryState =
+  | /** The line takes input, and its head is live. */ "open"
+  | /** The line's own `branch/end` is committed and its ended row is not: input is refused, and its head is still live. */ "ending"
+  | /** The line has ended: its head and its end event are fixed. */ "ended"
+
+/** One line's directory record: its identity, its state, its head and its end. */
+export type BranchDirectoryEntry = {
+  info: TimelineInfo
+  /** The published head while open or ending, the fixed head once ended. */
+  head: number | bigint
+  state: BranchDirectoryState
+  /**
+   * The sequence of the line's own `branch/end`: committed while ending,
+   * recorded once ended.
+   */
+  endEvent?: number | bigint | null
+}
+
+/**
+ * One Session's branch directory: its default line and every line it holds,
+ * read under one tree lock so the advertised default is never an identity or
+ * lifecycle state from before a competing move or end (design §14).
+ */
+export type BranchDirectory = {
+  default: string
+  lines: BranchDirectoryEntry[]
 }
 
 /** Which branches a query covers. */
@@ -1126,42 +1233,156 @@ export type BranchOptions = {
   source: BranchSource
 }
 
-/** Shared with Timeline roots; never owns the tree or its child roots. */
-export interface TreeCommands {
-  list(): Promise<TimelineInfo[]>
+/**
+ * An open by the `branch` tool: the notice the new line gives its opener when
+ * a turn ends quietly, and the Session's cap on open tool lines.
+ */
+export type ToolOpening = {
+  /** Whether the opener gets the quiet-turn notice. */
+  idleNotice: boolean
+  /** The most tool lines the Session may hold open at this open. */
+  maxOpenLines: number | bigint
+}
+
+/**
+ * One open of a line: the parent it is cut from, the cut, the line's own
+ * options, and, for an open the `branch` tool makes, the tool's policy.
+ */
+export type CreateLine = {
+  parent: string
+  at: number | bigint
+  options: BranchOptions
   /**
-   * The directory record of branch `id`, from its reservation on, so a
-   * part that loads with its own line reads it during its replay.
+   * Present when the `branch` tool opens the line: its eligibility and the
+   * Session's cap are charged in the lock that reserves the line (design
+   * §4, §6.1).
+   */
+  open?: ToolOpening | null
+}
+
+export type BranchEndData = {
+  source: BranchSource
+  ancestor?: string | null
+  /**
+   * The message the parent receives, present only on a tool end, because
+   * only a tool end owes one and restore delivers a missing one from it
+   * ([timeline branches §10](../../../docs/design/timeline-branches.md#10-ending-a-line)).
+   */
+  final?: string | null
+}
+
+/**
+ * One line's directory record with the details of its creation and its end:
+ * what its parent recorded when it opened the line, and the `branch/end` the
+ * line committed.
+ */
+export type DirectoryDisplay = {
+  entry: BranchDirectoryEntry
+  /** The first line of the creation prompt its parent recorded. */
+  purpose?: string | null
+  end?: BranchEndData | null
+}
+
+export type SchemaType = "object" | "array" | "string" | "number" | "integer" | "boolean" | "null"
+
+/**
+ * A tool input schema.
+ *
+ * Deserialization accepts the JSON Schema forms an MCP server may send and
+ * stores the canonical shape the v22 format defines: a `type` array of one
+ * name becomes that name, two or more names become `anyOf` branches (under
+ * `allOf` when the node already has an `anyOf`), and a boolean subschema
+ * becomes `{}` or `{"not": {}}`. Keywords the struct does not type, such as
+ * `anyOf` branches or `$defs`, stay verbatim in `extensions` and are never
+ * walked. A rejected node's error names its path under `inputSchema`.
+ */
+export type JsonSchema = {
+  type?: SchemaType | null
+  properties?: Record<string, JsonSchema> | null
+  items?: JsonSchema | null
+  required?: string[] | null
+  enum?: import('./plugin.js').BridgeJsonValue[] | null
+  description?: string | null
+} & import('./plugin.js').BridgeJsonObject
+
+export type ToolSource = "static" | "builtin" | "extension" | "dynamic"
+
+export type ToolMetadata = {
+  version?: string | null
+  author?: string | null
+  docsUrl?: string | null
+  sourcePluginId?: string | null
+  mcpServerId?: string | null
+  mcpOriginalToolName?: string | null
+} & import('./plugin.js').BridgeJsonObject
+
+export type ToolFilePathSelector = "path" | "affectedPaths"
+
+export type ToolPreExecutePaths = {
+  selector: ToolFilePathSelector
+}
+
+export type ToolFileChangeDeclaration = {
+  preExecutePaths?: ToolPreExecutePaths | null
+  postExecutePaths?: ToolFilePathSelector | null
+}
+
+export type ToolDefinition = {
+  name: string
+  description: string
+  inputSchema: JsonSchema
+  source: ToolSource
+  risk?: string | null
+  metadata?: ToolMetadata | null
+  fileChanges?: ToolFileChangeDeclaration | null
+}
+
+export type ToolSourceVersion = {
+  key: string
+  version: string
+}
+
+export type ModelConfiguration = {
+  providerId: string
+  modelId: string
+  capabilitySnapshot?: ModelCapabilitySnapshot | null
+  tools?: ToolDefinition[] | null
+  toolSources?: ToolSourceVersion[]
+  config?: import('./plugin.js').ModelConfig | null
+  metadata?: RequestMetadata | null
+}
+
+/** The configuration a line adopted, and the cutoff it was read at. */
+export type AdoptedConfiguration = {
+  configuration?: ModelConfiguration | null
+  through: number | bigint
+}
+
+export interface TimelineTree {
+  /**
+   * The Session's branch directory: the line the conversation is on, and
+   * every line the tree holds, open, ending and ended. Both come from one
+   * acquisition, so a move or an end that commits while this read holds the
+   * lock is either wholly in the answer or wholly out of it (design §14).
+   */
+  directory(): Promise<BranchDirectory>
+  /**
+   * One line's directory record, from its reservation on, so a part that
+   * loads with its own line reads it during its replay. An ended line keeps
+   * its record at its fixed head.
    * @throws {AgentErrorThrown}
    */
-  info(id: string): Promise<TimelineInfo>
+  line(id: string): Promise<BranchDirectoryEntry>
   /**
-   * Commits `input` to branch `id` through its validating `Branch::input`
-   * and returns the committed event, or the input already committed with
-   * its submission id.
+   * The data methods below spell out `std::result::Result` for rutis'
+   * export generator, which resolves an alias's item type where the alias
+   * is defined (arcships/rutis#463).
+   * Ends the line `id` with `source`; only the target is checked. A tool
+   * end's `final_message` rides on the line's `branch/end`, and the parent
+   * receives it once the end is admitted (design §10).
    * @throws {AgentErrorThrown}
    */
-  input(id: string, input: InputMessageData): Promise<import('./plugin.js').BranchEvent>
-  /**
-   * Commits `input` to branch `id` only while its last assigned sequence is
-   * still `head`: a fact behind `head` writes nothing and answers `null`,
-   * even for a submission id already committed. At `head` it answers the
-   * committed event, or the input already committed with its submission id.
-   * @throws {AgentErrorThrown}
-   */
-  inputIfHead(id: string, input: InputMessageData, head: number | bigint): Promise<import('./plugin.js').BranchEvent | null>
-  /**
-   * Ends the line `id` with `source`; only the target is checked (§10).
-   * @throws {AgentErrorThrown}
-   */
-  end(id: string, source: BranchSource): Promise<void>
-  /**
-   * The line the Session's conversation is on: the root until a
-   * `branch/default` moves it, then that fact's line while it is open and
-   * selectable (design §4, §5, §20.20).
-   * @throws {AgentErrorThrown}
-   */
-  defaultBranch(): Promise<string>
+  end(id: string, source: BranchSource, finalMessage?: string | null): Promise<void>
   /**
    * Moves the default branch to `id` and answers it. The target must be an
    * open conversation line that is not already the default branch, and
@@ -1170,34 +1391,64 @@ export interface TreeCommands {
    * participant that is not the root (design §4, §10, §14).
    * @throws {AgentErrorThrown}
    */
-  setDefaultBranch(id: string, source: BranchSource): Promise<string>
+  setDefault(id: string, source: BranchSource): Promise<string>
   /**
-   * One page of `id`'s committed batches up to `through`; an ended line
-   * reads at its fixed head and `through` must end an atomic batch.
+   * One bounded read of a line's history: its own committed facts, or the
+   * fields an own-line or chain query selects, at a cutoff that cannot move
+   * under the caller. An open line reads what it published; an ended line
+   * reads its fixed head, with the same shape and the same visibility. An
+   * event read ends on an atomic batch boundary, so the next one can start
+   * there.
    * @throws {AgentErrorThrown}
    */
-  page(id: string, after: number | bigint, limit: number | bigint, through: number | bigint): Promise<import('./plugin.js').BranchEvent[]>
+  read(line: string, query: TimelineQuery): Promise<TimelineQueryReply>
   /**
-   * Computes properties at a fixed cutoff. Chain scope reads only published
-   * facts, with each ancestor bounded by its inherited cut. An ended line
-   * reads its persisted facts and has no publishing tail.
+   * Ends a raw-event page on an atomic batch boundary without reading its
+   * payloads: the sequence a read of `after..` stops at.
    * @throws {AgentErrorThrown}
    */
-  query(id: string, query: TimelineQuery): Promise<TimelineQueryReply>
+  pageEnd(id: string, after: number | bigint, limit: number | bigint, through: number | bigint): Promise<number | bigint>
   /**
-   * Creates a child of `parent` cut at `at` and returns its id.
+   * Checks that `sequence` ends an atomic batch of line `id`, forwarding to
+   * its Timeline while open and reading the store once it ends, so a cut
+   * there can start a read (ADR 020 D4).
+   * @throws {AgentErrorThrown}
+   */
+  batchEnd(id: string, sequence: number | bigint): Promise<void>
+  /**
+   * Creates a child of `line.parent` cut at `line.at` and answers its id.
    * `cancelled` is the caller's cancellation as an explicit argument, the
    * form every cross-language contract uses for it (C4's `cancelled`): the
-   * creation's admission is cancelled, as [`Self::branch`]'s token does,
-   * once the future it returns completes, or fails because the caller is
-   * gone. Dropping the call cancels it too. TimelineTree records the outcome.
-   * Cancellation is observed through that future, so it ends only a
-   * creation still open when the future completes: a child already built
-   * returns its id, however early the caller's cancellation completed on
-   * its own side.
+   * creation's admission is cancelled once the future it returns completes,
+   * or fails because the caller is gone. Dropping the call cancels it too.
+   * TimelineTree records the outcome. Cancellation is observed through that
+   * future, so it ends only a creation still open when the future completes:
+   * a child already built returns its id, however early the caller's
+   * cancellation completed on its own side.
    * @throws {AgentErrorThrown}
    */
-  create(parent: string, at: number | bigint, options: BranchOptions, cancelled: () => void | Promise<void>): Promise<string>
+  create(line: CreateLine, cancelled: () => void | Promise<void>): Promise<string>
+  /**
+   * Reads one line's directory record with the creation purpose its parent
+   * recorded and the end fact the line committed.
+   * @throws {AgentErrorThrown}
+   */
+  display(id: string): Promise<DirectoryDisplay>
+  /**
+   * Whether `id`'s own `branch/end` is committed: the line is ending or
+   * ended, so its facts answer at the cutoff that fact left even while its
+   * scope is closing. An active line answers `false`; an unknown line is an
+   * error.
+   * @throws {AgentErrorThrown}
+   */
+  endCommitted(id: string): Promise<boolean>
+  /**
+   * The configuration `id` adopted at `through`, or at its head when
+   * omitted, with that cutoff. An ended line reads at its fixed head and is
+   * not reopened.
+   * @throws {AgentErrorThrown}
+   */
+  adoptedConfiguration(id: string, through?: number | bigint | null): Promise<AdoptedConfiguration>
 }
 
 export type LineRole =
@@ -1206,16 +1457,28 @@ export type LineRole =
   | "host"
   | /** A line a client opened through `session.branch_create`: the user is its opener, so it is a conversation line the user ends (design §4). */ "user"
 
+/**
+ * What one line's own part publishes about itself: the role and parent its
+ * directory record gives it, whether its own end is committed, and where its
+ * latest read of each line stopped (design §5, §6).
+ */
+export type BranchLineView = {
+  role: LineRole
+  parent?: string | null
+  /** The line committed its own `branch/end`: it takes no further writes. */
+  ending: boolean
+  /** The `nextCursor` of the line's latest successful read of each line. */
+  cursors: Record<string, number | bigint>
+}
+
 export interface BranchLine {
-  /** The line committed its own `branch/end`. */
-  ending(): Promise<boolean>
   /**
-   * The `nextCursor` of the line's latest successful read of `target`.
+   * This line's view of itself, as one value. The cursors are rebuilt from
+   * the line's own facts the first time they are asked for in a generation,
+   * so a reloaded part continues each read where the line stopped.
    * @throws {AgentErrorThrown}
    */
-  cursor(target: string): Promise<number | bigint | null>
-  /** The line's role and parent, from its directory record. */
-  resolved(): Promise<[LineRole, string | null] | null>
+  view(): Promise<BranchLineView>
 }
 
 /**
@@ -1253,6 +1516,15 @@ export interface ToolchainSourceHost {
   list(request: Empty): Promise<ToolchainSourceReply>
 }
 
+/**
+ * What one `wait` call asks: the task it waits for, and the longest it may
+ * wait.
+ */
+export type WaitRequest2 = {
+  taskId?: string | null
+  timeoutMs: number | bigint
+}
+
 export type WaitResult =
   | { reason: "notification"; taskIds: string[]; waitedMs: number | bigint }
   | { reason: "user_steer"; waitedMs: number | bigint }
@@ -1271,8 +1543,12 @@ export interface Wait {
    * caller must signal `cancelled` before abandoning its reply. An ended
    * service generation refuses new calls and ends active calls with
    * [`WaitCallError::Reloading`].
+   * [`Self::wait`] for a caller that reaches this line by id: the same wait,
+   * cancelled when the caller drops the call rather than by a callback.
    * @throws {WaitCallErrorThrown}
    */
+  waitFor(request: WaitRequest2): Promise<WaitResult>
+  /** @throws {WaitCallErrorThrown} */
   wait(taskId: string | null, timeoutMs: number | bigint, cancelled: () => void | Promise<void>): Promise<WaitResult>
 }
 
@@ -1877,28 +2153,6 @@ export type McpSessionState = {
   closed: boolean
 }
 
-export type SchemaType = "object" | "array" | "string" | "number" | "integer" | "boolean" | "null"
-
-/**
- * A tool input schema.
- *
- * Deserialization accepts the JSON Schema forms an MCP server may send and
- * stores the canonical shape the v22 format defines: a `type` array of one
- * name becomes that name, two or more names become `anyOf` branches (under
- * `allOf` when the node already has an `anyOf`), and a boolean subschema
- * becomes `{}` or `{"not": {}}`. Keywords the struct does not type, such as
- * `anyOf` branches or `$defs`, stay verbatim in `extensions` and are never
- * walked. A rejected node's error names its path under `inputSchema`.
- */
-export type JsonSchema = {
-  type?: SchemaType | null
-  properties?: Record<string, JsonSchema> | null
-  items?: JsonSchema | null
-  required?: string[] | null
-  enum?: import('./plugin.js').BridgeJsonValue[] | null
-  description?: string | null
-} & import('./plugin.js').BridgeJsonObject
-
 /**
  * The mount read's reply (MCP Apps §4.1). `text` and `blob` are exclusive;
  * `app` is the document's own `_meta.ui`, which the host applies.
@@ -2122,6 +2376,9 @@ export type SessionInstanceErrorThrown = RustError<"SessionInstanceError", "Crea
 /** What a method returning `Err(SessionsError)` throws. */
 export type SessionsErrorThrown = RustError<"SessionsError", "rejected" | "no_session" | "session_closing" | "session_reloading" | "session_unavailable" | "no_line" | "no_service" | "not_data_face" | "method_not_routable" | "wrong_scope" | "routed" | "agent_unknown" | "session_closed" | "branch_missing" | "branch_ended" | "reloading" | "future_sequence" | "ambiguous" | "publication_unknown" | "failed", SessionsError>
 
+/** What a method returning `Err(ShellCommandError)` throws. */
+export type ShellCommandErrorThrown = RustError<"ShellCommandError", string, ShellCommandError>
+
 /** What a method returning `Err(TaskError)` throws. */
 export type TaskErrorThrown = RustError<"TaskError", "read" | "unknown" | "closed" | "running", TaskError>
 
@@ -2142,6 +2399,7 @@ export type WorktreeAssociationErrorThrown = RustError<"WorktreeAssociationError
 
 /** The exported services by name: `ctx.use<Services['name']>('name')`. */
 export interface Services {
+  agentLoop: AgentLoop
   approval: Approval
   sessionClientsHost: SessionClientsHost
   worktreeAssociations: WorktreeAssociations
@@ -2153,9 +2411,11 @@ export interface Services {
   reservedMethods: ReservedMethods
   permission: Permission
   initialPromptConfiguration: InitialPromptConfiguration
+  prompt: Prompt
   sessionLanguage: SessionLanguage
+  shellSession: ShellSession
   skillsConfig: SkillsConfig
-  treeCommands: TreeCommands
+  timelineTree: TimelineTree
   branchLine: BranchLine
   toolchainSourceHost: ToolchainSourceHost
   wait: Wait
@@ -2181,12 +2441,15 @@ export interface Services {
 
 /** The data faces a line reaches. */
 export type LineFaces = {
+  agentLoop: AgentLoop
   approval: Approval
   backgroundExec: BackgroundExec
   branchLine: BranchLine
   dispatcher: Omit<Dispatcher, 'consume' | 'listen'>
   inputQueue: InputQueue
   permission: Omit<Permission, 'check'>
+  prompt: Prompt
+  shellSession: ShellSession
   timeline: Timeline
   timelineContext: TimelineContext
   wait: Omit<Wait, 'wait'>
@@ -2201,8 +2464,8 @@ export type SessionFaces = {
   sessionLanguage: SessionLanguage
   sessionLoader: SessionLoader
   skillsConfig: SkillsConfig
+  timelineTree: Omit<TimelineTree, 'create'>
   toolHost: Omit<ToolHost, 'execute'>
-  treeCommands: Omit<TreeCommands, 'create'>
   uiResources: Omit<UiResources, 'publishFile' | 'withdraw'>
 }
 

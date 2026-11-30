@@ -491,9 +491,6 @@ impl TimelineTree {
             .ok_or_else(|| AgentError::UnknownBranch(id.clone()))?;
         Ok(entry)
     }
-    /// The data methods below spell out `std::result::Result` for rutis'
-    /// export generator, which resolves an alias's item type where the alias
-    /// is defined (arcships/rutis#463).
     /// Ends the line `id` with `source`; only the target is checked. A tool
     /// end's `final_message` rides on the line's `branch/end`, and the parent
     /// receives it once the end is admitted (design §10).
