@@ -2560,6 +2560,18 @@ impl TimelineTree {
             if self.state.lock().unwrap().ended.contains_key(&parent) {
                 return Err(AgentError::BranchEnded(parent.clone()));
             }
+            // A line is one of the Session's lines once it published; a
+            // parent still building takes no child.
+            if !self
+                .state
+                .lock()
+                .unwrap()
+                .nodes
+                .get(&parent)
+                .is_some_and(|node| matches!(&*node.ready.borrow(), Some(Ok(_))))
+            {
+                return Err(AgentError::UnknownBranch(parent.clone()));
+            }
             let parent_context = self
                 .owned_context(&parent)
                 .ok_or_else(|| AgentError::UnknownBranch(parent.clone()))?;
@@ -4989,13 +5001,8 @@ impl BranchLine {
     /// write entrance of the line a part of it holds, refusing a line whose
     /// own `branch/end` committed.
     async fn write_own(&self, data: InputMessageData) -> Result<Arc<AgentEvent>> {
-        if self
-            .line()
-            .is_some_and(|entry| entry.state != BranchDirectoryState::Open)
-        {
-            return Err(AgentError::BranchEnded(self.own.clone()));
-        }
-        crate::branch_input::append_own(&self.timeline, data, Vec::new())
+        let own = self.own.clone();
+        self.write_line(&own, data).await
     }
     /// Writes `data` to another line of this Session: the line's own entrance
     /// takes the write and decides its result (ADR 027 D1, D2).
