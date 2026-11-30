@@ -1,9 +1,9 @@
 //! RPC layer of branch approvals; the capability is
 //! `dim_agent_capabilities::approval`.
 use crate::protocol::ApprovalDecision;
+use crate::session_tree::lines;
 use dim_agent_capabilities::approval::{Approval, ApprovalRespondError};
 use dim_agent_capabilities::methods::RpcError;
-use crate::session_tree::lines;
 use dim_agent_runtime::{AgentError, Session};
 use dim_agent_types::ApprovalRequestData;
 

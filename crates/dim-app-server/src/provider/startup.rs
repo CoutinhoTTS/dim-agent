@@ -728,7 +728,11 @@ impl ProviderService {
                 .entry(source.id.clone())
                 .or_default()
                 .insert(session.id().to_owned());
-            for branch in lines(&session).unwrap_or_default().into_iter().filter(|_| !scoped) {
+            for branch in lines(session)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|_| !scoped)
+            {
                 if let Ok(Some(state)) =
                     session.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>(&branch.id)
                     && let Some(previous) = state

@@ -3,8 +3,8 @@
 //! otherwise
 //! ([#2127](https://github.com/arcships/dim/issues/2127)).
 
-use dim_agent_capabilities::timeline_tree::{SessionTreeExt};
 use dim_agent_capabilities::defaults;
+use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_runtime::testing::{MinimalHost, hold_close};
 use dim_agent_runtime::*;
 use dim_agent_types::{BranchSource, InputMessageData, InputMode};

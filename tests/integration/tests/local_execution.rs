@@ -1,9 +1,9 @@
 //! exec, BackgroundExec and wait flows on a real Unix shell
 //! (`docs/architecture/rust-agent/plugins/{BackgroundExec,WaitBranch}.md`).
-use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use crate::compaction_support;
 use crate::process_support;
 use crate::task_store;
+use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_capabilities::toolchain::ToolchainSourceHost;
 use dim_agent_capabilities::{
     adapters::DefaultPrepareModelPlugin,
@@ -216,7 +216,10 @@ impl Seen {
         let (.., ctx) = timelines.iter().rfind(|(id, ..)| id == branch).unwrap();
         ctx.view(id).unwrap().restart()
     }
-    #[allow(dead_code, reason = "the probe keeps its tree for the flows that read it")]
+    #[allow(
+        dead_code,
+        reason = "the probe keeps its tree for the flows that read it"
+    )]
     fn tree(&self) -> Arc<TimelineTree> {
         self.tree.lock().unwrap().clone().expect("probed tree")
     }
@@ -1856,14 +1859,15 @@ async fn closing_a_branch_cancels_only_its_tasks_without_a_wake() {
     let pid = pid_in(&child_pid).await;
     session.idle(&child).await.unwrap();
     let timeline = harness.seen.timeline(&child);
-    session.end_branch(
-        &child,
-        dim_agent_types::BranchSource::Host {
-            operation_id: "close".into(),
-        },
-    )
-    .await
-    .unwrap();
+    session
+        .end_branch(
+            &child,
+            dim_agent_types::BranchSource::Host {
+                operation_id: "close".into(),
+            },
+        )
+        .await
+        .unwrap();
     assert!(!alive(&pid));
     let child_events = timeline_events(&timeline, TimelineQueryScope::Branch, ..)
         .await

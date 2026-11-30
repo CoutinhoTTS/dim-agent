@@ -3,8 +3,8 @@
 //! `dim_goal::install`, no TypeScript row. Each flow keeps its scenario and
 //! compares Goal's writes with the literal texts of support/texts.rs byte for
 //! byte.
-use dim_agent_capabilities::timeline_tree::{SessionTreeExt, TreeTestExt};
 use crate::support;
+use dim_agent_capabilities::timeline_tree::{SessionTreeExt, TreeTestExt};
 
 use std::sync::Arc;
 use std::sync::Mutex;

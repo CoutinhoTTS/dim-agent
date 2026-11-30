@@ -548,9 +548,7 @@ impl Owner {
     /// Commits one Goal input on this branch and remembers it as the branch's
     /// newest Goal write (R5).
     async fn write(&self, input: InputMessageData) -> Result<Arc<AgentEvent>, AgentError> {
-        let write = self
-            .write_input(&self.branch_id, "input", &input)
-            .await?;
+        let write = self.write_input(&self.branch_id, "input", &input).await?;
         let write: dim_agent_runtime::InputWrite = serde_json::from_value(write)
             .map_err(|error| AgentError::fault("Goal", error.to_string()))?;
         let event = write.event;
@@ -1057,10 +1055,10 @@ impl Owner {
         // caller, which decides again from the fold that moved.
         let moved = std::cell::Cell::new(false);
         let events = self.timeline.append_batch_registered(drafts, |events| {
-            if let Some(admitted) = &admitted {
-                if admitted.state != dim_agent_runtime::BranchDirectoryState::Open {
-                    return Err(AgentError::BranchEnded(self.branch_id.clone()));
-                }
+            if admitted.as_ref().is_some_and(|admitted| {
+                admitted.state != dim_agent_runtime::BranchDirectoryState::Open
+            }) {
+                return Err(AgentError::BranchEnded(self.branch_id.clone()));
             }
             if self.timeline.committed() != head {
                 moved.set(true);
@@ -2289,11 +2287,7 @@ impl Owner {
 
     /// Writes `data` to another line: that line's own entrance takes the write
     /// and decides its result (ADR 027 D1, D2).
-    async fn write_line(
-        &self,
-        line: &str,
-        data: InputMessageData,
-    ) -> Result<(), AgentError> {
+    async fn write_line(&self, line: &str, data: InputMessageData) -> Result<(), AgentError> {
         self.write_input(line, "input", &data).await.map(|_| ())
     }
 

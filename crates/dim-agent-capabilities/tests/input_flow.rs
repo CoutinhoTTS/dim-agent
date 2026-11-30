@@ -276,7 +276,9 @@ async fn an_invalid_second_input_writes_nothing() {
         submission_id: Some("test:invalid".into()),
         ..InputMessageData::text("", Some(InputMode::Queue))
     };
-    let error = session.inputs(vec![input("test:valid", "valid"), invalid], "main").await;
+    let error = session
+        .inputs(vec![input("test:valid", "valid"), invalid], "main")
+        .await;
     assert!(
         matches!(error, Err(AgentError::InvalidInput(_))),
         "an invalid input refuses the batch: {error:?}"

@@ -1388,7 +1388,6 @@ fn scope_text(scope: &PromptScope) -> String {
     }
 }
 
-
 /// [`Prompt`]'s tool-set adoption, for the part that adopts tools while its
 /// branch applies.
 pub(crate) fn adopt_tools<'a>(
@@ -1419,8 +1418,6 @@ pub fn snapshot(prompt: &Prompt) -> crate::prompt_state::PromptSnapshot {
 }
 
 /// The configuration the line adopted and the cutoff it is read at.
-pub async fn adopted_configuration(
-    prompt: &Prompt,
-) -> Result<(Option<ModelConfiguration>, u64)> {
+pub async fn adopted_configuration(prompt: &Prompt) -> Result<(Option<ModelConfiguration>, u64)> {
     prompt.adopted_configuration_inner().await
 }

@@ -2,8 +2,8 @@
 //! (branch-typescript.md): a row that injects `dispatcher` runs in every
 //! branch, follows its committed events in order and writes input through
 //! `treeCommands`.
-use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use super::*;
+use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::Timeline;
 use dim_agent_runtime::testing::branch_events;

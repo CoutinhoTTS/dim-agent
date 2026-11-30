@@ -1,7 +1,7 @@
-use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use super::deletion::Store;
 use super::*;
 use dim_agent_capabilities::prompt_state::PromptSnapshot;
+use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::testing::{branch_events, chain_events, timeline_events};
 use dim_agent_runtime::{

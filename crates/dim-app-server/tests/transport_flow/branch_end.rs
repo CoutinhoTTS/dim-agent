@@ -1,5 +1,5 @@
-use dim_agent_capabilities::timeline_tree::{SessionTreeExt, TreeTestExt};
 use super::*;
+use dim_agent_capabilities::timeline_tree::{SessionTreeExt, TreeTestExt};
 use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::testing::branch_events;
 use dim_agent_types::{BranchSource, InputMode};
@@ -152,7 +152,10 @@ async fn read_both_sides(config: ServerConfig) {
     let tree = session
         .session_service::<dim_agent_capabilities::timeline_tree::TimelineTree>()
         .unwrap();
-    let facts = tree.line_page(child.clone(), 0, 256, through).await.unwrap();
+    let facts = tree
+        .line_page(child.clone(), 0, 256, through)
+        .await
+        .unwrap();
     if native {
         assert!(
             facts.iter().any(|event| matches!(&event.kind,

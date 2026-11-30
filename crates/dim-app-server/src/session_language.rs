@@ -149,7 +149,7 @@ async fn change(
     let adoption = adopt_language(scope, ROOT_BRANCH_ID);
     let outcome = tokio::select! {
         result = adoption => {
-            crate::connection::configuration_outcome(result.map_err(RpcError::from)?)?
+            crate::connection::configuration_outcome(result?)?
         }
         _ = cancel.cancelled() => return Err(RpcError::interrupted()),
     };
@@ -207,10 +207,12 @@ async fn adopt_language(
         sources: update
             .sources
             .into_iter()
-            .map(|target| dim_agent_capabilities::prompt::PromptSourceAdoption {
-                target,
-                entry: None,
-            })
+            .map(
+                |target| dim_agent_capabilities::prompt::PromptSourceAdoption {
+                    target,
+                    entry: None,
+                },
+            )
             .collect(),
     };
     let reply = scope

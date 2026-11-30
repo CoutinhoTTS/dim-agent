@@ -1,6 +1,4 @@
-use dim_agent_capabilities::{
-    methods::RpcError, timeline_tree::TimelineTree,
-};
+use dim_agent_capabilities::{methods::RpcError, timeline_tree::TimelineTree};
 use dim_agent_runtime::{
     AgentError, QueryEvent, QueryFilter, QueryOperand, QueryOutput, QueryPage, QuerySelect,
     QuerySpec, TimelineQuery, TimelineQueryScope,

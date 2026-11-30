@@ -36,11 +36,8 @@ pub trait SessionTreeExt {
     fn default_and_directory(&self) -> (String, Vec<BranchDirectoryEntry>);
     fn default_branch(&self) -> Result<String>;
     fn end_branch(&self, line: &str, source: BranchSource) -> BoxFuture<'_, Result<()>>;
-    fn set_default_branch(
-        &self,
-        line: &str,
-        source: BranchSource,
-    ) -> BoxFuture<'_, Result<String>>;
+    fn set_default_branch(&self, line: &str, source: BranchSource)
+    -> BoxFuture<'_, Result<String>>;
 }
 
 impl SessionTreeExt for Session {
@@ -50,7 +47,12 @@ impl SessionTreeExt for Session {
         at: u64,
         options: BranchOptions,
     ) -> BoxFuture<'_, Result<String>> {
-        self.branch_with_admission(parent, at, options, tokio_util::sync::CancellationToken::new())
+        self.branch_with_admission(
+            parent,
+            at,
+            options,
+            tokio_util::sync::CancellationToken::new(),
+        )
     }
     fn branch_with_admission(
         &self,

@@ -147,9 +147,7 @@ impl Search<'_> {
             },
         );
         query.page.as_mut().unwrap().limit = NonZeroU64::MIN;
-        let reply = self
-            .read(query.clone())
-            .await?;
+        let reply = self.read(query.clone()).await?;
         let QueryOutput::Rows { rows } = reply.result else {
             unreachable!("anchor properties")
         };
@@ -162,10 +160,7 @@ impl Search<'_> {
                     kinds(&["input/consumed"]),
                     one_of("data.input_id", [json!(id)]),
                 ]));
-                let reply = self
-                    .branch
-                    .query(query)
-                    .await?;
+                let reply = self.branch.query(query).await?;
                 let QueryOutput::Rows { rows } = reply.result else {
                     unreachable!("consumption anchor")
                 };
@@ -230,10 +225,7 @@ impl Search<'_> {
         let mut current = HashMap::new();
         loop {
             check_cancel(self.cancel)?;
-            let reply = self
-                .branch
-                .query(query.clone())
-                .await?;
+            let reply = self.branch.query(query.clone()).await?;
             let QueryOutput::Rows { rows } = reply.result else {
                 unreachable!("key consumption identities")
             };
@@ -245,10 +237,7 @@ impl Search<'_> {
                         fields: vec!["id".into(), "data.blocks[].key".into()],
                     },
                 );
-                let reply = self
-                    .branch
-                    .query(origins)
-                    .await?;
+                let reply = self.branch.query(origins).await?;
                 let QueryOutput::Rows { rows } = reply.result else {
                     unreachable!("key fields")
                 };
@@ -299,10 +288,7 @@ impl Search<'_> {
         );
         end_query.query.pick = Some(QueryPick::First);
         end_query.query.order_by.clear();
-        let reply = self
-            .branch
-            .query(end_query)
-            .await?;
+        let reply = self.branch.query(end_query).await?;
         let QueryOutput::Rows { rows } = reply.result else {
             unreachable!("turn end")
         };
@@ -343,10 +329,7 @@ impl Search<'_> {
         let mut lines = Vec::new();
         loop {
             check_cancel(self.cancel)?;
-            let reply = self
-                .branch
-                .query(query.clone())
-                .await?;
+            let reply = self.branch.query(query.clone()).await?;
             let QueryOutput::Rows { rows } = reply.result else {
                 unreachable!("turn candidates")
             };
@@ -458,10 +441,7 @@ impl Search<'_> {
         compaction.query.pick = Some(QueryPick::Last);
         compaction.query.order_by.clear();
         compaction.page.as_mut().unwrap().limit = NonZeroU64::MIN;
-        let reply = self
-            .branch
-            .query(compaction)
-            .await?;
+        let reply = self.branch.query(compaction).await?;
         let QueryOutput::Rows { rows } = reply.result else {
             unreachable!("compaction identity")
         };
@@ -595,10 +575,7 @@ impl Search<'_> {
             boundary.query.pick = Some(QueryPick::Last);
             boundary.query.order_by.clear();
             boundary.page.as_mut().unwrap().limit = NonZeroU64::MIN;
-            let reply = self
-                .branch
-                .query(boundary)
-                .await?;
+            let reply = self.branch.query(boundary).await?;
             let QueryOutput::Rows { rows } = reply.result else {
                 unreachable!("turn boundary")
             };
@@ -1059,10 +1036,7 @@ impl Search<'_> {
                 fields: vec!["data".into()],
             },
         );
-        let reply = self
-            .branch
-            .query(query)
-            .await?;
+        let reply = self.branch.query(query).await?;
         let QueryOutput::Rows { rows } = reply.result else {
             unreachable!("input properties")
         };

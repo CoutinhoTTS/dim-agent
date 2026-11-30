@@ -141,7 +141,11 @@ pub(crate) async fn display(tree: &TimelineTree, id: String) -> Result<Directory
     } else {
         None
     };
-    Ok(DirectoryDisplay { entry, purpose, end })
+    Ok(DirectoryDisplay {
+        entry,
+        purpose,
+        end,
+    })
 }
 
 /// The configuration `id` adopted at `through`, or at its head when omitted,

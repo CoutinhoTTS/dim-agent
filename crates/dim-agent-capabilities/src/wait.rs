@@ -15,8 +15,8 @@ use crate::{
     workspace_tools::background::{WAKE_TASK_TAG, tagged},
 };
 use dim_agent_runtime::{
-    AgentBuilder, CAPABILITY_RELOADING, Dispatcher, Names, QueryFilter, QueryOperand, QueryOutput,
-    LineCall, QueryPage, QueryPick, QuerySelect, QuerySpec, QueryValue, SessionScope, Timeline,
+    AgentBuilder, CAPABILITY_RELOADING, Dispatcher, LineCall, Names, QueryFilter, QueryOperand,
+    QueryOutput, QueryPage, QueryPick, QuerySelect, QuerySpec, QueryValue, SessionScope, Timeline,
     TimelineQuery, TimelineQueryScope,
 };
 use dim_agent_types::*;
@@ -154,10 +154,7 @@ impl Wait {
     /// [`WaitCallError::Reloading`].
     /// [`Self::wait`] for a caller that reaches this line by id: the same wait,
     /// cancelled when the caller drops the call rather than by a callback.
-    pub async fn wait_for(
-        &self,
-        request: WaitRequest,
-    ) -> Result<WaitResult, WaitCallError> {
+    pub async fn wait_for(&self, request: WaitRequest) -> Result<WaitResult, WaitCallError> {
         let cancel = CancellationToken::new();
         let _dropped = cancel.clone().drop_guard();
         self.arrival(

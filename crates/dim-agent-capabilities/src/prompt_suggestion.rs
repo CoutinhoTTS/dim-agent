@@ -1191,8 +1191,7 @@ impl Part {
         let Ok(Some(reply)) = reply else {
             return false;
         };
-        let Ok(usage) =
-            serde_json::from_value::<crate::context_preparation::ContextUsage>(reply)
+        let Ok(usage) = serde_json::from_value::<crate::context_preparation::ContextUsage>(reply)
         else {
             return false;
         };

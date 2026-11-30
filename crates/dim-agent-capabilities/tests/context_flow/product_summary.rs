@@ -57,10 +57,9 @@ async fn projected(session: &dim_agent_runtime::Session, branch: &str) -> Vec<Me
 
 /// Asks the branch to compact and waits for that command's fact.
 async fn compact_now(session: &dim_agent_runtime::Session) -> (u64, Vec<Arc<AgentEvent>>) {
-    let command = dim_agent_capabilities::agent_loop::compact(
-            &session.service::<AgentLoop>("main").unwrap(),
-        )
-        .unwrap();
+    let command =
+        dim_agent_capabilities::agent_loop::compact(&session.service::<AgentLoop>("main").unwrap())
+            .unwrap();
     let events = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let events = match chain_events(session, "main", ..).await {
@@ -536,10 +535,9 @@ async fn every_summary_request_fits_the_window_for_cjk_history() {
             .unwrap();
         session.idle("main").await.unwrap();
     }
-    let command = dim_agent_capabilities::agent_loop::compact(
-            &session.service::<AgentLoop>("main").unwrap(),
-        )
-        .unwrap();
+    let command =
+        dim_agent_capabilities::agent_loop::compact(&session.service::<AgentLoop>("main").unwrap())
+            .unwrap();
     let events = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let events = chain_events(&session, "main", ..).await.unwrap();
@@ -911,10 +909,9 @@ async fn compact_first_turn(session: &dim_agent_runtime::Session) -> Vec<Arc<Age
             .unwrap();
         session.idle("main").await.unwrap();
     }
-    let command = dim_agent_capabilities::agent_loop::compact(
-            &session.service::<AgentLoop>("main").unwrap(),
-        )
-        .unwrap();
+    let command =
+        dim_agent_capabilities::agent_loop::compact(&session.service::<AgentLoop>("main").unwrap())
+            .unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let events = chain_events(session, "main", ..).await.unwrap();
@@ -1620,9 +1617,11 @@ async fn startup_summaries_keep_selection_and_strategy_reasoning_without_narrowi
         });
         dim_agent_capabilities::prompt::configure_loaded(
             session.service::<Prompt>("main").unwrap(),
-            Some(selected.clone()), Vec::new())
-            .await
-            .unwrap();
+            Some(selected.clone()),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
         session
             .submit("initialize actual request".into(), InputMode::Queue, "main")
             .await
@@ -2057,17 +2056,17 @@ async fn a_startup_window_at_a_fifth_of_the_window_compacts_instead_of_drifting(
     )
     .await;
     dim_agent_capabilities::prompt::configure_loaded(
-            session.service::<dim_agent_capabilities::prompt::Prompt>("main")
-                .unwrap(),
-            
-            Some(startup_selection(
-                adopted_selection(&session),
-                STARTUP_WINDOW,
-            )),
-            Vec::new(),
-        )
-        .await
-        .unwrap();
+        session
+            .service::<dim_agent_capabilities::prompt::Prompt>("main")
+            .unwrap(),
+        Some(startup_selection(
+            adopted_selection(&session),
+            STARTUP_WINDOW,
+        )),
+        Vec::new(),
+    )
+    .await
+    .unwrap();
     for _ in 0..40 {
         session
             .submit(cjk(1_500), InputMode::Queue, "main")
@@ -2135,17 +2134,17 @@ async fn a_startup_window_scales_the_retained_tail_and_the_next_attempt() {
     )
     .await;
     dim_agent_capabilities::prompt::configure_loaded(
-            session.service::<dim_agent_capabilities::prompt::Prompt>("main")
-                .unwrap(),
-            
-            Some(startup_selection(
-                adopted_selection(&session),
-                STARTUP_WINDOW,
-            )),
-            Vec::new(),
-        )
-        .await
-        .unwrap();
+        session
+            .service::<dim_agent_capabilities::prompt::Prompt>("main")
+            .unwrap(),
+        Some(startup_selection(
+            adopted_selection(&session),
+            STARTUP_WINDOW,
+        )),
+        Vec::new(),
+    )
+    .await
+    .unwrap();
     for _ in 0..24 {
         session
             .submit(cjk(4_000), InputMode::Queue, "main")
@@ -2215,17 +2214,17 @@ async fn the_regrowth_share_debounces_compactions_at_a_narrow_window() {
     )
     .await;
     dim_agent_capabilities::prompt::configure_loaded(
-            session.service::<dim_agent_capabilities::prompt::Prompt>("main")
-                .unwrap(),
-            
-            Some(startup_selection(
-                adopted_selection(&session),
-                STARTUP_WINDOW,
-            )),
-            Vec::new(),
-        )
-        .await
-        .unwrap();
+        session
+            .service::<dim_agent_capabilities::prompt::Prompt>("main")
+            .unwrap(),
+        Some(startup_selection(
+            adopted_selection(&session),
+            STARTUP_WINDOW,
+        )),
+        Vec::new(),
+    )
+    .await
+    .unwrap();
     for _ in 0..20 {
         session
             .submit(cjk(1_500), InputMode::Queue, "main")
@@ -2285,14 +2284,14 @@ async fn the_summary_target_scales_with_the_compaction_budget() {
         session.idle("main").await.unwrap();
     }
     dim_agent_capabilities::prompt::configure_loaded(
-            session.service::<dim_agent_capabilities::prompt::Prompt>("main")
-                .unwrap(),
-            
-            Some(startup_selection(adopted_selection(&session), 2_000)),
-            Vec::new(),
-        )
-        .await
-        .unwrap();
+        session
+            .service::<dim_agent_capabilities::prompt::Prompt>("main")
+            .unwrap(),
+        Some(startup_selection(adopted_selection(&session), 2_000)),
+        Vec::new(),
+    )
+    .await
+    .unwrap();
     // The third turn's estimate passes the narrowed threshold (0.8 × 1,600)
     // while staying under the physical budget (3,600): an automatic threshold
     // compaction, the only trigger measured at the compaction budget.
@@ -2375,17 +2374,17 @@ async fn repeated_compaction_at_the_minimum_window_stays_on_time() {
     )
     .await;
     dim_agent_capabilities::prompt::configure_loaded(
-            session.service::<dim_agent_capabilities::prompt::Prompt>("main")
-                .unwrap(),
-            
-            Some(startup_selection(
-                adopted_selection(&session),
-                STARTUP_WINDOW,
-            )),
-            Vec::new(),
-        )
-        .await
-        .unwrap();
+        session
+            .service::<dim_agent_capabilities::prompt::Prompt>("main")
+            .unwrap(),
+        Some(startup_selection(
+            adopted_selection(&session),
+            STARTUP_WINDOW,
+        )),
+        Vec::new(),
+    )
+    .await
+    .unwrap();
     for _ in 0..40 {
         session
             .submit(cjk(4_000), InputMode::Queue, "main")
@@ -2482,14 +2481,14 @@ async fn invariance_session(
     }
     if let Some(window) = window {
         dim_agent_capabilities::prompt::configure_loaded(
-            session.service::<dim_agent_capabilities::prompt::Prompt>("main")
+            session
+                .service::<dim_agent_capabilities::prompt::Prompt>("main")
                 .unwrap(),
-            
-                Some(startup_selection(adopted_selection(&session), window)),
-                Vec::new(),
-            )
-            .await
-            .unwrap();
+            Some(startup_selection(adopted_selection(&session), window)),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
     }
     (agent, session)
 }

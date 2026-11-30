@@ -1209,12 +1209,7 @@ impl Env {
     /// Opens a real child branch of `parent` and returns it before its parts
     /// finish loading, so a case can act inside that window: the handle commits
     /// through the branch's own Timeline.
-    pub async fn create_branch(
-        &self,
-        parent: &str,
-        prompt: &str,
-        source: BranchSource,
-    ) -> String {
+    pub async fn create_branch(&self, parent: &str, prompt: &str, source: BranchSource) -> String {
         let at = self.timeline(parent).sequence();
         let command = self.probe.commands(parent);
         command

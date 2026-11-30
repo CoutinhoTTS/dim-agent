@@ -332,7 +332,8 @@ async fn graph() -> std::result::Result<(), Box<dyn std::error::Error>> {
         ),
     )?;
     if !native {
-        let branch = session.session_service::<dim_agent_capabilities::timeline_tree::TimelineTree>()?
+        let branch = session
+            .session_service::<dim_agent_capabilities::timeline_tree::TimelineTree>()?
             .create(
                 dim_agent_capabilities::timeline_tree::CreateLine {
                     parent: "main".into(),

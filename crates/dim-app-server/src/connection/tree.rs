@@ -1,4 +1,5 @@
 use super::*;
+use crate::session_tree::ended_head;
 use crate::tree_protocol as wire;
 use dim_agent_capabilities::host::{SessionFileErrorCode, SessionFiles};
 use dim_agent_capabilities::images::RequestImageBudget;
@@ -6,7 +7,6 @@ use dim_agent_capabilities::input_queue::{
     CheckInterrupted, SubmitCheckRequest, SubmitChecks, SubmitDecision, SubmitEntry, append_blocks,
 };
 use dim_agent_capabilities::prompt::Prompt;
-use crate::session_tree::ended_head;
 use dim_agent_capabilities::timeline_tree::TimelineTree;
 use dim_agent_runtime::{
     AgentError, BranchOptions, InputCommit, QueryComparison, QueryFilter, QueryOperand, QueryOrder,
@@ -754,14 +754,16 @@ impl Connection {
             // or waiting.
             None if tree.end_committed(branch.clone()).map_err(RpcError::from)? => None,
             None => match session.service::<Prompt>(&branch) {
-                Ok(prompt) => match dim_agent_capabilities::prompt::adopted_configuration(&prompt).await {
-                    // The line ended or began closing after the check above:
-                    // its own facts still answer at its fixed head.
-                    Err(AgentError::BranchEnded(_))
-                    | Err(AgentError::Cancelled(_))
-                    | Err(AgentError::Closed(_)) => None,
-                    read => Some(read),
-                },
+                Ok(prompt) => {
+                    match dim_agent_capabilities::prompt::adopted_configuration(&prompt).await {
+                        // The line ended or began closing after the check above:
+                        // its own facts still answer at its fixed head.
+                        Err(AgentError::BranchEnded(_))
+                        | Err(AgentError::Cancelled(_))
+                        | Err(AgentError::Closed(_)) => None,
+                        read => Some(read),
+                    }
+                }
                 // A line that is ending has already lost its scope when the
                 // parent has not recorded the end yet: its own facts still
                 // answer at its head. An active line that is reloading keeps

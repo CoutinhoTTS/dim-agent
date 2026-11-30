@@ -257,7 +257,7 @@ impl Files {
         let command = dim_agent_capabilities::agent_loop::compact(
             &session.service::<AgentLoop>("main").unwrap(),
         )
-            .unwrap();
+        .unwrap();
         let events = until(session, |events| {
             events.iter().any(|event| {
                 matches!(&event.kind,

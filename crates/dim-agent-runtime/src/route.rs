@@ -120,7 +120,8 @@ pub enum RouteError {
 
 impl RouteError {
     /// The code a caller matches on, as the `sessions` envelope carries it.
-    pub fn code(&self) -> &'static str {        match self {
+    pub fn code(&self) -> &'static str {
+        match self {
             Self::NoSession(_) => "no_session",
             Self::SessionClosing(_) => "session_closing",
             Self::SessionReloading(_) => "session_reloading",
@@ -170,13 +171,13 @@ impl From<RouteError> for crate::AgentError {
             RouteError::SessionUnavailable { session, reason } => {
                 crate::AgentError::Closed(format!("{session} is unavailable: {reason}"))
             }
-            RouteError::Owner {
-                name, message, ..
-            } => crate::AgentError::fault(name, message),
+            RouteError::Owner { name, message, .. } => crate::AgentError::fault(name, message),
             error @ (RouteError::NoService { .. }
             | RouteError::NotDataFace { .. }
             | RouteError::MethodNotRoutable { .. }
-            | RouteError::WrongScope { .. }) => crate::AgentError::fault("route", error.to_string()),
+            | RouteError::WrongScope { .. }) => {
+                crate::AgentError::fault("route", error.to_string())
+            }
         }
     }
 }

@@ -1062,20 +1062,20 @@ async fn a_final_request_transform_does_not_calibrate_the_canonical_context() {
         .await
         .unwrap();
     dim_agent_capabilities::prompt::configure_loaded(
-            session.service::<dim_agent_capabilities::prompt::Prompt>("main")
-                .unwrap(),
-            
-            Some(ModelSelection {
-                provider_id: "test".into(),
-                model_id: "test".into(),
-                capability_snapshot: None,
-                config: None,
-                metadata: None,
-            }),
-            vec![],
-        )
-        .await
-        .unwrap();
+        session
+            .service::<dim_agent_capabilities::prompt::Prompt>("main")
+            .unwrap(),
+        Some(ModelSelection {
+            provider_id: "test".into(),
+            model_id: "test".into(),
+            capability_snapshot: None,
+            config: None,
+            metadata: None,
+        }),
+        vec![],
+    )
+    .await
+    .unwrap();
     session
         .submit("first".into(), InputMode::Queue, "main")
         .await

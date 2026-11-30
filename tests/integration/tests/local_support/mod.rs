@@ -5,6 +5,7 @@
     reason = "shared integration test fixture keeps unused helper hooks"
 )]
 
+pub use dim_agent_capabilities::timeline_tree::{SessionTreeExt, TimelineTree, TreeTestExt};
 use dim_agent_capabilities::{
     defaults,
     environment_clients::{SessionClientsHost, SessionPresences},
@@ -21,7 +22,6 @@ use dim_agent_capabilities::{
     skill_settings::{SkillSettings, SkillSettingsHost},
     skills::{self, MemorySkillSettings, SkillsCatalog, SkillsCatalogPlugin},
 };
-pub use dim_agent_capabilities::timeline_tree::{SessionTreeExt, TimelineTree, TreeTestExt};
 use dim_agent_runtime::testing::MinimalHost;
 use dim_agent_runtime::testing::chain_events;
 use dim_agent_runtime::*;

@@ -31,10 +31,10 @@ use dim_agent_capabilities::{
     tool_registry::{ToolContribution, ToolHandler, ToolRegistry, definition},
 };
 use dim_agent_runtime::{
-    AgentBuilder, AgentError, BranchLifecycle, CollaborationRole, Dispatcher, Names, QueryFilter,
-    QueryOperand, QueryOutput, QueryPage, QuerySelect, QuerySpec, QueryValue, RouteError, Session,
-    SessionHold, SessionLifecycle, SessionScope, Timeline, TimelineQuery,
-    TimelineQueryScope, LineCall,
+    AgentBuilder, AgentError, BranchLifecycle, CollaborationRole, Dispatcher, LineCall, Names,
+    QueryFilter, QueryOperand, QueryOutput, QueryPage, QuerySelect, QuerySpec, QueryValue,
+    RouteError, Session, SessionHold, SessionLifecycle, SessionScope, Timeline, TimelineQuery,
+    TimelineQueryScope,
 };
 use dim_agent_types::*;
 use futures_util::{
@@ -2418,8 +2418,8 @@ impl CollaborationSession {
         // The member's conversation is on its own default branch: the busy
         // check and the request's input address that one line (design §9,
         // §15).
-        let line = crate::session_tree::default_line(&peer.session)
-            .map_err(|_| Refusal::MemberClosed)?;
+        let line =
+            crate::session_tree::default_line(&peer.session).map_err(|_| Refusal::MemberClosed)?;
         let covered = {
             let state = self.state.lock().unwrap();
             state.branches.get(branch_id).and_then(|branch| {
@@ -2860,9 +2860,11 @@ impl CollaborationSession {
             ))
             .await
         {
-            Ok(reply) => serde_json::from_value::<dim_agent_runtime::BranchStatus>(reply.unwrap_or_default())
-                .map(|status| status.closed)
-                .unwrap_or(true),
+            Ok(reply) => {
+                serde_json::from_value::<dim_agent_runtime::BranchStatus>(reply.unwrap_or_default())
+                    .map(|status| status.closed)
+                    .unwrap_or(true)
+            }
             Err(_) => true,
         }
     }
@@ -2998,10 +3000,7 @@ impl CollaborationSession {
         self.retire_branch_approvals(branch_id).await;
         tasks.close();
         tasks.wait().await;
-        let closing = self
-            .tree
-            .line(branch_id.to_owned())
-            .is_err_and(|_| true)
+        let closing = self.tree.line(branch_id.to_owned()).is_err_and(|_| true)
             || self.line_closed(branch_id).await;
         let (ops, members): (Vec<String>, Vec<String>) = {
             let state = self.state.lock().unwrap();
@@ -3256,11 +3255,7 @@ fn stop_member_turn(
     reason: &str,
 ) -> dim_agent_runtime::Result<()> {
     let agent = session.service::<dim_agent_capabilities::agent_loop::AgentLoop>(branch)?;
-    dim_agent_capabilities::agent_loop::stop_turn(
-        &agent,
-        turn,
-        reason.into(),
-    )?;
+    dim_agent_capabilities::agent_loop::stop_turn(&agent, turn, reason.into())?;
     Ok(())
 }
 

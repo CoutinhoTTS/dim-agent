@@ -1,6 +1,6 @@
 //! ShellInput through the public RPC interface (design Appendix D).
-use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use super::*;
+use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_capabilities::{
     model_provider::ModelProviderPlugin, shell_input::testing::hold_start,
     workspace_tools::WorkspaceToolsConfig,

@@ -1,8 +1,8 @@
 //! #548: the input guide composed from the entries in force
 //! ([Prompt §3.3 and §3.4](../../../docs/design/plugins/Prompt.md#33-one-composition-two-paths)).
 
-use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use crate::local_support;
+use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 
 use crate::compaction_support;
 

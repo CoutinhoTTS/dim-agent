@@ -673,10 +673,7 @@ impl TimelineTree {
     /// ended, so its facts answer at the cutoff that fact left even while its
     /// scope is closing. An active line answers `false`; an unknown line is an
     /// error.
-    pub fn end_committed(
-        &self,
-        id: String,
-    ) -> std::result::Result<bool, AgentError> {
+    pub fn end_committed(&self, id: String) -> std::result::Result<bool, AgentError> {
         let entry = self.line(id)?;
         Ok(entry.state != BranchDirectoryState::Open)
     }
@@ -3404,8 +3401,7 @@ impl TimelineTreePlugin {
     pub fn new(names: &Names<'_>) -> rutis::Result<Self> {
         Ok(Self {
             tree: names.key()?,
-            lifecycle_key: Key::of()
-                .instance(names.instance(dim_agent_runtime::SESSION_GROUP)?),
+            lifecycle_key: Key::of().instance(names.instance(dim_agent_runtime::SESSION_GROUP)?),
             factory: names.key()?,
             store: names.key()?,
             lifecycle: names.key()?,
@@ -3891,10 +3887,7 @@ impl BranchLine {
         let view = self.view.lock().unwrap();
         let Some(role) = view.role else {
             drop(view);
-            let info = self
-                .tree()?
-                .line(self.own.clone())?
-                .info;
+            let info = self.tree()?.line(self.own.clone())?.info;
             let role = match info.source {
                 None => LineRole::Main,
                 Some(BranchSource::Tool { .. }) => LineRole::Tool,
@@ -4064,8 +4057,7 @@ impl BranchLine {
             limit: NonZeroU64::MIN,
             after: None,
         });
-        let QueryOutput::Rows { rows } = self.timeline.query(query.clone()).await?.result
-        else {
+        let QueryOutput::Rows { rows } = self.timeline.query(query.clone()).await?.result else {
             unreachable!("parent handover")
         };
         let Some(row) = rows.first() else {
@@ -4088,8 +4080,7 @@ impl BranchLine {
         query.query.select = QuerySelect::Exists;
         query.query.pick = None;
         query.page = None;
-        let QueryOutput::Exists { exists } = self.timeline.query(query).await?.result
-        else {
+        let QueryOutput::Exists { exists } = self.timeline.query(query).await?.result else {
             unreachable!("handover interruption")
         };
         Ok(!exists)
@@ -4115,21 +4106,20 @@ impl BranchLine {
                     from: None,
                     through: Some(self.timeline.sequence()),
                     include_publishing: true,
-                        query: QuerySpec {
-                            filter: Some(QueryFilter::In {
-                                value: QueryOperand::Field {
-                                    path: "kind".into(),
-                                },
-                                values: vec!["branch/create".into()],
-                            }),
-                            select: QuerySelect::Exists,
-                            group_by: vec![],
-                            pick: None,
-                            order_by: vec![],
-                        },
-                        page: None,
+                    query: QuerySpec {
+                        filter: Some(QueryFilter::In {
+                            value: QueryOperand::Field {
+                                path: "kind".into(),
+                            },
+                            values: vec!["branch/create".into()],
+                        }),
+                        select: QuerySelect::Exists,
+                        group_by: vec![],
+                        pick: None,
+                        order_by: vec![],
                     },
-                )
+                    page: None,
+                })
                 .await?;
             if matches!(reply.result, QueryOutput::Exists { exists: false }) {
                 return Ok(());
@@ -4615,10 +4605,7 @@ impl BranchLine {
             .resolved()
             .and_then(|(_, parent)| parent)
             .and_then(|parent| self.tree().ok()?.turn_ends(&parent));
-        let mut defaults = self
-            .tree()
-            .ok()
-            .map(|tree| tree.default_moved.subscribe());
+        let mut defaults = self.tree().ok().map(|tree| tree.default_moved.subscribe());
         loop {
             let next = self.wanted.lock().unwrap().pop_front();
             if let Some(decision) = next {
@@ -4796,9 +4783,7 @@ impl BranchLine {
                         after: None,
                     }),
                 };
-                let QueryOutput::Rows { rows } =
-                    self.timeline.query(query).await?.result
-                else {
+                let QueryOutput::Rows { rows } = self.timeline.query(query).await?.result else {
                     unreachable!("current driving input")
                 };
                 if !rows.is_empty() && status == "completed" {
@@ -5094,7 +5079,8 @@ impl BranchLine {
         let (is_default, other) = match default == self.own {
             true => (
                 true,
-                self.tree()?.default_from()
+                self.tree()?
+                    .default_from()
                     .unwrap_or_else(|| ROOT_BRANCH_ID.into()),
             ),
             false => (false, default),
@@ -5440,8 +5426,8 @@ struct BranchInput {
 }
 /// The cancellation argument of a caller that has none: the returned callback
 /// never answers, so the creation it belongs to ends only when it completes.
-pub fn never_cancelled() -> Arc<dyn Fn() -> BoxFuture<'static, std::result::Result<(), Error>> + Send + Sync>
-{
+pub fn never_cancelled()
+-> Arc<dyn Fn() -> BoxFuture<'static, std::result::Result<(), Error>> + Send + Sync> {
     Arc::new(|| Box::pin(async { std::future::pending().await }))
 }
 
@@ -5493,9 +5479,7 @@ impl BranchTool {
                 return Err(invalid("positions must be safe integers"));
             }
         }
-        let branch = self
-            .view(&context.branch_id)
-            .await?;
+        let branch = self.view(&context.branch_id).await?;
         let own = OwnLine {
             id: context.branch_id.clone(),
             role: branch.role,
@@ -5797,12 +5781,7 @@ impl BranchTool {
         }
         let next = self
             .tree
-            .page_end(
-                target.id.clone(),
-                after,
-                limit as u64,
-                head,
-            )
+            .page_end(target.id.clone(), after, limit as u64, head)
             .await
             .map_err(|error| HostError::failed(error.to_string()))?;
         let items = if after == next {
@@ -5843,11 +5822,7 @@ impl BranchTool {
             request_id: context.request_id.clone(),
             call_id: call_id.into(),
         };
-        match self
-            .tree
-            .end(own.id.clone(), source, Some(content))
-            .await
-        {
+        match self.tree.end(own.id.clone(), source, Some(content)).await {
             Ok(()) => Ok(ToolResult::text(format!(
                 "Line {} is ending; your final message was sent to {}.",
                 own.id, parent

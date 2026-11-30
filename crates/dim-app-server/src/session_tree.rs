@@ -2,9 +2,7 @@
 //! shape the RPC methods and the process parts need: the tree is the owner of
 //! a Session's lines, and these are its own operations ([`TimelineTree`]).
 use dim_agent_capabilities::timeline_tree::TimelineTree;
-use dim_agent_runtime::{
-    BranchDirectory, BranchDirectoryState, Result, Session, TimelineInfo,
-};
+use dim_agent_runtime::{BranchDirectory, BranchDirectoryState, Result, Session, TimelineInfo};
 use std::sync::Arc;
 
 /// The Session's tree: the face that owns its lines.
@@ -39,4 +37,3 @@ pub(crate) fn ended_head(session: &Session, line: &str) -> Result<Option<u64>> {
         .filter(|entry| entry.state == BranchDirectoryState::Ended)
         .map(|entry| entry.head))
 }
-

@@ -1659,9 +1659,10 @@ async fn stop_turn_stops_only_the_open_turn_it_names() {
     );
 
     // The open turn is stopped, and its model call is cancelled.
-    let sequence = dim_agent_capabilities::agent_loop::stop_turn(&control, &turn, "operator stop".into())
-        .unwrap()
-        .expect("the open turn is stopped");
+    let sequence =
+        dim_agent_capabilities::agent_loop::stop_turn(&control, &turn, "operator stop".into())
+            .unwrap()
+            .expect("the open turn is stopped");
     soon(cancel.cancelled()).await;
     drop(chunks);
     let events = until_events(&session, |events| {

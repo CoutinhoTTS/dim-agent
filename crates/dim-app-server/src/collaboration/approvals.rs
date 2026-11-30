@@ -1,10 +1,10 @@
 use super::*;
-use dim_agent_runtime::LineCall;
 use dim_agent_capabilities::{
     approval::{Approval, ApprovalRespondError},
     methods::{Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, params, reply},
     session_broadcast::{SessionNotice, notify},
 };
+use dim_agent_runtime::LineCall;
 use sha2::{Digest, Sha256};
 
 #[derive(Clone)]
@@ -400,10 +400,7 @@ impl CollaborationSession {
                     branch_id,
                     "approval",
                     "decide",
-                    vec![
-                        serde_json::json!(approval_id),
-                        serde_json::json!("deny"),
-                    ],
+                    vec![serde_json::json!(approval_id), serde_json::json!("deny")],
                 ))
                 .await;
         });

@@ -106,47 +106,47 @@ async fn compact(
                 .read(
                     branch_id.to_owned(),
                     TimelineQuery {
-                    scope: TimelineQueryScope::Branch,
-                    include_publishing: false,
-                    from: Some(TimelinePosition {
-                        branch_id: branch_id.to_owned(),
-                        sequence: after + 1,
-                    }),
-                    through: Some(head),
-                    query: QuerySpec {
-                        filter: Some(QueryFilter::And {
-                            conditions: vec![
-                                QueryFilter::In {
-                                    value: QueryOperand::Field {
-                                        path: "kind".into(),
-                                    },
-                                    values: vec!["context/compaction".into()],
-                                },
-                                QueryFilter::In {
-                                    value: QueryOperand::Field {
-                                        path: "data.command".into(),
-                                    },
-                                    values: vec![json!(command)],
-                                },
-                            ],
+                        scope: TimelineQueryScope::Branch,
+                        include_publishing: false,
+                        from: Some(TimelinePosition {
+                            branch_id: branch_id.to_owned(),
+                            sequence: after + 1,
                         }),
-                        select: QuerySelect::Fields {
-                            fields: vec![
-                                "position.sequence".into(),
-                                "data.status".into(),
-                                "data.reason".into(),
-                                "data.error".into(),
-                            ],
+                        through: Some(head),
+                        query: QuerySpec {
+                            filter: Some(QueryFilter::And {
+                                conditions: vec![
+                                    QueryFilter::In {
+                                        value: QueryOperand::Field {
+                                            path: "kind".into(),
+                                        },
+                                        values: vec!["context/compaction".into()],
+                                    },
+                                    QueryFilter::In {
+                                        value: QueryOperand::Field {
+                                            path: "data.command".into(),
+                                        },
+                                        values: vec![json!(command)],
+                                    },
+                                ],
+                            }),
+                            select: QuerySelect::Fields {
+                                fields: vec![
+                                    "position.sequence".into(),
+                                    "data.status".into(),
+                                    "data.reason".into(),
+                                    "data.error".into(),
+                                ],
+                            },
+                            group_by: vec![],
+                            pick: None,
+                            order_by: vec![],
                         },
-                        group_by: vec![],
-                        pick: None,
-                        order_by: vec![],
+                        page: Some(QueryPage {
+                            limit: NonZeroU64::MIN,
+                            after: None,
+                        }),
                     },
-                    page: Some(QueryPage {
-                        limit: NonZeroU64::MIN,
-                        after: None,
-                    }),
-                },
                 )
                 .await?;
             let QueryOutput::Rows { rows } = result.result else {
@@ -217,13 +217,13 @@ async fn compact(
 
 /// The line's published head, through the line's own Timeline face.
 async fn published_head(scope: &SessionScope, branch_id: &str) -> Result<u64, RpcError> {
-    Ok(serde_json::from_value(
+    serde_json::from_value(
         scope
             .line_call(LineCall::new(branch_id, "timeline", "sequence", vec![]))
             .await?
             .unwrap_or_default(),
     )
-    .map_err(|error| RpcError::app(-32603, "sequence", error.to_string()))?)
+    .map_err(|error| RpcError::app(-32603, "sequence", error.to_string()))
 }
 
 async fn usage(
@@ -245,17 +245,14 @@ async fn usage(
             serde_json::from_value::<crate::context_preparation::ContextUsage>(
                 reply.unwrap_or_default(),
             )
-            .map_err(|error| {
-                dim_agent_runtime::RouteError::Owner {
-                    name: "contextUsage".into(),
-                    code: None,
-                    message: error.to_string(),
-                    data: None,
-                    reloading: false,
-                }
+            .map_err(|error| dim_agent_runtime::RouteError::Owner {
+                name: "contextUsage".into(),
+                code: None,
+                message: error.to_string(),
+                data: None,
+                reloading: false,
             })
-        })
-    {
+        }) {
         Ok(usage) => reply(usage),
         Err(RouteError::Owner {
             data: Some(data), ..
@@ -265,11 +262,7 @@ async fn usage(
                 serde_json::from_value((*data).clone())
                     .map_err(|error| RpcError::app(-32603, "context_usage", error.to_string()))?;
             Err(match error.kind {
-                Kind::NotReady => RpcError::app(
-                    -32000,
-                    "context_usage_unavailable",
-                    error.message,
-                ),
+                Kind::NotReady => RpcError::app(-32000, "context_usage_unavailable", error.message),
                 Kind::NotConfigured => {
                     RpcError::app(-32000, "context_not_configured", error.message)
                 }

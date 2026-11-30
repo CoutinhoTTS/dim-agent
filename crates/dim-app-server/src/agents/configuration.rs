@@ -197,10 +197,7 @@ impl DynPlugin for AgentsSessionPlugin {
 /// `session.agent.get`: the profile recorded on the branch's adopted
 /// configuration. It reads the branch's published Prompt snapshot, which
 /// projects the configuration inherited from the branch's ancestry.
-async fn configured_agent(
-    tree: &TimelineTree,
-    value: Value,
-) -> Result<Value, RpcError> {
+async fn configured_agent(tree: &TimelineTree, value: Value) -> Result<Value, RpcError> {
     #[derive(serde::Deserialize)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
     struct Params {

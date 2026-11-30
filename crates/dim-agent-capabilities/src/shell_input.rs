@@ -23,7 +23,7 @@ use crate::{
     timeline_tree::TimelineTree,
 };
 use dim_agent_runtime::{
-    AgentError, AgentBuilder, InputWrite, LineCall, Names, SessionHold, SessionLifecycle,
+    AgentBuilder, AgentError, InputWrite, LineCall, Names, SessionHold, SessionLifecycle,
     SessionPhase, SessionScope,
 };
 use dim_agent_types::{InputMessageData, InputMode};

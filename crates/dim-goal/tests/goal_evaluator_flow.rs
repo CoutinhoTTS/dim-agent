@@ -1,8 +1,8 @@
 //! The `goal.test.mjs` Pursuit cases: the evaluator judge, its line, its
 //! conclusions and the ends it records. The part harness supplies every fact
 //! the Loop and TimelineTree would write; expectations are Goal's inputs.
-use dim_agent_capabilities::timeline_tree::{TreeTestExt};
 use crate::support;
+use dim_agent_capabilities::timeline_tree::TreeTestExt;
 
 use std::time::Duration;
 

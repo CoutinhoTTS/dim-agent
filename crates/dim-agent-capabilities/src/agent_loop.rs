@@ -1971,7 +1971,6 @@ fn a_new_request_can_help(kind: ModelFailureKind) -> bool {
     }
 }
 
-
 /// [`AgentLoop`]'s compaction command, for a caller that reaches the line by
 /// id.
 pub fn compact(agent: &AgentLoop) -> Result<u64> {

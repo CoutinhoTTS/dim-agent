@@ -425,11 +425,7 @@ async fn a_line_takes_input_only_while_its_head_stands() {
             ..InputMessageData::text(text, Some(InputMode::Queue))
         }
     }
-    let Fixture {
-        host,
-        session,
-        ..
-    } = fixture(Arc::new(MockTools)).await;
+    let Fixture { host, session, .. } = fixture(Arc::new(MockTools)).await;
     let head = session.sequence("main").unwrap();
 
     let written = session

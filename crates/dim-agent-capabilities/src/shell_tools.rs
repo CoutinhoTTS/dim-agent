@@ -127,7 +127,11 @@ impl DynPlugin for ShellToolsPlugin {
         "ShellTools"
     }
     fn injects(&self) -> Vec<TypeKey> {
-        vec![self.tools.erase(), self.platform.erase(), self.scope.erase()]
+        vec![
+            self.tools.erase(),
+            self.platform.erase(),
+            self.scope.erase(),
+        ]
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {

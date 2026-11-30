@@ -1,7 +1,7 @@
-use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use super::*;
 #[cfg(target_os = "macos")]
 use dim_agent_capabilities::shell_session::{CallContext, ShellSession};
+use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_capabilities::{
     file_access::WorktreeDirectory,
     model_provider::ModelProviderPlugin,

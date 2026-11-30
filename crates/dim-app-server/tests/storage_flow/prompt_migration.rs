@@ -47,10 +47,12 @@ async fn legacy_session(database: &Path) -> String {
         };
         assert_eq!(
             dim_agent_capabilities::prompt::configure_loaded(
-            prompt.clone(),
-            None, vec![(target.clone(), Some(entry))])
-                .await
-                .unwrap(),
+                prompt.clone(),
+                None,
+                vec![(target.clone(), Some(entry))]
+            )
+            .await
+            .unwrap(),
             ConfigureOutcome::Adopted
         );
     }

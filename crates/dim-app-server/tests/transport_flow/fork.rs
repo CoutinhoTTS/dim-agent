@@ -1,8 +1,8 @@
 //! `session.fork` through the wire (S5c §6, acceptance 3 to 8) on
 //! disposable native stores.
-use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use super::deletion::{Store, eventually, session, turn};
 use super::*;
+use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_runtime::Session;
 use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::testing::{branch_events, chain_events};
@@ -1817,10 +1817,12 @@ async fn a_fork_of_a_branch_awaiting_prompt_migration_answers_its_instruction() 
         };
         assert_eq!(
             dim_agent_capabilities::prompt::configure_loaded(
-            prompt.clone(),
-            None, vec![(target.clone(), Some(entry))])
-                .await
-                .unwrap(),
+                prompt.clone(),
+                None,
+                vec![(target.clone(), Some(entry))]
+            )
+            .await
+            .unwrap(),
             ConfigureOutcome::Adopted
         );
     }

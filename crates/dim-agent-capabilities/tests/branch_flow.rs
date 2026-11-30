@@ -2930,7 +2930,8 @@ async fn data_creation_releases_its_cancellation_wait_when_the_caller_leaves() {
             })
         }
     });
-    let mut waiting = Box::pin(commands.line_create("main".into(), high, options("child"), cancelled));
+    let mut waiting =
+        Box::pin(commands.line_create("main".into(), high, options("child"), cancelled));
     soon(async {
         tokio::select! {
             _ = entered.notified() => {}
@@ -8548,10 +8549,11 @@ async fn a_manual_compaction_replays_a_lines_identity() {
         .await
         .unwrap();
     let command = dim_agent_capabilities::agent_loop::compact(
-            &session.service::<dim_agent_capabilities::agent_loop::AgentLoop>(&line)
-                .unwrap(),
-        )
-        .unwrap();
+        &session
+            .service::<dim_agent_capabilities::agent_loop::AgentLoop>(&line)
+            .unwrap(),
+    )
+    .unwrap();
     // A compaction is not a turn: `session.idle` returns before its step has
     // written its result.
     patient(async {
@@ -10252,7 +10254,8 @@ async fn a_second_end_retries_an_undelivered_final_message() {
         call_id: "call".into(),
     };
     store.fail_next_lookup("main");
-    let first = soon(tree.line_end_with_final(line.clone(), source(), Some("the result".into()))).await;
+    let first =
+        soon(tree.line_end_with_final(line.clone(), source(), Some("the result".into()))).await;
     assert!(
         first.is_err(),
         "the delivery failure reaches the caller: {first:?}"
@@ -10275,8 +10278,10 @@ async fn a_second_end_retries_an_undelivered_final_message() {
             .count()
     };
     store.fail_next_lookup("main");
-    let second = soon(tree.line_end_with_final(line.clone(), source(), Some("the result".into()))).await;
-    let third = soon(tree.line_end_with_final(line.clone(), source(), Some("the result".into()))).await;
+    let second =
+        soon(tree.line_end_with_final(line.clone(), source(), Some("the result".into()))).await;
+    let third =
+        soon(tree.line_end_with_final(line.clone(), source(), Some("the result".into()))).await;
     // Bounded: a caller left waiting, or a line never recorded as ended, fails
     // here instead of stalling the suite.
     soon(async {
@@ -10399,7 +10404,9 @@ async fn ending_the_root_the_default_branch_or_an_ancestor_is_refused() {
     let user = BranchSource::User {
         operation_id: "end".into(),
     };
-    let root = tree.line_end_with_final("main".into(), user.clone(), None).await;
+    let root = tree
+        .line_end_with_final("main".into(), user.clone(), None)
+        .await;
     assert!(
         matches!(&root, Err(AgentError::InvalidInput(message)) if message.contains("cannot end")),
         "the root's end is the input error its callers already receive: {root:?}"
@@ -10416,7 +10423,9 @@ async fn ending_the_root_the_default_branch_or_an_ancestor_is_refused() {
         (inner.as_str(), "branch_cannot_end"),
         (line.as_str(), "branch_cannot_end"),
     ] {
-        let refused = tree.line_end_with_final(target.into(), user.clone(), None).await;
+        let refused = tree
+            .line_end_with_final(target.into(), user.clone(), None)
+            .await;
         assert_eq!(refusal(&refused).0, code, "{target}: {refused:?}");
     }
     assert!(
@@ -11806,7 +11815,8 @@ async fn a_switch_and_a_tool_lines_end_admit_in_one_order_without_a_refused_ones
                 operation_id: "switch".into(),
             },
         );
-        let end = tree.line_end_with_final(line.clone(), source, Some("the leak is in cache.rs".into()));
+        let end =
+            tree.line_end_with_final(line.clone(), source, Some("the leak is in cache.rs".into()));
         let (switch_refused, end_refused) = if end_first {
             let ended = soon(end).await;
             assert!(ended.is_ok(), "the end is admitted first: {ended:?}");
@@ -12976,7 +12986,8 @@ async fn an_end_retry_cancelled_after_admission_settles_under_the_tree() {
         call_id: "call".into(),
     };
     store.fail_next_lookup("main");
-    let failed = soon(tree.line_end_with_final(line.clone(), source(), Some("the result".into()))).await;
+    let failed =
+        soon(tree.line_end_with_final(line.clone(), source(), Some("the result".into()))).await;
     assert!(
         failed.is_err(),
         "the delivery failure reaches the caller: {failed:?}"

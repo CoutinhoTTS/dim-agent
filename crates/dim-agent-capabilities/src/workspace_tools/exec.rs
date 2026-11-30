@@ -16,10 +16,10 @@ use crate::{
     },
     tool_registry::definition,
 };
-use std::sync::Arc;
 use dim_agent_types::*;
 use rutis::host::CtxHost;
 use serde_json::{Value, json};
+use std::sync::Arc;
 use std::{
     path::{Component, Path, PathBuf},
     time::Duration,
@@ -1968,7 +1968,14 @@ pub(super) async fn execute(
         Err(error) => return Ok(spawn_failed(error)),
     };
     let (result, exit) = run_process(
-        tools, background, call, context, &request, spawn, run_in_background, cancel,
+        tools,
+        background,
+        call,
+        context,
+        &request,
+        spawn,
+        run_in_background,
+        cancel,
     )
     .await?;
     Ok(ran(result, request.command, exit))

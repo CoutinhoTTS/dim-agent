@@ -17,8 +17,8 @@ use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::testing::{chain_events, timeline_events};
 use dim_agent_runtime::{
     AgentBuilder, AgentConfig, AgentError, BranchOptions, Feature, MemoryTimelineStore,
-    SessionConfig, StoredEvent, Timeline, TimelineKey, TimelineQueryScope, TimelineStore,
-    TimelineLifecycle, TimelineTrace, TraceStep, testing::MinimalHost,
+    SessionConfig, StoredEvent, Timeline, TimelineKey, TimelineLifecycle, TimelineQueryScope,
+    TimelineStore, TimelineTrace, TraceStep, testing::MinimalHost,
 };
 use dim_agent_types::{
     grant::{GrantKind, GrantMode, SessionGrant},
@@ -2693,7 +2693,8 @@ impl CaptureTree {
         captured: tokio::sync::mpsc::UnboundedSender<Arc<dyn TimelineLifecycle>>,
     ) -> rutis::Result<Self> {
         Ok(Self {
-            tree: rutis::host::Key::of().instance(names.instance(dim_agent_runtime::SESSION_GROUP)?),
+            tree: rutis::host::Key::of()
+                .instance(names.instance(dim_agent_runtime::SESSION_GROUP)?),
             captured,
         })
     }

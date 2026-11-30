@@ -2,7 +2,7 @@
     dead_code,
     reason = "shared Goal test fixture keeps unused helper hooks"
 )]
-use dim_agent_capabilities::timeline_tree::{TreeTestExt};
+use dim_agent_capabilities::timeline_tree::TreeTestExt;
 pub mod parts;
 pub mod texts;
 use dim_agent_capabilities::{

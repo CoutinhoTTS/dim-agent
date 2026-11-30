@@ -1,5 +1,5 @@
-use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use super::*;
+use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_capabilities::{
     adapters::{DefaultPrepareModelPlugin, EchoModel},
     history::HistoryRenderer,

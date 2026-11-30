@@ -656,7 +656,10 @@ fn held_line(
 ) -> dim_agent_runtime::Result<dim_agent_runtime::Line> {
     routed.line(line).map_err(|error| match error {
         dim_agent_runtime::RouteError::NoLine { line, .. } => {
-            if ended_head(routed.session(), &line).unwrap_or(None).is_some() {
+            if ended_head(routed.session(), &line)
+                .unwrap_or(None)
+                .is_some()
+            {
                 AgentError::BranchEnded(line)
             } else {
                 AgentError::UnknownBranch(line)
@@ -1487,7 +1490,6 @@ impl AgentIndex {
             match default_line(&session).and_then(|default| {
                 self.line(&summary.session.session_id, &default)
                     .and_then(|line| line.context().state())
-                    .map_err(|error| AgentError::from(error))
             }) {
                 Ok(state) => summary.session.running = state.running,
                 Err(_) if session.is_unloading() => {}
@@ -1598,7 +1600,7 @@ impl AgentIndex {
         // The running state and the cursor report the line the Session's
         // conversation is on, read once; the record's own sequence stays the
         // root's (design §14, §15).
-        let default = default_line(&session)?;
+        let default = default_line(session)?;
         let line = self.line(session.id(), &default)?;
         Ok(crate::protocol::SessionRecord {
             info: crate::protocol::SessionInfo {

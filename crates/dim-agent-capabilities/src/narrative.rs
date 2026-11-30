@@ -9,9 +9,7 @@
 //! nothing else, and counts with the rules context assembly uses: an input
 //! counts once it is consumed, a reply counts when its output completed or as
 //! the partial text it left, and a tool result is told as its `content`.
-use crate::{
-    context_policy::check_cancel, host::HostError, timeline_tree::TimelineTree,
-};
+use crate::{context_policy::check_cancel, host::HostError, timeline_tree::TimelineTree};
 use dim_agent_runtime::{
     QueryEvent, QueryFilter, QueryOperand, QueryOrder, QueryOrderKey, QueryOutput, QueryPage,
     QuerySelect, QuerySpec, TimelineQuery, TimelineQueryDirection, TimelineQueryScope,

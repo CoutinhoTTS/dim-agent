@@ -195,24 +195,17 @@ impl WorkspaceTools {
         };
         let work = async {
             if call.name == "exec" {
-                let background = line_owner::<background::BackgroundExec>(
-                    &self.scope,
-                    &context.branch_id,
-                )
-                
-                    .map_err(|error| HostError::from_agent(error.into()))?;
+                let background =
+                    line_owner::<background::BackgroundExec>(&self.scope, &context.branch_id)
+                        .map_err(|error| HostError::from_agent(error.into()))?;
                 exec::execute(self, &background, &call, &context, combined.clone()).await
             } else if call.name == "exec_stop" {
-                let background = line_owner::<background::BackgroundExec>(
-                    &self.scope,
-                    &context.branch_id,
-                )
-                
-                    .map_err(|error| HostError::from_agent(error.into()))?;
+                let background =
+                    line_owner::<background::BackgroundExec>(&self.scope, &context.branch_id)
+                        .map_err(|error| HostError::from_agent(error.into()))?;
                 exec::stop(&background, &call, &combined).await
             } else if FileTools::handles(&call.name) {
                 let reads = line_owner::<FileReads>(&self.scope, &context.branch_id)
-                    
                     .map_err(|error| HostError::from_agent(error.into()))?;
                 self.files.execute(&call, &reads, combined.clone()).await
             } else {
