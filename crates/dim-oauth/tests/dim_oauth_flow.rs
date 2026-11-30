@@ -979,6 +979,7 @@ async fn exhausted_preview_leaves_expiration_to_the_shared_account_read() {
     let mut second = client_for(&server).await;
     let count = || fixture.service.calls("GET /api/me/usage");
     let preview = json!({"cwd":home});
+    let startup_preview = json!({"cwd":home,"startup":{"autoCompactWindow":"auto"}});
     let account_request = json!({"providerId":PROVIDER});
     let expiring_request = || {
         let deadline = std::time::SystemTime::now() + Duration::from_secs(5);
@@ -1017,20 +1018,37 @@ async fn exhausted_preview_leaves_expiration_to_the_shared_account_read() {
         .rpc("provider.refresh", account_request.clone())
         .await
         .unwrap();
-    let error = first
-        .rpc("session.model.preview", preview.clone())
-        .await
-        .unwrap_err();
-    assert_eq!(dim_client::app_error(&error), Some("provider_failed"));
-    assert_eq!(
-        error
+    for (params, exhausted) in [
+        (preview, true),
+        (startup_preview.clone(), true),
+        (
+            json!({"cwd":home,"model":{"provider":PROVIDER,"modelId":"missing"},
+                "startup":{"autoCompactWindow":"auto"}}),
+            false,
+        ),
+        (
+            json!({"cwd":home,"startup":{"autoCompactWindow":"auto","connection":{
+                "apiFormat":"openai-compatible","baseUrl":fixture.base}}}),
+            false,
+        ),
+    ] {
+        let error = first
+            .rpc("session.model.preview", params.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            dim_client::app_error(&error),
+            Some("provider_failed"),
+            "{params}"
+        );
+        let marker = error
             .downcast_ref::<dim_client::RpcError>()
             .unwrap()
             .data
             .as_ref()
-            .unwrap()["defaultCandidatesExhausted"],
-        true
-    );
+            .and_then(|data| data.get("defaultCandidatesExhausted"));
+        assert_eq!(marker, exhausted.then_some(&Value::Bool(true)), "{params}");
+    }
     assert_eq!(count(), 0, "preview must not wait for or request usage");
     assert_eq!(
         first
@@ -1130,6 +1148,13 @@ async fn exhausted_preview_leaves_expiration_to_the_shared_account_read() {
         6,
         "new login has its own budget and throttling is not retried"
     );
+    select_model(&mut first).await;
+    let ready = first
+        .rpc("session.model.preview", startup_preview)
+        .await
+        .unwrap();
+    assert_eq!(ready["model"]["modelId"], "fixture");
+    assert_eq!(count(), 6, "a successful startup preview never reads usage");
     drop((first, second));
     server.shutdown();
     server.join().await.unwrap();

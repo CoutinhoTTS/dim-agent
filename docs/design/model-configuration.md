@@ -81,6 +81,8 @@ Errors use the ordinary model-resolution errors and leave creation available.
 
 When a product preview cleanly exhausts its default candidates, the ordinary
 `provider_failed` reply includes `data.defaultCandidatesExhausted: true`.
+Startup preferences alone do not change this; explicit models and direct
+connections are not default candidates.
 Home can then send `account.plan.expiration` without waiting for it if the
 protected-local method appears in `hello.features`. The method takes
 `{providerId, deadlineUnixMs}` and returns an optional `expiration` containing

@@ -2366,6 +2366,23 @@ pub(crate) fn provider_error(error: dim_agent_capabilities::host::HostError) -> 
     RpcError::app(-32000, kind, error.to_string())
 }
 
+fn model_selection_error(error: HostError, default_preview: bool) -> RpcError {
+    let exhausted = default_preview
+        && matches!(
+            error,
+            HostError::Failed {
+                kind: HostErrorKind::NoAvailableModel,
+                ..
+            }
+        );
+    let mut error = provider_error(error);
+    if exhausted && let Some(data) = &mut error.data {
+        data.details
+            .insert("defaultCandidatesExhausted".into(), true.into());
+    }
+    error
+}
+
 /// A model port's failure as the client reads it: only a cancelled call is
 /// told apart from a failed one, as the owner's errors were before the port
 /// became data.
@@ -2848,6 +2865,10 @@ impl RpcService {
                     })
                     .unwrap_or_default()
             });
+            let default_preview = scope.is_none()
+                && target.provider.is_none()
+                && target.model_id.is_none()
+                && startup.connection.is_none();
             let admission = provider
                 .startup_configuration(
                     target,
@@ -2859,7 +2880,7 @@ impl RpcService {
                     &self.unloading,
                 )
                 .await
-                .map_err(provider_error)?;
+                .map_err(|error| model_selection_error(error, default_preview))?;
             config.model = admission.model.clone();
             return Ok(Some(admission));
         }
@@ -2929,22 +2950,7 @@ impl RpcService {
                     &self.unloading,
                 )
                 .await
-                .map_err(|error| {
-                    let exhausted = default_preview
-                        && matches!(
-                            error,
-                            HostError::Failed {
-                                kind: HostErrorKind::NoAvailableModel,
-                                ..
-                            }
-                        );
-                    let mut error = provider_error(error);
-                    if exhausted && let Some(data) = &mut error.data {
-                        data.details
-                            .insert("defaultCandidatesExhausted".into(), true.into());
-                    }
-                    error
-                });
+                .map_err(|error| model_selection_error(error, default_preview));
         }
         if !preferences.is_empty() {
             return Err(provider_error(
