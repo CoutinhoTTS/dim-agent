@@ -101,7 +101,9 @@ pub fn catalog() -> ServiceCatalog {
     register::<crate::SessionScope>(&mut catalog, session);
     let branch = Some(BRANCH_GROUP);
     register::<Timeline>(&mut catalog, branch);
+    catalog.register_shared_instance("timeline", BRANCH_GROUP);
     register::<TimelineContext>(&mut catalog, branch);
+    catalog.register_shared_instance("timelineContext", BRANCH_GROUP);
     register::<Dispatcher>(&mut catalog, branch);
     register::<BranchLifecycle>(&mut catalog, branch);
     register::<dyn LoopState>(&mut catalog, branch);

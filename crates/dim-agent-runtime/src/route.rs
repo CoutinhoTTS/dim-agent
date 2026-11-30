@@ -452,6 +452,12 @@ impl Line {
     pub fn face<T: ?Sized + Send + Sync + 'static>(&self) -> Routed<Arc<T>> {
         self.0.public::<T>().map_err(owner)
     }
+    /// Closes this line's scope without ending it: the holder's own operation,
+    /// which settles the line's work and releases its subtree. The line leaves
+    /// the Session's tree once its close settles.
+    pub fn close(&self) -> BoxFuture<'static, crate::Result<()>> {
+        self.0.close()
+    }
     /// The published head of this line.
     pub fn sequence(&self) -> u64 {
         self.0.timeline().sequence()

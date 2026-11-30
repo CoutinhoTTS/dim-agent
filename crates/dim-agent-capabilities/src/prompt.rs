@@ -1391,7 +1391,7 @@ fn scope_text(scope: &PromptScope) -> String {
 
 /// [`Prompt`]'s tool-set adoption, for the part that adopts tools while its
 /// branch applies.
-pub fn adopt_tools<'a>(
+pub(crate) fn adopt_tools<'a>(
     prompt: &'a Prompt,
     tools: ToolSetAdoption,
     cancel: CancellationToken,

@@ -5005,7 +5005,7 @@ impl BranchLine {
                         sequence: at,
                     }),
                     through: Some(at),
-                    include_publishing: true,
+                    include_publishing: false,
                     query: QuerySpec {
                         filter: None,
                         select: QuerySelect::Fields {

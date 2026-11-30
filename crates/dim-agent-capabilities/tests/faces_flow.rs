@@ -418,8 +418,7 @@ async fn wait_returns_the_typed_result() {
 /// assigned sequence is still its `head`, and answers the committed event the
 /// native binding answers (principles §7.2; #1989).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn tree_commands_input_if_head_appends_only_while_its_head_stands() {
-    use dim_agent_capabilities::timeline_tree::{TimelineTree};
+async fn a_line_takes_input_only_while_its_head_stands() {
     async fn try_call(
         face: &Arc<dyn HostDispatch>,
         method: &str,
@@ -441,30 +440,19 @@ async fn tree_commands_input_if_head_appends_only_while_its_head_stands() {
         host,
         session,
         session_ctx,
-        session_instance,
+        branch_instance,
         ..
     } = fixture(Arc::new(MockTools)).await;
-    let face = session_ctx
-        .get_at::<dyn HostDispatch>(&host_key("treeCommands").instance(session_instance))
-        .expect("treeCommands is a Session data face");
-    let _tree = session.session_service::<TimelineTree>().unwrap();
     let head = session.sequence("main").unwrap();
 
-    let written = try_call(
-        &face,
-        "inputIfHead",
-        vec![
-            json!("main").into(),
-            json!(input("test:head", "one")).into(),
-            json!(head).into(),
-        ],
-    )
-    .await;
-    assert!(
-        written.is_ok(),
-        "treeCommands serves inputIfHead from another language: {written:?}"
-    );
-    let written = written.unwrap();
+    let written = session
+        .line_of("main")
+        .unwrap()
+        .context()
+        .input_if_head(input("test:head", "one"), head)
+        .await
+        .expect("the line's face takes inputIfHead");
+    let written = serde_json::to_value(&*written.expect("a standing head commits")).unwrap();
     assert!(
         written["sequence"].is_u64(),
         "a standing head commits the input: {written}"
@@ -488,20 +476,15 @@ async fn tree_commands_input_if_head_appends_only_while_its_head_stands() {
         "the face answers the event the binding answers"
     );
 
-    let moved = try_call(
-        &face,
-        "inputIfHead",
-        vec![
-            json!("main").into(),
-            json!(input("test:moved", "two")).into(),
-            json!(head).into(),
-        ],
-    )
-    .await
-    .expect("the face answers");
-    assert_eq!(
-        moved,
-        Value::Null,
+    let moved = session
+        .line_of("main")
+        .unwrap()
+        .context()
+        .input_if_head(input("test:moved", "two"), head)
+        .await
+        .expect("the face answers");
+    assert!(
+        moved.is_none(),
         "a fact behind the expected head writes nothing"
     );
     assert!(

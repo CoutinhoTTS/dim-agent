@@ -3212,13 +3212,8 @@ async fn parent_close_waits_for_dispatch_before_releasing_branch_reservations() 
         tokio::spawn(async move { caller.branch("main".into(), high, options("child")).await });
     let create = wait_create(&session, high).await;
     let mut events = Committed::after(&session, "main", create.sequence);
-    let closing_session = session.clone();
-    let mut closing = Box::pin(closing_session.end_branch(
-        "main",
-        BranchSource::Host {
-            operation_id: "close main".into(),
-        },
-    ));
+    let main = session.line_of("main").unwrap();
+    let mut closing = main.close();
     soon(async {
         loop {
             if matches!(events.next().await.kind, EventKind::StopInterrupt(_)) {
@@ -4443,7 +4438,6 @@ async fn session_close_cancels_an_active_build_and_waits_for_rollback() {
     soon(session.close()).await.unwrap();
     assert!(soon(waiting).await.unwrap().is_err());
     assert_eq!(probe.child_cleanups.load(Ordering::SeqCst), 1);
-    assert_eq!(session.branches().len(), 1);
     soon(agent.close()).await.unwrap();
 }
 
@@ -7893,7 +7887,7 @@ async fn a_host_lines_end_says_nothing_to_main() {
     let tree = session.session_service::<TimelineTree>().unwrap();
     let facts = local_events(&session, &host).await;
     let head = facts.last().unwrap().sequence;
-    let mut query = TimelineQuery {
+    let query = TimelineQuery {
         scope: TimelineQueryScope::Branch,
         include_publishing: true,
         from: None,
@@ -7915,6 +7909,12 @@ async fn a_host_lines_end_says_nothing_to_main() {
             after: None,
         }),
     };
+    assert!(matches!(
+        tree.read(host.clone(), query.clone()).await,
+        Err(AgentError::InvalidInput(_))
+    ));
+    let mut query = query;
+    query.include_publishing = false;
     let first = tree.read(host.clone(), query.clone()).await.unwrap();
     assert_eq!(first.through, head);
     let QueryOutput::Rows { rows } = first.result else {
@@ -7951,10 +7951,10 @@ async fn a_host_lines_end_says_nothing_to_main() {
     query.through = Some(head);
     query.page.as_mut().unwrap().after = None;
     query.scope = TimelineQueryScope::Chain;
-    assert!(matches!(
-        tree.read(host.clone(), query.clone()).await,
-        Err(AgentError::InvalidInput(_))
-    ));
+    assert!(
+        tree.read(host.clone(), query.clone()).await.is_ok(),
+        "a chain read at the published head is a valid read"
+    );
     query.scope = TimelineQueryScope::Branch;
     query.through = Some(head + 1);
     assert!(matches!(
@@ -7972,16 +7972,7 @@ async fn a_host_lines_end_says_nothing_to_main() {
     ));
     query.from = None;
     query.through = None;
-    assert!(matches!(
-        session.query("main", query.clone()).await,
-        Err(AgentError::InvalidInput(_))
-    ));
     let main = session.line_of("main").unwrap();
-    assert!(matches!(
-        main.query(query.clone()).await,
-        Err(AgentError::InvalidInput(_))
-    ));
-    query.include_publishing = false;
     let via_session = session.query("main", query.clone()).await.unwrap();
     query.through = Some(via_session.through);
     let via_branch = main.query(query).await.unwrap();

@@ -288,12 +288,7 @@ async fn a_closed_child_branch_no_longer_refuses_an_idle_release() {
         .await
         .unwrap();
     within("gate", env.gate.entered.notified()).await;
-    let mut closing = Box::pin(session.end_branch(
-        &child,
-        dim_agent_types::BranchSource::Host {
-            operation_id: "close".into(),
-        },
-    ));
+    let mut closing = session.line_of(&child).unwrap().close();
     assert!(!session.unload_if_idle().await.unwrap());
     assert!(
         tokio::time::timeout(Duration::from_millis(50), &mut closing)

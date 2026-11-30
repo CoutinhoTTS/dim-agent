@@ -57,9 +57,18 @@ impl SessionTreeExt for Session {
         parent: String,
         at: u64,
         options: BranchOptions,
-        _admission: tokio_util::sync::CancellationToken,
+        admission: tokio_util::sync::CancellationToken,
     ) -> BoxFuture<'_, Result<String>> {
         Box::pin(async move {
+            let cancelled = std::sync::Arc::new(move || {
+                let admission = admission.clone();
+                let future: BoxFuture<'static, std::result::Result<(), rutis::Error>> =
+                    Box::pin(async move {
+                        admission.cancelled().await;
+                        Ok(())
+                    });
+                future
+            });
             tree(self)?
                 .create(
                     CreateLine {
@@ -68,14 +77,16 @@ impl SessionTreeExt for Session {
                         options,
                         open: None,
                     },
-                    never_cancelled(),
+                    cancelled,
                 )
                 .await
         })
     }
     fn branches(&self) -> Vec<TimelineInfo> {
-        self.directory()
+        self.complete_directory()
+            .lines
             .into_iter()
+            .filter(|entry| entry.state != dim_agent_runtime::BranchDirectoryState::Ended)
             .map(|entry| entry.info)
             .collect()
     }
@@ -83,6 +94,9 @@ impl SessionTreeExt for Session {
         self.complete_directory().lines
     }
     fn complete_directory(&self) -> BranchDirectory {
+        // A closed Session's loaded scope is gone, and its tree with it: the
+        // directory it last answered with is no longer reachable, so the
+        // binding answers an empty one.
         tree(self)
             .map(|tree| tree.directory())
             .unwrap_or(BranchDirectory {

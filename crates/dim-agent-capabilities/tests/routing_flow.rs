@@ -662,13 +662,14 @@ async fn routing_resolves_only_data_faces_of_the_scope_it_reaches() {
     );
     assert_eq!(
         scope
-            .call(SessionCall::new("treeCommands", "create", vec![]))
+            .call(SessionCall::new("timelineTree", "create", vec![]))
             .await
             .unwrap_err(),
         RouteError::MethodNotRoutable {
-            service: "treeCommands".into(),
+            service: "timelineTree".into(),
             method: "create".into()
-        }
+        },
+        "a creation carries the caller's cancellation, so it is direct-only"
     );
     assert_eq!(
         scope
