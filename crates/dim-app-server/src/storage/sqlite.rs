@@ -19,7 +19,7 @@ use std::{
 use tokio_util::sync::CancellationToken;
 
 /// The native store format this daemon creates and opens.
-pub const FORMAT: u32 = 56;
+pub const FORMAT: u32 = 57;
 /// The oldest schema the startup transaction upgrades: the first step of
 /// `UPGRADES`, which is ordered oldest first.
 const MIN_FORMAT: u32 = UPGRADES[0].0;
@@ -95,7 +95,7 @@ const PROVIDER_V51: &[(&str, &str)] = &[
 pub(super) const SCHEMA: &[(&str, &str)] = &[
     (
         "agent_store_format",
-        "CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 56))",
+        "CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 57))",
     ),
     (
         "settings_documents",
@@ -176,6 +176,10 @@ pub(super) const SCHEMA: &[(&str, &str)] = &[
     (
         "session_owners",
         "CREATE TABLE session_owners(session_id TEXT PRIMARY KEY REFERENCES agent_sessions(session_id), agent_id TEXT NOT NULL REFERENCES agents(agent_id), protocol_version INTEGER NOT NULL CHECK(protocol_version IN (1, 2, 3, 4)))",
+    ),
+    (
+        "session_launch_keys",
+        "CREATE TABLE session_launch_keys (launch_id TEXT NOT NULL PRIMARY KEY, fingerprint TEXT NOT NULL, session_id TEXT, policy TEXT, worktree TEXT, created_at_ms INTEGER NOT NULL CHECK(created_at_ms >= 0))",
     ),
     (
         "timeline_branches",
@@ -369,7 +373,7 @@ const V55_COLUMNS: &str = "ALTER TABLE session_worktrees ADD COLUMN source_cwd T
 /// The one-way upgrade steps, oldest first: the format a step starts from
 /// and the `SCHEMA` entries it adds, which are created in `SCHEMA` order,
 /// tables before their indexes. An upgrade also replaces the marker table.
-const UPGRADES: [(u32, &[&str]); 42] = [
+const UPGRADES: [(u32, &[&str]); 43] = [
     (
         13,
         &[
@@ -543,6 +547,8 @@ const UPGRADES: [(u32, &[&str]); 42] = [
     // #2245: the workspace aggregate reads one workspace's catalog rows at a
     // time; the index only, no row is rewritten.
     (55, &["session_catalog_by_workspace"]),
+    // #2417: durable idempotency keys for sessions.launch.
+    (56, &["session_launch_keys"]),
 ];
 
 fn format_table(version: u32) -> String {
@@ -1305,6 +1311,44 @@ pub fn take_upgrade_steps(database: &Path) -> Vec<(&'static str, u64)> {
         !this
     });
     steps
+}
+
+/// One durable `sessions.launch` idempotency record. `session_id` is absent
+/// while a launch owns the reservation but has not committed its Session.
+pub(crate) struct LaunchKeyInput {
+    pub launch_id: String,
+    pub fingerprint: String,
+    pub policy: String,
+}
+
+pub(crate) struct LaunchKeyRecord {
+    pub fingerprint: String,
+    pub session_id: Option<String>,
+    pub policy: Option<String>,
+    pub worktree: Option<String>,
+    pub created_at_ms: i64,
+}
+
+pub(super) fn record_launch_key(
+    connection: &Connection,
+    launch_id: &str,
+    fingerprint: &str,
+    session_id: &str,
+    policy: &str,
+    worktree: Option<&str>,
+    now_ms: i64,
+) -> Result<()> {
+    connection
+        .execute(
+            "INSERT INTO session_launch_keys \
+             (launch_id, fingerprint, session_id, policy, worktree, created_at_ms) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+             ON CONFLICT(launch_id) DO UPDATE SET session_id=excluded.session_id, \
+             fingerprint=excluded.fingerprint, policy=excluded.policy, worktree=excluded.worktree",
+            rusqlite::params![launch_id, fingerprint, session_id, policy, worktree, now_ms],
+        )
+        .map_err(error)?;
+    Ok(())
 }
 
 /// The process connection and maintenance admission. Business modules never
@@ -2107,6 +2151,106 @@ impl SqliteStorage {
         admission.running += 1;
         Ok(Operation(self.clone()))
     }
+    pub(crate) async fn launch_key(
+        self: &Arc<Self>,
+        launch_id: String,
+    ) -> Result<Option<LaunchKeyRecord>> {
+        self.run_read(move |connection| {
+            connection
+                .query_row(
+                    "SELECT fingerprint, session_id, policy, worktree, created_at_ms \
+                     FROM session_launch_keys WHERE launch_id=?1",
+                    [launch_id],
+                    |row| {
+                        Ok(LaunchKeyRecord {
+                            fingerprint: row.get(0)?,
+                            session_id: row.get(1)?,
+                            policy: row.get(2)?,
+                            worktree: row.get(3)?,
+                            created_at_ms: row.get(4)?,
+                        })
+                    },
+                )
+                .optional()
+                .map_err(storage)
+        })
+        .await
+    }
+
+    pub(crate) async fn reserve_launch_key(
+        self: &Arc<Self>,
+        launch_id: String,
+        fingerprint: String,
+        now_ms: i64,
+    ) -> Result<Option<LaunchKeyRecord>> {
+        self.run(move |connection| {
+            let tx = connection
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(storage)?;
+            let inserted = tx
+                .execute(
+                    "INSERT OR IGNORE INTO session_launch_keys \
+                     (launch_id, fingerprint, session_id, policy, worktree, created_at_ms) \
+                     VALUES (?1, ?2, NULL, NULL, NULL, ?3)",
+                    rusqlite::params![launch_id, fingerprint, now_ms],
+                )
+                .map_err(storage)?;
+            let row = if inserted == 0 {
+                tx.query_row(
+                    "SELECT fingerprint, session_id, policy, worktree, created_at_ms \
+                     FROM session_launch_keys WHERE launch_id=?1",
+                    [&launch_id],
+                    |row| {
+                        Ok(LaunchKeyRecord {
+                            fingerprint: row.get(0)?,
+                            session_id: row.get(1)?,
+                            policy: row.get(2)?,
+                            worktree: row.get(3)?,
+                            created_at_ms: row.get(4)?,
+                        })
+                    },
+                )
+                .optional()
+                .map_err(storage)?
+            } else {
+                None
+            };
+            tx.commit().map_err(storage)?;
+            Ok(row)
+        })
+        .await
+    }
+
+    pub(crate) async fn set_launch_worktree(
+        self: &Arc<Self>,
+        launch_id: String,
+        worktree: String,
+    ) -> Result<()> {
+        self.run(move |connection| {
+            connection
+                .execute(
+                    "UPDATE session_launch_keys SET worktree=?1 WHERE launch_id=?2",
+                    rusqlite::params![worktree, launch_id],
+                )
+                .map_err(storage)?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub(crate) async fn release_launch_key(self: &Arc<Self>, launch_id: String) -> Result<()> {
+        self.run(move |connection| {
+            connection
+                .execute(
+                    "DELETE FROM session_launch_keys WHERE launch_id=?1 AND session_id IS NULL",
+                    [launch_id],
+                )
+                .map_err(storage)?;
+            Ok(())
+        })
+        .await
+    }
+
     /// Runs a copy or cleanup on its own write connection (#599). The chunks
     /// of such an operation commit one transaction at a time, so the writer's
     /// commits and publications run between them, and foreign keys stay off

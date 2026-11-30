@@ -2,7 +2,10 @@ use crate::{
     ProcessActivity, ProcessHold, ServerConfig,
     protocol::{AgentInfo, CreateWorktree, SessionAttention, SessionOrigin},
     settings::SettingsService,
-    storage::{PreparedWorktree, SessionMetadataService, SessionStore, SqliteStorage, Store},
+    storage::{
+        LaunchKeyInput, LaunchKeyRecord, PreparedWorktree, SessionMetadataService, SessionStore,
+        SqliteStorage, Store,
+    },
     worktrees::{CreatedWorktree, ManagedWorktrees, WorktreeError},
 };
 use dim_agent_capabilities::{approval::Approval, host::ModelSelectionHost, methods::RpcError};
@@ -1849,6 +1852,10 @@ impl AgentIndex {
             .expect("event creation timestamp is unsigned")
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the owner signature mirrors the fields the Session is created with"
+    )]
     pub(crate) async fn prepare_session(
         &self,
         host: &AgentHost,
@@ -1857,6 +1864,7 @@ impl AgentIndex {
         leader: Option<&str>,
         origin: SessionOrigin,
         worktree: Option<PreparedWorktree>,
+        launch: Option<LaunchKeyInput>,
     ) -> Option<(String, CreateSessionOptions, Option<ProjectOwnership>)> {
         let store = self.session_store.clone()?;
         let stored = config.clone();
@@ -1866,7 +1874,7 @@ impl AgentIndex {
             self.prepared(config.cwd.clone(), &host.agent_id, move |id| {
                 Box::pin(async move {
                     store
-                        .create_owned_session(
+                        .create_owned_session_with_launch(
                             &id,
                             &stored,
                             &agent_id,
@@ -1874,6 +1882,7 @@ impl AgentIndex {
                             leader.as_deref(),
                             origin,
                             worktree,
+                            launch,
                         )
                         .await
                 })
@@ -1917,6 +1926,10 @@ impl AgentIndex {
         (id, options, ownership)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the owner signature mirrors the fields the Session is created with"
+    )]
     pub(crate) async fn create_with_worktree(
         &self,
         host: &AgentHost,
@@ -1925,6 +1938,7 @@ impl AgentIndex {
         origin: SessionOrigin,
         request: Option<CreateWorktree>,
         cancel: &CancellationToken,
+        launch: Option<LaunchKeyInput>,
     ) -> Result<(Session, Option<CreatedWorktree>), CreateSessionError> {
         let managed = self.ctx.get().and_then(|ctx| ctx.get::<ManagedWorktrees>());
         let worktree = match (request, &managed) {
@@ -1950,13 +1964,14 @@ impl AgentIndex {
             config.cwd = created.prepared.subtree.to_string_lossy().into_owned();
         }
         match self
-            .create_session(
+            .create_session_with_launch(
                 host,
                 config,
                 version,
                 None,
                 origin,
                 worktree.as_ref().map(|created| created.prepared.clone()),
+                launch,
             )
             .await
         {
@@ -1970,6 +1985,55 @@ impl AgentIndex {
         }
     }
 
+    pub(crate) async fn launch_key(
+        &self,
+        launch_id: String,
+    ) -> dim_agent_runtime::Result<Option<LaunchKeyRecord>> {
+        let store = self
+            .records
+            .as_ref()
+            .ok_or_else(|| AgentError::InvalidInput("launchId requires the native store".into()))?;
+        store.launch_key(launch_id).await
+    }
+
+    pub(crate) async fn reserve_launch_key(
+        &self,
+        launch_id: String,
+        fingerprint: String,
+        now_ms: i64,
+    ) -> dim_agent_runtime::Result<Option<LaunchKeyRecord>> {
+        let store = self
+            .records
+            .as_ref()
+            .ok_or_else(|| AgentError::InvalidInput("launchId requires the native store".into()))?;
+        store
+            .reserve_launch_key(launch_id, fingerprint, now_ms)
+            .await
+    }
+
+    pub(crate) async fn set_launch_worktree(
+        &self,
+        launch_id: String,
+        worktree: String,
+    ) -> dim_agent_runtime::Result<()> {
+        let store = self
+            .records
+            .as_ref()
+            .ok_or_else(|| AgentError::InvalidInput("launchId requires the native store".into()))?;
+        store.set_launch_worktree(launch_id, worktree).await
+    }
+
+    pub(crate) async fn release_launch_key(
+        &self,
+        launch_id: String,
+    ) -> dim_agent_runtime::Result<()> {
+        let store = self
+            .records
+            .as_ref()
+            .ok_or_else(|| AgentError::InvalidInput("launchId requires the native store".into()))?;
+        store.release_launch_key(launch_id).await
+    }
+
     /// A new Session of `host` under protocol `version`, recorded for it.
     pub(crate) async fn create_session(
         &self,
@@ -1980,6 +2044,24 @@ impl AgentIndex {
         origin: SessionOrigin,
         worktree: Option<PreparedWorktree>,
     ) -> dim_agent_runtime::Result<Session> {
+        self.create_session_with_launch(host, config, version, leader, origin, worktree, None)
+            .await
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the owner signature mirrors the fields the Session is created with"
+    )]
+    pub(crate) async fn create_session_with_launch(
+        &self,
+        host: &AgentHost,
+        config: SessionConfig,
+        version: u32,
+        leader: Option<&str>,
+        origin: SessionOrigin,
+        worktree: Option<PreparedWorktree>,
+        launch: Option<LaunchKeyInput>,
+    ) -> dim_agent_runtime::Result<Session> {
         let _activity = self
             .activity
             .take_hold()
@@ -1987,7 +2069,7 @@ impl AgentIndex {
         let mut config = config;
         config.exclude_codemode_below(version);
         match self
-            .prepare_session(host, &config, version, leader, origin, worktree)
+            .prepare_session(host, &config, version, leader, origin, worktree, launch)
             .await
         {
             Some((id, options, ownership)) => {

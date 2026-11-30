@@ -98,3 +98,84 @@ fn a_routed_call_during_an_index_replacement_is_transient() {
     assert_eq!(value["code"], "session_reloading", "{value}");
     assert!(error.retryable(), "{value}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn launch_id_is_idempotent_and_survives_deletion() {
+    use crate::agents::sessions::{LaunchRequest, SessionsError};
+
+    let directory = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target/agents-launch-id")
+        .join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir_all(&directory).unwrap();
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    dim_agent_capabilities::defaults::install(&mut builder);
+    dim_agent_capabilities::defaults::mock_model_hosts(&mut builder);
+    dim_agent_capabilities::defaults::tool_host(
+        &mut builder,
+        Arc::new(dim_agent_capabilities::adapters::MockTools),
+    );
+    let server = crate::serve(
+        builder,
+        crate::ServerConfig {
+            database_path: Some(directory.join("dimcode.sqlite")),
+            startup_timeout: Duration::from_secs(30),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let index = server.root.get::<AgentIndex>().unwrap();
+    let request = || LaunchRequest {
+        launch_id: Some("workflow:run:stage".into()),
+        agent: None,
+        cwd: directory.to_string_lossy().into_owned(),
+        model: None,
+        policy: None,
+        starter: None,
+        origin: None,
+        title: None,
+        worktree: None,
+    };
+    let first = index.launch(request()).await.unwrap();
+    let second = index.launch(request()).await.unwrap();
+    assert_eq!(first.session_id, second.session_id);
+    assert_eq!(first.policy, second.policy);
+
+    server.shutdown();
+    server.join().await.unwrap();
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    dim_agent_capabilities::defaults::install(&mut builder);
+    dim_agent_capabilities::defaults::mock_model_hosts(&mut builder);
+    dim_agent_capabilities::defaults::tool_host(
+        &mut builder,
+        Arc::new(dim_agent_capabilities::adapters::MockTools),
+    );
+    let server = crate::serve(
+        builder,
+        crate::ServerConfig {
+            database_path: Some(directory.join("dimcode.sqlite")),
+            startup_timeout: Duration::from_secs(30),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let index = server.root.get::<AgentIndex>().unwrap();
+    let restarted = index.launch(request()).await.unwrap();
+    assert_eq!(first.session_id, restarted.session_id);
+
+    let mut changed = request();
+    changed.cwd = std::env::temp_dir().to_string_lossy().into_owned();
+    assert!(matches!(
+        index.launch(changed).await,
+        Err(SessionsError::Rejected { .. })
+    ));
+
+    index.delete(&first.session_id).await.unwrap();
+    assert!(matches!(
+        index.launch(request()).await,
+        Err(SessionsError::SessionClosed { .. })
+    ));
+    server.shutdown();
+    server.join().await.unwrap();
+}

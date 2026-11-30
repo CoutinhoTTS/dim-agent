@@ -6,7 +6,7 @@ use super::{
     },
     files,
     metadata::{self, Titles},
-    sqlite::error,
+    sqlite::{LaunchKeyInput, error, record_launch_key},
 };
 use crate::protocol::SessionOrigin;
 use dim_agent_capabilities::{
@@ -1893,6 +1893,34 @@ impl SessionStore {
         origin: SessionOrigin,
         worktree: Option<PreparedWorktree>,
     ) -> Result<()> {
+        self.create_owned_session_with_launch(
+            session_id,
+            config,
+            agent_id,
+            protocol_version,
+            leader,
+            origin,
+            worktree,
+            None,
+        )
+        .await
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the owner signature mirrors the fields the Session is created with"
+    )]
+    pub(crate) async fn create_owned_session_with_launch(
+        &self,
+        session_id: &str,
+        config: &SessionConfig,
+        agent_id: &str,
+        protocol_version: u32,
+        leader: Option<&str>,
+        origin: SessionOrigin,
+        worktree: Option<PreparedWorktree>,
+        launch: Option<LaunchKeyInput>,
+    ) -> Result<()> {
         dim_agent_runtime::check_session_id(session_id)?;
         dim_agent_runtime::check_new_session_id(session_id)?;
         let session = session_id.to_owned();
@@ -1967,6 +1995,17 @@ impl SessionStore {
                         params![session, repository, root, subtree, source],
                     )
                     .map_err(error)?;
+            }
+            if let Some(launch) = &launch {
+                record_launch_key(
+                    connection,
+                    &launch.launch_id,
+                    &launch.fingerprint,
+                    &session,
+                    &launch.policy,
+                    None,
+                    sql_sequence(dim_agent_runtime::core::unix_millis())?,
+                )?;
             }
             Ok(false)
         })

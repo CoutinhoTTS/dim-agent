@@ -35,7 +35,7 @@ pub struct CallRequest {
 }
 
 /// A branch of a Session.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SessionRef {
     pub session_id: String,
@@ -81,9 +81,12 @@ impl SessionPermissions {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LaunchRequest {
+    /// Stable caller key for a retryable launch; absent: create every time.
+    #[serde(default)]
+    pub launch_id: Option<String>,
     /// Agent id; absent: the default Agent.
     #[serde(default)]
     pub agent: Option<String>,
@@ -115,7 +118,7 @@ pub struct LaunchRequest {
 /// The creation origins a `sessions.launch` caller may declare: work a saved
 /// configuration runs with no person present. A closed enum, so a caller
 /// names a purpose the App Server owns rather than a free-form visibility.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum LaunchOrigin {
     Automation,
@@ -138,6 +141,32 @@ pub struct LaunchReply {
     /// See [managed worktrees §3](https://github.com/arcships/dim/blob/main/docs/design/worktree-management.md#3-创建).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worktree: Option<crate::worktrees::CreatedWorktreeReply>,
+}
+
+fn launch_error(error: super::CreateSessionError) -> SessionsError {
+    match error {
+        super::CreateSessionError::Agent(error @ AgentError::Reloading(_)) => error.into(),
+        super::CreateSessionError::Agent(error) => SessionsError::Failed {
+            message: error.to_string(),
+        },
+        super::CreateSessionError::Worktree(error) => SessionsError::Failed {
+            message: format!("{}: {}", error.code(), error.message()),
+        },
+    }
+}
+
+fn launch_fingerprint(request: &LaunchRequest) -> Result<String, SessionsError> {
+    let mut copy = request.clone();
+    copy.launch_id = None;
+    serde_json::to_string(&copy)
+        .map_err(|error| SessionsError::rejected(format!("launchId fingerprint: {error}")))
+}
+
+fn unix_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis().min(i64::MAX as u128) as i64)
+        .unwrap_or(0)
 }
 
 /// One Session named by its id: `exists` (§6.9) and `defaultBranchId`
@@ -380,6 +409,49 @@ impl AgentIndex {
         self: &Arc<Self>,
         request: LaunchRequest,
     ) -> Result<LaunchReply, SessionsError> {
+        let launch = match &request.launch_id {
+            Some(launch_id) => {
+                if launch_id.is_empty() || launch_id.len() > 256 {
+                    return Err(SessionsError::rejected(
+                        "launchId must be 1 to 256 UTF-8 bytes",
+                    ));
+                }
+                let fingerprint = launch_fingerprint(&request)?;
+                if let Some(record) = self.launch_key(launch_id.clone()).await? {
+                    return self.launch_from_key(record, &fingerprint).await;
+                }
+                let now = unix_millis();
+                match self
+                    .reserve_launch_key(launch_id.clone(), fingerprint.clone(), now)
+                    .await?
+                {
+                    Some(record) if record.session_id.is_some() => {
+                        return self.launch_from_key(record, &fingerprint).await;
+                    }
+                    Some(record) if record.fingerprint != fingerprint => {
+                        return Err(SessionsError::rejected(
+                            "launchId was already used with a different request",
+                        ));
+                    }
+                    Some(record) if now.saturating_sub(record.created_at_ms) <= 60_000 => {
+                        return Err(SessionsError::reloading("launch reservation"));
+                    }
+                    Some(_) => {
+                        self.release_launch_key(launch_id.clone()).await?;
+                        if let Some(record) = self
+                            .reserve_launch_key(launch_id.clone(), fingerprint.clone(), now)
+                            .await?
+                            && record.session_id.is_some()
+                        {
+                            return self.launch_from_key(record, &fingerprint).await;
+                        }
+                    }
+                    None => {}
+                }
+                Some((launch_id.clone(), fingerprint))
+            }
+            None => None,
+        };
         let activity = self
             .activity
             .take_hold()
@@ -463,8 +535,17 @@ impl AgentIndex {
             })
             .await?;
         let origin = request.origin.map(LaunchOrigin::session_origin);
+        let launch_key =
+            launch
+                .as_ref()
+                .map(|(launch_id, fingerprint)| crate::storage::LaunchKeyInput {
+                    launch_id: launch_id.clone(),
+                    fingerprint: fingerprint.clone(),
+                    policy: serde_json::to_string(&policy).unwrap_or_default(),
+                });
+        let launch_id = launch.as_ref().map(|(launch_id, _)| launch_id.clone());
         let index = self.clone();
-        let (session, worktree) = tokio::spawn(async move {
+        let created = tokio::spawn(async move {
             let _activity = activity;
             let created = index
                 .create_with_worktree(
@@ -474,6 +555,7 @@ impl AgentIndex {
                     origin.unwrap_or(SessionOrigin::Internal),
                     request.worktree,
                     &index.stopping,
+                    launch_key,
                 )
                 .await?;
             index.retain_versions();
@@ -482,20 +564,65 @@ impl AgentIndex {
         .await
         .map_err(|error| SessionsError::Failed {
             message: error.to_string(),
-        })?
-        .map_err(|error| match error {
-            super::CreateSessionError::Agent(error @ AgentError::Reloading(_)) => error.into(),
-            super::CreateSessionError::Agent(error) => SessionsError::Failed {
-                message: error.to_string(),
-            },
-            super::CreateSessionError::Worktree(error) => SessionsError::Failed {
-                message: format!("{}: {}", error.code(), error.message()),
-            },
         })?;
+        let (session, worktree) = match created {
+            Ok(created) => created,
+            Err(error) => {
+                if let Some(launch_id) = launch_id {
+                    let _ = self.release_launch_key(launch_id).await;
+                }
+                return Err(launch_error(error));
+            }
+        };
+        if let (Some(launch_id), Some(created)) = (launch_id, worktree.as_ref())
+            && let Ok(worktree) = serde_json::to_string(&created.reply())
+        {
+            let _ = self.set_launch_worktree(launch_id, worktree).await;
+        }
         Ok(LaunchReply {
             session_id: session.id().to_owned(),
             policy,
             worktree: worktree.as_ref().map(|created| created.reply()),
+        })
+    }
+
+    async fn launch_from_key(
+        self: &Arc<Self>,
+        record: crate::storage::LaunchKeyRecord,
+        fingerprint: &str,
+    ) -> Result<LaunchReply, SessionsError> {
+        if record.fingerprint != fingerprint {
+            return Err(SessionsError::rejected(
+                "launchId was already used with a different request",
+            ));
+        }
+        let Some(session_id) = record.session_id else {
+            return Err(SessionsError::reloading("launch reservation"));
+        };
+        if !self
+            .exists(SessionRequest {
+                session_id: session_id.clone(),
+            })
+            .await?
+            .exists
+        {
+            return Err(SessionsError::SessionClosed {
+                message: format!("Session {session_id} is closed"),
+            });
+        }
+        let policy = record
+            .policy
+            .as_deref()
+            .and_then(|text| serde_json::from_str(text).ok())
+            .ok_or_else(|| SessionsError::reloading("launch policy"))?;
+        let worktree = record
+            .worktree
+            .as_deref()
+            .and_then(|text| serde_json::from_str(text).ok());
+        Ok(LaunchReply {
+            session_id,
+            policy,
+            worktree,
         })
     }
 
