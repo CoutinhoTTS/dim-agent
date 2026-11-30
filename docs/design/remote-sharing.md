@@ -231,8 +231,8 @@ Token 是 Dim 层的凭据，由两部分组成：
 ## 8. 迁移
 
 - 共享进程改为宿主 + 行：`serve` 不再自己开 socket，`tunnel` 不再自己拨号（[#2367](https://github.com/arcships/dim/issues/2367)）。
-- Tailscale 方式先落地：`link-tailscale` 自带加密与节点准入，身份由 Dim 签名证明，不依赖证书签发。
-- 局域网方式等 `link/tcp` 支持单向认证 + 指纹校验（[rutis-network#48](https://github.com/arcships/rutis-network/issues/48)）后接入；在那之前保留现有实现，不用明文传输凑合。
+- Tailscale 通过 `link-tailscale` 建立加密连接并执行节点准入，Dim 在连接上验证实例签名。
+- 局域网通过 `link/tcp` 校验首次连接的服务端身份并注册客户端证书，后续使用双向 mTLS（[rutis-network#48](https://github.com/arcships/rutis-network/issues/48)）。
 - 业务协议不变（仍是 NDJSON 与 `tcp.Open` 的流）；`native-sharing` 与 `dimcode` 同版本发布。
 
 ## 9. 验收
@@ -265,9 +265,4 @@ Token 是 Dim 层的凭据，由两部分组成：
 
 ## 12. 分期
 
-1. **宿主与 Dim 会话入口**：`serve`/`tunnel` 改为宿主 + 行，提供 `rutis/sessions`（#2367）。
-2. **Dim 身份证明**：挑战-签名、pin 校验与 `Hello` 绑定，先在任何一条链路上跑通；这是 Tailscale 方式能上线的前提。
-3. **Tailscale 方式**：`link-tailscale` 监听、拨号、tailnet 发现与准入；不需要等证书能力。
-4. **局域网方式**：等 rutis-network#48 后接 `link/tcp` 的双向 mTLS 与首次注册。
-5. **界面**：共享端按方式分行与配置页，使用端连接方式页与回退。
-6. **Token**：按 #2364 选定的形态落地。
+各 PR 的交付顺序、依赖和验收见 [#2356 的原生共享排期](https://github.com/arcships/dim/issues/2356#issuecomment-7277567276)。
