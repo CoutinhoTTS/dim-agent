@@ -487,6 +487,7 @@ async fn running_tool_stop_and_close_survive_disconnect_during_cleanup() {
             let path = server.unix_path.clone().unwrap();
             assert_eq!(server.join().await.unwrap(), ShutdownReason::Graceful);
             assert!(!path.exists());
+            std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
         }
     })
     .await
