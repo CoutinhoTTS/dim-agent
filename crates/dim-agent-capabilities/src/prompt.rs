@@ -1061,6 +1061,13 @@ impl DynPlugin for PromptPlugin {
             });
 
             ctx.provide_at(self.state.clone(), state)?;
+            // The same face in the instance this copy runs in: the exposer
+            // serves a service type there as its name, which a `lineCall`
+            // reaches.
+            ctx.provide_at(
+                rutis::host::Key::<Prompt>::of().instance(rutis::host::CtxHost::instance(ctx)),
+                service.clone(),
+            )?;
             ctx.provide_at::<Prompt>(self.prompt.clone(), service.clone())?;
             ctx.provide_at::<dyn ConfigureControl>(self.configure.clone(), service)?;
             Ok(Effect::Done)

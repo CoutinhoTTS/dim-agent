@@ -613,6 +613,13 @@ impl DynPlugin for WaitBranchPlugin {
                     }),
                 )
                 .await?;
+            // The same face in the instance this copy runs in: the exposer
+            // serves a service type there as its name, which a `lineCall`
+            // reaches.
+            ctx.provide_at(
+                rutis::host::Key::<Wait>::of().instance(rutis::host::CtxHost::instance(ctx)),
+                wait.clone(),
+            )?;
             ctx.provide_at(self.wait.clone(), wait)?;
             Ok(Effect::Done)
         })

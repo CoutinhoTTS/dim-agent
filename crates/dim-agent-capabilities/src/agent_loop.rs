@@ -1943,6 +1943,13 @@ impl DynPlugin for LoopPlugin {
                 )
                 .await?;
             ctx.provide_at(self.state.clone(), service.observable.clone())?;
+            // The same face in the instance this copy runs in: the exposer
+            // serves a service type there as its name, which a `lineCall`
+            // reaches.
+            ctx.provide_at(
+                rutis::host::Key::<AgentLoop>::of().instance(rutis::host::CtxHost::instance(ctx)),
+                service.clone(),
+            )?;
             ctx.provide_at(self.service.clone(), service.clone())?;
             ctx.provide_at(self.loop_state.clone(), service as Arc<dyn LoopState>)?;
             Ok(Effect::Done)

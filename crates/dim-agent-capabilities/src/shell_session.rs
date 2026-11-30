@@ -1307,6 +1307,14 @@ impl DynPlugin for ShellSessionPlugin {
                 service.handle_shell_exit(generation, None).await;
                 Ok(())
             })?;
+            // The same face in the instance this copy runs in: the exposer
+            // serves a service type there as its name, which a `lineCall`
+            // reaches.
+            ctx.provide_at(
+                rutis::host::Key::<ShellSession>::of()
+                    .instance(rutis::host::CtxHost::instance(ctx)),
+                session.clone(),
+            )?;
             ctx.provide_at(self.session.clone(), session)?;
             Ok(Effect::Done)
         })

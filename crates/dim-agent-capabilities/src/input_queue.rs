@@ -423,6 +423,13 @@ impl DynPlugin for InputQueuePlugin {
                 )
                 .await?;
             ctx.provide_at(self.state.clone(), queue.observable.clone())?;
+            // The same face in the instance this copy runs in: the exposer
+            // serves a service type there as its name, which a `lineCall`
+            // reaches.
+            ctx.provide_at(
+                rutis::host::Key::<InputQueue>::of().instance(rutis::host::CtxHost::instance(ctx)),
+                queue.clone(),
+            )?;
             ctx.provide_at(self.queue.clone(), queue)?;
             Ok(Effect::Done)
         })
