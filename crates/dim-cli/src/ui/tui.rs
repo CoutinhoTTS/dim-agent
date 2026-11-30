@@ -7722,7 +7722,9 @@ impl App {
                         Some(Prompt::Export(prompt)) => Some(prompt.render(list_width, budget, p)),
                         Some(Prompt::Report(prompt)) => Some(prompt.render(list_width, budget, p)),
                         Some(Prompt::Fork(prompt)) => Some(prompt.render(list_width, budget, p)),
-                        Some(Prompt::Models(prompt)) => Some(prompt.render(list_width, budget, p)),
+                        Some(Prompt::Models(prompt)) => {
+                            Some(prompt.render(list_width, budget, p, true))
+                        }
                         Some(Prompt::Providers(prompt)) => {
                             Some(prompt.render(list_width, budget, p))
                         }
@@ -7776,7 +7778,7 @@ impl App {
             Some(Prompt::Export(prompt)) => Some(prompt.render(outer, panel_rows, p)),
             Some(Prompt::Report(prompt)) => Some(prompt.render(outer, panel_rows, p)),
             Some(Prompt::Fork(prompt)) => Some(prompt.render(outer, panel_rows, p)),
-            Some(Prompt::Models(prompt)) => Some(prompt.render(outer, panel_rows, p)),
+            Some(Prompt::Models(prompt)) => Some(prompt.render(outer, panel_rows, p, false)),
             Some(Prompt::Providers(prompt)) => Some(prompt.render(outer, panel_rows, p)),
             Some(Prompt::Plugins(prompt)) => Some(prompt.render(outer, panel_rows, p)),
             Some(Prompt::Runtime(prompt)) => Some(prompt.render(outer, panel_rows, p)),
