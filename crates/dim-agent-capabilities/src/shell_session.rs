@@ -8,7 +8,7 @@
 //! background jobs go there too. BackgroundExec publishes every shell task's
 //! terminal, its completion notice and its recovery.
 
-use crate::workspace_tools::background::{BackgroundExec, StartRequest, WaitError};
+use crate::workspace_tools::background::{BackgroundExec, StartError, StartRequest, WaitError};
 use crate::{
     host::{HostError, SessionFiles},
     host_platform::{
@@ -1066,7 +1066,10 @@ impl ShellSession {
                 output_path: output_path.to_string_lossy().into_owned(),
             })
             .await
-            .map_err(|error| error.message)?;
+            .map_err(|error| match error {
+                StartError::Closing => "shell session closed".to_owned(),
+                StartError::Timeline(error) => error.to_string(),
+            })?;
         {
             let mut inner = self.inner.lock().await;
             inner.occupying = Some(OccupyingTask {
@@ -1164,7 +1167,10 @@ impl ShellSession {
                 output_path: output_path_text,
             })
             .await
-            .map_err(|error| error.message)?;
+            .map_err(|error| match error {
+                StartError::Closing => "shell session closed".to_owned(),
+                StartError::Timeline(error) => error.to_string(),
+            })?;
         let mut text = format!(
             "Background command started.\nTask ID: {started}\nOutput: {}",
             output_path.display()

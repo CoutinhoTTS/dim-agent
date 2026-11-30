@@ -1565,42 +1565,11 @@ export interface Wait {
   wait(taskId: string | null, timeoutMs: number | bigint, cancelled: () => void | Promise<void>): Promise<WaitResult>
 }
 
-export type StartRequest = {
-  turnId: string
-  requestId: string
-  callId: string
-  /** Proposed id; a `before` hook may rewrite it, the final one is returned. */
-  taskId: string
-  /** The owner's task id; `task_id` is the branch-visible id a hook may rewrite. */
-  hostTaskId: string
-  description: string
-  title?: string | null
-  outputPath: string
-}
-
-export type StartFailureKind =
-  | /** The branch or Session is closing, or this instance is unloading. */ "closing"
-  | /** `exec/started` was not written. */ "timeline"
-
-/** Why a start wrote nothing, as data across the face. */
-export type StartFailure = {
-  kind: StartFailureKind
-  message: string
-}
-
-export type TaskOpFailureKind =
-  | /** Required task facts could not be read. */ "read"
+export type TaskError =
+  | /** Required task facts could not be read. */ { read: [] }
   | /** No matching task or live output on this branch. */ "unknown"
   | /** This instance was unloaded. */ "closed"
-  | /** The stop is pending and the task is still running. */ "running"
-  | /** The registered output file is gone or unreadable. */ "unavailable"
-  | /** The page budget was zero. */ "invalidLimit"
-
-/** Why a task operation answered no data, as data across the face. */
-export type TaskOpFailure = {
-  kind: TaskOpFailureKind
-  message: string
-}
+  | /** The stop is pending: the owner has not confirmed the task's release, so the task is still running; a later stop reads its result. */ "running"
 
 /**
  * One page of a task's registered output file, as
@@ -1628,14 +1597,6 @@ export type OutputPage = {
   truncated: boolean
 }
 
-export type ExecStatus = "completed" | "failed" | "cancelled"
-
-export type ExecEndedData = {
-  task_id: string
-  status: ExecStatus
-  result: import('./plugin.js').ToolResult
-}
-
 /** Why one paged read of a task's output answered nothing. */
 export type OutputPageError =
   | /** Required task facts could not be read. */ { read: [] }
@@ -1644,6 +1605,14 @@ export type OutputPageError =
   | /** This instance was unloaded. */ "closed"
   | /** The page budget was zero. */ "invalidLimit"
 
+export type ExecStatus = "completed" | "failed" | "cancelled"
+
+export type ExecEndedData = {
+  task_id: string
+  status: ExecStatus
+  result: import('./plugin.js').ToolResult
+}
+
 /** Why waiting for a task's end answered nothing. */
 export type WaitError =
   | /** Required task facts could not be read. */ { read: [] }
@@ -1651,39 +1620,13 @@ export type WaitError =
   | /** This instance was unloaded, or the task's record was released. */ "closed"
   | /** The wait's own timeout elapsed first. */ "timeout"
 
-export type TaskError =
-  | /** Required task facts could not be read. */ { read: [] }
-  | /** No matching task or live output on this branch. */ "unknown"
-  | /** This instance was unloaded. */ "closed"
-  | /** The stop is pending: the owner has not confirmed the task's release, so the task is still running; a later stop reads its result. */ "running"
-
 export interface BackgroundExec {
-  /**
-   * Records the task with `exec/started` and supervises `process`; on
-   * failure the process is terminated and reaped before returning.
-   *
-   * Starts the handover of a process the caller already spawned, for the
-   * line's own exec tool, which reaches this owner by id.
-   * @throws {StartFailureThrown}
-   */
-  start(request: StartRequest): Promise<string>
   /**
    * Reads the live capture without reconstructing a resource from history:
    * what `backgroundExec.output` answers.
-   * The task's live output, for a caller that reaches this line by id.
-   * @throws {TaskOpFailureThrown}
+   * @throws {TaskErrorThrown}
    */
-  outputText(taskId: string): Promise<string>
-  /**
-   * One page of the task's output, for a caller that reaches this line by id.
-   * @throws {TaskOpFailureThrown}
-   */
-  pageOutput(taskId: string, cursor: number | bigint, limit: number | bigint): Promise<OutputPage>
-  /**
-   * Stops the task, for a caller that reaches this line by id.
-   * @throws {TaskOpFailureThrown}
-   */
-  stopTask(taskId: string): Promise<ExecEndedData>
+  output(taskId: string): Promise<string>
   /**
    * Reads one page of the task's registered output file, by byte offset:
    * what `backgroundExec.outputPage` answers. `limit` rejects 0 and clamps
@@ -2458,14 +2401,8 @@ export type SessionsErrorThrown = RustError<"SessionsError", "rejected" | "no_se
 /** What a method returning `Err(ShellCommandError)` throws. */
 export type ShellCommandErrorThrown = RustError<"ShellCommandError", string, ShellCommandError>
 
-/** What a method returning `Err(StartFailure)` throws. */
-export type StartFailureThrown = RustError<"StartFailure", string, StartFailure>
-
 /** What a method returning `Err(TaskError)` throws. */
 export type TaskErrorThrown = RustError<"TaskError", "read" | "unknown" | "closed" | "running", TaskError>
-
-/** What a method returning `Err(TaskOpFailure)` throws. */
-export type TaskOpFailureThrown = RustError<"TaskOpFailure", string, TaskOpFailure>
 
 /** What a method returning `Err(ToolchainSourceError)` throws. */
 export type ToolchainSourceErrorThrown = RustError<"ToolchainSourceError", "failed", ToolchainSourceError>

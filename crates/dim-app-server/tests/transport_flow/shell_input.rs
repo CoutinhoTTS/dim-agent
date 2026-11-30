@@ -2346,7 +2346,7 @@ async fn node_object_faces_use_session_and_branch_owners_across_the_bridge() {
     session.idle("main").await.unwrap();
     let background = session.service::<BackgroundExec>("main").unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
-        while background.output_text(task.clone()).await.unwrap() != "bridge-output" {
+        while background.output(task.clone()).await.unwrap() != "bridge-output" {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })

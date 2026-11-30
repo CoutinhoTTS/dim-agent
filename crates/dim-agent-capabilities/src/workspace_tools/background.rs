@@ -29,8 +29,6 @@ use std::{
 use tokio::sync::watch;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct StartRequest {
     pub turn_id: String,
     pub request_id: String,
@@ -50,79 +48,6 @@ pub enum StartError {
     Closing,
     /// `exec/started` was not written.
     Timeline(AgentError),
-}
-
-impl StartError {
-    fn failure(&self) -> StartFailure {
-        StartFailure {
-            kind: match self {
-                Self::Closing => StartFailureKind::Closing,
-                Self::Timeline(_) => StartFailureKind::Timeline,
-            },
-            message: match self {
-                Self::Closing => "the branch is closing".to_owned(),
-                Self::Timeline(error) => error.to_string(),
-            },
-        }
-    }
-}
-
-/// Why a start wrote nothing, as data across the face.
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, thiserror::Error)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[error("{message}")]
-pub struct StartFailure {
-    pub kind: StartFailureKind,
-    pub message: String,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum StartFailureKind {
-    /// The branch or Session is closing, or this instance is unloading.
-    Closing,
-    /// `exec/started` was not written.
-    Timeline,
-}
-
-impl TaskError {
-    fn failure(&self) -> TaskOpFailure {
-        TaskOpFailure {
-            kind: match self {
-                Self::Read(_) => TaskOpFailureKind::Read,
-                Self::Unknown => TaskOpFailureKind::Unknown,
-                Self::Closed => TaskOpFailureKind::Closed,
-                Self::Running => TaskOpFailureKind::Running,
-            },
-            message: self.to_string(),
-        }
-    }
-}
-
-/// Why a task operation answered no data, as data across the face.
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, thiserror::Error)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[error("{message}")]
-pub struct TaskOpFailure {
-    pub kind: TaskOpFailureKind,
-    pub message: String,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum TaskOpFailureKind {
-    /// Required task facts could not be read.
-    Read,
-    /// No matching task or live output on this branch.
-    Unknown,
-    /// This instance was unloaded.
-    Closed,
-    /// The stop is pending and the task is still running.
-    Running,
-    /// The registered output file is gone or unreadable.
-    Unavailable,
-    /// The page budget was zero.
-    InvalidLimit,
 }
 
 #[derive(Debug, Clone, thiserror::Error, serde::Serialize)]
@@ -335,8 +260,6 @@ pub struct BackgroundExec {
     /// Supervising tasks, each holding one process until `exec/ended`.
     tasks: TaskTracker,
     state: Mutex<State>,
-    /// This line's own owner, for the operations a caller reaches by id.
-    this: std::sync::OnceLock<std::sync::Weak<Self>>,
 }
 
 #[rutis::service]
@@ -344,19 +267,10 @@ impl BackgroundExec {
     /// Records the task with `exec/started` and supervises `process`; on
     /// failure the process is terminated and reaped before returning.
     ///
-    /// Starts the handover of a process the caller already spawned, for the
-    /// line's own exec tool, which reaches this owner by id.
-    pub async fn start(&self, request: StartRequest) -> std::result::Result<String, StartFailure> {
-        let this = self
-            .this
-            .get()
-            .and_then(std::sync::Weak::upgrade)
-            .ok_or(StartError::Closing)
-            .map_err(|error| error.failure())?;
-        this.start_task(request).await.map_err(|e| e.failure())
-    }
-
-    async fn start_task(self: &Arc<Self>, request: StartRequest) -> Result<String, StartError> {
+    /// Starting needs the live process, so it is the exec tool's own
+    /// operation; the `backgroundExec` face serves the task id afterwards.
+    #[service(skip)]
+    pub async fn start(self: &Arc<Self>, request: StartRequest) -> Result<String, StartError> {
         #[cfg(feature = "testing")]
         testing::pause(&request.output_path).await;
         let _handover = self.tasks.token();
@@ -487,39 +401,7 @@ impl BackgroundExec {
 
     /// Reads the live capture without reconstructing a resource from history:
     /// what `backgroundExec.output` answers.
-    /// The task's live output, for a caller that reaches this line by id.
-    pub async fn output_text(&self, task_id: String) -> std::result::Result<String, TaskOpFailure> {
-        self.output(task_id).await.map_err(|e| e.failure())
-    }
-    /// One page of the task's output, for a caller that reaches this line by id.
-    pub async fn page_output(
-        &self,
-        task_id: String,
-        cursor: u64,
-        limit: u64,
-    ) -> std::result::Result<OutputPage, TaskOpFailure> {
-        self.output_page(task_id, cursor, limit)
-            .await
-            .map_err(|error| TaskOpFailure {
-                kind: match error {
-                    OutputPageError::Unknown => TaskOpFailureKind::Unknown,
-                    OutputPageError::Unavailable => TaskOpFailureKind::Unavailable,
-                    OutputPageError::Closed => TaskOpFailureKind::Closed,
-                    OutputPageError::InvalidLimit => TaskOpFailureKind::InvalidLimit,
-                    OutputPageError::Read(_) => TaskOpFailureKind::Read,
-                },
-                message: error.to_string(),
-            })
-    }
-    /// Stops the task, for a caller that reaches this line by id.
-    pub async fn stop_task(
-        &self,
-        task_id: String,
-    ) -> std::result::Result<ExecEndedData, TaskOpFailure> {
-        self.stop(task_id).await.map_err(|e| e.failure())
-    }
-
-    async fn output(&self, task_id: String) -> Result<String, TaskError> {
+    pub async fn output(&self, task_id: String) -> Result<String, TaskError> {
         let (host_task_id, _) = {
             let state = self.state.lock().unwrap();
             if state.closed {
@@ -1282,9 +1164,7 @@ impl DynPlugin for BackgroundExecPlugin {
                 lifecycle: CancellationToken::new(),
                 tasks: TaskTracker::new(),
                 state: Mutex::new(State::default()),
-                this: std::sync::OnceLock::new(),
             });
-            let _ = service.this.set(Arc::downgrade(&service));
             let owner = service.clone();
             ctx.effect(move || async move {
                 owner.unload().await;

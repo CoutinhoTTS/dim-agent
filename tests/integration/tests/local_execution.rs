@@ -1977,7 +1977,7 @@ async fn idle_unload_waits_for_tasks_and_a_restart_wakes_for_every_unreported_en
         session
             .service::<BackgroundExec>("main")
             .unwrap()
-            .output_text(task.to_owned())
+            .output(task.to_owned())
             .await
             .unwrap(),
         ""
@@ -2041,12 +2041,9 @@ async fn idle_unload_waits_for_tasks_and_a_restart_wakes_for_every_unreported_en
             restored
                 .service::<BackgroundExec>("main")
                 .unwrap()
-                .output_text(task.to_owned())
+                .output(task.to_owned())
                 .await,
-            Err(workspace_tools::background::TaskOpFailure {
-                kind: workspace_tools::background::TaskOpFailureKind::Unknown,
-                ..
-            })
+            Err(workspace_tools::background::TaskError::Unknown)
         ));
     }
     let (orphan_event, orphan) = &ends[2];
@@ -3081,7 +3078,7 @@ async fn background_exec_face_answers_as_the_typed_service() {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if matches!(
-                background.output_text(task.clone()).await.as_deref(),
+                background.output(task.clone()).await.as_deref(),
                 Ok("face-output")
             ) {
                 break;
@@ -3095,7 +3092,7 @@ async fn background_exec_face_answers_as_the_typed_service() {
     let ctx = harness.seen.ctx("main");
     let instance = group_instance(&session.branch_diagnostics("main").unwrap(), "BranchScope");
 
-    let typed = background.output_text(task.clone()).await.unwrap();
+    let typed = background.output(task.clone()).await.unwrap();
     let wire = face_call(
         &ctx,
         instance,
@@ -3181,7 +3178,7 @@ async fn background_exec_face_answers_as_the_typed_service() {
     .await
     .expect("abandoning the face call releases its completion watch");
     assert_eq!(
-        background.output_text(task.clone()).await.unwrap(),
+        background.output(task.clone()).await.unwrap(),
         "face-output"
     );
 
