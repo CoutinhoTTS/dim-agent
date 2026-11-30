@@ -203,7 +203,7 @@ struct ProbePlugin {
     probe: Arc<Probe>,
     timeline: Key<Timeline>,
     dispatcher: Key<Dispatcher>,
-    identity: Key<TimelineIdentity>,
+    identity: Key<BranchLifecycle>,
     commands: Key<TreeCommands>,
     registry: Key<ToolRegistry>,
 }
@@ -242,7 +242,7 @@ impl DynPlugin for ProbePlugin {
             let probe = self.probe.clone();
             *probe.commands.lock().unwrap() = Some(commands);
             *probe.tool_registry.lock().unwrap() = Some(registry);
-            if identity.branch_id == "main" {
+            if identity.branch_id() == "main" {
                 *probe.main_timeline.lock().unwrap() = Some(timeline.clone());
                 if probe.read_while_opening.load(Ordering::SeqCst) {
                     timeline_events(
@@ -284,7 +284,7 @@ impl DynPlugin for ProbePlugin {
                     )));
                 }
                 let observer = probe.clone();
-                let branch = identity.branch_id.clone();
+                let branch = identity.branch_id();
                 timeline.before(
                     ctx,
                     "observe publication",
@@ -349,7 +349,7 @@ impl DynPlugin for ProbePlugin {
 struct CleanupWriter {
     probe: Arc<Probe>,
     timeline: Key<Timeline>,
-    identity: Key<TimelineIdentity>,
+    identity: Key<BranchLifecycle>,
 }
 impl CleanupWriter {
     fn new(names: &Names<'_>, probe: Arc<Probe>) -> rutis::Result<Self> {
@@ -371,7 +371,7 @@ impl DynPlugin for CleanupWriter {
         Box::pin(async move {
             let timeline = ctx.require_at(&self.timeline)?;
             let identity = ctx.require_at(&self.identity)?;
-            if identity.branch_id == "main" || !self.probe.fail_child.load(Ordering::SeqCst) {
+            if identity.branch_id() == "main" || !self.probe.fail_child.load(Ordering::SeqCst) {
                 return Ok(Effect::Done);
             }
             let probe = self.probe.clone();
@@ -1802,7 +1802,7 @@ struct SettleOnActivation {
     ends: Arc<Mutex<Vec<String>>>,
     tree: Key<TreeCommands>,
     session: Key<SessionLifecycle>,
-    identity: Key<TimelineIdentity>,
+    identity: Key<BranchLifecycle>,
 }
 impl SettleOnActivation {
     fn new(
@@ -1838,7 +1838,7 @@ impl DynPlugin for SettleOnActivation {
             let session = ctx.require_at(&self.session)?;
             let identity = ctx.require_at(&self.identity)?;
             let child = self.child.clone();
-            if identity.branch_id != "main" {
+            if identity.branch_id() != "main" {
                 return Ok(Effect::Done);
             }
             let source = self.source.clone();
@@ -8725,7 +8725,7 @@ struct CaptureTreeDispatch {
     ports: Arc<Mutex<Option<TreeDispatch>>>,
     tree: Key<dim_agent_capabilities::timeline_tree::TimelineTree>,
     dispatcher: Key<Dispatcher>,
-    identity: Key<TimelineIdentity>,
+    identity: Key<BranchLifecycle>,
 }
 impl CaptureTreeDispatch {
     fn new(names: &Names<'_>, ports: Arc<Mutex<Option<TreeDispatch>>>) -> rutis::Result<Self> {
@@ -8753,7 +8753,7 @@ impl DynPlugin for CaptureTreeDispatch {
             let tree = ctx.require_at(&self.tree)?;
             let dispatcher = ctx.require_at(&self.dispatcher)?;
             let identity = ctx.require_at(&self.identity)?;
-            if identity.branch_id == "main" {
+            if identity.branch_id() == "main" {
                 *self.ports.lock().unwrap() = Some((tree, dispatcher, ctx.clone()));
             }
             Ok(Effect::Done)
@@ -8883,7 +8883,7 @@ struct Gate {
 struct GatePlugin {
     gate: Arc<Gate>,
     dispatcher: Key<Dispatcher>,
-    identity: Key<TimelineIdentity>,
+    identity: Key<BranchLifecycle>,
 }
 impl DynPlugin for GatePlugin {
     fn name(&self) -> &str {
@@ -8897,7 +8897,7 @@ impl DynPlugin for GatePlugin {
             let dispatcher = ctx.require_at(&self.dispatcher)?;
             let identity = ctx.require_at(&self.identity)?;
             let gate = self.gate.clone();
-            let branch = identity.branch_id.clone();
+            let branch = identity.branch_id();
             dispatcher.subscribe(ctx, "gate", &["branch/end"], move |_event| {
                 let gate = gate.clone();
                 let branch = branch.clone();

@@ -853,12 +853,18 @@ async fn until_events(
     check: impl Fn(&[Arc<AgentEvent>]) -> bool,
 ) -> Vec<Arc<AgentEvent>> {
     soon(async {
+        let mut published = session
+            .publication("main")
+            .expect("main is a published line")
+            .watch();
         loop {
             let events = chain_events(session, "main", ..).await.unwrap();
             if check(&events) {
                 return events;
             }
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            if published.changed().await.is_err() {
+                panic!("the branch closed before the expected event");
+            }
         }
     })
     .await

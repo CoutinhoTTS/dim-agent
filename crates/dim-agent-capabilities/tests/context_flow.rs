@@ -906,7 +906,7 @@ fn declared(
 }
 
 #[path = "context_flow/checkpoint_projection.rs"]
-mod checkpoint_projection;
+pub(crate) mod checkpoint_projection;
 #[path = "context_flow/compacted_bindings.rs"]
 mod compacted_bindings;
 #[path = "context_flow/compaction_events.rs"]

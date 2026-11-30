@@ -1029,7 +1029,10 @@ async fn input_replies_after_publication_and_lookup_waits_for_committed_inputs()
         async move { sessions.lookup(request).await }
     });
     tokio::time::sleep(Duration::from_millis(50)).await;
-    assert!(!found.is_finished(), "a lookup waits for the publication");
+    assert!(
+        !found.is_finished(),
+        "a lookup waits for the publication: no reply within 50 ms"
+    );
     lock.execute_batch("COMMIT").unwrap();
     assert_eq!(found.await.unwrap(), receipt);
     server.shutdown();
@@ -2074,7 +2077,11 @@ async fn a_dropped_launch_still_registers_its_session() {
 /// is published; when the store fails that write, the reply is the
 /// retryable `publication_unknown`. An input write answers its commit, and
 /// the publication is a second operation on the line: a publication the
-/// store cannot write closes the Session.
+/// store cannot write closes the Session. A wait registered on the line's
+/// own face before that close answers the terminal `Storage` failure
+/// ([#2365]).
+///
+/// [#2365]: https://github.com/arcships/dim/issues/2365
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn input_and_withdraw_reply_publication_unknown_when_the_store_fails_the_write() {
     let store = Store::new();
@@ -2110,20 +2117,63 @@ async fn input_and_withdraw_reply_publication_unknown_when_the_store_fails_the_w
     // refuses the write leaves the event committed and unpublished, so the
     // write answers its commit and the publication wait is what fails.
     let at = json!({"sessionId":session.id(),"branchId":"main"});
-    let written = sessions
-        .line(&at, "input", json!([input_message(&lost)]))
-        .await;
+    let mut held_publication = dim_app_server::storage::timeline_testing::hold_publication(
+        session.id(),
+        "main",
+        "input/message",
+    );
+    // A reply that waited for publication would wait on this held writer, and
+    // the hold is only released below: the reply gets its own deadline so a
+    // regression reports there and releases the writer instead of hanging.
+    let written = match tokio::time::timeout(
+        GUARD,
+        sessions.line(&at, "input", json!([input_message(&lost)])),
+    )
+    .await
+    {
+        Ok(reply) => reply,
+        Err(_) => {
+            held_publication.release();
+            panic!("the input reply does not arrive while its publication is held");
+        }
+    };
     assert_eq!(written["ok"], json!(true), "{written}");
     let sequence = written["value"]["event"]["sequence"].as_u64().unwrap();
-    let publication = sessions.line(&at, "waitPublished", json!([sequence])).await;
-    assert_eq!(
-        publication["error"]["owner_code"], "Storage",
-        "the publication is not confirmed: {publication}"
+    guarded("the failed publication is held", held_publication.arrived()).await;
+    // The wait is taken on the line's own face: a routed `waitPublished`
+    // issued once the close has started is answered by selection
+    // (`session_closing`) before its target runs, and the close cannot start
+    // before the held publication is released.
+    let line = agent
+        .routed_session(session.id())
+        .expect("the Session is loaded")
+        .line("main")
+        .expect("the line is published");
+    let context = line.context();
+    let mut waiting = Box::pin(context.wait_published(sequence));
+    std::future::poll_fn(|cx| {
+        assert!(
+            waiting.as_mut().poll(cx).is_pending(),
+            "the held publication leaves the wait unconfirmed"
+        );
+        std::task::Poll::Ready(())
+    })
+    .await;
+    held_publication.release();
+    let publication = guarded("the wait settles", waiting).await;
+    assert!(
+        matches!(publication, Err(dim_agent_runtime::AgentError::Storage(_))),
+        "the publication is not confirmed: {publication:?}"
     );
     assert!(
         !written["value"]["event"]["id"].as_str().unwrap().is_empty(),
         "the write committed before the publication failed"
     );
+    guarded(
+        "the failed publication closes the Session",
+        session.closing(),
+    )
+    .await;
     let after = sessions.line(&at, "idle", json!([])).await;
     assert!(
         matches!(

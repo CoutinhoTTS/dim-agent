@@ -2229,8 +2229,13 @@ async fn restoring_a_session_keeps_its_adopted_system_and_model() {
         .restore_session("restored-prompt".into(), Default::default())
         .await
         .unwrap();
+    let scope = agent
+        .routed_session("restored-prompt")
+        .expect("the owning instance serves its scope")
+        .scope()
+        .clone();
     assert_eq!(
-        session.session_service::<SessionConfig>().unwrap().model,
+        scope.describe().expect("the Session is live").config.model,
         config.model
     );
     assert_eq!(
@@ -2303,6 +2308,7 @@ async fn restoring_a_session_keeps_its_adopted_system_and_model() {
         call.request.metadata,
         Some(RequestMetadata {
             session_id: Some("restored-prompt".into()),
+            turn_input: Some(TurnInput::Operator(0)),
             ..initial_metadata.clone().unwrap_or_default()
         })
     );
@@ -2379,6 +2385,7 @@ async fn restoring_a_session_keeps_its_adopted_system_and_model() {
             request.metadata,
             Some(RequestMetadata {
                 session_id: Some("restored-prompt".into()),
+                turn_input: Some(TurnInput::Operator(request.messages.len() - 1)),
                 ..selection.metadata.clone().unwrap_or_default()
             })
         );

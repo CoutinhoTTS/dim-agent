@@ -2420,3 +2420,52 @@ async fn node_object_faces_use_session_and_branch_owners_across_the_bridge() {
     assert_eq!(ended["result"], stopped["result"]);
     shell.shutdown().await;
 }
+
+#[tokio::test]
+async fn a_missing_working_directory_is_reported_as_cwd_not_found() {
+    let missing = std::env::temp_dir().join(format!("dim-missing-cwd-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&missing).unwrap();
+    let mut shell = Shell::launch_with(json!({"cwd": missing})).await;
+    std::fs::remove_dir_all(&missing).unwrap();
+    let reply = shell.run("missing", "true", "private").await;
+    assert_eq!(app_error(&reply), "shell_unavailable", "{reply}");
+    assert!(
+        reply["error"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("cwd_not_found: "),
+        "{reply}"
+    );
+    shell.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_run_settles_its_host_task_and_removes_its_log() {
+    let mut shell = Shell::launch().await;
+    let reply = shell.run("settle", "printf done", "private").await;
+    assert_eq!(reply["result"]["status"], "completed", "{reply}");
+    assert_eq!(shell.list().await, json!([]));
+    let directory = shell
+        .home
+        .join("rust/.dim/exec/shell-input")
+        .join(&shell.sid);
+    assert!(!directory.exists(), "the run's log directory is removed");
+    shell.shutdown().await;
+}
+
+#[tokio::test]
+async fn reloading_shell_input_before_the_spawn_starts_nothing() {
+    let mut shell = Shell::launch().await;
+    let mut held = hold_start(&shell.work);
+    let call = shell
+        .send_run("reload-early", "echo ran > ran", "record")
+        .await;
+    held.arrived().await;
+    shell.restart_shell_input().await.unwrap();
+    let reply = shell.client.response(call).await;
+    assert_eq!(app_error(&reply), "operation_interrupted", "{reply}");
+    drop(held);
+    assert_eq!(shell.list().await, json!([]));
+    assert!(!shell.work.join("ran").exists());
+    shell.shutdown().await;
+}

@@ -2008,6 +2008,44 @@ impl ProviderService {
         })
         .await
     }
+    /// The persisted route of a selection made before the protocol was recorded in its metadata.
+    pub(crate) async fn stored_protocol(
+        self: &Arc<Self>,
+        provider_id: &str,
+        model_id: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Option<ModelProtocol>, HostError> {
+        self.adopt_provider(provider_id, cancel).await?;
+        let provider_id = provider_id.to_owned();
+        let model_id = model_id.to_owned();
+        let db = self.db.clone();
+        self.owned(cancel, move |_| {
+            Box::pin(async move {
+                db.run_read(move |connection| {
+                    let Some(record) = read_model_record(connection, &provider_id, &model_id)?
+                    else {
+                        return Ok(None);
+                    };
+                    Ok(match record {
+                        PersistedProviderRecord::Static(record) => record
+                            .routes
+                            .get(&model_id)
+                            .copied()
+                            .or_else(|| drivers::protocol(&record.driver_kind, &model_id)),
+                        PersistedProviderRecord::Managed(record) => record
+                            .models
+                            .iter()
+                            .find(|source| source.entry.model_id == model_id)
+                            .map(|source| source.protocol),
+                    })
+                })
+                .await
+                .map_err(failure)
+            })
+        })
+        .await
+    }
+
     async fn catalog_target(
         self: &Arc<Self>,
         provider_id: String,
@@ -3770,6 +3808,23 @@ impl DynPlugin for ProviderPlugin {
             Ok(Effect::Done)
         })
     }
+}
+
+pub(crate) fn image_destination(
+    provider_id: &str,
+    metadata: Option<&dim_agent_types::RequestMetadata>,
+) -> dim_agent_capabilities::images::ImageDestination<'static> {
+    let provider_id = scoped_routes::logical_provider(metadata).unwrap_or(provider_id);
+    let preset = match provider_id {
+        "xai" | "grok-build" => Some("xai"),
+        _ => None,
+    };
+    let protocol = metadata
+        .and_then(|m| m.startup.as_ref()?.connection.as_ref())
+        .map(|source| source.api_format)
+        .or_else(|| provider_protocol(metadata))
+        .or_else(|| preset.map(|_| ModelProtocol::OpenaiCompatible));
+    dim_agent_capabilities::images::ImageDestination { protocol, preset }
 }
 
 /// The model protocol recorded on an adopted selection, when it carries a
