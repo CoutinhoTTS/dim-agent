@@ -2814,19 +2814,23 @@ async fn withdraw(
     session: &Session,
     params: serde_json::Value,
 ) -> std::result::Result<serde_json::Value, RpcError> {
+    withdraw_in(session.clone(), params, CancellationToken::new()).await
+}
+
+/// As [`withdraw`], with the Rpc load's own token: cancelling it interrupts
+/// the entry's call, as the load's unload does.
+async fn withdraw_in(
+    session: Session,
+    params: serde_json::Value,
+    entry: CancellationToken,
+) -> std::result::Result<serde_json::Value, RpcError> {
     let methods = session
         .session_service::<SessionMethods>()
         .unwrap()
         .provider("session.input.withdraw")
         .unwrap();
     let accepted = methods
-        .accept(
-            "session.input.withdraw".into(),
-            params,
-            None,
-            CancellationToken::new(),
-            |_| {},
-        )
+        .accept("session.input.withdraw".into(), params, None, entry, |_| {})
         .unwrap();
     accepted.reply.await.unwrap()
 }
@@ -2918,6 +2922,90 @@ async fn a_blocked_steer_writes_nothing_and_the_old_input_still_applies() {
     assert!(
         last_request(&env.model).contains("old"),
         "the model did not see the old input"
+    );
+    env.close().await;
+}
+
+/// A.6.2: an interruption of the entry's own call ends the check it asked
+/// for, so the hook stops and neither the withdrawal nor the replacement is
+/// written. A caller's disconnect cancels nothing and is covered by the
+/// transport flow (`a_client_that_disconnects_during_a_check_still_gets_its_input_written`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_interrupted_entry_ends_the_check_and_writes_nothing() {
+    let env = Env::new().await;
+    let session = env.session().await;
+    let (old, release) = held_input(&env, &session).await;
+    let entered = env.path("entered");
+    let gate = env.path("gate");
+    let hook = format!(
+        "touch {}; while [ ! -f {} ]; do sleep 0.05; done",
+        entered.display(),
+        gate.display()
+    );
+    env.sources.set(document(serde_json::json!({
+        "UserPromptSubmit": [command(serde_json::json!({"type": "command", "command": hook}))],
+    })));
+
+    let stop = CancellationToken::new();
+    let caller = tokio::spawn(withdraw_in(
+        session.clone(),
+        serde_json::json!({"sessionId": session.id(), "branchId": "main",
+            "inputId": old.id, "steer": {"content": [{"type": "text", "text": "checked replacement"}]}}),
+        stop.clone(),
+    ));
+    wait_file(&entered, "the check started").await;
+    stop.cancel();
+    let interrupted = caller
+        .await
+        .unwrap()
+        .expect_err("an interrupted entry answers interrupted");
+    assert_eq!(app_error(&interrupted), "operation_interrupted");
+
+    // A hook still running would finish now and write its withdrawal.
+    std::fs::write(&gate, "").unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let local = branch_events(&session, "main", ..).await.unwrap();
+    assert!(
+        !local.iter().any(|event| matches!(
+            &event.kind,
+            EventKind::InputWithdraw(data) if data.input_id == old.id
+        )),
+        "an interrupted entry wrote the withdrawal"
+    );
+    assert!(
+        !local.iter().any(|event| matches!(
+            &event.kind,
+            EventKind::InputDeleted(data) if data.input_id == old.id
+        )),
+        "an interrupted entry deleted the old input"
+    );
+    assert!(
+        local.iter().all(|event| !matches!(&event.kind,
+            EventKind::InputMessage(data)
+                if data.user.as_ref().is_some_and(|user| user.content
+                    == vec![ContentBlock::Text { text: "checked replacement".into() }]))),
+        "an interrupted entry wrote the replacement input"
+    );
+
+    let _ = release.send(());
+    let mut applied = false;
+    for _ in 0..500 {
+        applied = branch_events(&session, "main", ..)
+            .await
+            .unwrap()
+            .iter()
+            .any(|event| {
+                matches!(&event.kind,
+                EventKind::InputApplied(data) if data.input_id == old.id)
+            });
+        if applied {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        applied,
+        "the interrupted entry left the old input held and unapplied"
     );
     env.close().await;
 }

@@ -98,12 +98,15 @@ Malformed commands are `InvalidInput`; branch-input failures retain `AgentError`
 
 `withdraw` is the one entrance: for a Steer candidate it runs the Session's
 submit checks through `submitChecksFace` by name, then withdraws and writes the
-replacement, answering `input_blocked` when a check refuses. A check the
-operation accepted runs to completion: a caller that leaves (an RPC that
-disconnects included) is answered `interrupted` while the method settles, so
-its hook is not terminated. The warnings ride
-with the outcome, and `session.input.withdraw` confirms publication before
-returning its receipt (A.4).
+replacement, answering `input_blocked` when a check refuses. A caller that
+disconnects cancels nothing
+([session-boundary A.1](../../../design/contracts/session-boundary.md#a1-method-contributions)),
+so the check it started runs to completion and the entry writes or refuses the
+input. An interruption of the entry's own call ends the check:
+`session.input.withdraw` drops the withdrawal it asked for, the check's future
+goes with it, and nothing is written (Hooks A.6.2). The warnings ride with the
+outcome, and `session.input.withdraw` confirms publication before returning its
+receipt (A.4).
 
 ### Events and lifetime
 

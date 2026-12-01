@@ -565,11 +565,11 @@ pub struct SubmitChecksFace(Arc<SubmitChecks>);
 impl SubmitChecksFace {
     /// Runs every registered check for `request` and answers its decision.
     ///
-    /// The token the checks receive is cancelled only when this future is
-    /// dropped, and a withdrawal's method is awaited to its end (a
-    /// disconnected caller is answered `interrupted` while the method
-    /// settles). A check this operation accepted therefore runs to
-    /// completion, and its hook is not terminated by the caller leaving.
+    /// The token the checks receive is cancelled when this future is dropped,
+    /// so a check ends with the call that asked for it. A caller that
+    /// disconnects cancels nothing (session-boundary A.1) and the check runs to
+    /// completion; an interruption of the entry's own call drops this call and
+    /// ends the check, and nothing is written (Hooks A.6.2).
     pub async fn check(
         &self,
         request: SubmitCheckRequest,
@@ -791,24 +791,32 @@ impl DynPlugin for InputMethodsPlugin {
                         // The owner runs the submit checks for a Steer
                         // candidate through `submitChecksFace`, so the RPC and
                         // a part that reaches the operation directly meet one
-                        // set of checks.
+                        // set of checks. An interruption of this entry's own
+                        // call drops the withdrawal here, and with it the check
+                        // the owner asked for, so an interrupted entry leaves
+                        // the input held and the replacement unwritten
+                        // (Hooks A.6.2); a caller that merely disconnects
+                        // cancels nothing (session-boundary A.1).
+                        let withdrawal = scope.line_call(LineCall::new(
+                            p.branch_id.clone(),
+                            "inputQueue",
+                            "withdraw",
+                            vec![
+                                serde_json::to_value(InputWithdrawData {
+                                    input_id: p.input_id,
+                                    reason: p.reason,
+                                    steer,
+                                })
+                                .expect("a withdrawal is data"),
+                            ],
+                        ));
                         let outcome: WithdrawalOutcome = serde_json::from_value(
-                            scope
-                                .line_call(LineCall::new(
-                                    p.branch_id.clone(),
-                                    "inputQueue",
-                                    "withdraw",
-                                    vec![
-                                        serde_json::to_value(InputWithdrawData {
-                                            input_id: p.input_id,
-                                            reason: p.reason,
-                                            steer,
-                                        })
-                                        .expect("a withdrawal is data"),
-                                    ],
-                                ))
-                                .await?
-                                .unwrap_or_default(),
+                            tokio::select! {
+                                biased;
+                                _ = cancel.cancelled() => return Err(RpcError::interrupted()),
+                                reply = withdrawal => reply?,
+                            }
+                            .unwrap_or_default(),
                         )
                         .map_err(|error| RpcError::app(-32603, "withdrawal", error.to_string()))?;
                         let replacement = outcome.replacement;
