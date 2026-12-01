@@ -81,7 +81,7 @@ closures stay as they are for Rust callers:
   and a core domain decodes only through its typed contract, so a malformed core event is rejected
   before anything is appended. Which owner writes which event is the event's contract, followed by
   review as for native capabilities, not a check of the export (time bus §2, AGENTS.md rule 11):
-  a part asks another owner through its command, such as input through `treeCommands.input`.
+  a part asks another owner through its command, such as input through `timelineContext.input`.
 
   C5 first left `Timeline` unexported because the generator cannot filter a type's methods and no
   part needed to write then (#196); the reads moved to `Dispatcher`. Extension events are the first
@@ -168,7 +168,7 @@ same-module snapshots, online metadata, disablement and Pending apply unchanged.
 
 - In two Sessions sharing the runtime, each `main` part reads its own identity, follows
   `input/message`, `turn/start` and `turn/end` in commit order, and writes one marked input to its
-  branch through `treeCommands.input`. Later turn ends do not write again.
+  branch through `timelineContext.input`. Later turn ends do not write again.
 - A child in the first Session uses its own Dispatcher, identity and local fold. It writes its own
   marker despite inheriting its parent's prefix, without writing another marker to the parent.
 - After a restart, each restored Session's part rebuilds from committed history through a nonzero

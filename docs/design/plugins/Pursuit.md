@@ -14,7 +14,7 @@ Requirement ([feature list](../../feature-list.md), Agent behavior): keep workin
 | P2 | The judge is chosen per goal by `set`, recorded on the `set` block | It is the user's intent for that goal, a Timeline fact |
 | P3 | Evaluate when the worker's completion report stops Goal | That is the only point where the worker decides the goal is done. A worker's `blocked` stands (it needs the user); a limit, or the user's own interrupt or pause, is not a completion and starts nothing |
 | P4 | Under the evaluator judge the worker's `completed` is a request; the status stays `active` | Only the evaluator completes the goal. The current execution records a completion request without changing the business status; see [Goal A16](Goal.md#appendix-e-assumptions) |
-| P5 | The evaluator is a child branch cut at that `turn/end` | It sees what was done and why, runs under the same policy, and is an ordinary branch created with `treeCommands.create` |
+| P5 | The evaluator is a child branch cut at that `turn/end` | It sees what was done and why, runs under the same policy, and is an ordinary branch created with `timelineTree.create` |
 | P6 | The evaluator writes its conclusion to the working branch as input; Goal there decides | A branch folds only its own events; cross-branch communication is input by id ([plugin contract §5.2](../plugin-contract.md#52-consuming-facts)), and a line reads the line it was cut from through a tool result ([Timeline branches](../timeline-branches.md) §6). Callers write, owners decide |
 
 ## 2. User flow
@@ -65,7 +65,7 @@ The evaluator identity comes from the line source and parent ([§13](#13-ending-
 
 | Consumed event | Condition | Action |
 | --- | --- | --- |
-| `turn/end` M, status `completed` | The reply has a conclusion | Write it to `B` with `treeCommands.input` (Append), marked `evaluation="N" evaluator="E"` |
+| `turn/end` M, status `completed` | The reply has a conclusion | Write it to `B` with `timelineContext.input` (Append), marked `evaluation="N" evaluator="E"` |
 | `turn/end` M, status `completed` | No conclusion, and `M` is the evaluator's first turn end | Write a follow-up (Queue, `after="M"`) on the evaluator branch asking it to end with one of the three conclusions |
 | `turn/end` M, status `completed` | No conclusion, and `M` is not its first turn end (it was already asked once) | Write `continue` to `B` with the whole reply, truncated to 4000 characters, as the feedback |
 | `turn/end` M, status `failed` or `cancelled` | — | Write `failed` to `B` |

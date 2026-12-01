@@ -115,7 +115,7 @@ BranchLine 注入 `B:Dispatcher`、`B:TimelineIdentity`、`B:BranchLifecycle` �
 
 ## 6. 线之间的消息
 
-消息是接收方 Timeline 上的一条 `input/message`，经 `TimelineTree.input` 写入，不新增输入通道。它带一个原始块，由生产者标记、不带 key，以及 [InputQueue](../../architecture/rust-agent/plugins/InputQueue.md) 的模式：
+消息是接收方 Timeline 上的一条 `input/message`，经 `timelineContext.input` 写入，不新增输入通道。它带一个原始块，由生产者标记、不带 key，以及 [InputQueue](../../architecture/rust-agent/plugins/InputQueue.md) 的模式：
 
 | 模式 | 对接收方的作用 | 何时用 |
 | --- | --- | --- |
@@ -248,7 +248,7 @@ key 与模式互不相关（[history.rs](../../../crates/dim-agent-capabilities/
   3. 父线在 `from = max(A, told, opened)` 之后有新活动：`A` 是这条线对父线的读取游标（还没读过时是它的切点），`told` 是这条线上最新一个 `branch:parent` 块报告的头部（没有时为 0），`opened` 是这条线的 `branch/create` 事件在父线上的序号，每个切点都不高于它。线存在之前发生的活动不算新闻，需要时线自己去读。
 - **什么算新活动。** 只有两类事件算：操作者输入，即带 `user` 内容的 `input/message`；以及工具调用。创建调用的 `step/tool-use` 写在 `opened` 之前，所以从不会被算进去。其他都不单独算：父线的文本、它的轮次结束、只有块的输入（名册、来自各线的消息）、以及创建调用的结果。规则是：父线行动时、或操作者告诉父线事情时，线被告知；只为开启它的那一轮（它的创建调用结果、文本和轮次结束）则从不告知，否则每条线都会白白读一次父线，并学会忽略这个块。
 - **检查方式。** 父线的事实通过唯一的事件查询读取（[ADR 019](../../adr/019-event-query.md)）：该分支的 `input/message` 和 `step/tool-use` 事件，从新到旧分页，直到有一个符合条件，或读取到达 `from`。不折叠任何其他线的事件。
-- **写入。** 一条带 key 的 Append，key 为 `branch:parent`，经 `TimelineTree.input` 写在这条线自己身上，属性是父线的 id、`head` 和 `after`。同一 key 的后一个块会在带 key 的基线里取代前一个。写完之后折叠记下新头部和新输入，所以队列里的第二次决定不会再写。
+- **写入。** 一条带 key 的 Append，key 为 `branch:parent`，经 `timelineContext.input` 写在这条线自己身上，属性是父线的 id、`head` 和 `after`。同一 key 的后一个块会在带 key 的基线里取代前一个。写完之后折叠记下新头部和新输入，所以队列里的第二次决定不会再写。
 - **开启时。** 子分支继承的前缀里持有活的 `branch:parent` 块时，子分支的开启输入在身份块之后再带一个原始块：key 为 `branch:parent`，活的、不 retire，名字是开出它的那条线 P，`head` 和 `after` 都等于切点 H。它像身份块取代继承的名册那样取代继承的块（§7.1），所以这条线最新的 `branch:parent` 总是名字它自己的父线，它的 `told` 从 H 开始，而 H 等于 `opened`；压缩重放的是这个块，从不重放上面那个，P 移动时照常的新块取代它。只有嵌套的线才会拿到它：从 `main` 切出来的线不继承任何 `branch:parent` 块，它的开启输入逐字节不变。TimelineTree 在写身份块的地方组合它，从子分支继承的前缀的带 key 状态判断这个 key 是否活着，绝不看渲染后的历史。它在开启子分支时读那份状态，如同读一条恢复的分支的 facts；读取失败时这次创建和任何其他开启失败一样失败（branch/create-failed）。
 - **随后发生什么。** 运行中的线在下一次模型请求时拿到这个块。空闲的线不会被唤醒：这个块在它下一轮的第一个请求里、先于开启那一轮的输入被消费，这是有文档记录的 Append 规则（[session access](contracts/session-access.md)、[Loop](../../architecture/rust-agent/plugins/Loop.md)）。重载不写任何东西；重启最多写当时已经该写的那个块。`main` 拿不到块：它上面没有东西。
 - **记录。** 这条线发送的是它自己配置里持有的 System。指南在每条线上都一样（§7.3），所以 System 没有相对继承来的那份发生移动的线，引用的是记录它的那份配置，无论记录在哪条线的链上；线的 System 移动时，它像任何分支一样写出自己的 `context/configured`。
@@ -682,7 +682,7 @@ BranchLine 的服务只由同一插件里的工具读取。轮次结束信号是
 **R2. 条件输入提交**（所有者：dim 运行时，即 Timeline 与 `TimelineTree`；#1989）。
 
 - **被挡住的功能与规则。**
-  - Goal 依据已折叠的事实在决定之后经 `TimelineTree.input` 写入续行（Goal A.4 C4、C5）。在决定的最后一次核对与写入之间，`Timeline::input_checked` 在拿提交锁之前先查一次提交 id（[timeline.rs](../../../crates/dim-agent-runtime/src/core/timeline.rs)）；这期间提交的输入排在续行之前，而没有规则拒绝这条过时的续行。
+  - Goal 依据已折叠的事实在决定之后经 `timelineContext.input` 写入续行（Goal A.4 C4、C5）。在决定的最后一次核对与写入之间，`Timeline::input_checked` 在拿提交锁之前先查一次提交 id（[timeline.rs](../../../crates/dim-agent-runtime/src/core/timeline.rs)）；这期间提交的输入排在续行之前，而没有规则拒绝这条过时的续行。
   - 调用方自己的核对关不掉这条缝：核对与写入不是一步（[设计规则 §4](../../architecture/rust-agent/principles.md#4-通过时间线扩展行为) 第 8 条）。
 - **考虑过的现有机制。**
   - `Timeline::lock_tail` 持有提交锁，但要求时间线空闲、会冻结后续写入，也不能等待存储读取，带不了决定。
@@ -695,7 +695,7 @@ BranchLine 的服务只由同一插件里的工具读取。轮次结束信号是
 ## 18. 安全
 
 - 各线共用 Session 的权限策略和 Approval。一条线不是隔离手段（[ADR 003](../adr/003-approval-scope.md)）。
-- 只有 TimelineTree 和 BranchLine 写这些标记。其他写块的生产者（经 `TimelineTree.input` 的插件）是受信任的进程内部件。RPC 不写块。
+- 只有 TimelineTree 和 BranchLine 写这些标记。其他写块的生产者（经 `timelineContext.input` 的插件）是受信任的进程内部件。RPC 不写块。
 - `session.branch_end`、`session.branch_set_default` 和 `session.branch_create` 一样，是受信任的用户入口。它们不需要审批，因为它们不是 agent 的动作。
 - 任何受信任的进程内部件都能结束守卫允许的任一条未结束的线，就像它能向任一条线写输入。工具的 `end` 与其他调用一样受 Approval 约束。
 - 默认分支不带任何权威。选择它只改变缺省目标指向哪条线，不扩大任何线的 Permission、Approval 或文件根（[ADR 003](../adr/003-approval-scope.md)）。
