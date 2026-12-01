@@ -4,10 +4,10 @@ go 1.27.4
 
 require (
 	github.com/arcships/rutis-network/discovery/mdns v0.1.2
-	github.com/arcships/rutis-network/link/lifecycle v0.1.0
+	github.com/arcships/rutis-network/link/lifecycle v0.2.0
 	github.com/arcships/rutis-network/link/rcp v0.1.0
-	github.com/arcships/rutis-network/link/tailscale v0.2.0
-	github.com/arcships/rutis-network/link/tcp v0.2.0
+	github.com/arcships/rutis-network/link/tailscale v0.3.0
+	github.com/arcships/rutis-network/link/tcp v0.3.0
 	github.com/arcships/rutis/go/rutis v0.25.0
 	github.com/bytemare/cpace v0.0.0-20260505155446-1112dd0d30ae
 	github.com/bytemare/ecc v0.10.0
