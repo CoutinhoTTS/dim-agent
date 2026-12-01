@@ -832,9 +832,12 @@ export type SubmitDecision =
  */
 export interface SubmitChecksFace {
   /**
-   * Runs every registered check for `request` and answers its decision. The
-   * token the checks receive is cancelled when this call is dropped, so a
-   * hook stops with the caller that asked for it.
+   * Runs every registered check for `request` and answers its decision.
+   *
+   * The token the checks receive is cancelled when this call is dropped,
+   * which a hook's own process sees only when the caller's cancellation
+   * reaches it: an RPC that disconnects cancels the method, while dropping
+   * an in-process call's future does not drop the method itself.
    * @throws {AgentErrorThrown}
    */
   check(request: SubmitCheckRequest): Promise<SubmitDecision>
