@@ -1478,15 +1478,13 @@ async fn settle_unfinished_stages(shared: &Shared, run_id: &str) {
     };
     for stage in &run.stages {
         let reason = stage.reason.as_deref().unwrap_or_default();
-        let recoverable = stage.state == StageState::Failed
-            && (reason.starts_with("limit_exceeded")
-                || matches!(
-                    reason,
-                    "publication_unknown"
-                        | "service_unavailable"
-                        | "reloading"
-                        | "session_reloading"
-                ))
+        let uncertain = reason.starts_with("limit_exceeded")
+            || matches!(
+                reason,
+                "publication_unknown" | "service_unavailable" | "reloading" | "session_reloading"
+            );
+        let recoverable = matches!(stage.state, StageState::Failed | StageState::Lost)
+            && uncertain
             && (stage.input_event_id.is_some() || stage.submission_id.is_some());
         if stage.state.is_terminal() && !recoverable {
             continue;
@@ -1514,11 +1512,6 @@ async fn settle_unfinished_stages(shared: &Shared, run_id: &str) {
                 withdraw(shared, session_id, DEFAULT_BRANCH_ID, input_id).await,
                 Ok(true)
             );
-        }
-        if !settled && input_id.is_some() {
-            settled = stop_line(shared, session_id, DEFAULT_BRANCH_ID, "workflow closing")
-                .await
-                .is_ok();
         }
         if settled {
             set_stopped(shared, run_id, &stage.id).await;
