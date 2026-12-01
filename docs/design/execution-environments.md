@@ -18,7 +18,7 @@ Terms: the **kernel** is the App Server process that owns Sessions (not a rutis 
 | --- | --- |
 | R1 | The kernel has no workspace of its own; every file and process operation happens on an endpoint. |
 | R2 | Endpoints are plural, heterogeneous and first-class: device, server, sandbox; different OS, shell, capabilities, availability and trust. |
-| R3 | The agent sees every authorized endpoint, its static capabilities and its current state through the keyed `<dim-state key="endpoints">` input, and names an endpoint for every action. |
+| R3 | The agent sees every authorized endpoint, its static capabilities and its current state through the keyed `<dim-state source="endpoints">` input, and names an endpoint for every action. |
 | R4 | One task can work across endpoints (read a log on the laptop, build on the VPS, test in the sandbox, report). |
 | R5 | Trust, permission and approval are per endpoint. The user's computer is sensitive; a sandbox is disposable. |
 | R6 | An offline endpoint fails only its own actions; no silent fallback. |
@@ -84,13 +84,13 @@ The manifest is the endpoint's public description. The Session's authorized cata
 | `trust` | `sensitive` (user device), `standard` (server), `disposable` (sandbox) |
 | `version` | Endpoint protocol and tool-manifest version |
 
-Runtime state — online or offline, the current generation and any capability that changes — is not part of the manifest. It is delivered through the keyed `<dim-state key="endpoints">` input (§3.7); an on-demand `endpoints` detail read returns the current state under the same authorization scope.
+Runtime state — online or offline, the current generation and any capability that changes — is not part of the manifest. It is delivered through the keyed `<dim-state source="endpoints">` input (§3.7); an on-demand `endpoints` detail read returns the current state under the same authorization scope.
 
 Trust is a property of the endpoint, not a rank in the model's view: a sensitive endpoint asks more before a write; a disposable one is cheaper to use. All endpoints are peers in the agent's plan.
 
 ### 2.3 Operations
 
-Every operation is data, addressed by endpoint-scoped ids. No operation carries `sessionId`, `branchId` or any Timeline concept. `info` is an on-demand detail read; it may return the current state, but the automatic view is the keyed `<dim-state key="endpoints">` input (§3.7).
+Every operation is data, addressed by endpoint-scoped ids. No operation carries `sessionId`, `branchId` or any Timeline concept. `info` is an on-demand detail read; it may return the current state, but the automatic view is the keyed `<dim-state source="endpoints">` input (§3.7).
 
 ```text
 info() -> manifest + host facts
@@ -129,7 +129,7 @@ Rules:
 ### 2.5 Lifecycle
 
 - `start` / `attach` / `detach` / `stop`; a reconnect is a new generation.
-- Catalog and state changes replace the keyed `<dim-state key="endpoints">` input (§3.2, §3.7).
+- Catalog and state changes replace the keyed `<dim-state source="endpoints">` input (§3.2, §3.7).
 - An offline endpoint fails only actions that were not dispatched with `endpoint_offline`; it never falls back to another endpoint and never holds the kernel Pending.
 - **Unknown result.** A request that was sent but not answered before the generation ended is `unknown`, with the original invocation and endpoint attribution. The kernel does not report cancellation or success and does not resend or redirect it. “Did not run” is used only when dispatch was ruled out.
 - A task known to be running on the old generation is reported as not surviving the reconnect; the kernel does not re-execute it.
@@ -175,22 +175,24 @@ Every action names its endpoint. Never infer an endpoint from a previous action.
 When the user omits the endpoint, ask; do not guess.
 Cross-endpoint data moves only with transfer; state what moved where.
 Sensitive endpoints (laptop) need explicit user intent before writes.
-The authorized catalog and current state are in <dim-state key="endpoints">.
+The authorized catalog and current state are in <dim-state source="endpoints">.
 ```
 
 Keyed state (replaced on change, replayed after compaction):
 
 ```text
-<dim-state key="endpoints">
-| name      | kind    | os / shell          | capabilities       | state   | trust      |
-|-----------|---------|---------------------|--------------------|---------|------------|
-| laptop    | device  | macOS 15 / zsh      | fs, exec, pty, gui | online  | sensitive  |
-| vps       | server  | Ubuntu 24.04 / bash | fs, exec, pty, gpu | online  | standard   |
-| sandbox-1 | sandbox | Linux / bash        | fs, exec           | offline | disposable |
+<dim-state source="endpoints">
+| name      | kind    | os / shell          | capabilities       | state   | generation | trust      |
+|-----------|---------|---------------------|--------------------|---------|------------|------------|
+| laptop    | device  | macOS 15 / zsh      | fs, exec, pty, gui | online  | 7          | sensitive  |
+| vps       | server  | Ubuntu 24.04 / bash | fs, exec, pty, gpu | online  | 3          | standard   |
+| sandbox-1 | sandbox | Linux / bash        | fs, exec           | offline | 1          | disposable |
 </dim-state>
 ```
 
-The keyed state is the current authorized set. Adding, removing, revoking or changing an endpoint replaces it, so the next model request sees the new set, and a compaction with no change replays the same set. Revocation removes the endpoint from the catalog and from detail and dispatch; history keeps the recorded attribution. The `endpoints` tool is an on-demand detail read under the same authorization scope; it is not the automatic catalog. The key and the block shape are protocol; the wording is the endpoint owner's.
+The keyed state is the current authorized set. The endpoint owner appends it as an `InputBlock::Raw` with `key = Some("endpoints")` on every replacement; the rendered block is `<dim-state source="endpoints">`. The input key selects keyed retention and compaction replay; the `source` attribute is the same-source replacement the shipped `dim-state` entry explains. Both are protocol; the wording is the endpoint owner's.
+
+The table is illustrative; the replacement block also states the current generation, so a reconnect is visible in the same input. Adding, removing, revoking or changing an endpoint replaces the block, so the next model request sees the new set, and a compaction with no change replays the same block. Revocation removes the endpoint from the catalog and from detail and dispatch; history keeps the recorded attribution. The `endpoints` tool is an on-demand detail read under the same authorization scope; it is not the automatic catalog.
 
 ### 3.3 Path syntax
 
@@ -214,7 +216,7 @@ transfer { from: "laptop:/tmp/dim.log", to: "vps:/tmp/dim.log" }
 
 - `endpoint` is required. There is no implicit default.
 - Cross-endpoint operations take `from`/`to`.
-- A capability the endpoint lacks answers `tool_not_supported`; the model re-plans from the manifest.
+- A capability the endpoint lacks answers `tool_not_supported`; the model re-plans from the catalog.
 - The tool list stays stable across endpoints; the endpoint is data.
 
 ### 3.5 Tool results
@@ -251,7 +253,7 @@ endpoint vps disconnected after the command was sent; the outcome is unknown.
 The command was not retried or redirected.
 ```
 
-“Did not run” is used only when dispatch was ruled out. A request that was sent but not answered is unknown: keep the original invocation and endpoint attribution, do not report cancellation or success, and do not resend or redirect it. A state quoted in an error is the state at the failure; the standing view is the keyed `<dim-state key="endpoints">` input.
+“Did not run” is used only when dispatch was ruled out. A request that was sent but not answered is unknown: keep the original invocation and endpoint attribution, do not report cancellation or success, and do not resend or redirect it. A state quoted in an error is the state at the failure; the standing view is the keyed `<dim-state source="endpoints">` input.
 
 ```text
 write refused: vps:/srv/app/x was not read in this session.
@@ -269,7 +271,7 @@ Read it first.
 
 ### 3.7 Catalog and state changes
 
-An endpoint coming online or going offline — or being added, removed, revoked or reconnected — replaces the keyed `<dim-state key="endpoints">` input (§3.2). It is not a separate unkeyed snapshot: the catalog and its live state have one source, and a compaction with no change replays it.
+An endpoint coming online or going offline — or being added, removed, revoked or reconnected — replaces the keyed `<dim-state source="endpoints">` input (§3.2). It is not a separate unkeyed snapshot: the catalog and its live state have one source, and a compaction with no change replays it.
 
 The `endpoints` tool detail and its change notifications use the same authorization scope. A reconnect states the new generation; old task ids are reported invalid. Revocation removes the endpoint from the catalog and from dispatch; history keeps the recorded attribution.
 
@@ -279,7 +281,7 @@ The `endpoints` tool detail and its change notifications use the same authorizat
 2. Paths in output are `<endpoint>:<absolute-path>`.
 3. Never infer an endpoint from a previous action; never switch silently.
 4. Cross-endpoint data moves only through `transfer`; say what moved where.
-5. The authorized catalog and current state are in `<dim-state key="endpoints">`; it is replayed after a compaction. Read it before acting; if the endpoint is offline, re-plan and tell the user.
+5. The authorized catalog and current state are in `<dim-state source="endpoints">`; it is replayed after a compaction. Read it before acting; if the endpoint is offline, re-plan and tell the user.
 6. Do not treat one endpoint's file contents as another's.
 7. A write to a sensitive endpoint needs explicit user intent.
 8. Keep the endpoint in results and in the reply to the user.
@@ -338,7 +340,7 @@ The adapter is the tool owner's binding, not a separate wiring plugin ([ADR 002 
 
 | Rule | Content |
 | --- | --- |
-| Visibility | Every authorized endpoint is in the manifest; none is primary. |
+| Visibility | Every authorized endpoint is in the catalog; none is primary. |
 | Targeting | Every action names an endpoint; no implicit default. |
 | Qualification | Paths, read bindings, outputs and facts carry the endpoint. |
 | Permission | Per endpoint; no cross-endpoint authority; sensitive and disposable endpoints differ in policy. |
@@ -346,7 +348,7 @@ The adapter is the tool owner's binding, not a separate wiring plugin ([ADR 002 
 | Transfer | Source read and destination write are authorized independently; without both, no data moves. |
 | Movement | Cross-endpoint bytes move only through an explicit, visible `transfer`. |
 | Disconnect | A sent but unanswered request is unknown; no cancellation, success, retry or redirect. |
-| State | The authorized catalog and current state are one keyed `<dim-state key="endpoints">` input, replaced on change and replayed after compaction. |
+| State | The authorized catalog and current state are one keyed `<dim-state source="endpoints">` input, replaced on change and replayed after compaction. |
 | Revocation | Removes current visibility and dispatch access; history keeps the recorded attribution. |
 | Failure | An offline endpoint fails only its actions; the agent re-plans; no fallback. |
 | Audit | Every action is attributable to an endpoint in history. |
@@ -370,7 +372,7 @@ Observable flows; tests follow once the direction is agreed.
 
 1. **Cross-endpoint task**: read `laptop:/var/log/app.log`, `transfer` to `vps:/tmp/app.log`, build on `vps`, transfer the artifact to `sandbox-1`, test there, report. Every step names its endpoint; every result carries it.
 2. **Offline endpoint**: a call to an offline endpoint returns `endpoint_offline`; no other endpoint is used; the rest of the task continues.
-3. **Unauthorized endpoint**: it is absent from the manifest; a call naming it is refused; the model cannot add it.
+3. **Unauthorized endpoint**: it is absent from the catalog; a call naming it is refused; the model cannot add it.
 4. **Read before write across endpoints**: a write to `vps:/srv/app/x` without a read of that endpoint and path is refused; a read of `laptop:/srv/app/x` does not count.
 5. **Approval**: the approval shows the endpoint; a rule confirmed for one endpoint does not authorize another.
 6. **Connection admission**: an enrolled endpoint connects; an unknown or revoked peer is rejected before any business stream; a less-trusted endpoint receives only the allowed operations; revocation closes current access.
@@ -379,7 +381,7 @@ Observable flows; tests follow once the direction is agreed.
 9. **Reconnect**: a new generation invalidates old task ids; a running task is reported as not surviving; facts are settled, not re-executed.
 10. **History and compaction**: endpoint names survive compaction; offline endpoints remain attributed.
 11. **Client**: approvals, results, the task list and file links show the endpoint; qualified paths are recognized.
-12. **Catalog change and compaction**: adding or revoking an endpoint updates the keyed `<dim-state key="endpoints">` input for the next model request in the same Session; the revoked endpoint loses detail and dispatch while history keeps its attribution; a compaction with no change replays the same catalog.
+12. **Catalog change and compaction**: adding or revoking an endpoint updates the keyed `<dim-state source="endpoints">` input (Raw key `endpoints`) for the next model request in the same Session, with its matching `dim-state` guide entry; the revoked endpoint loses detail and dispatch while history keeps its attribution; a compaction with no change replays the same catalog.
 
 Material uncertainties: transfer semantics (§8), endpoint enrollment and the restricted allowlist, unknown-result settlement, and how endpoint output files are opened by clients.
 
@@ -389,7 +391,7 @@ Material uncertainties: transfer semantics (§8), endpoint enrollment and the re
 2. Is the kernel's own machine an implicit endpoint, or just another endpoint? (A migration can register it as the default endpoint.)
 3. `transfer`: kernel-mediated store-and-forward, or endpoint-to-endpoint? What are resume, checksum and overwrite semantics? Source read and destination write approvals are required (§2.7), but how they are presented is open.
 4. How do clients show and open endpoint output files: stream through the kernel, fetch from the endpoint, or store a reference in Session files?
-5. Is the manifest capability list static, or discovered and refreshed? A change is delivered through the keyed `<dim-state key="endpoints">` input; the exact capability granularity is open.
+5. Is the manifest capability list static, or discovered and refreshed? A change is delivered through the keyed `<dim-state source="endpoints">` input; the exact capability granularity is open.
 6. What is the first slice: exec only, or exec and fs together?
 7. Does a Session ever need a default endpoint for user convenience, and if so, is it only a UI focus rather than an implicit tool target?
 8. When one endpoint serves several Sessions: the per-path write lock and the search index are shared by machine; the task table and persistent shell may need an opaque run key. Decide the partition and whether the endpoint keeps one lock domain per machine/workspace or per Session.
@@ -407,7 +409,7 @@ Rules: [design rules](../architecture/rust-agent/principles.md) §1 and §4, the
 | §4.3 Intervene before a write only through before callbacks | Not applicable: the endpoint adds no before callback; admission is the existing Permission/Approval path. |
 | §4.4 Core mechanisms carry no business meaning | Endpoint identity, manifest and operations are generic execution data; no business semantics are added to the runtime or transport. |
 | §4.5 Read the whole batch before deciding | Not applicable: the endpoint decides nothing from Timeline events. |
-| §4.6 Model context only from handed-over events | Endpoint results enter as tool results; the catalog and current state enter as the keyed `<dim-state key="endpoints">` input; the on-demand detail is a tool result; no other path. |
+| §4.6 Model context only from handed-over events | Endpoint results enter as tool results; the catalog and current state enter as the keyed `<dim-state source="endpoints">` input; the on-demand detail is a tool result; no other path. |
 | §4.7 Plugins interact only through public events and services | The kernel-side adapter uses the endpoint service; no wiring module; the endpoint depends on no kernel service. |
 | §4.8 Generic requirements to mechanism owners | §10. |
 | §4.9 Only facts later decisions use enter the Timeline | Facts carry the endpoint because later decisions and history need it; the catalog and state changes use the keyed input, not a new event. |
@@ -433,7 +435,7 @@ Format: [design rules §4 rule 8](../architecture/rust-agent/principles.md).
 | Tool target and attribution | `endpoint` in tool calls, tool results, errors and facts; the tool owner's schema and fact producers | ToolRegistry / tool contributions / Timeline fact producers | new sub-issue |
 | Dispatch-time authorization | Approval bound to the verified endpoint, operation and resolved scope; invalidation on change or revocation; ids grant no access; transfer dual approval | Permission / Approval / ToolExecutor | new sub-issue |
 | Unknown-result settlement | A sent but unanswered request records an unknown result with its original invocation and endpoint; no automatic retry or redirect | ToolExecutor / Timeline | new sub-issue |
-| Endpoint catalog state | One keyed `<dim-state key="endpoints">` input: the authorized catalog plus live state, replaced on add/remove/revoke/change and replayed after compaction; detail and notifications share the authorization scope | endpoint owner (writes); Prompt (keyed channel) | new sub-issue |
+| Endpoint catalog state | One keyed state input: a Raw block with `key = Some("endpoints")`, rendered `<dim-state source="endpoints">`, carrying the authorized catalog plus live state; replaced on add/remove/revoke/change and replayed after compaction; detail and notifications share the authorization scope | endpoint owner (writes); Prompt (existing `dim-state` entry) | new sub-issue |
 | Output and Session files | Endpoint-qualified output paths; how a client opens them; Session-file references | SessionFiles | new sub-issue |
 | Permission and approval | Endpoint in approval data and permission rules; per-endpoint roots and grants | Permission / Approval | new sub-issue |
 | Overview update | Replace the single `resourceNode` with the endpoint set/per-action target | [overview §6.3](overview.md#63-multiple-nodes) | this issue |
