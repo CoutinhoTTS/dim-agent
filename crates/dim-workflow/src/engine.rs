@@ -1040,8 +1040,17 @@ pub(crate) async fn execute(
                     let written = delivered_id.lock().expect("delivery id").take();
                     if let Some(input_id) = written {
                         record_input_event(shared, run_id, stage_id, input_id).await;
+                        return;
                     }
-                    let _ = error;
+                    if !uncertain_delivery(&error.code) {
+                        fail_stage(shared, run_id, stage_id, &error.code).await;
+                        return;
+                    }
+                    if std::time::Instant::now() >= run_deadline {
+                        fail_stage(shared, run_id, stage_id, "limit_exceeded: max_run_ms").await;
+                    } else if std::time::Instant::now() >= deadline {
+                        fail_stage(shared, run_id, stage_id, "limit_exceeded: max_stage_ms").await;
+                    }
                     return;
                 }
             }
@@ -1094,8 +1103,19 @@ pub(crate) async fn execute(
                         let written = delivered_id.lock().expect("delivery id").take();
                         if let Some(input_id) = written {
                             record_input_event(shared, run_id, stage_id, input_id).await;
+                            return;
                         }
-                        let _ = error;
+                        if !uncertain_delivery(&error.code) {
+                            fail_stage(shared, run_id, stage_id, &error.code).await;
+                            return;
+                        }
+                        if std::time::Instant::now() >= run_deadline {
+                            fail_stage(shared, run_id, stage_id, "limit_exceeded: max_run_ms")
+                                .await;
+                        } else if std::time::Instant::now() >= deadline {
+                            fail_stage(shared, run_id, stage_id, "limit_exceeded: max_stage_ms")
+                                .await;
+                        }
                         return;
                     }
                 }
@@ -1133,19 +1153,7 @@ pub(crate) async fn execute(
                     record_input_event(shared, run_id, stage_id, input_id).await;
                     return;
                 }
-                if matches!(
-                    error.code.as_str(),
-                    "Closed"
-                        | "BranchEnded"
-                        | "UnknownBranch"
-                        | "no_session"
-                        | "no_line"
-                        | "session_closed"
-                        | "branch_missing"
-                        | "invalid_data"
-                        | "invalid_parameters"
-                        | "rejected"
-                ) {
+                if !uncertain_delivery(&error.code) {
                     fail_stage(shared, run_id, stage_id, &error.code).await;
                 }
                 return;
@@ -1704,6 +1712,13 @@ async fn line(
 
 struct Answer {
     input_id: String,
+}
+
+fn uncertain_delivery(code: &str) -> bool {
+    matches!(
+        code,
+        "publication_unknown" | "reloading" | "session_reloading" | "service_unavailable"
+    )
 }
 
 async fn deliver(
