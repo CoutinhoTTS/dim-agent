@@ -28,12 +28,47 @@ const fn present(value: Option<&'static str>) -> Option<&'static str> {
     }
 }
 
+static WORKFLOW_OWNER: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+
+/// Chooses one Workflow owner before assembly: an explicit environment
+/// override, otherwise a configured `workflow` package, otherwise native.
+fn select_workflow_owner() {
+    let owner = match std::env::var("DIM_WORKFLOW_OWNER").as_deref() {
+        Ok("package") => "package",
+        Ok("native") => "native",
+        _ => {
+            let mut args = std::env::args().skip(1);
+            let mut defaults = None;
+            while let Some(arg) = args.next() {
+                if arg == "--defaults" {
+                    defaults = args.next();
+                }
+            }
+            let configured = defaults.is_some_and(|path| {
+                std::fs::read_to_string(path)
+                    .ok()
+                    .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+                    .is_some_and(|value| {
+                        ["plugins", "optional"].iter().any(|field| {
+                            value
+                                .get(*field)
+                                .and_then(serde_json::Value::as_object)
+                                .is_some_and(|plugins| plugins.contains_key("workflow"))
+                        })
+                    })
+            });
+            if configured { "package" } else { "native" }
+        }
+    };
+    let _ = WORKFLOW_OWNER.set(owner);
+}
+
 /// The product's native plugins, added to the App Server before assembly.
 fn install(builder: &mut dim_agent_runtime::AgentBuilder) {
     dim_session_title::install(builder);
     dim_agent_scheduler::install(builder);
-    match std::env::var("DIM_WORKFLOW_OWNER").as_deref() {
-        Ok("package") => eprintln!("workflow owner: package"),
+    match WORKFLOW_OWNER.get().copied().unwrap_or("native") {
+        "package" => eprintln!("workflow owner: package"),
         _ => {
             eprintln!("workflow owner: native");
             dim_workflow::install(builder);
@@ -126,6 +161,7 @@ fn main() {
         return;
     }
     if std::env::args().nth(1).as_deref() == Some("app-server") {
+        select_workflow_owner();
         let provider = CLIENT_IDS.map(|(cn, global)| {
             dim_oauth::row(dim_oauth::ClientIds {
                 cn: cn.into(),
