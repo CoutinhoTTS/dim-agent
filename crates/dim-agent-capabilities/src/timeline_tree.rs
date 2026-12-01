@@ -3819,8 +3819,10 @@ impl DynPlugin for BranchLinePlugin {
                     },
                 )?;
             }
+            let lifecycle_handle = ctx.require_at(&self.lifecycle)?;
             let line = Arc::new(BranchLine {
                 own: lifecycle.branch_id().clone(),
+                lifecycle: lifecycle_handle,
                 tree,
                 scope,
                 timeline: timeline.clone(),
@@ -3899,6 +3901,8 @@ impl DynPlugin for BranchLinePlugin {
 }
 pub struct BranchLine {
     own: String,
+    /// This line's `branch/end`, read inside the commit that writes a note.
+    lifecycle: Arc<BranchLifecycle>,
     /// The tree this line's directory record and its owner-internal signals
     /// come from: a weak handle, because the tree holds this line's scope.
     tree: Weak<TimelineTree>,

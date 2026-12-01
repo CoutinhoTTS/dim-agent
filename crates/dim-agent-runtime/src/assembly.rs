@@ -1409,7 +1409,9 @@ impl DynPlugin for BranchScopePlugin {
             let dispatcher = Dispatcher::new(scope.instance, owner.sequence, timeline.clone());
             ctx.provide_at(scope.key::<Timeline>(), Arc::new(timeline.clone()))?;
             ctx.provide_at(scope.key::<Dispatcher>(), Arc::new(dispatcher.clone()))?;
-            let lifecycle = BranchLifecycle::new(session.id.clone(), owner.id.clone());
+            let ended = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let lifecycle =
+                BranchLifecycle::new(session.id.clone(), owner.id.clone(), ended.clone());
             ctx.provide_at(scope.key::<BranchLifecycle>(), Arc::new(lifecycle.clone()))?;
             let opening = BranchOpening::new(session.assembly.startup_timeout);
             ctx.provide_at(scope.key::<BranchOpening>(), Arc::new(opening.clone()))?;
@@ -1556,6 +1558,7 @@ impl TimelineFactory {
                     scope,
                     branch.timeline.clone(),
                     branch.dispatcher.clone(),
+                    branch.lifecycle.ended_handle(),
                     branch.lifecycle.clone(),
                     branch.opening.clone(),
                     parent.lifecycle.faults.clone(),
