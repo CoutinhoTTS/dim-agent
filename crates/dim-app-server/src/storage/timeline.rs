@@ -1826,6 +1826,19 @@ impl SessionStore {
             self.files.remove_output(id).await?;
         }
         self.touch_worktree_directories(id).await?;
+        let session = id.to_owned();
+        self.timeline
+            .db
+            .run(move |connection| {
+                connection
+                    .execute(
+                        "UPDATE session_launch_keys SET published=1 WHERE session_id=?1",
+                        [session],
+                    )
+                    .map_err(error)?;
+                Ok(())
+            })
+            .await?;
         self.timeline.rollback_session(id).await?;
         self.timeline.sweep_files.notify_one();
         Ok(stored)

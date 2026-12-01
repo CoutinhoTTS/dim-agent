@@ -499,9 +499,12 @@ impl AgentIndex {
                     ));
                 }
                 let fingerprint = launch_fingerprint(&request)?;
-                let Some(claimed) =
-                    LaunchFlight::try_new(self.launch_flights(), Some(launch_id.clone()))
-                else {
+                let Some(flights) = self.launch_flights() else {
+                    return Err(SessionsError::rejected(
+                        "launchId requires the native store",
+                    ));
+                };
+                let Some(claimed) = LaunchFlight::try_new(flights, Some(launch_id.clone())) else {
                     return Err(SessionsError::reloading("launch reservation"));
                 };
                 flight = Some(claimed);
@@ -749,13 +752,13 @@ impl AgentIndex {
             .await?
             .exists;
         if !record.published {
-            if self
-                .launch_flights()
-                .lock()
-                .expect("launch flights")
-                .get(&record.launch_id)
-                .is_some_and(|token| Some(*token) != own_token)
-            {
+            if self.launch_flights().is_some_and(|flights| {
+                flights
+                    .lock()
+                    .expect("launch flights")
+                    .get(&record.launch_id)
+                    .is_some_and(|token| Some(*token) != own_token)
+            }) {
                 return Err(SessionsError::reloading("launch creation"));
             }
             if !exists {

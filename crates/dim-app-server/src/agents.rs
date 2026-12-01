@@ -2013,11 +2013,10 @@ impl AgentIndex {
             .await
     }
 
-    pub(crate) fn launch_flights(&self) -> Arc<Mutex<HashMap<String, u64>>> {
+    pub(crate) fn launch_flights(&self) -> Option<Arc<Mutex<HashMap<String, u64>>>> {
         self.records
             .as_ref()
-            .expect("launchId requires the native store")
-            .launch_flights()
+            .map(|records| records.launch_flights())
     }
 
     pub(crate) async fn launch_key(
