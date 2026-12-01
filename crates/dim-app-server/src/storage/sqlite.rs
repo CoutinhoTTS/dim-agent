@@ -8,7 +8,7 @@ use rutis_bridge::session::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     fs::File,
     io::Write,
     panic::{AssertUnwindSafe, catch_unwind},
@@ -1384,6 +1384,7 @@ pub struct SqliteStorage {
     admission: Mutex<Admission>,
     idle: tokio::sync::Notify,
     pub(super) path: PathBuf,
+    pub(super) launch_flights: Arc<Mutex<HashMap<String, u64>>>,
     /// The root Session output directories join under (session files §3.1):
     /// `<database directory>/command-output`, or the root an embedding host
     /// names through [`SqliteStorage::open_with_output_root`] when its
@@ -1591,6 +1592,10 @@ impl SqliteStorage {
     /// this root (#2204); every write path of the store shares it.
     pub fn open_with_output_root(path: PathBuf, output_root: PathBuf) -> Result<Arc<Self>> {
         Self::open_reporting(path, None, Some(output_root))
+    }
+
+    pub(crate) fn launch_flights(&self) -> Arc<Mutex<HashMap<String, u64>>> {
+        self.launch_flights.clone()
     }
     /// Opens the store; with `ctx`, a format upgrade reports its progress to
     /// that plugin's opening and keeps the CLI's progress note current.
@@ -2035,6 +2040,7 @@ impl SqliteStorage {
                     .unwrap_or_else(|| PathBuf::from(super::COMMAND_OUTPUT_DIRECTORY))
             }),
             path,
+            launch_flights: Arc::new(Mutex::new(HashMap::new())),
             upgraded_from,
             #[cfg(feature = "testing")]
             converted,
@@ -2090,6 +2096,7 @@ impl SqliteStorage {
                     .map(|directory| directory.join(super::COMMAND_OUTPUT_DIRECTORY))
                     .unwrap_or_else(|| PathBuf::from(super::COMMAND_OUTPUT_DIRECTORY)),
                 path,
+                launch_flights: Arc::new(Mutex::new(HashMap::new())),
                 upgraded_from: None,
                 #[cfg(feature = "testing")]
                 converted: None,
@@ -2317,7 +2324,7 @@ impl SqliteStorage {
             connection
                 .execute(
                     "DELETE FROM session_launch_keys WHERE launch_id=?1 AND session_id=?2 \
-                     AND created_at_ms=?3",
+                     AND created_at_ms=?3 AND published=0",
                     rusqlite::params![launch_id, session_id, created_at_ms],
                 )
                 .map_err(storage)?;
@@ -2332,12 +2339,17 @@ impl SqliteStorage {
         session_id: String,
     ) -> Result<()> {
         self.run(move |connection| {
-            connection
+            let changed = connection
                 .execute(
                     "UPDATE session_launch_keys SET published=1 WHERE launch_id=?1 AND session_id=?2",
                     rusqlite::params![launch_id, session_id],
                 )
                 .map_err(storage)?;
+            if changed != 1 {
+                return Err(AgentError::PublicationUnknown(
+                    "the launch mapping was discarded before publication".into(),
+                ));
+            }
             Ok(())
         })
         .await

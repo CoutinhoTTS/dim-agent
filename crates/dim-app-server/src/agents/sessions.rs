@@ -171,19 +171,23 @@ struct LaunchFlight {
 }
 
 impl LaunchFlight {
-    fn new(flights: Arc<Mutex<HashMap<String, u64>>>, launch_id: Option<String>) -> Self {
+    fn try_new(
+        flights: Arc<Mutex<HashMap<String, u64>>>,
+        launch_id: Option<String>,
+    ) -> Option<Self> {
         let token = NEXT_FLIGHT.fetch_add(1, Ordering::AcqRel);
         if let Some(launch_id) = &launch_id {
-            flights
-                .lock()
-                .expect("launch flights")
-                .insert(launch_id.clone(), token);
+            let mut flights = flights.lock().expect("launch flights");
+            if flights.contains_key(launch_id) {
+                return None;
+            }
+            flights.insert(launch_id.clone(), token);
         }
-        Self {
+        Some(Self {
             launch_id,
             token,
             flights,
-        }
+        })
     }
 
     fn token(&self) -> Option<u64> {
@@ -495,10 +499,12 @@ impl AgentIndex {
                     ));
                 }
                 let fingerprint = launch_fingerprint(&request)?;
-                flight = Some(LaunchFlight::new(
-                    self.launches_in_flight.clone(),
-                    Some(launch_id.clone()),
-                ));
+                let Some(claimed) =
+                    LaunchFlight::try_new(self.launch_flights(), Some(launch_id.clone()))
+                else {
+                    return Err(SessionsError::reloading("launch reservation"));
+                };
+                flight = Some(claimed);
                 if let Some(record) = self.launch_key(launch_id.clone()).await? {
                     if record.fingerprint != fingerprint {
                         return Err(SessionsError::rejected(
@@ -744,7 +750,7 @@ impl AgentIndex {
             .exists;
         if !record.published {
             if self
-                .launches_in_flight
+                .launch_flights()
                 .lock()
                 .expect("launch flights")
                 .get(&record.launch_id)
@@ -761,6 +767,8 @@ impl AgentIndex {
                 .await?;
                 return Err(SessionsError::reloading("launch creation"));
             }
+            self.set_launch_published(record.launch_id.clone(), session_id.clone())
+                .await?;
         } else if !exists {
             return Err(SessionsError::SessionClosed {
                 message: format!("Session {session_id} is closed"),
