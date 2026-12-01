@@ -590,7 +590,7 @@ pub struct AgentIndex {
     session_metadata: Option<Arc<SessionMetadataService>>,
     settings: Option<Arc<SettingsService>>,
     stopping: CancellationToken,
-    launches_in_flight: Arc<Mutex<BTreeSet<String>>>,
+    launches_in_flight: Arc<Mutex<HashMap<String, u64>>>,
     /// Notified once an `idle` call on this generation is admitted and
     /// waiting on its branch. Feature `testing` only.
     #[cfg(feature = "testing")]
@@ -3044,7 +3044,7 @@ impl DynPlugin for AgentsPlugin {
                 settings,
                 selects_models: self.config.protected_profile(),
                 stopping: CancellationToken::new(),
-                launches_in_flight: Arc::new(Mutex::new(BTreeSet::new())),
+                launches_in_flight: Arc::new(Mutex::new(HashMap::new())),
                 #[cfg(feature = "testing")]
                 #[cfg(feature = "testing")]
                 close_hold: Arc::new(Mutex::new(None)),

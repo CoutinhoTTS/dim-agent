@@ -18,9 +18,12 @@ use rutis_bridge::session::{HostDispatch, Reply, Value, caller_row};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::json;
 use std::{
-    collections::BTreeSet,
+    collections::HashMap,
     future::Future,
-    sync::{Arc, Mutex, atomic::Ordering},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 /// A call by id to a data face of a Session, or of one of its lines.
@@ -159,30 +162,50 @@ fn launch_error(error: super::CreateSessionError) -> SessionsError {
     }
 }
 
+static NEXT_FLIGHT: AtomicU64 = AtomicU64::new(1);
+
 struct LaunchFlight {
     launch_id: Option<String>,
-    flights: Arc<Mutex<BTreeSet<String>>>,
+    token: u64,
+    flights: Arc<Mutex<HashMap<String, u64>>>,
 }
 
 impl LaunchFlight {
-    fn new(flights: Arc<Mutex<BTreeSet<String>>>, launch_id: Option<String>) -> Self {
+    fn new(flights: Arc<Mutex<HashMap<String, u64>>>, launch_id: Option<String>) -> Self {
+        let token = NEXT_FLIGHT.fetch_add(1, Ordering::AcqRel);
         if let Some(launch_id) = &launch_id {
             flights
                 .lock()
                 .expect("launch flights")
-                .insert(launch_id.clone());
+                .insert(launch_id.clone(), token);
         }
-        Self { launch_id, flights }
+        Self {
+            launch_id,
+            token,
+            flights,
+        }
+    }
+
+    fn token(&self) -> Option<u64> {
+        self.launch_id.as_ref().map(|_| self.token)
+    }
+
+    fn is_other(&self, launch_id: &str, own: Option<u64>) -> bool {
+        self.flights
+            .lock()
+            .expect("launch flights")
+            .get(launch_id)
+            .is_some_and(|token| Some(*token) != own)
     }
 }
 
 impl Drop for LaunchFlight {
     fn drop(&mut self) {
         if let Some(launch_id) = &self.launch_id {
-            self.flights
-                .lock()
-                .expect("launch flights")
-                .remove(launch_id);
+            let mut flights = self.flights.lock().expect("launch flights");
+            if flights.get(launch_id) == Some(&self.token) {
+                flights.remove(launch_id);
+            }
         }
     }
 }
@@ -463,6 +486,7 @@ impl AgentIndex {
     ) -> Result<LaunchReply, SessionsError> {
         let mut reserved = false;
         let mut reserved_at = None;
+        let mut flight = None;
         let launch = match &request.launch_id {
             Some(launch_id) => {
                 if launch_id.is_empty() || launch_id.len() > 256 {
@@ -471,6 +495,10 @@ impl AgentIndex {
                     ));
                 }
                 let fingerprint = launch_fingerprint(&request)?;
+                flight = Some(LaunchFlight::new(
+                    self.launches_in_flight.clone(),
+                    Some(launch_id.clone()),
+                ));
                 if let Some(record) = self.launch_key(launch_id.clone()).await? {
                     if record.fingerprint != fingerprint {
                         return Err(SessionsError::rejected(
@@ -478,13 +506,17 @@ impl AgentIndex {
                         ));
                     }
                     if record.session_id.is_some() {
-                        return self.launch_from_key(record, &fingerprint).await;
+                        return self
+                            .launch_from_key(
+                                record,
+                                &fingerprint,
+                                flight.as_ref().and_then(LaunchFlight::token),
+                            )
+                            .await;
                     }
-                    if self
-                        .launches_in_flight
-                        .lock()
-                        .expect("launch flights")
-                        .contains(launch_id)
+                    if flight
+                        .as_ref()
+                        .is_some_and(|flight| flight.is_other(launch_id, flight.token()))
                     {
                         return Err(SessionsError::reloading("launch reservation"));
                     }
@@ -499,7 +531,13 @@ impl AgentIndex {
                         )
                         .await?
                     {
-                        return self.launch_from_key(record, &fingerprint).await;
+                        return self
+                            .launch_from_key(
+                                record,
+                                &fingerprint,
+                                flight.as_ref().and_then(LaunchFlight::token),
+                            )
+                            .await;
                     }
                     reserved = true;
                     reserved_at = Some(now);
@@ -596,7 +634,13 @@ impl AgentIndex {
                 .reserve_launch_key(launch_id.clone(), fingerprint.clone(), now)
                 .await?
             {
-                return self.launch_from_key(record, fingerprint).await;
+                return self
+                    .launch_from_key(
+                        record,
+                        fingerprint,
+                        flight.as_ref().and_then(LaunchFlight::token),
+                    )
+                    .await;
             }
             reserved_at = Some(now);
         }
@@ -615,8 +659,6 @@ impl AgentIndex {
                     worktree: None,
                     reserved_at_ms: reserved_at.unwrap_or_default(),
                 });
-        let launch_id = launch.as_ref().map(|(launch_id, _)| launch_id.clone());
-        let flight = LaunchFlight::new(self.launches_in_flight.clone(), launch_id.clone());
         let index = self.clone();
         let created = tokio::spawn(async move {
             let _flight = flight;
@@ -684,6 +726,7 @@ impl AgentIndex {
         self: &Arc<Self>,
         record: crate::storage::LaunchKeyRecord,
         fingerprint: &str,
+        own_token: Option<u64>,
     ) -> Result<LaunchReply, SessionsError> {
         if record.fingerprint != fingerprint {
             return Err(SessionsError::rejected(
@@ -704,7 +747,8 @@ impl AgentIndex {
                 .launches_in_flight
                 .lock()
                 .expect("launch flights")
-                .contains(&record.launch_id)
+                .get(&record.launch_id)
+                .is_some_and(|token| Some(*token) != own_token)
             {
                 return Err(SessionsError::reloading("launch creation"));
             }
