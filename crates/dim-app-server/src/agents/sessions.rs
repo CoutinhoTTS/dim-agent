@@ -432,7 +432,13 @@ impl AgentIndex {
                         return Err(SessionsError::reloading("launch reservation"));
                     }
                     if let Some(record) = self
-                        .reclaim_launch_key(launch_id.clone(), fingerprint.clone(), now, 60_000)
+                        .reclaim_launch_key(
+                            launch_id.clone(),
+                            fingerprint.clone(),
+                            record.created_at_ms,
+                            now,
+                            60_000,
+                        )
                         .await?
                     {
                         return self.launch_from_key(record, &fingerprint).await;
@@ -605,19 +611,23 @@ impl AgentIndex {
         let Some(session_id) = record.session_id else {
             return Err(SessionsError::reloading("launch reservation"));
         };
-        if !record.published {
-            return Err(SessionsError::reloading("launch creation"));
-        }
-        if !self
+        let exists = self
             .exists(SessionRequest {
                 session_id: session_id.clone(),
             })
             .await?
-            .exists
-        {
-            return Err(SessionsError::SessionClosed {
-                message: format!("Session {session_id} is closed"),
+            .exists;
+        if !exists {
+            return Err(if record.published {
+                SessionsError::SessionClosed {
+                    message: format!("Session {session_id} is closed"),
+                }
+            } else {
+                SessionsError::reloading("launch creation")
             });
+        }
+        if !record.published && unix_millis().saturating_sub(record.created_at_ms) <= 60_000 {
+            return Err(SessionsError::reloading("launch creation"));
         }
         let policy = record
             .policy

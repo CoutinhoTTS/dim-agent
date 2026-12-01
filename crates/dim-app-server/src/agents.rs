@@ -1994,6 +1994,7 @@ impl AgentIndex {
         &self,
         launch_id: String,
         fingerprint: String,
+        expected_created_at_ms: i64,
         now_ms: i64,
         lease_ms: i64,
     ) -> dim_agent_runtime::Result<Option<LaunchKeyRecord>> {
@@ -2002,7 +2003,13 @@ impl AgentIndex {
             .as_ref()
             .ok_or_else(|| AgentError::InvalidInput("launchId requires the native store".into()))?;
         store
-            .reclaim_launch_key(launch_id, fingerprint, now_ms, lease_ms)
+            .reclaim_launch_key(
+                launch_id,
+                fingerprint,
+                expected_created_at_ms,
+                now_ms,
+                lease_ms,
+            )
             .await
     }
 

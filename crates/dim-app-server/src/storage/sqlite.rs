@@ -1346,7 +1346,8 @@ pub(super) fn record_launch_key(
              (launch_id, fingerprint, session_id, policy, worktree, created_at_ms) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
              ON CONFLICT(launch_id) DO UPDATE SET session_id=excluded.session_id, \
-             fingerprint=excluded.fingerprint, policy=excluded.policy, worktree=excluded.worktree",
+             fingerprint=excluded.fingerprint, policy=excluded.policy, worktree=excluded.worktree \
+             WHERE session_launch_keys.session_id IS NULL",
             rusqlite::params![launch_id, fingerprint, session_id, policy, worktree, now_ms],
         )
         .map_err(error)?;
@@ -2229,6 +2230,7 @@ impl SqliteStorage {
         self: &Arc<Self>,
         launch_id: String,
         fingerprint: String,
+        expected_created_at_ms: i64,
         now_ms: i64,
         lease_ms: i64,
     ) -> Result<Option<LaunchKeyRecord>> {
@@ -2238,8 +2240,13 @@ impl SqliteStorage {
                 .map_err(storage)?;
             tx.execute(
                 "DELETE FROM session_launch_keys WHERE launch_id=?1 AND session_id IS NULL \
-                 AND fingerprint=?2 AND created_at_ms<?3",
-                rusqlite::params![launch_id, fingerprint, now_ms.saturating_sub(lease_ms)],
+                 AND fingerprint=?2 AND created_at_ms=?3 AND created_at_ms<?4",
+                rusqlite::params![
+                    launch_id,
+                    fingerprint,
+                    expected_created_at_ms,
+                    now_ms.saturating_sub(lease_ms)
+                ],
             )
             .map_err(storage)?;
             let inserted = tx

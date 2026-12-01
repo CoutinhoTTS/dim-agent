@@ -2003,7 +2003,7 @@ impl SessionStore {
                     &launch.fingerprint,
                     &session,
                     &launch.policy,
-                    None,
+                    launch.worktree.as_deref(),
                     sql_sequence(dim_agent_runtime::core::unix_millis())?,
                 )?;
             }
