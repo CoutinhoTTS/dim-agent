@@ -24,6 +24,11 @@ The [plugin distribution proposal](../../../docs/design/plugin-distribution.md) 
 through an embedded official catalog and installation from this repository subdirectory. Its
 catalog commands are proposed interfaces; the source installation below remains the supported path.
 
+The product executable installs the native Workflow owner by default; no plugin install
+is needed for that path. This package is selected only when it is configured as the
+`workflow` plugin (the product detects the row before assembly) or when
+`DIM_WORKFLOW_OWNER=package` is set. The two owners are never installed together.
+
 The plugin directory carries [dim-plugin.json](dim-plugin.json). After the checkout setup above,
 install it explicitly through PluginManager with
 `dimcode plugin install /absolute/path/to/dim/runtime/plugins/workflow --id workflow`.
