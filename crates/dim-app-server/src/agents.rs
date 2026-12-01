@@ -1938,7 +1938,7 @@ impl AgentIndex {
         origin: SessionOrigin,
         request: Option<CreateWorktree>,
         cancel: &CancellationToken,
-        launch: Option<LaunchKeyInput>,
+        mut launch: Option<LaunchKeyInput>,
     ) -> Result<(Session, Option<CreatedWorktree>), CreateSessionError> {
         let managed = self.ctx.get().and_then(|ctx| ctx.get::<ManagedWorktrees>());
         let worktree = match (request, &managed) {
@@ -1963,6 +1963,11 @@ impl AgentIndex {
         if let Some(created) = &worktree {
             config.cwd = created.prepared.subtree.to_string_lossy().into_owned();
         }
+        if let Some(launch) = &mut launch {
+            launch.worktree = worktree
+                .as_ref()
+                .and_then(|created| serde_json::to_string(&created.reply()).ok());
+        }
         match self
             .create_session_with_launch(
                 host,
@@ -1983,6 +1988,22 @@ impl AgentIndex {
                 Err(CreateSessionError::Agent(error))
             }
         }
+    }
+
+    pub(crate) async fn reclaim_launch_key(
+        &self,
+        launch_id: String,
+        fingerprint: String,
+        now_ms: i64,
+        lease_ms: i64,
+    ) -> dim_agent_runtime::Result<Option<LaunchKeyRecord>> {
+        let store = self
+            .records
+            .as_ref()
+            .ok_or_else(|| AgentError::InvalidInput("launchId requires the native store".into()))?;
+        store
+            .reclaim_launch_key(launch_id, fingerprint, now_ms, lease_ms)
+            .await
     }
 
     pub(crate) async fn launch_key(
@@ -2011,16 +2032,15 @@ impl AgentIndex {
             .await
     }
 
-    pub(crate) async fn set_launch_worktree(
+    pub(crate) async fn set_launch_published(
         &self,
         launch_id: String,
-        worktree: String,
     ) -> dim_agent_runtime::Result<()> {
         let store = self
             .records
             .as_ref()
             .ok_or_else(|| AgentError::InvalidInput("launchId requires the native store".into()))?;
-        store.set_launch_worktree(launch_id, worktree).await
+        store.set_launch_published(launch_id).await
     }
 
     pub(crate) async fn release_launch_key(

@@ -179,7 +179,7 @@ pub(super) const SCHEMA: &[(&str, &str)] = &[
     ),
     (
         "session_launch_keys",
-        "CREATE TABLE session_launch_keys (launch_id TEXT NOT NULL PRIMARY KEY, fingerprint TEXT NOT NULL, session_id TEXT, policy TEXT, worktree TEXT, created_at_ms INTEGER NOT NULL CHECK(created_at_ms >= 0))",
+        "CREATE TABLE session_launch_keys (launch_id TEXT NOT NULL PRIMARY KEY, fingerprint TEXT NOT NULL, session_id TEXT, policy TEXT, worktree TEXT, published INTEGER NOT NULL DEFAULT 0 CHECK(published IN (0, 1)), created_at_ms INTEGER NOT NULL CHECK(created_at_ms >= 0))",
     ),
     (
         "timeline_branches",
@@ -1319,6 +1319,7 @@ pub(crate) struct LaunchKeyInput {
     pub launch_id: String,
     pub fingerprint: String,
     pub policy: String,
+    pub worktree: Option<String>,
 }
 
 pub(crate) struct LaunchKeyRecord {
@@ -1326,6 +1327,7 @@ pub(crate) struct LaunchKeyRecord {
     pub session_id: Option<String>,
     pub policy: Option<String>,
     pub worktree: Option<String>,
+    pub published: bool,
     pub created_at_ms: i64,
 }
 
@@ -2158,7 +2160,7 @@ impl SqliteStorage {
         self.run_read(move |connection| {
             connection
                 .query_row(
-                    "SELECT fingerprint, session_id, policy, worktree, created_at_ms \
+                    "SELECT fingerprint, session_id, policy, worktree, published, created_at_ms \
                      FROM session_launch_keys WHERE launch_id=?1",
                     [launch_id],
                     |row| {
@@ -2167,7 +2169,8 @@ impl SqliteStorage {
                             session_id: row.get(1)?,
                             policy: row.get(2)?,
                             worktree: row.get(3)?,
-                            created_at_ms: row.get(4)?,
+                            published: row.get(4)?,
+                            created_at_ms: row.get(5)?,
                         })
                     },
                 )
@@ -2197,7 +2200,7 @@ impl SqliteStorage {
                 .map_err(storage)?;
             let row = if inserted == 0 {
                 tx.query_row(
-                    "SELECT fingerprint, session_id, policy, worktree, created_at_ms \
+                    "SELECT fingerprint, session_id, policy, worktree, published, created_at_ms \
                      FROM session_launch_keys WHERE launch_id=?1",
                     [&launch_id],
                     |row| {
@@ -2206,7 +2209,8 @@ impl SqliteStorage {
                             session_id: row.get(1)?,
                             policy: row.get(2)?,
                             worktree: row.get(3)?,
-                            created_at_ms: row.get(4)?,
+                            published: row.get(4)?,
+                            created_at_ms: row.get(5)?,
                         })
                     },
                 )
@@ -2221,16 +2225,64 @@ impl SqliteStorage {
         .await
     }
 
-    pub(crate) async fn set_launch_worktree(
+    pub(crate) async fn reclaim_launch_key(
         self: &Arc<Self>,
         launch_id: String,
-        worktree: String,
-    ) -> Result<()> {
+        fingerprint: String,
+        now_ms: i64,
+        lease_ms: i64,
+    ) -> Result<Option<LaunchKeyRecord>> {
+        self.run(move |connection| {
+            let tx = connection
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(storage)?;
+            tx.execute(
+                "DELETE FROM session_launch_keys WHERE launch_id=?1 AND session_id IS NULL \
+                 AND fingerprint=?2 AND created_at_ms<?3",
+                rusqlite::params![launch_id, fingerprint, now_ms.saturating_sub(lease_ms)],
+            )
+            .map_err(storage)?;
+            let inserted = tx
+                .execute(
+                    "INSERT OR IGNORE INTO session_launch_keys \
+                     (launch_id, fingerprint, session_id, policy, worktree, created_at_ms) \
+                     VALUES (?1, ?2, NULL, NULL, NULL, ?3)",
+                    rusqlite::params![launch_id, fingerprint, now_ms],
+                )
+                .map_err(storage)?;
+            let row = if inserted == 0 {
+                tx.query_row(
+                    "SELECT fingerprint, session_id, policy, worktree, published, created_at_ms \
+                     FROM session_launch_keys WHERE launch_id=?1",
+                    [&launch_id],
+                    |row| {
+                        Ok(LaunchKeyRecord {
+                            fingerprint: row.get(0)?,
+                            session_id: row.get(1)?,
+                            policy: row.get(2)?,
+                            worktree: row.get(3)?,
+                            published: row.get(4)?,
+                            created_at_ms: row.get(5)?,
+                        })
+                    },
+                )
+                .optional()
+                .map_err(storage)?
+            } else {
+                None
+            };
+            tx.commit().map_err(storage)?;
+            Ok(row)
+        })
+        .await
+    }
+
+    pub(crate) async fn set_launch_published(self: &Arc<Self>, launch_id: String) -> Result<()> {
         self.run(move |connection| {
             connection
                 .execute(
-                    "UPDATE session_launch_keys SET worktree=?1 WHERE launch_id=?2",
-                    rusqlite::params![worktree, launch_id],
+                    "UPDATE session_launch_keys SET published=1 WHERE launch_id=?1",
+                    [launch_id],
                 )
                 .map_err(storage)?;
             Ok(())

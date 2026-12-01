@@ -4713,7 +4713,19 @@ impl TimelineStore for SqliteTimelineStore {
             // The release command drains the writer's queued batches of the
             // Session first; the rows then go in bounded transactions (#599).
             self.release_session(session_id).await?;
-            self.delete_session_rows(session_id).await
+            self.delete_session_rows(session_id).await?;
+            let session = session_id.to_owned();
+            self.db
+                .run(move |connection| {
+                    connection
+                        .execute(
+                            "DELETE FROM session_launch_keys WHERE session_id=?1 AND published=0",
+                            [session],
+                        )
+                        .map_err(error)?;
+                    Ok(())
+                })
+                .await
         })
     }
     fn release_session<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, Result<()>> {

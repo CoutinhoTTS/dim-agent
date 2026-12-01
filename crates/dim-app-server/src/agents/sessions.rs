@@ -409,6 +409,7 @@ impl AgentIndex {
         self: &Arc<Self>,
         request: LaunchRequest,
     ) -> Result<LaunchReply, SessionsError> {
+        let mut reserved = false;
         let launch = match &request.launch_id {
             Some(launch_id) => {
                 if launch_id.is_empty() || launch_id.len() > 256 {
@@ -418,35 +419,25 @@ impl AgentIndex {
                 }
                 let fingerprint = launch_fingerprint(&request)?;
                 if let Some(record) = self.launch_key(launch_id.clone()).await? {
-                    return self.launch_from_key(record, &fingerprint).await;
-                }
-                let now = unix_millis();
-                match self
-                    .reserve_launch_key(launch_id.clone(), fingerprint.clone(), now)
-                    .await?
-                {
-                    Some(record) if record.session_id.is_some() => {
-                        return self.launch_from_key(record, &fingerprint).await;
-                    }
-                    Some(record) if record.fingerprint != fingerprint => {
+                    if record.fingerprint != fingerprint {
                         return Err(SessionsError::rejected(
                             "launchId was already used with a different request",
                         ));
                     }
-                    Some(record) if now.saturating_sub(record.created_at_ms) <= 60_000 => {
+                    if record.session_id.is_some() {
+                        return self.launch_from_key(record, &fingerprint).await;
+                    }
+                    let now = unix_millis();
+                    if now.saturating_sub(record.created_at_ms) <= 60_000 {
                         return Err(SessionsError::reloading("launch reservation"));
                     }
-                    Some(_) => {
-                        self.release_launch_key(launch_id.clone()).await?;
-                        if let Some(record) = self
-                            .reserve_launch_key(launch_id.clone(), fingerprint.clone(), now)
-                            .await?
-                            && record.session_id.is_some()
-                        {
-                            return self.launch_from_key(record, &fingerprint).await;
-                        }
+                    if let Some(record) = self
+                        .reclaim_launch_key(launch_id.clone(), fingerprint.clone(), now, 60_000)
+                        .await?
+                    {
+                        return self.launch_from_key(record, &fingerprint).await;
                     }
-                    None => {}
+                    reserved = true;
                 }
                 Some((launch_id.clone(), fingerprint))
             }
@@ -534,6 +525,14 @@ impl AgentIndex {
                 Ok((host, config, policy))
             })
             .await?;
+        if !reserved
+            && let Some((launch_id, fingerprint)) = &launch
+            && let Some(record) = self
+                .reserve_launch_key(launch_id.clone(), fingerprint.clone(), unix_millis())
+                .await?
+        {
+            return self.launch_from_key(record, fingerprint).await;
+        }
         let origin = request.origin.map(LaunchOrigin::session_origin);
         let launch_key =
             launch
@@ -542,6 +541,7 @@ impl AgentIndex {
                     launch_id: launch_id.clone(),
                     fingerprint: fingerprint.clone(),
                     policy: serde_json::to_string(&policy).unwrap_or_default(),
+                    worktree: None,
                 });
         let launch_id = launch.as_ref().map(|(launch_id, _)| launch_id.clone());
         let index = self.clone();
@@ -561,10 +561,18 @@ impl AgentIndex {
             index.retain_versions();
             Ok::<_, super::CreateSessionError>(created)
         })
-        .await
-        .map_err(|error| SessionsError::Failed {
-            message: error.to_string(),
-        })?;
+        .await;
+        let created = match created {
+            Ok(created) => created,
+            Err(error) => {
+                if let Some(launch_id) = launch_id {
+                    let _ = self.release_launch_key(launch_id).await;
+                }
+                return Err(SessionsError::Failed {
+                    message: error.to_string(),
+                });
+            }
+        };
         let (session, worktree) = match created {
             Ok(created) => created,
             Err(error) => {
@@ -574,10 +582,8 @@ impl AgentIndex {
                 return Err(launch_error(error));
             }
         };
-        if let (Some(launch_id), Some(created)) = (launch_id, worktree.as_ref())
-            && let Ok(worktree) = serde_json::to_string(&created.reply())
-        {
-            let _ = self.set_launch_worktree(launch_id, worktree).await;
+        if let Some(launch_id) = launch_id {
+            self.set_launch_published(launch_id).await?;
         }
         Ok(LaunchReply {
             session_id: session.id().to_owned(),
@@ -599,6 +605,9 @@ impl AgentIndex {
         let Some(session_id) = record.session_id else {
             return Err(SessionsError::reloading("launch reservation"));
         };
+        if !record.published {
+            return Err(SessionsError::reloading("launch creation"));
+        }
         if !self
             .exists(SessionRequest {
                 session_id: session_id.clone(),
