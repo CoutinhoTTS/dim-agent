@@ -273,6 +273,7 @@ TCP 行从私有工作目录读取本次监听所用的证书和密钥文件；�
 
 - 作用域：共享状态属于本机共享进程；不写 Timeline，不新增 Dim 部件。
 - Tailscale 行注入上游 `rutis/sessions.open`。客户端的 `tailnetSession.wait` 随当前会话结束返回。共享端持续监听，每个已授权的会话独立释放终端入口，监听行卸载时结束等待。两种方式都将授权后的消息交给同一终端服务。
+- RCP 行完成设备认证后调用 `rutis/sessions.open(far, {maxMessage})`。两端的终端会话都使用协商上限发送消息。超过单帧上限的调用由 rutis 分片和重组，继续使用同一条原生业务连接。
 - 服务面：`status`/`discover`/`pair-code` 是 `dim-sharing` 的进程协议，不是 Dim 服务面；`crates/dim-cli/src/sharing.rs` 是唯一消费者。
 - 数据：连接方式、路径、设备各定义一次；Go 与 Rust 字段一一对应，不做二次归一化。
 - 持久化：客户端设备记录见 §5.3，共享端的按方式配置与实例材料见 §5.4。

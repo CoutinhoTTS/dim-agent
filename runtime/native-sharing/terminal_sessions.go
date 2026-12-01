@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"time"
 
 	"github.com/arcships/rutis-network/link/tcp"
@@ -106,7 +107,7 @@ func (s *terminalSessions) Open(_ context.Context, far tcp.Far) (tcp.Near, error
 			err = errors.New(decision.Error)
 		}
 		if err == nil {
-			deliver, err = s.startPeer(ctx, cancel, far, "serve", cfg.Endpoint)
+			deliver, err = startTerminalPeer(s.row, ctx, cancel, far, maxFrame, "serve", cfg.Endpoint)
 		}
 		if err != nil {
 			cancel()
@@ -131,12 +132,15 @@ func (s *terminalSessions) Open(_ context.Context, far tcp.Far) (tcp.Near, error
 			return errors.New(decision.Error)
 		}
 		var err error
-		deliver, err = s.startPeer(ctx, cancel, far, "connect", cfg.Endpoint, cfg.Ready)
+		deliver, err = startTerminalPeer(s.row, ctx, cancel, far, maxFrame, "connect", cfg.Endpoint, cfg.Ready)
 		return err
 	}, End: func(context.Context, tcp.CloseReason) error { cancel(); return nil }}, nil
 }
 
-func (s *terminalSessions) startPeer(ctx context.Context, cancel context.CancelFunc, far tcp.Far, args ...string) (func(context.Context, []byte) error, error) {
+func startTerminalPeer(row *rutis.Ctx, ctx context.Context, cancel context.CancelFunc, far tcp.Far, limit int, args ...string) (func(context.Context, []byte) error, error) {
+	if limit < maxFrame {
+		args = append(args, "--max-message", strconv.Itoa(limit))
+	}
 	cmd := exec.CommandContext(ctx, sibling("dim-terminal-transport"), args...)
 	cmd.Stderr = os.Stderr
 	input, err := cmd.StdinPipe()
@@ -153,9 +157,9 @@ func (s *terminalSessions) startPeer(ctx context.Context, cancel context.CancelF
 		output.Close()
 		return nil, err
 	}
-	s.row.Go(func(context.Context) error {
+	row.Go(func(context.Context) error {
 		scanner := bufio.NewScanner(output)
-		scanner.Buffer(make([]byte, 8192), maxFrame+1)
+		scanner.Buffer(make([]byte, min(8192, limit+1)), limit+1)
 		for scanner.Scan() {
 			if err := far.Send(scanner.Bytes()); err != nil {
 				break
@@ -169,7 +173,7 @@ func (s *terminalSessions) startPeer(ctx context.Context, cancel context.CancelF
 		return nil
 	})
 	return func(_ context.Context, frame []byte) error {
-		if bytes.IndexByte(frame, '\n') >= 0 {
+		if len(frame) > limit || bytes.IndexByte(frame, '\n') >= 0 {
 			return errors.New("invalid rutis frame")
 		}
 		timeout := time.AfterFunc(10*time.Second, cancel)

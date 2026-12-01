@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { createPrivateKey, randomUUID, X509Certificate } from 'node:crypto';
+import { createPrivateKey, generateKeyPairSync, randomBytes, randomUUID, X509Certificate } from 'node:crypto';
 import tls from 'node:tls';
 import { once } from 'node:events';
 import { chmod, copyFile, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises';
@@ -741,4 +741,67 @@ test('paired LAN and tailnet routes reconnect to the same native server', {
   assert.equal(store.devices[pin].preferred, 'tailscale');
   await tunnel(name, 'tailscale', async client =>
     assert.equal((await client.call('session.attach', {sessionId})).result.sessionId, sessionId));
+});
+
+test('the negotiated RCP limit carries a larger native request and reply over a relay', {
+  skip: windows || !process.env.DIM_TEST_RCP_RELAY, timeout: 30_000,
+}, async t => {
+  const { temp, b, start } = await environment(t);
+  const target = path.join(temp, 'server.sock'), proxy = path.join(temp, 'proxy.sock');
+  const ready = path.join(temp, 'ready');
+  await mkdir(b, { mode: 0o700 });
+  const server = start(['app-server', '--home', b, '--no-ws', '--unix', target, '--model-config', model]);
+  await once(server.stdout, 'data');
+  const roles = ['daemon', 'client'];
+  const keys = roles.map(() => generateKeyPairSync('x25519').privateKey.export({format: 'jwk'}));
+  const binding = randomBytes(32).toString('base64');
+  const kernel = path.join(path.dirname(helper), 'dim-terminal-transport');
+  const mounted = [];
+  try {
+    for (const [i, role] of roles.entries()) {
+      const credentialFile = path.join(temp, role + '-grant.json');
+      const address = new URL(process.env.DIM_TEST_RCP_RELAY);
+      address.searchParams.set('role', role);
+      await writeFile(credentialFile, JSON.stringify({
+        role, address, binding, expiresAt: new Date(Date.now() + 60_000),
+        privateKey: Buffer.from(keys[i].d, 'base64url').toString('base64'),
+        peerKey: Buffer.from(keys[1 - i].x, 'base64url').toString('base64'),
+      }), {mode: 0o600});
+      const isolate = {'rutis/sessions': 'device'};
+      const manifest = path.join(temp, role + '.json');
+      await writeFile(manifest, JSON.stringify({id: role, runtimes: {go: {binaries: [helper]}}, rows: [
+        {id: 'terminal', name: 'go:dim-rcp-sessions', isolate,
+          config: i === 0 ? {role, endpoint: target} : {role, endpoint: proxy, ready}},
+        {id: 'link', name: 'go:link-rcp', isolate,
+          config: {linkId: 'device', credentialFile, maxMessage: i === 0 ? 4096 : 8192}},
+      ]}));
+      const child = start(['rcp', manifest], kernel);
+      const closed = once(child, 'close');
+      mounted.push({child, closed});
+      const lines = createInterface({input: child.stdout});
+      const status = await Promise.race([once(lines, 'line').then(([line]) => JSON.parse(line)), closed.then(() => null)]);
+      assert.equal(status?.phase, 'mounted');
+    }
+    for (let i = 0; i < 150; i++) {
+      if ((await readdir(temp)).includes('ready')) break;
+      await delay(50);
+    }
+    const direct = await rpc(target), remote = await rpc(proxy);
+    try {
+      assert.equal(remote.hello.instanceId, direct.hello.instanceId);
+      const id = 'large-' + 'x'.repeat(96 * 1024);
+      remote.stream.write(JSON.stringify({jsonrpc: '2.0', id, method: 'session.active', params: {}}) + '\n');
+      const reply = await remote.receive(message => message.id === id);
+      const expected = await direct.call('session.active', {});
+      assert.deepEqual(expected.result, []);
+      assert.deepEqual(reply.result, expected.result);
+      assert.deepEqual((await remote.call('session.active', {})).result, reply.result);
+    } finally {
+      direct.stream.destroy();
+      remote.stream.destroy();
+    }
+  } finally {
+    for (const {child} of mounted) child.stdin.end();
+    await Promise.all(mounted.map(({closed}) => closed));
+  }
 });

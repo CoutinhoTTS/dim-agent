@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/arcships/rutis-network/discovery/mdns"
+	"github.com/arcships/rutis-network/link/rcp"
 	"github.com/arcships/rutis-network/link/tailscale"
 	"github.com/arcships/rutis-network/link/tcp"
 	"github.com/arcships/rutis/go/rutis/advanced"
@@ -47,7 +48,7 @@ func main() {
 }
 func run(ctx context.Context, args []string) error {
 	if len(args) > 0 && args[0] != "--home" {
-		return advanced.ServeArgs(args, mdns.Plugin, tcp.Dial, tcp.Listen, tailscale.Plugin, tailnetSessionRow, terminalSessionRow, registrationRow)
+		return advanced.ServeArgs(args, mdns.Plugin, rcp.Plugin(nil), rcpSessionRow, tcp.Dial, tcp.Listen, tailscale.Plugin, tailnetSessionRow, terminalSessionRow, registrationRow)
 	}
 	if len(args) < 3 {
 		return errors.New("usage: dim-sharing --home DIR status|enable|disable|rename NAME|pair-code|reset|forget TARGET|tailscale allow|backend VALUE|discover|connect ADDRESS [--pair] [--no-remember] [-- CLI_ARGS...]")
