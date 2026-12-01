@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { createHash, createPrivateKey, generateKeyPairSync, randomBytes, randomUUID, X509Certificate } from 'node:crypto';
+import { createHash, createHmac, createPrivateKey, generateKeyPairSync, randomBytes, randomUUID, X509Certificate } from 'node:crypto';
 import tls from 'node:tls';
 import { once } from 'node:events';
 import { chmod, copyFile, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises';
@@ -57,6 +57,45 @@ async function rejectDifferentComputer(start, home, address, code) {
   const [exit] = await closed;
   assert.notEqual(exit, 0);
   assert.match(diagnostic, /pin-mismatch/);
+}
+
+async function verifyBoundEnrollment(port, ca, secret, issuer) {
+  const csr = Buffer.from('MH8wMwIBADAAMCowBQYDK2VwAyEAcAjCjkBjL5AeQ2XZaTzFlhTrUKOriSL0KQBHna/Zhn+gADAFBgMrZXADQQCOPTs/S2+hwKe4c+K9VxSI+f2K1ImTwM6KYtpvjmDNj2GMOScRfBCntZLnQyEt75tjJw43C3d3PVC26sKCzeQN', 'base64');
+  const sockets = [];
+  async function open() {
+    const socket = tls.connect({ host: '127.0.0.1', port, ca, minVersion: 'TLSv1.3',
+      servername: new X509Certificate(ca).subjectAltName.slice(4) });
+    sockets.push(socket);
+    await once(socket, 'secureConnect');
+    const binding = socket.exportKeyingMaterial(32, 'EXPORTER-Channel-Binding', Buffer.alloc(0));
+    const proof = createHmac('sha256', secret).update('Dim LAN enrollment v1\0').update(binding).update(csr).digest('base64');
+    return { socket, proof };
+  }
+  async function enroll({ socket, proof }) {
+    const body = Buffer.from(JSON.stringify({ operation: 'enroll-bound-v1', csr: csr.toString('base64'), proof }));
+    const header = Buffer.alloc(4);
+    header.writeUInt32BE(body.length);
+    socket.write(Buffer.concat([header, body]));
+    let reply = Buffer.alloc(0);
+    for await (const chunk of socket) {
+      reply = Buffer.concat([reply, chunk]);
+      if (reply.length >= 4 && reply.length === 4 + reply.readUInt32BE(0)) return JSON.parse(reply.subarray(4));
+    }
+    assert.fail('registration closed before the response');
+  }
+  try {
+    const [first, concurrent] = await Promise.all([open(), open()]);
+    assert.notEqual(first.proof, concurrent.proof);
+    for (const reply of await Promise.all([enroll(first), enroll(concurrent)])) {
+      assert.ok(new X509Certificate(Buffer.from(reply.certificate, 'base64')).verify(issuer.publicKey));
+    }
+    const fresh = await open();
+    assert.notEqual(first.proof, fresh.proof);
+    assert.notEqual(concurrent.proof, fresh.proof);
+    assert.deepEqual(await enroll({ socket: fresh.socket, proof: first.proof }), { error: 'admission-denied' });
+  } finally {
+    for (const socket of sockets) socket.destroy();
+  }
 }
 
 async function verifyUpload(proxy, second, sessionId) {
@@ -194,6 +233,7 @@ test('a remembered shared link carries independent native streams, large frames 
   assert.equal(paired.version, 3);
   assert.ok(!JSON.stringify(paired).includes(code));
   const savedSecret = paired.devices[pin].credential.secret;
+  await verifyBoundEnrollment(port, ca, Buffer.from(savedSecret, 'base64'), issuer);
   paired.devices[pin].credential.secret = Buffer.alloc(24).toString('base64');
   delete paired.devices[pin].certificate;
   await writeFile(knownFile, JSON.stringify(paired));
