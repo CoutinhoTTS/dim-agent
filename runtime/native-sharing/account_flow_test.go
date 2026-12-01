@@ -365,7 +365,7 @@ func TestNativeConnectionCredentialsFollowTheDeviceAuthorization(t *testing.T) {
 
 func TestHostSettingsOwnConsentAndDeviceGrantsAcrossSwitches(t *testing.T) {
 	dir := t.TempDir()
-	if _, err := mutate(dir, "lan", "on"); err != nil {
+	if _, err := mutate(dir, "method-on", "lan"); err != nil {
 		t.Fatal(err)
 	}
 	var issuer string

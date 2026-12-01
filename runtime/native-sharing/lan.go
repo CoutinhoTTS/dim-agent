@@ -365,7 +365,7 @@ func listenLAN(ctx context.Context, parent, address string, terminalPort int, te
 		return nil, err
 	}
 	reg := registrationConfig{
-		SettingsDir: terminal.SettingsDir, Generation: terminal.Generation,
+		SettingsDir: terminal.SettingsDir, Generation: terminal.Generation, Method: terminal.Link,
 		Issuer: ca.cert.Raw, Port: addr.Port, ServerCert: server.Certificate[0],
 	}
 	cfg := linkConfig{BindHost: bind, Port: bound.Port, Security: entryTLS}

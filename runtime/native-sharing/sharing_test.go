@@ -349,7 +349,7 @@ func TestMethodSwitchPreservesTheOtherListenerAndFencesOldReaders(t *testing.T) 
 	if _, err = issuePairingCode(dir); err != nil {
 		t.Fatal(err)
 	}
-	updated, err := mutate(dir, "lan", "off")
+	updated, err := mutate(dir, "method-off", "lan")
 	if err != nil || updated.Version != 3 || updated.admissionError(generation, "lan") != "sharing-disabled" || updated.admissionError(generation, "tailscale") != "" {
 		t.Fatal("method switch did not preserve Tailscale access")
 	}
@@ -541,7 +541,7 @@ func TestRegistrationSessionsReleaseResourcesWhileTheRowRemainsLive(t *testing.T
 	}
 	synctest.Test(t, func(t *testing.T) {
 		row := liveRegistrationRow{context.Background(), make(chan struct{})}
-		s := registrationSessions{row: row, cfg: registrationConfig{SettingsDir: dir, Generation: st.Identity.generation(), Port: 7444}, pending: make(map[*registrationPeer]struct{})}
+		s := registrationSessions{row: row, cfg: registrationConfig{Method: "lan", SettingsDir: dir, Generation: st.Identity.generation(), Port: 7444}, pending: make(map[*registrationPeer]struct{})}
 		open := func() (net.Conn, <-chan error) {
 			t.Helper()
 			peer, listener := net.Pipe()

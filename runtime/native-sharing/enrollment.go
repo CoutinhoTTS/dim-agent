@@ -17,6 +17,7 @@ import (
 )
 
 type registrationConfig struct {
+	Method      string     `json:"method,omitempty"`
 	Pair        *pairInput `json:"pair,omitempty"`
 	Issuer      []byte     `json:"issuer,omitempty"`
 	SettingsDir string     `json:"settingsDir,omitempty"`
@@ -104,7 +105,7 @@ func (c *registrationControl) Finish(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	reason := st.admissionError(s.cfg.Generation, "lan")
+	reason := st.admissionError(s.cfg.Generation, s.cfg.Method)
 	if reason == "" {
 		return nil
 	}
@@ -239,7 +240,7 @@ func (s *registrationSessions) Open(_ context.Context, far tcp.Far) (tcp.Near, e
 			if err != nil {
 				return err
 			}
-			return peer.decide(st.admissionError(cfg.Generation, "lan"))
+			return peer.decide(st.admissionError(cfg.Generation, cfg.Method))
 		}
 		received = true
 		if cfg.ExchangeDir != "" {
@@ -259,14 +260,14 @@ func (s *registrationSessions) Open(_ context.Context, far tcp.Far) (tcp.Near, e
 		if err != nil {
 			return err
 		}
-		reply.Error = st.admissionError(cfg.Generation, "lan")
+		reply.Error = st.admissionError(cfg.Generation, cfg.Method)
 		switch {
 		case reply.Error != "":
 		case json.Unmarshal(frame, &request) != nil:
 			reply.Error = "admission-malformed"
 		case request.Operation == "pair":
 			var offer pairOffer
-			offer, pairing, err = offerPairing(cfg.SettingsDir, cfg.Generation, "lan")
+			offer, pairing, err = offerPairing(cfg.SettingsDir, cfg.Generation, cfg.Method)
 			if err != nil {
 				return err
 			}

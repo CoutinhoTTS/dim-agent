@@ -186,7 +186,7 @@ func (s *tailnetSessions) admit(ctx context.Context, raw net.Conn) (net.Conn, er
 		}
 		code := byte(1)
 		switch {
-		case !st.methodEnabled("tailscale"):
+		case !st.methodEnabled(s.terminal.config.Link):
 			code = 2
 		case st.Identity.generation() != s.terminal.config.Generation:
 			code = 3
@@ -226,7 +226,7 @@ func (s *tailnetSessions) pairOverTLS(conn *tls.Conn) error {
 	out := json.NewEncoder(conn)
 	in := json.NewDecoder(io.LimitReader(conn, 2048))
 	if s.token == nil {
-		offer, pending, err := offerPairing(s.terminal.config.SettingsDir, s.terminal.config.Generation, "tailscale")
+		offer, pending, err := offerPairing(s.terminal.config.SettingsDir, s.terminal.config.Generation, s.terminal.config.Link)
 		if err != nil {
 			return err
 		}

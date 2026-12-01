@@ -10,6 +10,7 @@ import (
 	"crypto/sha256"
 	"encoding/base32"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"io"
 	"strings"
@@ -56,8 +57,15 @@ func issuePairingCode(dir string) (*pairingCode, error) {
 	}
 	issued := *s.Grant
 	for _, link := range st.Types {
-		if link.ID == "lan" && link.State == "ready" && link.Config.Port > 0 && link.Config.Port != defaultLANPort {
-			issued.Code += "-" + portEncoding.EncodeToString(binary.BigEndian.AppendUint16(nil, uint16(link.Config.Port)))
+		if link.ID != "lan" || link.State != "ready" {
+			continue
+		}
+		var ports lanPorts
+		if err := json.Unmarshal(link.Config, &ports); err != nil {
+			return nil, err
+		}
+		if ports.Port > 0 && ports.Port != defaultLANPort {
+			issued.Code += "-" + portEncoding.EncodeToString(binary.BigEndian.AppendUint16(nil, uint16(ports.Port)))
 		}
 	}
 	return &issued, nil

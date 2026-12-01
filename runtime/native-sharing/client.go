@@ -125,7 +125,7 @@ func connect(ctx context.Context, dir, address string, rememberDevice, fresh boo
 	}
 	manualLAN := len(routes) == 0 && kind == "lan" && ipErr == nil && selectedPin == ""
 	if len(routes) == 0 {
-		driver, ok := routeDialers[kind]
+		driver, ok := sharingMethods[kind]
 		if !ok || host == "" {
 			return errors.New("unknown connection method or empty address")
 		}
@@ -150,7 +150,7 @@ func connect(ctx context.Context, dir, address string, rememberDevice, fresh boo
 	if len(routes) == 0 {
 		return errors.New("no available connection method for this computer")
 	}
-	cfg := terminalSessionConfig{Endpoint: endpoint, ClientDir: dir, TailnetNode: st.Tailnet.Node}
+	cfg := terminalSessionConfig{Endpoint: endpoint, ClientDir: dir, clientOptions: st.methodOptions}
 	var pair devicePairing
 	var link *linkHost
 	var info targetInfo
@@ -276,12 +276,13 @@ func dialRoutes(ctx context.Context, deadline time.Time, dir string, routes []ro
 		}
 		attempt, cancel := context.WithTimeout(ctx, time.Until(deadline)/time.Duration(len(routes)-index))
 		candidate := cfg
+		candidate.Link = address.Type
 		if runtime.GOOS == "windows" {
 			candidate.Endpoint += "-" + strconv.Itoa(index)
 		} else {
 			candidate.Endpoint = filepath.Join(dir, strconv.Itoa(index)+".sock")
 		}
-		dial := routeDialers[address.Type].dial
+		dial := sharingMethods[address.Type].dial
 		link, info, err := dial(ctx, attempt, dir, address.Endpoint, candidate, pair)
 		cancel()
 		if err == nil {
@@ -294,15 +295,4 @@ func dialRoutes(ctx context.Context, deadline time.Time, dir string, routes []ro
 		failures = append(failures, err)
 	}
 	return nil, targetInfo{}, route{}, errors.Join(failures...)
-}
-
-type routeDriver struct {
-	host     func(string) string
-	endpoint func(string) (string, error)
-	dial     func(context.Context, context.Context, string, string, terminalSessionConfig, *devicePairing) (*linkHost, targetInfo, error)
-}
-
-var routeDialers = map[string]routeDriver{
-	"lan":       {host: endpointHost, endpoint: lanEndpoint, dial: connectLAN},
-	"tailscale": {host: endpointHost, endpoint: tailnetEndpoint, dial: connectTailnet},
 }
