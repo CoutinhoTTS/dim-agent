@@ -8037,6 +8037,9 @@ async fn a_plain_page_continues_on_its_batch_boundary() {
         panic!("a page short of its cutoff answers a continuation")
     };
     query.page.as_mut().unwrap().after = Some(next);
+    // The line moves on between the pages: a continuation that took a fresh
+    // head would answer a later cutoff and could see the new event.
+    timeline.append(input("after the first page")).unwrap();
     let second = tree.read("main".into(), query).await.unwrap();
     assert_eq!(
         second.through, cutoff,
@@ -8049,6 +8052,10 @@ async fn a_plain_page_continues_on_its_batch_boundary() {
         events.first().map(|row| row.position.sequence),
         Some(page_end + 1),
         "the continuation starts right after the page's boundary"
+    );
+    assert!(
+        events.iter().all(|row| row.position.sequence <= cutoff),
+        "the continuation sees nothing committed after the cutoff: {events:?}"
     );
     tree.line_page("main".into(), page_end, 1, through)
         .await

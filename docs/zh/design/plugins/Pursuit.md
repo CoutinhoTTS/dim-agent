@@ -14,7 +14,7 @@
 | P2 | 裁判由 `set` 按目标选择，记在 `set` 块上 | 它是用户对这个目标的意图，属于 Timeline 事实 |
 | P3 | 在干活模型的完成报告让 Goal 停下时评审 | 只有这个点是干活的模型认为目标已完成。干活模型的 `blocked` 直接生效（需要用户处理）；上限，以及用户自己的中断或暂停，都不是完成，不启动任何东西 |
 | P4 | 评审裁判下干活模型的 `completed` 是请求，状态保持 `active` | 只有评审者能使目标完成。这是 Goal 折叠规则唯一的例外，随本设计记录在 [Goal A16](Goal.md#附录-e-假设) 中（维护者决定，2026-10-22） |
-| P5 | 评审者是在该 `turn/end` 处切出的子分支 | 它能看到做了什么、为什么做，在同一策略下运行，是用 `treeCommands.create` 创建的普通分支 |
+| P5 | 评审者是在该 `turn/end` 处切出的子分支 | 它能看到做了什么、为什么做，在同一策略下运行，是用 `timelineTree.create` 创建的普通分支 |
 | P6 | 评审者把结论作为输入写到工作分支；由那里的 Goal 决定 | 分支只折叠自己的事件；跨分支通信就是按 id 写输入（[插件契约 §5.2](plugin-contract.md#52-消费事实)），一条线经工具结果读取它被切出来的那条线（[Timeline 分支](../../../design/timeline-branches.md#6-线之间的消息) §6）。调用方写，所有者决定 |
 
 ## 2. 用户流程
@@ -65,7 +65,7 @@ Goal 从分支的第一条本地 Queue 输入识别这个角色（Prompt 在 `br
 
 | 消费的事件 | 条件 | 动作 |
 | --- | --- | --- |
-| `turn/end` M，状态 `completed` | 回复带有结论 | 用 `treeCommands.input` 写到 `B`（Append），标记 `evaluation="N" evaluator="E"` |
+| `turn/end` M，状态 `completed` | 回复带有结论 | 用 `timelineContext.input` 写到 `B`（Append），标记 `evaluation="N" evaluator="E"` |
 | `turn/end` M，状态 `completed` | 没有结论，且 `M` 是评审分支的第一个回合结束 | 在评审分支上写一条追问（Queue，`after="M"`），要求它以三种结论之一结束 |
 | `turn/end` M，状态 `completed` | 没有结论，且 `M` 不是第一个回合结束（已经追问过一次） | 向 `B` 写 `continue`，以截断到 4000 字符的整个回复为反馈 |
 | `turn/end` M，状态 `failed` 或 `cancelled` | — | 向 `B` 写 `failed` |

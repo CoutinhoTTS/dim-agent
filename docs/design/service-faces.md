@@ -138,7 +138,7 @@ Proposed target operations: [Resource and repository operations](contracts/resou
 | `toolHost` | `execute(call, caller, cancelled)` | ToolDriver、工具声明 |
 | `approval` | `pending()`、`pendingSummary()`、`decide(requestId, decision)` | 待处理请求、批次准入 |
 | `permission` | `check(call, risk, cancelled)` | 预设、权限状态、advisor |
-| `inputQueue` | `withdraw(command)` | 排序、恢复、InputSnapshot |
+| `inputQueue` | `withdraw(command)`、`withdrawChecked(command)` | 排序、恢复、InputSnapshot；`withdrawChecked` 带 Steer 时由 owner 经 `submitChecksFace.check` 跑 Session 的提交检查 |
 | `wait` | `wait(taskId, timeoutMs, cancelled)` | 到达记录、单次等待槽 |
 
 形状与错误见所有者：[Permission](../architecture/rust-agent/plugins/Permission.md#permission-data-face)、
@@ -146,7 +146,7 @@ Proposed target operations: [Resource and repository operations](contracts/resou
 [InputQueue](../architecture/rust-agent/plugins/InputQueue.md#data-face)、
 [Wait](../architecture/rust-agent/plugins/Wait.md#data-face) 与
 [toolHost](../architecture/rust-agent/tool-contributions.md#21-宿主工具的-toolhost-数据面)。
-`inputQueue.withdraw` 只做普通撤回；Steer 必须走 `session.input.withdraw` 的校验与提交检查入口。
+`inputQueue.withdraw` 只做普通撤回；带 Steer 的撤回走 `inputQueue.withdrawChecked`，owner 自己跑 `submitChecksFace.check`，被拒时答 `input_blocked`。
 
 `mcpSession` 与 `backgroundExec` 的数据面以 id 加操作暴露：
 
