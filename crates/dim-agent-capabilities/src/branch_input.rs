@@ -67,3 +67,99 @@ pub(crate) async fn append_own_dispatched(
             .map_err(|_| AgentError::Closed("branch dispatch".into()))?;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dim_agent_runtime::{
+        MemoryTimelineStore, SessionConfig, Timeline, TimelineKey, TimelineStore,
+    };
+    use dim_agent_types::InputMode;
+    use rutis::host::CtxHost;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// The admission runs inside the commit that writes the note: a note that
+    /// committed first stands, and one that arrives after the end committed is
+    /// refused and leaves nothing behind.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_end_that_committed_first_refuses_the_note() {
+        let store: Arc<dyn TimelineStore> = Arc::new(MemoryTimelineStore::default());
+        store
+            .create_session("session", &SessionConfig::default())
+            .await
+            .unwrap();
+        let timeline = Timeline::new(
+            rutis::Ctx::root().unwrap(),
+            TimelineKey {
+                session_id: "session".into(),
+                branch_id: "main".into(),
+            },
+            Vec::new(),
+            store,
+        );
+        let ended = Arc::new(AtomicBool::new(false));
+        let admit = {
+            let ended = ended.clone();
+            move || {
+                if ended.load(Ordering::Acquire) {
+                    Err(AgentError::BranchEnded("main".into()))
+                } else {
+                    Ok(())
+                }
+            }
+        };
+        append_checked(
+            &timeline,
+            InputMessageData::text("note before the end", Some(InputMode::Append)),
+            {
+                let ended = ended.clone();
+                move || {
+                    if ended.load(Ordering::Acquire) {
+                        Err(AgentError::BranchEnded("main".into()))
+                    } else {
+                        Ok(())
+                    }
+                }
+            },
+        )
+        .expect("a note that committed before the end stands");
+        ended.store(true, Ordering::Release);
+        let refused = append_checked(
+            &timeline,
+            InputMessageData::text("note after the end", Some(InputMode::Append)),
+            admit,
+        );
+        assert!(
+            matches!(refused, Err(AgentError::BranchEnded(_))),
+            "an end that committed first refuses the note: {refused:?}"
+        );
+        let events = timeline
+            .query(dim_agent_runtime::TimelineQuery {
+                scope: dim_agent_runtime::TimelineQueryScope::Branch,
+                from: None,
+                through: None,
+                include_publishing: true,
+                query: dim_agent_runtime::QuerySpec {
+                    filter: None,
+                    select: dim_agent_runtime::QuerySelect::Events,
+                    group_by: vec![],
+                    pick: None,
+                    order_by: vec![],
+                },
+                page: Some(dim_agent_runtime::QueryPage {
+                    limit: std::num::NonZeroU64::new(16).unwrap(),
+                    after: None,
+                }),
+            })
+            .await
+            .expect("the line's own facts");
+        let dim_agent_runtime::QueryOutput::Events { events } = events.result else {
+            unreachable!("events")
+        };
+        assert_eq!(
+            events.len(),
+            1,
+            "the refused note wrote nothing: {events:?}"
+        );
+    }
+}
