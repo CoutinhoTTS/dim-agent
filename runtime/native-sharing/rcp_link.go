@@ -103,16 +103,12 @@ func storedController(dir string) (controllerGrant, error) {
 	return grant, err
 }
 
-func connectAccount(parent context.Context, dir, id string, args []string, request *tunnelRequest) error {
+func connectAccount(parent context.Context, dir, id, pin string, args []string, request *tunnelRequest) error {
 	if !validSegment(id) {
 		return errors.New("invalid account computer")
 	}
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
-	pin := ""
-	if request != nil {
-		pin = request.Identity
-	}
 	reply, err := savedController(ctx, dir, "target", id, "", pin)
 	if err != nil {
 		return err

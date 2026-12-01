@@ -221,6 +221,7 @@ Commands:
   share status|enable|disable|rename NAME|pair-code|reset|discover
   share account claim              Claim a Dim account invitation
   share account computers          List computers authorized for this device
+  share account connect NAME       Connect to an authorized computer
   share tailscale allow NODE|tag:TAG
   share tailscale backend system|HOSTNAME
                                   Manage inbound sharing on this computer

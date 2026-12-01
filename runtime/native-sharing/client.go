@@ -88,7 +88,11 @@ func tunnel(ctx context.Context, dir, address string) error {
 }
 func connect(ctx context.Context, dir, address string, rememberDevice, fresh bool, args []string, request *tunnelRequest) error {
 	if id, ok := strings.CutPrefix(address, "rcp://"); ok {
-		return connectAccount(ctx, dir, id, args, request)
+		pin := ""
+		if request != nil {
+			pin = request.Identity
+		}
+		return connectAccount(ctx, dir, id, pin, args, request)
 	}
 	known, err := readKnown(dir)
 	if err != nil {

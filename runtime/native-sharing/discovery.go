@@ -132,17 +132,18 @@ func advertise(ctx context.Context, name string, bound *net.TCPAddr) {
 }
 
 type device struct {
-	Name     string  `json:"name"`
-	Label    string  `json:"label"`
-	Routes   []route `json:"routes"`
-	Verified bool    `json:"verified"`
-	Identity string  `json:"identity,omitempty"`
+	LocalPairing bool    `json:"localPairing,omitempty"`
+	Name         string  `json:"name"`
+	Label        string  `json:"label"`
+	Routes       []route `json:"routes"`
+	Verified     bool    `json:"verified"`
+	Identity     string  `json:"identity,omitempty"`
 }
 
 func savedDevices(k known) []device {
 	devices := []device{}
 	for pin, saved := range k.Devices {
-		devices = append(devices, device{Name: saved.Name, Identity: pin, Verified: true, Routes: saved.Routes})
+		devices = append(devices, device{Name: saved.Name, Identity: pin, Verified: true, LocalPairing: true, Routes: saved.Routes})
 	}
 	sort.Slice(devices, func(i, j int) bool {
 		if devices[i].Name == devices[j].Name {
@@ -198,6 +199,14 @@ func listDevices(ctx context.Context, dir string, discover, picker bool) error {
 		result.Devices[i].Routes = slices.DeleteFunc(slices.Clone(d.Routes), func(r route) bool { return !slices.Contains(result.Methods, r.Type) })
 	}
 	result.Devices = slices.DeleteFunc(result.Devices, func(d device) bool { return len(d.Routes) == 0 })
+	if discover {
+		window, cancel := context.WithTimeout(ctx, 5*time.Second)
+		account, err := savedController(window, dir, "paired-computers", "", "", "")
+		cancel()
+		if err == nil {
+			result.Devices = append(result.Devices, account.devices...)
+		}
+	}
 	labelDevices(result.Devices)
 	if picker {
 		return json.NewEncoder(os.Stdout).Encode(result)

@@ -93,9 +93,20 @@ pub(crate) async fn run(
     locale: Locale,
     arguments: &[String],
 ) -> Result<i32> {
+    if let [op, name, rest @ ..] = arguments
+        && op == "connect"
+    {
+        let status = tokio::process::Command::from(super::command(&options.home)?)
+            .args(["account-connect", name])
+            .args(rest)
+            .kill_on_drop(true)
+            .status()
+            .await?;
+        return Ok(status.code().unwrap_or(1));
+    }
     let operation = match arguments {
         [op] if matches!(op.as_str(), "claim" | "computers") => op.as_str(),
-        _ => return Err("Use share account claim or share account computers.".into()),
+        _ => return Err("Use share account claim, computers, or connect NAME.".into()),
     };
     let mut local = options.clone();
     local.action = crate::args::Action::Chat;

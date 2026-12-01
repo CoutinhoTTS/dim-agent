@@ -70,6 +70,24 @@ func run(ctx context.Context, args []string) error {
 		return err
 	}
 	switch op {
+	case "account-connect":
+		if len(rest) == 0 || rest[0] == "" || len(rest) > 1 && rest[1] != "--" {
+			return errors.New("use share account connect NAME [-- CLI_ARGS...]")
+		}
+		reply, err := savedController(ctx, dir, "paired-computers", "", "", "")
+		if err != nil {
+			return err
+		}
+		for _, d := range reply.devices {
+			if d.Label == rest[0] {
+				args := []string{"--home", filepath.Dir(filepath.Dir(dir))}
+				if len(rest) > 1 {
+					args = append(args, rest[2:]...)
+				}
+				return connectAccount(ctx, dir, d.Routes[0].Endpoint, d.Identity, args, nil)
+			}
+		}
+		return errors.New("choose an authorized computer from share account computers")
 	case "account-host":
 		limited, stop := context.WithTimeout(ctx, 30*time.Second)
 		defer stop()
