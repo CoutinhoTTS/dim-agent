@@ -22,6 +22,13 @@ pub(crate) fn append_own(
 /// Appends `data` after `admit` accepted it under the commit lock: a producer
 /// that must refuse a write once the line ended checks it inside the commit
 /// that writes the input, so nothing lands after the end that committed first.
+///
+/// A caller already inside that commit cannot use this: entering it again
+/// waits for itself.
+#[allow(
+    dead_code,
+    reason = "kept for the note path once it owns the end handle"
+)]
 pub(crate) fn append_checked(
     timeline: &Timeline,
     data: InputMessageData,
