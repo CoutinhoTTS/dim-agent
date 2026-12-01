@@ -895,8 +895,10 @@ impl RemoteAccess {
             {
                 self.host(HostAction::Status, None);
             }
-            if matches!(self.page, Page::Home | Page::Lan | Page::Tailnet)
-                && self.native_pending.is_none()
+            if matches!(
+                self.page,
+                Page::Home | Page::Lan | Page::Tailnet | Page::Addresses(_) | Page::NativeCode(..)
+            ) && self.native_pending.is_none()
             {
                 self.native_request(vec!["status".into()], None);
             }
