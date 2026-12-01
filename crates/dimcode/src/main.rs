@@ -32,7 +32,13 @@ const fn present(value: Option<&'static str>) -> Option<&'static str> {
 fn install(builder: &mut dim_agent_runtime::AgentBuilder) {
     dim_session_title::install(builder);
     dim_agent_scheduler::install(builder);
-    dim_workflow::install(builder);
+    match std::env::var("DIM_WORKFLOW_OWNER").as_deref() {
+        Ok("package") => eprintln!("workflow owner: package"),
+        _ => {
+            eprintln!("workflow owner: native");
+            dim_workflow::install(builder);
+        }
+    }
     dim_event_hub::install(builder);
     dim_goal::install(builder);
     dim_report::install(builder);

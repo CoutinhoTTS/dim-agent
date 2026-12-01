@@ -1882,14 +1882,16 @@ async fn lookup_before(
     tokio::select! {
         biased;
         _ = cancel.cancelled() => Err(WorkflowError::new("cancelled", "stage lookup was cancelled")),
-        _ = tokio::time::sleep_until(tokio::time::Instant::from_std(bound)) => Err(WorkflowError::new(
-            if run_deadline <= deadline {
-                "limit_exceeded: max_run_ms"
-            } else {
-                "limit_exceeded: max_stage_ms"
-            },
-            "stage lookup reached its deadline",
-        )),
+        _ = tokio::time::sleep_until(tokio::time::Instant::from_std(bound)) => {
+            Err(WorkflowError::new(
+                if run_deadline <= deadline {
+                    "limit_exceeded: max_run_ms"
+                } else {
+                    "limit_exceeded: max_stage_ms"
+                },
+                "stage lookup reached its deadline",
+            ))
+        }
         found = lookup(shared, session_id, DEFAULT_BRANCH_ID, submission_id) => found,
     }
 }
