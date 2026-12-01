@@ -563,13 +563,15 @@ pub struct SubmitChecksFace(Arc<SubmitChecks>);
 
 #[rutis::service(name = "submitChecksFace")]
 impl SubmitChecksFace {
-    /// Runs every registered check for `request` and answers its decision. A
-    /// caller that drops the call drops the checks with it.
+    /// Runs every registered check for `request` and answers its decision. The
+    /// token the checks receive is cancelled when this call is dropped, so a
+    /// hook stops with the caller that asked for it.
     pub async fn check(
         &self,
         request: SubmitCheckRequest,
     ) -> std::result::Result<SubmitDecision, AgentError> {
         let cancel = CancellationToken::new();
+        let _finish = cancel.clone().drop_guard();
         self.0
             .check(&request, &cancel)
             .await
