@@ -2042,12 +2042,16 @@ impl AgentIndex {
     pub(crate) async fn delete_launch_key(
         &self,
         launch_id: String,
+        session_id: String,
+        created_at_ms: i64,
     ) -> dim_agent_runtime::Result<()> {
         let store = self
             .records
             .as_ref()
             .ok_or_else(|| AgentError::InvalidInput("launchId requires the native store".into()))?;
-        store.delete_launch_key(launch_id).await
+        store
+            .delete_launch_key(launch_id, session_id, created_at_ms)
+            .await
     }
 
     pub(crate) async fn set_launch_published(
@@ -2065,12 +2069,13 @@ impl AgentIndex {
     pub(crate) async fn release_launch_key(
         &self,
         launch_id: String,
+        reserved_at_ms: i64,
     ) -> dim_agent_runtime::Result<()> {
         let store = self
             .records
             .as_ref()
             .ok_or_else(|| AgentError::InvalidInput("launchId requires the native store".into()))?;
-        store.release_launch_key(launch_id).await
+        store.release_launch_key(launch_id, reserved_at_ms).await
     }
 
     /// A new Session of `host` under protocol `version`, recorded for it.

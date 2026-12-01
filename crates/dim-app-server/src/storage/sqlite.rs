@@ -1368,7 +1368,7 @@ pub(super) fn record_launch_key(
         )
         .map_err(error)?;
     if changed != 1 {
-        return Err(error("the launch reservation was taken over"));
+        return Err(AgentError::Reloading("launch creation".into()));
     }
     Ok(())
 }
@@ -2306,12 +2306,18 @@ impl SqliteStorage {
         .await
     }
 
-    pub(crate) async fn delete_launch_key(self: &Arc<Self>, launch_id: String) -> Result<()> {
+    pub(crate) async fn delete_launch_key(
+        self: &Arc<Self>,
+        launch_id: String,
+        session_id: String,
+        created_at_ms: i64,
+    ) -> Result<()> {
         self.run(move |connection| {
             connection
                 .execute(
-                    "DELETE FROM session_launch_keys WHERE launch_id=?1",
-                    [launch_id],
+                    "DELETE FROM session_launch_keys WHERE launch_id=?1 AND session_id=?2 \
+                     AND created_at_ms=?3",
+                    rusqlite::params![launch_id, session_id, created_at_ms],
                 )
                 .map_err(storage)?;
             Ok(())
@@ -2336,12 +2342,17 @@ impl SqliteStorage {
         .await
     }
 
-    pub(crate) async fn release_launch_key(self: &Arc<Self>, launch_id: String) -> Result<()> {
+    pub(crate) async fn release_launch_key(
+        self: &Arc<Self>,
+        launch_id: String,
+        reserved_at_ms: i64,
+    ) -> Result<()> {
         self.run(move |connection| {
             connection
                 .execute(
-                    "DELETE FROM session_launch_keys WHERE launch_id=?1 AND session_id IS NULL",
-                    [launch_id],
+                    "DELETE FROM session_launch_keys WHERE launch_id=?1 AND session_id IS NULL \
+                     AND created_at_ms=?2",
+                    rusqlite::params![launch_id, reserved_at_ms],
                 )
                 .map_err(storage)?;
             Ok(())

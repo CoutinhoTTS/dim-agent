@@ -587,9 +587,10 @@ impl AgentIndex {
                     reserved_at_ms: reserved_at.unwrap_or_default(),
                 });
         let launch_id = launch.as_ref().map(|(launch_id, _)| launch_id.clone());
-        let _flight = LaunchFlight::new(launch_id.clone());
+        let flight = LaunchFlight::new(launch_id.clone());
         let index = self.clone();
         let created = tokio::spawn(async move {
+            let _flight = flight;
             let _activity = activity;
             let created = index
                 .create_with_worktree(
@@ -610,7 +611,9 @@ impl AgentIndex {
             Ok(created) => created,
             Err(error) => {
                 if let Some(launch_id) = launch_id {
-                    let _ = self.release_launch_key(launch_id).await;
+                    let _ = self
+                        .release_launch_key(launch_id, reserved_at.unwrap_or_default())
+                        .await;
                 }
                 return Err(SessionsError::Failed {
                     message: error.to_string(),
@@ -621,7 +624,9 @@ impl AgentIndex {
             Ok(created) => created,
             Err(error) => {
                 if let Some(launch_id) = launch_id {
-                    let _ = self.release_launch_key(launch_id).await;
+                    let _ = self
+                        .release_launch_key(launch_id, reserved_at.unwrap_or_default())
+                        .await;
                 }
                 return Err(launch_error(error));
             }
@@ -665,7 +670,12 @@ impl AgentIndex {
                 return Err(SessionsError::reloading("launch creation"));
             }
             if !exists {
-                self.delete_launch_key(record.launch_id.clone()).await?;
+                self.delete_launch_key(
+                    record.launch_id.clone(),
+                    session_id.clone(),
+                    record.created_at_ms,
+                )
+                .await?;
                 return Err(SessionsError::reloading("launch creation"));
             }
             if unix_millis().saturating_sub(record.created_at_ms) <= 60_000 {
