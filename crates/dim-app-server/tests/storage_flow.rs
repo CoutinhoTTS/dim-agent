@@ -4528,57 +4528,57 @@ fn unsupported_legacy_or_changed_schema_is_rejected_without_migration() {
         ),
         (
             Base::V13,
-            r#"DROP TABLE agent_store_format;
+            r#"DROP TABLE IF EXISTS session_launch_keys; DROP TABLE agent_store_format;
             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 1));
             INSERT INTO agent_store_format VALUES (1);
             INSERT INTO agents VALUES ('legacy', '{"name":"legacy","description":"","systemPrompt":"","tools":[]}', 1)"#,
         ),
         (
             Base::V13,
-            r#"DROP TABLE agent_store_format;
+            r#"DROP TABLE IF EXISTS session_launch_keys; DROP TABLE agent_store_format;
             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 2));
             INSERT INTO agent_store_format VALUES (2);"#,
         ),
         (
             Base::V13,
-            r#"DROP TABLE agent_store_format;
+            r#"DROP TABLE IF EXISTS session_launch_keys; DROP TABLE agent_store_format;
             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 4));
             INSERT INTO agent_store_format VALUES (4);"#,
         ),
         // v5 calls closed only by projection fill-ins have no closing fact (agent-029).
         (
             Base::V13,
-            r#"DROP TABLE agent_store_format;
+            r#"DROP TABLE IF EXISTS session_launch_keys; DROP TABLE agent_store_format;
             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 5));
             INSERT INTO agent_store_format VALUES (5);"#,
         ),
         (
             Base::V13,
-            r#"DROP TABLE agent_store_format;
+            r#"DROP TABLE IF EXISTS session_launch_keys; DROP TABLE agent_store_format;
             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 6));
             INSERT INTO agent_store_format VALUES (6);"#,
         ),
         (
             Base::V13,
-            r#"DROP TABLE agent_store_format;
+            r#"DROP TABLE IF EXISTS session_launch_keys; DROP TABLE agent_store_format;
             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 7));
             INSERT INTO agent_store_format VALUES (7);"#,
         ),
         (
             Base::V13,
-            r#"DROP TABLE agent_store_format;
+            r#"DROP TABLE IF EXISTS session_launch_keys; DROP TABLE agent_store_format;
             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 8));
             INSERT INTO agent_store_format VALUES (8);"#,
         ),
         (
             Base::V13,
-            r#"DROP TABLE agent_store_format;
+            r#"DROP TABLE IF EXISTS session_launch_keys; DROP TABLE agent_store_format;
             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 10));
             INSERT INTO agent_store_format VALUES (10);"#,
         ),
         (
             Base::V13,
-            r#"DROP TABLE agent_store_format;
+            r#"DROP TABLE IF EXISTS session_launch_keys; DROP TABLE agent_store_format;
             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 11));
             INSERT INTO agent_store_format VALUES (11);
             DROP TABLE timeline_snapshots;
@@ -4587,14 +4587,14 @@ fn unsupported_legacy_or_changed_schema_is_rejected_without_migration() {
         ),
         (
             Base::V13,
-            r#"DROP TABLE provider_imports; DROP TABLE agent_store_format;
+            r#"DROP TABLE provider_imports; DROP TABLE IF EXISTS session_launch_keys; DROP TABLE agent_store_format;
             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 9));
             INSERT INTO agent_store_format VALUES (9);
             INSERT INTO providers VALUES ('preserve',7,'{"credential":"original"}');"#,
         ),
         (
             Base::V13,
-            r#"DROP TABLE settings_documents; DROP TABLE agent_store_format;
+            r#"DROP TABLE settings_documents; DROP TABLE IF EXISTS session_launch_keys; DROP TABLE agent_store_format;
             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 14));
             INSERT INTO agent_store_format VALUES (14);
             CREATE TABLE user_configuration (layer TEXT NOT NULL PRIMARY KEY CHECK(layer = 'user'), version INTEGER NOT NULL CHECK(version > 0), envelope TEXT NOT NULL);
@@ -9775,7 +9775,7 @@ async fn v50_provider_projection_upgrade_preserves_records_and_tracks_atomic_wri
     storage.close().await.unwrap();
     let mut connection = Connection::open(&database.0).unwrap();
     drop_v51(&connection);
-    connection.execute_batch("DROP TABLE agent_store_format; CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 50)); INSERT INTO agent_store_format VALUES (50)").unwrap();
+    connection.execute_batch("DROP TABLE IF EXISTS session_launch_keys; DROP TABLE agent_store_format; CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 50)); INSERT INTO agent_store_format VALUES (50)").unwrap();
     let model = |id| serde_json::json!({"modelId":id,"displayName":id,"status":"active","capabilities":{"modalities":["text"],"toolCalling":true,"streaming":true,"structuredOutput":false,"vision":false,"audio":false,"reasoning":false}});
     let body = serde_json::json!({"kind":"custom","displayName":"Fixture","driverKind":"openai-compatible","baseUrl":"http://127.0.0.1:1/v1","auth":{"type":"anonymous"},"credential":null,"version":7,"enabled":true,"models":[model("base")],"userModels":[model("user")],"modelConfigOverrides":[model("base")],"disabledModelIds":[]}).to_string();
     connection
