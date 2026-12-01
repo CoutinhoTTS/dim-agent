@@ -241,8 +241,7 @@ Agent, a starter that cannot be restored, Session build, or managed-worktree cre
 
 **Idempotency.** A caller that supplies `launchId` gets one Session per key. The first successful creation
 persists `{launchId, fingerprint, sessionId, policy, worktree?}` in the Session store; a later call with the same
-key and fingerprint replies that record without creating another Session, across process restarts. A key whose
-Session was deleted replies `session_closed` and is never reused. An unpublished record whose Session rows are gone is discarded and the key may create again; only a published record whose Session was deleted answers `session_closed`. A key reused with a different request
+key and fingerprint replies that record without creating another Session, across process restarts. A published key whose Session was deleted replies `session_closed` and is never reused. An unpublished record whose Session rows are gone is discarded and the key may create again. A key reused with a different request
 (`agent`, `cwd`, `model`, `policy`, `starter`, `origin`, `title` or `worktree`) replies `rejected`. A reservation
 whose creation never committed is recovered by the next call with the same key: it removes the stale reservation
 and retries creation; a live reservation replies `reloading`. Without `launchId`, launch is non-idempotent as before

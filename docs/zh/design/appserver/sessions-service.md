@@ -177,7 +177,7 @@ spike 改变了三处设计：服务由谁提供（第 5 条）、生命周期�
 
 错误：`rejected`（结构、`cwd`、`policy` 中的空工具名、`automation` 以外的 `origin`、不是字符串的 `title`）、`agent_unknown`、`session_closed` 或 `branch_missing`（启动方）、`reloading`（启动方的 Permission 重载期间也是）、`failed`（模型解析、项目授权、存储、已存储但不可用的 Agent、无法恢复的启动方、Session 构建或托管 worktree 创建）。托管 worktree 错误的信息保留所有者的 `worktree_*` 代号；清理不替换原始错误。
 
-**幂等。** 调用方提供 `launchId` 时，每个键只得到一个 Session。首次成功创建在 Session store 中持久化 `{launchId, fingerprint, sessionId, policy, worktree?}`；之后同键同指纹的调用直接回复该记录，不创建新 Session，跨进程重启仍有效。Session 已删除的键回复 `session_closed`，且不会被复用；未发布记录对应的 Session 行不存在时丢弃该记录，键可以重新创建。键被不同请求（`agent`、`cwd`、`model`、`policy`、`starter`、`origin`、`title` 或 `worktree`）复用时回复 `rejected`。创建从未提交的 reservation 由下一次同键调用回收后重试；仍在进行的 reservation 回复 `reloading`。不提供 `launchId` 时，launch 仍不幂等，回复丢失可能留下空 Session。
+**幂等。** 调用方提供 `launchId` 时，每个键只得到一个 Session。首次成功创建在 Session store 中持久化 `{launchId, fingerprint, sessionId, policy, worktree?}`；之后同键同指纹的调用直接回复该记录，不创建新 Session，跨进程重启仍有效。已发布且 Session 已删除的键回复 `session_closed`，且不会被复用；未发布记录对应的 Session 行不存在时丢弃该记录，键可以重新创建。键被不同请求（`agent`、`cwd`、`model`、`policy`、`starter`、`origin`、`title` 或 `worktree`）复用时回复 `rejected`。创建从未提交的 reservation 由下一次同键调用回收后重试；仍在进行的 reservation 回复 `reloading`。不提供 `launchId` 时，launch 仍不幂等，回复丢失可能留下空 Session。
 
 ### 6.2 input
 
