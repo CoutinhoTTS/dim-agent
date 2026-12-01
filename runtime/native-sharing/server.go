@@ -258,11 +258,13 @@ func localStatus(dir string, s settings, wait bool) (status, error) {
 				}
 			} else if applied {
 				st = live
-				break
+				if !wait || st.Error == "" || !slices.ContainsFunc(st.Types, func(link linkTypeStatus) bool { return link.State == "starting" }) {
+					break
+				}
 			}
 		}
 		if !wait || time.Now().After(deadline) {
-			if s.Enabled || wait {
+			if (s.Enabled || wait) && st.Error == "" {
 				st.Error = "sharing supervisor is unavailable"
 			}
 			break

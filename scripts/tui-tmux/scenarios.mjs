@@ -1364,6 +1364,7 @@ const scenarios = [
           terminal.key('Escape');
           await terminal.waitFor('remote draft');
           const calls = turnRequests(tui.model).length;
+          await devicesOverDraft();
           remote('share', 'reset');
           await terminal.waitFor('Reconnect OfficeFixture');
           terminal.key('Home', 'Enter');
@@ -1425,6 +1426,23 @@ const scenarios = [
         assert.deepEqual(Object.values(records.devices)[0].routes[0], {
           type: tailnet ? 'tailscale' : 'lan', endpoint: alternative,
         });
+        if (tailnet) {
+          switcher.key('C-o');
+          await switcher.waitFor(/Commands|Suggestions|Command Palette/);
+          switcher.send('devices');
+          switcher.key('Enter');
+          await switcher.waitFor('Remembered');
+          remote('share', 'tailscale', 'allow', 'unlisted-client');
+          await switcher.waitFor('Reconnect OfficeFixture');
+          switcher.key('Home', 'Down', 'Down', 'Enter');
+          await switcher.waitFor('OfficeFixture · Addresses');
+          switcher.key('Home', 'Enter');
+          await switcher.waitForAbsent('OfficeFixture · Addresses', {timeout: 35000});
+          await switcher.waitFor('History before switching routes');
+          await switcher.waitFor('Draft across routes');
+          const reconnected = JSON.parse(fs.readFileSync(path.join(tui.home, 'rust', 'sharing', 'devices.json')));
+          assert.equal(Object.values(reconnected.devices)[0].preferred, 'lan');
+        }
         switcher.key('C-c');
         await switcher.waitForAbsent('Draft across routes');
         await exitWith(switcher);

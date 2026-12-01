@@ -113,7 +113,9 @@ impl RemoteAccess {
             Err(err) => self.error = Some(err),
         }
         self.refresh_after = std::time::Instant::now() + std::time::Duration::from_secs(3);
-        self.refresh();
+        if matches!(self.page, Page::Settings) {
+            self.refresh();
+        }
         true
     }
     /// The rows the settings page shows for the current status.
@@ -429,6 +431,26 @@ mod tests {
         assert!(!drawn.contains("192.168.1.42:7443"), "{drawn}");
         assert!(!drawn.contains("192.168.2.42:7443"), "{drawn}");
         assert!(drawn.contains("LAN"), "{drawn}");
+    }
+
+    #[test]
+    fn a_status_reply_keeps_the_open_tailscale_menu_and_its_keyboard_actions() {
+        let mut initial = status();
+        initial.types[0].id = LinkKind::Tailscale;
+        let mut panel = RemoteAccess::fixture(initial);
+        let (tx, rx) = channel();
+        panel.loading = Some((rx, false));
+        panel.tailnet();
+        let mut latest = status();
+        latest.types[0].id = LinkKind::Tailscale;
+        assert!(tx.send(Ok(Reply::Status(latest))).is_ok());
+        assert!(panel.tick());
+        assert!(drawn(&panel, 80).contains("Allowed node or tag"));
+        panel.handle_key(KeyEvent::new(
+            KeyCode::Enter,
+            crate::ui::terminal::Modifiers::NONE,
+        ));
+        assert!(drawn(&panel, 80).contains("Backend (system or node hostname)"));
     }
 
     #[test]

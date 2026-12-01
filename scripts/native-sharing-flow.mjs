@@ -532,7 +532,12 @@ test('daemon stop reports the same cleanup result through direct and shared conn
 test('paired LAN and tailnet routes reconnect to the same native server', {
   skip: !process.env.DIM_TEST_TAILNET, timeout: 120_000,
 }, async t => {
-  const {temp, a, b, start, run} = await environment(t);
+  const {temp, a, b, env, start, run} = await environment(t);
+  const busy = createServer();
+  busy.listen(0, '127.0.0.1');
+  await once(busy, 'listening');
+  t.after(() => busy.close());
+  env.DIMCODE_SHARING_LISTEN = '127.0.0.1:' + busy.address().port;
   async function share(home, ...args) {
     const result = await run(['--home', home, 'share', ...args]);
     assert.equal(result.code, 0, result.err);
@@ -542,18 +547,24 @@ test('paired LAN and tailnet routes reconnect to the same native server', {
   await share(b, 'tailscale', 'backend', 'bravo');
   await share(b, 'tailscale', 'allow', 'alpha-dial-1');
   const target = path.join(b, 'rust', 'daemon.sock');
-  const server = start(['app-server', '--home', path.dirname(target), '--model-config', model, '--no-ws', '--unix', target]);
+  const supervisorHelper = path.join(temp, 'supervisor-helper');
+  await writeFile(supervisorHelper, '#!/bin/sh\necho $$ > "$2/sharing-supervisor.pid"\nexec "$DIM_TEST_SHARING_HELPER" "$@"\n', {mode: 0o700});
+  env.DIM_TEST_SHARING_HELPER = helper;
+  const server = start(['app-server', '--sharing-helper', supervisorHelper, '--home', path.dirname(target), '--model-config', model, '--no-ws', '--unix', target]);
   server.stderr.resume();
   await once(server.stdout, 'data');
-  const {name, addresses: [address]} = await share(b, 'enable');
+  const {name, types} = await share(b, 'enable');
+  assert.equal(types.find(row => row.id === 'lan').state, 'unavailable');
+  const status = types.find(row => row.id === 'tailscale');
   const {code} = await share(b, 'pair-code');
-  let status;
-  for (let i = 0; i < 80; i++) {
-    status = (await share(b, 'status')).types.find(type => type.id === 'tailscale');
-    if (status.state === 'ready') break;
-    await delay(200);
-  }
   assert.equal(status.state, 'ready', status.error);
+  await new Promise(resolve => busy.close(resolve));
+  const {addresses: [address]} = await share(b, 'rename', name);
+  assert.ok(address);
+  const ipv6 = await run(['--home', a, 'share', 'connect', 'tailscale://[fd7a:115c:a1e0::1]:7445', '--', 'mcp', 'list']);
+  assert.notEqual(ipv6.code, 0);
+  assert.match(ipv6.err, /enter its MagicDNS name/);
+  assert.doesNotMatch(ipv6.err, /Pairing code:/);
   const candidates = await share(a, 'discover');
   const candidate = candidates.find(d => d.name === 'bravo' && !d.verified);
   assert.equal(candidate?.routes[0].type, 'tailscale');
@@ -609,7 +620,7 @@ test('paired LAN and tailnet routes reconnect to the same native server', {
   await share(b, 'tailscale', 'allow', 'unlisted-client');
   await tunnel(name, 'lan', async client =>
     assert.equal((await client.call('session.attach', {sessionId})).result.sessionId, sessionId));
-  await share(b, 'tailscale', 'allow', 'alpha-dial-1');
+  await share(b, 'tailscale', 'allow', 'tag:dim-client');
   await new Promise(resolve => proxy.close(resolve));
   for (let i = 0; i < 2; i++) {
     await tunnel(name, 'tailscale', async client => {
@@ -621,4 +632,20 @@ test('paired LAN and tailnet routes reconnect to the same native server', {
     assert.equal(record.preferred,'tailscale');
     assert.ok(record.certificate);
   }
+  const supervisor = Number(await readFile(path.join(b, 'rust', 'sharing-supervisor.pid'), 'utf8'));
+  const settings = path.join(b, 'rust', 'sharing', 'sharing.json');
+  const before = await readFile(settings, 'utf8');
+  process.kill(supervisor, 'SIGSTOP');
+  const reset = share(b, 'reset');
+  try {
+    for (let i = 0; i < 100 && await readFile(settings, 'utf8') === before; i++) await delay(30);
+    assert.notEqual(await readFile(settings, 'utf8'), before);
+    const stale = await connect(remote);
+    assert.notEqual(stale.code, 0);
+    assert.match(stale.err, /revoked/);
+  } finally {
+    process.kill(supervisor, 'SIGCONT');
+    await reset;
+  }
+
 });

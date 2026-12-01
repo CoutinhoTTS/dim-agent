@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -132,6 +133,15 @@ func (k known) destinations(target string) (string, []route, error) {
 	r := route{kind, endpoint}
 	if !r.supported() || endpoint == "" || strings.ContainsAny(endpoint, "/?#") {
 		return "", nil, errors.New("enter a LAN address or tailscale://node")
+	}
+	if kind == "tailscale" {
+		host, _, err := net.SplitHostPort(endpoint)
+		if err != nil {
+			host = strings.Trim(endpoint, "[]")
+		}
+		if ip, err := netip.ParseAddr(host); err == nil && ip.Unmap().Is6() {
+			return "", nil, errors.New("for an IPv6 Tailscale node, enter its MagicDNS name")
+		}
 	}
 	if kind == "lan" {
 		if _, _, err := net.SplitHostPort(endpoint); err != nil {
