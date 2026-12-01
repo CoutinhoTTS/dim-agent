@@ -222,7 +222,7 @@ func TestPairingCodesExpireAndCanBeRedeemedOnceAcrossConnections(t *testing.T) {
 	gen := s.Identity.generation()
 	start := func(code string) (*pairOfferState, pairProof) {
 		t.Helper()
-		offer, session, err := offerPairing(dir, gen)
+		offer, session, err := offerPairing(dir, gen, "lan")
 		if err != nil || offer.Error != "" {
 			t.Fatalf("offer: %s %v", offer.Error, err)
 		}
@@ -314,7 +314,7 @@ func TestPairingCodesExpireAndCanBeRedeemedOnceAcrossConnections(t *testing.T) {
 		if r, err := expired.redeem(proof); err != nil || r.Error != "pairing-code-invalid" {
 			t.Fatal("expired exchange was accepted", err)
 		}
-		if o, _, err := offerPairing(dir, gen); err != nil || o.Error != "pairing-code-invalid" {
+		if o, _, err := offerPairing(dir, gen, "lan"); err != nil || o.Error != "pairing-code-invalid" {
 			t.Fatal("expired code started a new exchange", err)
 		}
 	})
@@ -334,8 +334,32 @@ func TestPairingCodesExpireAndCanBeRedeemedOnceAcrossConnections(t *testing.T) {
 			t.Fatal("invalid code was accepted", err)
 		}
 	}
-	if o, _, err := offerPairing(dir, gen); err != nil || o.Error != "pairing-code-invalid" {
+	if o, _, err := offerPairing(dir, gen, "lan"); err != nil || o.Error != "pairing-code-invalid" {
 		t.Fatal("attempt limit did not invalidate code", err)
+	}
+}
+
+func TestMethodSwitchPreservesTheOtherListenerAndFencesOldReaders(t *testing.T) {
+	dir := t.TempDir()
+	old, err := mutate(dir, "enable", "")
+	if err != nil || old.Version != 2 {
+		t.Fatal("expected a legacy shared switch")
+	}
+	generation := old.Identity.generation()
+	if _, err = issuePairingCode(dir); err != nil {
+		t.Fatal(err)
+	}
+	updated, err := mutate(dir, "lan", "off")
+	if err != nil || updated.Version != 3 || updated.admissionError(generation, "lan") != "sharing-disabled" || updated.admissionError(generation, "tailscale") != "" {
+		t.Fatal("method switch did not preserve Tailscale access")
+	}
+	offer, _, err := offerPairing(dir, generation, "lan")
+	if err != nil || offer.Error != "sharing-disabled" {
+		t.Fatal("disabled LAN accepted enrollment")
+	}
+	offer, _, err = offerPairing(dir, generation, "tailscale")
+	if err != nil || offer.Error != "" {
+		t.Fatal("enabled Tailscale lost the pending pairing")
 	}
 }
 

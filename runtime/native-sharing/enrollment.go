@@ -104,7 +104,7 @@ func (c *registrationControl) Finish(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	reason := st.admissionError(s.cfg.Generation)
+	reason := st.admissionError(s.cfg.Generation, "lan")
 	if reason == "" {
 		return nil
 	}
@@ -230,7 +230,7 @@ func (s *registrationSessions) Open(_ context.Context, far tcp.Far) (tcp.Near, e
 			if err != nil {
 				return err
 			}
-			return peer.decide(st.admissionError(cfg.Generation))
+			return peer.decide(st.admissionError(cfg.Generation, "lan"))
 		}
 		received = true
 		if cfg.ExchangeDir != "" {
@@ -250,14 +250,14 @@ func (s *registrationSessions) Open(_ context.Context, far tcp.Far) (tcp.Near, e
 		if err != nil {
 			return err
 		}
-		reply.Error = st.admissionError(cfg.Generation)
+		reply.Error = st.admissionError(cfg.Generation, "lan")
 		switch {
 		case reply.Error != "":
 		case json.Unmarshal(frame, &request) != nil:
 			reply.Error = "admission-malformed"
 		case request.Operation == "pair":
 			var offer pairOffer
-			offer, pairing, err = offerPairing(cfg.SettingsDir, cfg.Generation)
+			offer, pairing, err = offerPairing(cfg.SettingsDir, cfg.Generation, "lan")
 			if err != nil {
 				return err
 			}

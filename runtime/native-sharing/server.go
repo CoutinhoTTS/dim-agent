@@ -21,12 +21,15 @@ import (
 )
 
 type status struct {
-	Name      string           `json:"name"`
-	Enabled   bool             `json:"enabled"`
-	Addresses []string         `json:"addresses"`
-	Revision  uint64           `json:"revision"`
-	Error     string           `json:"error,omitempty"`
-	Types     []linkTypeStatus `json:"types"`
+	LANEnabled     bool             `json:"lanEnabled"`
+	TailnetEnabled bool             `json:"tailnetEnabled"`
+	TailnetConfig  tailnetSettings  `json:"tailnetConfig"`
+	Name           string           `json:"name"`
+	Enabled        bool             `json:"enabled"`
+	Addresses      []string         `json:"addresses"`
+	Revision       uint64           `json:"revision"`
+	Error          string           `json:"error,omitempty"`
+	Types          []linkTypeStatus `json:"types"`
 }
 
 type linkSettings struct {
@@ -135,15 +138,15 @@ func sharing(ctx context.Context, dir, endpoint string) error {
 			terminalPort = listener.terminalPort
 			listen = listener.entry.bound
 		}
-		restart := !s.Enabled || !bytes.Equal(applied.Identity.Secret, s.Identity.Secret)
-		if restart || applied.Tailnet != s.Tailnet {
+		restart := !bytes.Equal(applied.Identity.Secret, s.Identity.Secret)
+		if !s.methodEnabled("tailscale") || restart || applied.Tailnet != s.Tailnet {
 			if stopTail != nil {
 				stopTail()
 				stopTail = nil
 				tailUpdates = nil
 			}
 		}
-		if s.Enabled && stopTail == nil {
+		if s.methodEnabled("tailscale") && stopTail == nil {
 			generation, cancel := context.WithCancel(ctx)
 			updates := make(chan linkTypeStatus)
 			done := make(chan struct{})
@@ -152,10 +155,10 @@ func sharing(ctx context.Context, dir, endpoint string) error {
 			tailUpdates = updates
 			tailStatus = linkTypeStatus{ID: "tailscale", State: "starting", Config: linkSettings{tailnetSettings: s.Tailnet}, Routes: []string{}}
 		}
-		if restart {
+		if !s.methodEnabled("lan") || restart {
 			stop()
 		}
-		if s.Enabled && listener == nil {
+		if s.methodEnabled("lan") && listener == nil {
 			cwd, err := os.Getwd()
 			if err != nil {
 				return err
@@ -179,10 +182,10 @@ func sharing(ctx context.Context, dir, endpoint string) error {
 				announcements.Go(func() { advertise(generation, s.Name, bound) })
 			}
 		}
-		if s.Enabled {
-			if listener == nil {
-				st.Types = []linkTypeStatus{{ID: "lan", State: "unavailable", Routes: []string{}, Error: st.Error}}
-			}
+		if s.methodEnabled("lan") && listener == nil {
+			st.Types = []linkTypeStatus{{ID: "lan", State: "unavailable", Routes: []string{}, Error: st.Error}}
+		}
+		if s.methodEnabled("tailscale") {
 			st.Types = append(st.Types, tailStatus)
 			if tailStatus.State == "ready" {
 				st.Error = ""
@@ -224,7 +227,10 @@ func sharing(ctx context.Context, dir, endpoint string) error {
 			}
 			st.Addresses = []string{}
 			st.Error = "LAN listener stopped"
-			st.Types = []linkTypeStatus{{ID: "lan", State: "unavailable", Routes: []string{}, Error: st.Error}, tailStatus}
+			st.Types = []linkTypeStatus{{ID: "lan", State: "unavailable", Routes: []string{}, Error: st.Error}}
+			if s.methodEnabled("tailscale") {
+				st.Types = append(st.Types, tailStatus)
+			}
 			if tailStatus.State == "ready" {
 				st.Error = ""
 			}
@@ -274,12 +280,19 @@ func localStatus(dir string, s settings, wait bool) (status, error) {
 	if st.Types == nil {
 		st.Types = []linkTypeStatus{}
 	}
+	st.LANEnabled = s.methodEnabled("lan")
+	st.TailnetEnabled = s.methodEnabled("tailscale")
+	st.TailnetConfig = s.Tailnet
 	if s.Enabled && len(st.Types) == 0 {
 		state := "ready"
 		if st.Error != "" {
 			state = "unavailable"
 		}
-		st.Types = append(st.Types, linkTypeStatus{ID: "lan", State: state, Routes: st.Addresses, Error: st.Error})
+		for _, id := range []string{"lan", "tailscale"} {
+			if s.methodEnabled(id) {
+				st.Types = append(st.Types, linkTypeStatus{ID: id, State: state, Routes: []string{}, Error: st.Error})
+			}
+		}
 	}
 	if st.Error != "" && wait {
 		return st, fmt.Errorf("%s", st.Error)
