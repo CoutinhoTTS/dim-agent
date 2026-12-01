@@ -2956,7 +2956,7 @@ async fn a_routed_steer_withdrawal_runs_the_session_checks() {
                 .line_call(LineCall::new(
                     "main",
                     "inputQueue",
-                    "withdrawChecked",
+                    "withdraw",
                     vec![
                         serde_json::to_value(withdrawal(&input_id)).expect("a withdrawal is data"),
                     ],

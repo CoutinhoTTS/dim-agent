@@ -314,7 +314,11 @@ async fn input_queue_withdraws_as_the_typed_service_does() {
         wire,
         "neither call writes for an input the queue does not hold"
     );
-    assert_eq!(wire, json!({"status": "notHeld"}));
+    assert_eq!(
+        wire["withdrawal"],
+        json!({"status": "notHeld"}),
+        "a withdrawal the queue does not hold answers its decision: {wire}"
+    );
     for submission_id in ["faces-unknown", "rejected-steer"] {
         let mut replacement = InputMessageData::text("unchecked", Some(InputMode::Steer));
         replacement.submission_id = Some(submission_id.into());
@@ -322,9 +326,13 @@ async fn input_queue_withdraws_as_the_typed_service_does() {
             steer: Some(replacement),
             ..missing.clone()
         };
+        // A Steer candidate runs the Session's checks through the same
+        // entrance: with no check registered it proceeds, and an input the
+        // queue does not hold answers `notHeld`.
+        let accepted = queue.withdraw(command.clone()).await.unwrap();
         assert!(matches!(
-            queue.withdraw(command.clone()).await,
-            Err(AgentError::InvalidInput(_))
+            accepted.withdrawal,
+            dim_agent_capabilities::input_queue::Withdrawal::NotHeld
         ));
         let dispatch = branch_ctx
             .get_at::<dyn HostDispatch>(&host_key("inputQueue").instance(branch_instance))
@@ -332,10 +340,10 @@ async fn input_queue_withdraws_as_the_typed_service_does() {
         let reply = dispatch
             .invoke("withdraw", BridgeValue::List(vec![json!(command).into()]))
             .unwrap();
-        assert!(
-            settle(reply).await.is_err(),
-            "unchecked Steer must be rejected by the wire face"
-        );
+        let wire: serde_json::Value =
+            decode_value(settle(reply).await.expect("the wire face answers"))
+                .expect("the reply is data");
+        assert_eq!(wire["withdrawal"], json!({"status": "notHeld"}), "{wire}");
     }
     assert!(
         session

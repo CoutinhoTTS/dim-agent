@@ -414,6 +414,7 @@ impl Collaboration {
                 steer: None,
             })
             .await?
+            .withdrawal
         {
             dim_agent_capabilities::input_queue::Withdrawal::Deleted { .. } => {
                 return Ok(StopEnd::Done);
@@ -2798,6 +2799,7 @@ impl CollaborationSession {
                 steer: None,
             })
             .await?
+            .withdrawal
         {
             // (W): no turn will run for the input; the settle names it.
             dim_agent_capabilities::input_queue::Withdrawal::Deleted { .. } => return Ok(()),

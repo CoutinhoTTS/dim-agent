@@ -236,16 +236,12 @@ impl Drop for WithdrawalWaiter<'_> {
 
 #[rutis::service]
 impl InputQueue {
-    /// Withdraws a held input without replacing it. Steer candidates must enter
-    /// through `session.input.withdraw`, which validates and checks them first.
-    pub async fn withdraw(&self, command: InputWithdrawData) -> Result<Withdrawal> {
-        if command.steer.is_some() {
-            return Err(AgentError::InvalidInput(
-                "Steer must use session.input.withdraw".into(),
-            ));
-        }
-        // A plain withdrawal carries no Steer candidate, so it needs no marker.
-        self.withdraw_commit(command).await.map(|answer| answer.0)
+    /// Withdraws a held input, optionally replacing it with a Steer candidate.
+    /// The candidate runs the Session's submit checks here, through
+    /// `submitChecksFace` by name: a part that reaches this operation directly
+    /// gets the same checks a submission does, so no caller can skip them.
+    pub async fn withdraw(&self, command: InputWithdrawData) -> Result<WithdrawalOutcome> {
+        self.withdraw_checked(command).await
     }
 
     fn publish(&self, through: u64, queued: usize) {
@@ -308,10 +304,7 @@ impl InputQueue {
     /// A Steer candidate runs the Session's submit checks here, through
     /// `submitChecksFace` by name: a part that reaches this operation directly
     /// gets the same checks a submission does, so no caller can skip them.
-    pub async fn withdraw_checked(
-        &self,
-        mut request: InputWithdrawData,
-    ) -> Result<WithdrawalOutcome> {
+    async fn withdraw_checked(&self, mut request: InputWithdrawData) -> Result<WithdrawalOutcome> {
         let mut warnings = Vec::new();
         if let Some(steer) = request.steer.as_mut() {
             steer
@@ -798,7 +791,7 @@ impl DynPlugin for InputMethodsPlugin {
                                 .line_call(LineCall::new(
                                     p.branch_id.clone(),
                                     "inputQueue",
-                                    "withdrawChecked",
+                                    "withdraw",
                                     vec![
                                         serde_json::to_value(InputWithdrawData {
                                             input_id: p.input_id,

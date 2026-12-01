@@ -791,24 +791,13 @@ export type WithdrawalOutcome = {
  */
 export interface InputQueue {
   /**
-   * Withdraws a held input without replacing it. Steer candidates must enter
-   * through `session.input.withdraw`, which validates and checks them first.
-   * @throws {AgentErrorThrown}
-   */
-  withdraw(command: InputWithdrawData): Promise<Withdrawal>
-  /**
-   * Withdraws an input by its `input_id` and replies with this queue's
-   * decision for the command. Only an accepted withdrawal adopts its
-   * optional Steer candidate, atomically with the deletion.
-   * A Steer result is committed; callers confirm publication before exposing a receipt.
-   * Plain withdrawals wait for publication here.
-   *
-   * A Steer candidate runs the Session's submit checks here, through
+   * Withdraws a held input, optionally replacing it with a Steer candidate.
+   * The candidate runs the Session's submit checks here, through
    * `submitChecksFace` by name: a part that reaches this operation directly
    * gets the same checks a submission does, so no caller can skip them.
    * @throws {AgentErrorThrown}
    */
-  withdrawChecked(request: InputWithdrawData): Promise<WithdrawalOutcome>
+  withdraw(command: InputWithdrawData): Promise<WithdrawalOutcome>
 }
 
 /** The operator-input entry that asks the submit checks (Hooks A.6.2). */

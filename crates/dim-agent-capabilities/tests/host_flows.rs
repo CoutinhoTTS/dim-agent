@@ -3678,7 +3678,7 @@ async fn a_held_input_is_withdrawn_once_and_an_applied_one_is_not() {
             steer: None,
         };
 
-        let outcome = queue.withdraw_checked(withdraw(&first.id)).await.unwrap();
+        let outcome = queue.withdraw(withdraw(&first.id)).await.unwrap();
         let Withdrawal::Deleted { sequence } = outcome.withdrawal else {
             panic!("held input not deleted: {outcome:?}")
         };
@@ -3686,7 +3686,7 @@ async fn a_held_input_is_withdrawn_once_and_an_applied_one_is_not() {
         assert!(replacement.is_none());
         assert_eq!(
             queue
-                .withdraw_checked(withdraw(&first.id))
+                .withdraw(withdraw(&first.id))
                 .await
                 .unwrap()
                 .withdrawal,
@@ -3694,7 +3694,7 @@ async fn a_held_input_is_withdrawn_once_and_an_applied_one_is_not() {
         );
         assert_eq!(
             queue
-                .withdraw_checked(withdraw("unknown"))
+                .withdraw(withdraw("unknown"))
                 .await
                 .unwrap()
                 .withdrawal,
@@ -3714,7 +3714,7 @@ async fn a_held_input_is_withdrawn_once_and_an_applied_one_is_not() {
         }
         assert_eq!(
             queue
-                .withdraw_checked(withdraw(&steered.id))
+                .withdraw(withdraw(&steered.id))
                 .await
                 .unwrap()
                 .withdrawal,
@@ -3726,7 +3726,7 @@ async fn a_held_input_is_withdrawn_once_and_an_applied_one_is_not() {
             }],
         };
         let outcome = queue
-            .withdraw_checked(InputWithdrawData {
+            .withdraw(InputWithdrawData {
                 steer: Some(InputMessageData {
                     user: Some(user),
                     mode: Some(InputMode::Steer),
@@ -3740,7 +3740,7 @@ async fn a_held_input_is_withdrawn_once_and_an_applied_one_is_not() {
         let replacement = outcome.replacement.unwrap();
         assert!(
             queue
-                .withdraw_checked(InputWithdrawData {
+                .withdraw(InputWithdrawData {
                     steer: Some(InputMessageData::text("x", Some(InputMode::Queue))),
                     ..withdraw(&second.id)
                 })
@@ -4284,7 +4284,7 @@ async fn a_withdrawn_handover_input_is_deleted_once() {
         queue_consumed_through(&session, handover.sequence).await;
         let queue = session.service::<InputQueue>("main").unwrap();
         let outcome = queue
-            .withdraw_checked(InputWithdrawData {
+            .withdraw(InputWithdrawData {
                 input_id: handover.id.clone(),
                 reason: Some("user removed it".into()),
                 steer: None,

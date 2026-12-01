@@ -673,10 +673,10 @@ impl AgentIndex {
                     steer: None,
                 })
                 .await?;
-            if let Withdrawal::Deleted { sequence } = answer {
+            if let Withdrawal::Deleted { sequence } = answer.withdrawal {
                 published(&publication, sequence).await?;
             }
-            Ok(answer)
+            Ok(answer.withdrawal)
         })
         .await
     }

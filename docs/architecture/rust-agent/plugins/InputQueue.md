@@ -96,11 +96,11 @@ A `notHeld` decision never creates a replacement. Plain withdrawal waits for its
 result's publication; an unconfirmed accepted outcome is `PublicationUnknown`.
 Malformed commands are `InvalidInput`; branch-input failures retain `AgentError` codes.
 
-`withdraw_checked` is the queue's own operation: for a Steer candidate it runs
-the Session's submit checks through `submitChecksFace` by name, then withdraws
-and writes the replacement, answering `input_blocked` when a check refuses. The
-warnings ride with the outcome, and `session.input.withdraw` confirms
-publication before returning its receipt (A.4).
+`withdraw` is the one entrance: for a Steer candidate it runs the Session's
+submit checks through `submitChecksFace` by name, then withdraws and writes the
+replacement, answering `input_blocked` when a check refuses. The warnings ride
+with the outcome, and `session.input.withdraw` confirms publication before
+returning its receipt (A.4).
 
 ### Events and lifetime
 
