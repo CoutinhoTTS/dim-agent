@@ -367,7 +367,7 @@ func connectLAN(ctx, startup context.Context, dir, address string, cfg terminalS
 		bootstrap, err := mountLAN(ctx, startup, attempt, "go:link-tcp-dial", "go:dim-lan-registration",
 			linkConfig{Host: host, Port: port, Reconnect: &retry, Security: &security}, registrationConfig{ExchangeDir: attempt, Pair: pair.Input})
 		if err != nil {
-			return nil, targetInfo{}, err
+			return nil, targetInfo{}, fmt.Errorf("pairing exchange: %w", err)
 		}
 		var result pairResult
 		err = bootstrap.waitFile(startup, filepath.Join(attempt, "paired.json"), &result)
@@ -406,7 +406,7 @@ func connectLAN(ctx, startup context.Context, dir, address string, cfg terminalS
 	link := linkConfig{Host: host, Port: port, Reconnect: &retry, Security: &tcp.SecurityPolicy{Mode: "tls", Pin: &pin}}
 	entry, err := mountLAN(ctx, startup, attempt, "go:link-tcp-dial", "go:dim-lan-registration", link, registrationConfig{ExchangeDir: attempt})
 	if err != nil {
-		return nil, targetInfo{}, err
+		return nil, targetInfo{}, fmt.Errorf("LAN registration: %w", err)
 	}
 	defer entry.close()
 	var reply enrollmentReply
@@ -472,7 +472,7 @@ func connectLAN(ctx, startup context.Context, dir, address string, cfg terminalS
 		if data != nil {
 			data.close()
 		}
-		return nil, targetInfo{}, err
+		return nil, targetInfo{}, fmt.Errorf("terminal connection: %w", err)
 	}
 	data.endpoint = cfg.Endpoint
 	pair.Certificate = cert
