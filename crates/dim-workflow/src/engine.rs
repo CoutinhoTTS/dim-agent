@@ -614,6 +614,7 @@ async fn drive(
             }
         }
     };
+    settle_unfinished_stages(&shared, run_id).await;
     let id = run_id.to_string();
     if let Err(error) = update_store(&shared, move |store| {
         let run = store
@@ -1036,6 +1037,11 @@ pub(crate) async fn execute(
                 Ok(None) => {}
                 Err(error) if reloading(&error.code) => {}
                 Err(error) => {
+                    let written = delivered_id.lock().expect("delivery id").take();
+                    if let Some(input_id) = written {
+                        record_input_event(shared, run_id, stage_id, input_id).await;
+                        return;
+                    }
                     fail_stage(shared, run_id, stage_id, &error.code).await;
                     return;
                 }
@@ -1086,6 +1092,11 @@ pub(crate) async fn execute(
                     Ok(None) => {}
                     Err(error) if reloading(&error.code) => {}
                     Err(error) => {
+                        let written = delivered_id.lock().expect("delivery id").take();
+                        if let Some(input_id) = written {
+                            record_input_event(shared, run_id, stage_id, input_id).await;
+                            return;
+                        }
                         fail_stage(shared, run_id, stage_id, &error.code).await;
                         return;
                     }
@@ -1118,13 +1129,11 @@ pub(crate) async fn execute(
                 };
                 sleep(POLL).await;
             }
-            Err(error) => {
+            Err(_error) => {
                 let written = delivered_id.lock().expect("delivery id").take();
                 if let Some(input_id) = written {
                     record_input_event(shared, run_id, stage_id, input_id).await;
-                    return;
                 }
-                fail_stage(shared, run_id, stage_id, &error.code).await;
                 return;
             }
         }
