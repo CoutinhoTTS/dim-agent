@@ -37,7 +37,8 @@ pub use names::Names;
 pub use parts::{Feature, Generator, Mount, PartRegistry, PartScope};
 pub use registrations::{Registration, Registrations};
 pub use route::{
-    Line, LineCall, RouteError, RoutedSession, SessionCall, SessionScope, line_owner, resolves,
+    Line, LineCall, LineSelection, RouteError, RoutedSession, SessionCall, SessionScope,
+    line_owner, line_selection, resolves,
 };
 pub use rutis::host::BoxFuture;
 pub use scope::*;

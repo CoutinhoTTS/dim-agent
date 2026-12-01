@@ -316,6 +316,21 @@ pub struct SessionScope {
     session_id: String,
 }
 
+/// How `line_id` resolves for `scope`'s Session, for a caller that names it:
+/// the one classification every caller reads.
+pub fn line_selection(scope: &SessionScope, line_id: &str) -> LineSelection {
+    let Some(session) = scope.session.upgrade() else {
+        return LineSelection::Absent;
+    };
+    match session.line(line_id) {
+        Some(_) => LineSelection::Live,
+        None => match session.published_result(line_id) {
+            Ok(_) | Err(crate::AgentError::BranchEnded(_)) => LineSelection::Ended,
+            Err(_) => LineSelection::Absent,
+        },
+    }
+}
+
 impl SessionScope {
     /// The scope of the Session `session` is publishing.
     pub(crate) fn new(session: &Arc<crate::assembly::SessionAssembly>) -> Self {
@@ -344,17 +359,9 @@ impl SessionScope {
         if session.loaded().is_err() {
             return Err(RouteError::SessionClosing(self.session_id.clone()));
         }
-        match session.published_result(line_id) {
-            Ok(line) => Ok(line),
-            Err(crate::AgentError::BranchEnded(_)) => Err(RouteError::LineEnded {
-                session: self.session_id.clone(),
-                line: line_id.to_owned(),
-            }),
-            Err(_) => Err(RouteError::NoLine {
-                session: self.session_id.clone(),
-                line: line_id.to_owned(),
-            }),
-        }
+        session
+            .published_result(line_id)
+            .map_err(|error| unselectable(&self.session_id, line_id, error))
     }
 
     /// The live line `line_id` of this Session. A Session that started closing
@@ -370,20 +377,44 @@ impl SessionScope {
             Ok(_) => {}
             Err(closing) => return Err(closing),
         }
-        line.map(Ok)
-            .unwrap_or_else(|| match session.published_result(line_id) {
+        line.map(Ok).unwrap_or_else(|| {
+            Err(match session.published_result(line_id) {
                 // Published but closing, or recorded as ended: the line ended.
-                Ok(_) | Err(crate::AgentError::BranchEnded(_)) => Err(RouteError::LineEnded {
+                Ok(_) => RouteError::LineEnded {
                     session: self.session_id.clone(),
                     line: line_id.to_owned(),
-                }),
-                // A line this Session does not hold.
-                Err(_) => Err(RouteError::NoLine {
-                    session: self.session_id.clone(),
-                    line: line_id.to_owned(),
-                }),
+                },
+                Err(error) => unselectable(&self.session_id, line_id, error),
             })
+        })
     }
+}
+
+/// The one answer for a line id a caller named that this Session cannot
+/// select: a line that ended (and one still closing) answers
+/// [`RouteError::LineEnded`], an id the Session does not hold answers
+/// [`RouteError::NoLine`]. Every caller that names a line classifies it here.
+fn unselectable(session_id: &str, line: &str, error: crate::AgentError) -> RouteError {
+    match error {
+        crate::AgentError::BranchEnded(_) => RouteError::LineEnded {
+            session: session_id.to_owned(),
+            line: line.to_owned(),
+        },
+        _ => RouteError::NoLine {
+            session: session_id.to_owned(),
+            line: line.to_owned(),
+        },
+    }
+}
+
+/// How a line id a caller named resolves for one Session, as every caller that
+/// names a line reads it: a live line, one that ended or is closing, or none
+/// this Session holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineSelection {
+    Live,
+    Ended,
+    Absent,
 }
 
 /// A Session with the router its owning instance provides: what Agents routes
@@ -423,6 +454,10 @@ pub struct RoutedSession {
 impl RoutedSession {
     pub(crate) fn new(session: Session, scope: Arc<SessionScope>) -> Self {
         Self { session, scope }
+    }
+    /// How `line_id` resolves for this Session; see [`LineSelection`].
+    pub fn selection(&self, line_id: &str) -> LineSelection {
+        line_selection(&self.scope, line_id)
     }
     pub fn session(&self) -> &Session {
         &self.session

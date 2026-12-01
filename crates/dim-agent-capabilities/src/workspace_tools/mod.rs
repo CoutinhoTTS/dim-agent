@@ -361,21 +361,21 @@ impl WorkspaceToolsPlugin {
 /// about the line: a line that ended answers `branch_ended`, a branch id that
 /// names no line of this Session is an invalid request.
 fn line_face_error<'a>(
-    tree: &'a TimelineTree,
+    scope: &'a dim_agent_runtime::SessionScope,
     line: &'a str,
 ) -> impl Fn(dim_agent_runtime::RouteError) -> RpcError + 'a {
-    move |error| match error {
-        dim_agent_runtime::RouteError::NoLine { .. } => match tree.line(line.to_owned()) {
-            Ok(entry) if entry.state != dim_agent_runtime::BranchDirectoryState::Open => {
-                RpcError::from(dim_agent_runtime::AgentError::BranchEnded(line.to_owned()))
-            }
-            _ => RpcError::app(
-                -32000,
-                "session_invalid_input",
-                "branchId names no line of this Session",
-            ),
-        },
-        error => RpcError::from(error),
+    move |error| match dim_agent_runtime::line_selection(scope, line) {
+        // A line that ended answers ended; an id this Session does not hold is
+        // an invalid request.
+        dim_agent_runtime::LineSelection::Ended => {
+            RpcError::from(dim_agent_runtime::AgentError::BranchEnded(line.to_owned()))
+        }
+        dim_agent_runtime::LineSelection::Absent => RpcError::app(
+            -32000,
+            "session_invalid_input",
+            "branchId names no line of this Session",
+        ),
+        dim_agent_runtime::LineSelection::Live => RpcError::from(error),
     }
 }
 
@@ -419,7 +419,6 @@ impl DynPlugin for WorkspaceToolsPlugin {
             );
             let identity = ctx.require_at(&self.identity)?;
             let tree = ctx.require_at(&self.tree)?;
-            let tree_face = tree.clone();
             let methods = ctx.require_at(&self.methods)?;
             let cwd = PathBuf::from(&config.cwd);
             let output_dir = self.config.output_root.join(identity.session_id());
@@ -536,7 +535,6 @@ impl DynPlugin for WorkspaceToolsPlugin {
                 Arc::new(move |call, _, _| {
                     let MethodCall { method, params: value, .. } = call;
                     let identity = scope.clone();
-                    let tree = tree_face.clone();
                     Box::pin(async move {
                         if method == PAGE_OUTPUT_METHOD {
                             #[derive(serde::Deserialize)]
@@ -565,7 +563,7 @@ impl DynPlugin for WorkspaceToolsPlugin {
                                 &identity,
                                 &branch_id,
                             )
-                            .map_err(line_face_error(&tree, &branch_id))?
+                            .map_err(line_face_error(&identity, &branch_id))?
                             .output_page(task_id, cursor.unwrap_or(0), limit)
                                 .await
                                 .map_err(|error| match error {
@@ -605,7 +603,7 @@ impl DynPlugin for WorkspaceToolsPlugin {
                             ));
                         }
                         let text = line_owner::<background::BackgroundExec>(&identity, &branch_id)
-                            .map_err(line_face_error(&tree, &branch_id))?
+                            .map_err(line_face_error(&identity, &branch_id))?
                             .output(task_id)
                             .await
                             .map_err(|error| match error {

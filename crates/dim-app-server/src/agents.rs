@@ -654,20 +654,16 @@ fn held_line(
     routed: &dim_agent_runtime::RoutedSession,
     line: &str,
 ) -> dim_agent_runtime::Result<dim_agent_runtime::Line> {
-    routed.line(line).map_err(|error| match error {
-        dim_agent_runtime::RouteError::LineEnded { line, .. } => AgentError::BranchEnded(line),
-        dim_agent_runtime::RouteError::NoLine { line, .. } => {
-            if ended_head(routed.session(), &line)
-                .unwrap_or(None)
-                .is_some()
-            {
-                AgentError::BranchEnded(line)
-            } else {
-                AgentError::UnknownBranch(line)
-            }
-        }
-        other => AgentError::Closed(other.to_string()),
-    })
+    match routed.line(line) {
+        Ok(line) => Ok(line),
+        // The route's own classification decides: a line that ended answers
+        // `branch_ended`, an id this Session does not hold `unknown branch`.
+        Err(error) => Err(match routed.selection(line) {
+            dim_agent_runtime::LineSelection::Ended => AgentError::BranchEnded(line.to_owned()),
+            dim_agent_runtime::LineSelection::Absent => AgentError::UnknownBranch(line.to_owned()),
+            dim_agent_runtime::LineSelection::Live => AgentError::Closed(error.to_string()),
+        }),
+    }
 }
 
 /// One page of `branch`'s own facts after `after` through its Session's query:

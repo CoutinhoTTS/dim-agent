@@ -700,7 +700,10 @@ impl CollaborationSession {
         if p.branch_id.is_empty() || p.request_id.is_empty() {
             return Err(RpcError::invalid("Approval identity must not be empty"));
         }
-        if self.tree.line(p.branch_id.clone()).is_err() {
+        // The one classification every caller of a named line reads.
+        if dim_agent_runtime::line_selection(&self.scope, &p.branch_id)
+            != dim_agent_runtime::LineSelection::Live
+        {
             return Ok(MemberApprovalDetail::Ended);
         }
         let pending: Vec<ApprovalRequestData> = match self
