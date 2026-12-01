@@ -4,7 +4,7 @@ use super::{
     list_panel::{Event, Item, ListPanel},
     prompts::Effect,
     render::panel::bordered,
-    terminal::{KeyCode, KeyEvent},
+    terminal::{KeyCode, KeyEvent, Modifiers},
     theme::Palette,
 };
 use crate::devices::{
@@ -15,6 +15,7 @@ use tokio::sync::oneshot;
 
 enum Page {
     Computers(Vec<Device>),
+    Forget { identity: String, name: String },
     Addresses,
     Add,
     Sessions(Vec<OverviewSession>),
@@ -28,6 +29,7 @@ enum Field {
 enum Reply {
     Known(Picker),
     Found(Picker),
+    Forgotten,
     Overview(Arc<Target>, Overview),
     Dirs(Directories),
     Opened(Box<Prepared>),
@@ -201,6 +203,18 @@ impl DevicePanel {
             self.computers();
         }
     }
+    fn selected_pairing(&self) -> Option<(&str, &str)> {
+        let Page::Computers(devices) = &self.page else {
+            return None;
+        };
+        let selected = self.list.selected_id()?;
+        let pin = selected.strip_prefix("device:")?;
+        devices.iter().filter(|d| d.verified).find_map(|d| {
+            let identity = d.identity.as_deref()?;
+            (identity == pin).then_some((identity, d.name.as_str()))
+        })
+    }
+
     fn select_device(&mut self, key: &str) {
         let Page::Computers(devices) = &self.page else {
             return;
@@ -338,6 +352,7 @@ impl DevicePanel {
                 self.request(async move { Ok(Reply::Found(devices.list(true).await?)) });
             }
             Ok(Reply::Found(rows)) => self.found(rows),
+            Ok(Reply::Forgotten) => self.computers(),
             Ok(Reply::Overview(target, overview)) => {
                 self.pairing = None;
                 self.list.set_title(format!(
@@ -465,11 +480,43 @@ impl DevicePanel {
             }
             return Effect::None;
         }
+        if let Page::Forget { identity, .. } = &self.page {
+            if self.pending.is_some() {
+                return Effect::None;
+            }
+            match key.code {
+                KeyCode::Char('y') => {
+                    let identity = identity.clone();
+                    let devices = self.devices.clone();
+                    self.request(async move {
+                        devices.forget(&identity).await?;
+                        Ok(Reply::Forgotten)
+                    });
+                }
+                KeyCode::Char('n') | KeyCode::Enter | KeyCode::Esc => self.computers(),
+                _ => {}
+            }
+            return Effect::None;
+        }
+        if key.code == KeyCode::Char('x')
+            && key.mods.contains(Modifiers::CTRL)
+            && let Some((pin, name)) = self.selected_pairing()
+        {
+            self.page = Page::Forget {
+                identity: pin.to_owned(),
+                name: crate::sanitize::safe_line(name),
+            };
+            self.pending = None;
+            self.error.clear();
+            return Effect::None;
+        }
         if key.code == KeyCode::Esc {
             self.pending = None;
             match self.page {
                 Page::Computers(_) => return Effect::Close,
-                Page::Add | Page::Addresses | Page::Sessions(_) => self.computers(),
+                Page::Forget { .. } | Page::Add | Page::Addresses | Page::Sessions(_) => {
+                    self.computers()
+                }
                 Page::Directories => {
                     let target = self.target.as_ref().unwrap().clone();
                     self.request(async move {
@@ -541,6 +588,27 @@ impl DevicePanel {
     }
     pub fn render(&self, width: usize, rows: usize, p: &Palette) -> Vec<String> {
         let Some((field, input)) = &self.field else {
+            if let Page::Forget { name, .. } = &self.page {
+                return bordered(
+                    &[
+                        tf("Forget the saved pairing for {name}?", &[("name", name)]),
+                        self.error.clone(),
+                    ],
+                    width,
+                    None,
+                    &p.border,
+                    Some(t("Computers")),
+                    Some(t("y confirm · Enter/Esc cancel")),
+                );
+            }
+            if self.selected_pairing().is_some() {
+                return self.list.render_with_footer(
+                    width,
+                    rows,
+                    p,
+                    &[t("Ctrl+X forget pairing").into()],
+                );
+            }
             if matches!(self.page, Page::Addresses)
                 && let Some(id) = self.list.selected_id()
                 && let Some(address) = id.strip_prefix("remote:")

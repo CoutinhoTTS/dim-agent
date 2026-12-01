@@ -35,7 +35,7 @@ func TestPairingSurvivesRouteAndNameChangesButNotTokenReset(t *testing.T) {
 	}
 	proof := before.Identity.credential()
 	for _, endpoint := range []string{"office.local:7443", "office.test:7443"} {
-		if err = remember(client, route{"lan", endpoint}, "Office", lanPairing{Credential: proof}); err != nil {
+		if err = (known{}).remember(client, route{"lan", endpoint}, "Office", lanPairing{Credential: proof}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -62,24 +62,40 @@ func TestPairingSurvivesRouteAndNameChangesButNotTokenReset(t *testing.T) {
 
 func TestReassignedAddressResolvesToItsCurrentComputer(t *testing.T) {
 	dir := t.TempDir()
-	var current string
-	for range 2 {
+	r := route{"lan", "desk:7443"}
+	pair := func(k known) lanPairing {
+		t.Helper()
 		id, err := newIdentity()
 		if err != nil {
 			t.Fatal(err)
 		}
-		token := id.credential()
-		current = encoding.EncodeToString(token.Pin)
-		if err := remember(dir, route{"lan", "desk:7443"}, "Desk", lanPairing{Credential: token}); err != nil {
+		p := lanPairing{Credential: id.credential()}
+		if err := k.remember(dir, r, "Desk", p); err != nil {
 			t.Fatal(err)
 		}
+		return p
+	}
+	original := pair(known{})
+	before, err := readKnown(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := forget(dir, "desk:7443"); err != nil {
+		t.Fatal(err)
+	}
+	if err := before.remember(dir, r, "Desk", original); err == nil {
+		t.Fatal("an in-flight reconnect restored a forgotten computer")
+	}
+	replacement := pair(known{})
+	if err := before.remember(dir, r, "Desk", original); err == nil {
+		t.Fatal("a stale connection replaced the new association")
 	}
 	k, err := readKnown(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	pin, _, err := k.destinations("Desk")
-	if err != nil || pin != current || len(k.Devices) != 1 {
+	if err != nil || pin != encoding.EncodeToString(replacement.Credential.Pin) || len(k.Devices) != 1 {
 		t.Fatalf("name must select the current address owner: %q, %v", pin, err)
 	}
 }
@@ -112,7 +128,7 @@ func TestAmbiguousOrUnrecognizedRememberedDevicesCannotBeUsedOrOverwritten(t *te
 			if err := run(t.Context(), []string{"--home", home, "known"}); err == nil {
 				t.Fatal("invalid stored identities became available")
 			}
-			if err := remember(dir, route{"lan", "desk:7443"}, "Desk", lanPairing{Credential: c}); err == nil {
+			if err := (known{}).remember(dir, route{"lan", "desk:7443"}, "Desk", lanPairing{Credential: c}); err == nil {
 				t.Fatal("a new pairing overwrote an unreadable store")
 			}
 			after, err := os.ReadFile(path)

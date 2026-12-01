@@ -187,7 +187,7 @@ func connect(ctx context.Context, dir, address string, rememberDevice, fresh boo
 	info.Link = selected.Type
 	endpoint = link.endpoint
 	if rememberDevice {
-		if err = remember(dir, selected, info.Name, pair); err != nil {
+		if err = known.remember(dir, selected, info.Name, pair); err != nil {
 			return err
 		}
 	}

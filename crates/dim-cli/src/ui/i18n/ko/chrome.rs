@@ -8,6 +8,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Reconnect {name}" => "{name}에 다시 연결",
         "Resume this view" => "이 화면 복원",
         "Current" => "현재",
+        "Ctrl+X forget pairing" => "Ctrl+X 페어링 삭제",
+        "Forget the saved pairing for {name}?" => "{name}의 저장된 페어링을 삭제할까요?",
         "Remembered" => "저장됨",
         "Pairing required" => "페어링 필요",
         "New pairing code" => "새 페어링 코드",

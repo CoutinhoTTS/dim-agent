@@ -80,6 +80,14 @@ Computers               Office · Addresses
 
 Use `--no-remember` for a one-time pairing. After **Revoke all pairings** or `dima share reset`, generate a fresh code for each client and enter it with `dima share connect <address> --pair`. Revoking all pairings or turning sharing off disconnects existing remote terminals. Remote access in Settings always controls the computer at the keyboard.
 
+If you replace or reinstall a computer at a saved address, select its remembered row in **Computers**, press **Ctrl+X**, then **y** to forget its local pairing. From the CLI, run `dima share forget <saved-address-or-name>`. Use the saved address when two computers have the same name. Add the address again and enter the replacement computer’s new pairing code.
+
+```text
+Computers                         Computers
+> Office    Remembered    Ctrl+X   Forget the saved pairing for Office?
+                                  y confirm · Enter/Esc cancel
+```
+
 Run offline database maintenance (including `daemon vacuum` and raw Timeline `export`), migration, client updates, Web installation and local sharing settings directly on the intended computer. For a remote session export, use `dima share connect <address> -- session export <session-id> --format json`.
 
 For clients using the shared byte stream directly, keep a Windows RPC open until its reply has arrived. Ending input closes that target named pipe in both directions. On a Windows keyboard computer, the proxy delivers the final reply and closes its local RPC pipe when the target stream ends. POSIX sockets and the TCP UI return stream can close their write side and continue reading.

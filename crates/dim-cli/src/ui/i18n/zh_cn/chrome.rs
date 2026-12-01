@@ -4,6 +4,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Reconnect {name}" => "重新连接 {name}",
         "Resume this view" => "恢复当前会话界面",
         "Current" => "当前",
+        "Ctrl+X forget pairing" => "Ctrl+X 忘记配对",
+        "Forget the saved pairing for {name}?" => "忘记与 {name} 的本机配对记录？",
         "Remembered" => "已记住",
         "Pairing required" => "需要配对",
         "New pairing code" => "生成配对码",

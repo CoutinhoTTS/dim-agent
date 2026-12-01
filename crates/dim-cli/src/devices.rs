@@ -188,6 +188,17 @@ impl Devices {
         Ok(serde_json::from_slice(&output.stdout)?)
     }
 
+    pub async fn forget(&self, identity: &str) -> Result<()> {
+        let output = Command::from(sharing::command(&self.options.home)?)
+            .args(["forget", &format!("id://{identity}")])
+            .output()
+            .await?;
+        if !output.status.success() {
+            return Err(String::from_utf8_lossy(&output.stderr).into_owned().into());
+        }
+        Ok(())
+    }
+
     pub async fn connect(
         &self,
         address: Option<String>,

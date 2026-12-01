@@ -177,7 +177,7 @@ func (k known) destinations(target string) (string, []route, error) {
 	return "", []route{r}, nil
 }
 
-func remember(dir string, r route, name string, pair lanPairing) error {
+func editKnown(dir string, edit func(*known) error) error {
 	lock := flock.New(filepath.Join(dir, "known.lock"))
 	if err := lock.Lock(); err != nil {
 		return err
@@ -187,23 +187,46 @@ func remember(dir string, r route, name string, pair lanPairing) error {
 	if err != nil {
 		return err
 	}
-	pin := encoding.EncodeToString(pair.Credential.Pin)
-	if previous := k.owner(r); previous != "" && previous != pin {
-		c := k.Devices[previous]
-		c.Routes = slices.DeleteFunc(c.Routes, func(other route) bool { return other == r })
-		if len(c.Routes) == 0 {
-			delete(k.Devices, previous)
-		} else {
-			c.Preferred = c.Routes[0].Type
-			k.Devices[previous] = c
+	if err := edit(&k); err != nil {
+		return err
+	}
+	return writeJSON(filepath.Join(dir, "devices.json"), k, replaceDurably)
+}
+
+func forget(dir, target string) error {
+	return editKnown(dir, func(k *known) error {
+		pin, byID := strings.CutPrefix(target, "id://")
+		if !byID {
+			var err error
+			pin, _, err = k.destinations(target)
+			if err != nil {
+				return err
+			}
 		}
-	}
-	c := k.Devices[pin]
-	if pair.Certificate == nil && bytes.Equal(c.Credential.Secret, pair.Credential.Secret) {
-		pair.Certificate = c.Certificate
-	}
-	c.Name, c.Preferred, c.lanPairing = name, r.Type, pair
-	c.Routes = c.startingWith(r)
-	k.Devices[pin] = c
-	return save(filepath.Join(dir, "devices.json"), k)
+		if _, ok := k.Devices[pin]; !ok {
+			return errors.New("no remembered computer matches this target")
+		}
+		delete(k.Devices, pin)
+		return nil
+	})
+}
+
+func (before known) remember(dir string, r route, name string, pair lanPairing) error {
+	return editKnown(dir, func(k *known) error {
+		pin := encoding.EncodeToString(pair.Credential.Pin)
+		c, exists := k.Devices[pin]
+		if _, remembered := before.Devices[pin]; remembered && !exists {
+			return errors.New("this pairing was forgotten while connecting")
+		}
+		if owner := k.owner(r); owner != "" && owner != pin {
+			return errors.New("this address belongs to another remembered computer; forget the old pairing before replacing it")
+		}
+		if pair.Certificate == nil && bytes.Equal(c.Credential.Secret, pair.Credential.Secret) {
+			pair.Certificate = c.Certificate
+		}
+		c.Name, c.Preferred, c.lanPairing = name, r.Type, pair
+		c.Routes = c.startingWith(r)
+		k.Devices[pin] = c
+		return nil
+	})
 }

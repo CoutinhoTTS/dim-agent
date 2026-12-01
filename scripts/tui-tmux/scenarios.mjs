@@ -1507,6 +1507,24 @@ const scenarios = [
         await disconnected.waitFor('Disconnected · draft kept');
         disconnected.key('C-d');
         assert.equal((await disconnected.waitForExit()).status, 0);
+        const forget = await tui.launch([], {env, waitForComposer: true});
+        forget.send('/devices');
+        forget.key('Enter');
+        await forget.waitFor('Remembered');
+        forget.key('Home', 'Down', 'C-x');
+        await forget.waitFor('Forget the saved pairing for OfficeFixture?');
+        forget.key('Escape');
+        await forget.waitFor('Remembered');
+        assert.equal(Object.keys(JSON.parse(fs.readFileSync(store)).devices).length, 1);
+        forget.key('Home', 'Down', 'C-x');
+        await forget.waitFor('Forget the saved pairing for OfficeFixture?');
+        forget.key('y');
+        await forget.waitFor('Add by address');
+        assert.deepEqual(JSON.parse(fs.readFileSync(store)).devices, {});
+        forget.key('C-c');
+        await forget.waitFor('Press Ctrl+C again to exit');
+        forget.key('C-c');
+        assert.equal((await forget.waitForExit()).status, 130);
       } finally {
         complete?.();
         remote('daemon', 'stop');

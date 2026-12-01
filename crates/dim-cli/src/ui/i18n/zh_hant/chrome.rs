@@ -8,6 +8,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Reconnect {name}" => "重新連線至 {name}",
         "Resume this view" => "恢復目前畫面",
         "Current" => "目前",
+        "Ctrl+X forget pairing" => "Ctrl+X 忘記配對",
+        "Forget the saved pairing for {name}?" => "忘記與 {name} 的本機配對記錄？",
         "Remembered" => "已記住",
         "Pairing required" => "需要配對",
         "New pairing code" => "產生配對碼",

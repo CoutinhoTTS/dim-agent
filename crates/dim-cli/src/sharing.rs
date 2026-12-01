@@ -55,13 +55,14 @@ pub(crate) fn run(home: &Path, args: &[String]) -> crate::Result<i32> {
                 | "pair-code"
                 | "reset"
                 | "rename"
+                | "forget"
                 | "discover"
                 | "connect"
                 | "tailscale"
         )
     {
         return Err(
-            "Use share status, enable, disable, rename NAME, pair-code, reset, tailscale, discover or connect ADDRESS"
+            "Use share status, enable, disable, rename NAME, pair-code, reset, tailscale, forget TARGET, discover or connect ADDRESS"
                 .into(),
         );
     }

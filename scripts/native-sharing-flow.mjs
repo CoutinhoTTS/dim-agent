@@ -435,6 +435,66 @@ test('a remembered shared link carries independent native streams, large frames 
   await share('disable');
 });
 
+test('a saved address can be paired with a replacement after forgetting the old computer', {timeout: 90_000}, async t => {
+  const {temp, a, start, run} = await environment(t);
+  async function command(args, input = '', program = cli) {
+    const result = await run(args, input, program);
+    assert.equal(result.code, 0, result.err);
+    return result.out;
+  }
+  async function host(label) {
+    const home = path.join(temp, label, 'rust');
+    await mkdir(home, {recursive: true, mode: 0o700});
+    const endpoint = windows ? String.raw`\\.\pipe\dim-test-${randomUUID()}` : path.join(home, 'daemon.sock');
+    const server = start(['app-server', '--home', home, '--model-config', model, '--sharing-helper', helper,
+      windows ? '--pipe' : '--unix', endpoint, '--no-ws']);
+    server.stderr.resume();
+    await once(server.stdout, 'data');
+    const share = async (...args) => JSON.parse(await command(['--home', home, ...args], '', helper));
+    await share('rename', 'Office');
+    const {addresses: [address]} = await share('enable');
+    return {address, code: async () => (await share('pair-code')).code};
+  }
+  const old = await host('old'), other = await host('other'), replacement = await host('replacement');
+  let destination = old.address;
+  const proxy = createServer(incoming => {
+    const outgoing = createConnection({host: '127.0.0.1', port: Number(destination.split(':').at(-1))});
+    incoming.on('error', () => outgoing.destroy());
+    outgoing.on('error', () => incoming.destroy());
+    incoming.pipe(outgoing).pipe(incoming);
+  });
+  proxy.listen(0, '127.0.0.1');
+  await once(proxy, 'listening');
+  t.after(() => proxy.close());
+  const address = '127.0.0.1:' + proxy.address().port;
+  const args = (target, ...flags) => ['--home', a, 'share', 'connect', target, ...flags, '--', 'mcp', 'list'];
+  const devices = async () => JSON.parse(await readFile(path.join(a, 'rust', 'sharing', 'devices.json'))).devices;
+  await command(args(other.address), (await other.code()) + '\n');
+  const unrelated = await devices();
+  await command(args(address, '--pair'), (await old.code()) + '\n');
+  const before = await devices();
+  assert.equal(Object.keys(before).length, 2);
+  destination = replacement.address;
+  const code = (await replacement.code()) + '\n';
+  const rePair = await run(args(address, '--pair'), code);
+  assert.notEqual(rePair.code, 0);
+  assert.match(rePair.err, /pin-mismatch/);
+  assert.match(rePair.err, /share forget/);
+  const ambiguous = await run(['--home', a, 'share', 'forget', 'Office']);
+  assert.notEqual(ambiguous.code, 0);
+  assert.match(ambiguous.err, /multiple saved computers/);
+  assert.deepEqual(await devices(), before);
+  await command(['--home', a, 'share', 'forget', address]);
+  assert.deepEqual(await devices(), unrelated);
+  await command(args(address), code);
+  const after = await devices();
+  const newPin = Object.keys(after).find(pin => !(pin in before));
+  assert.ok(newPin);
+  assert.deepEqual(after[newPin].routes, [{type: 'lan', endpoint: address}]);
+  assert.deepEqual(Object.keys(after).sort(), [...Object.keys(unrelated), newPin].sort());
+  await command(args(other.address));
+});
+
 test('Windows status preserves the owner and permissions of an existing sharing directory', {skip: !windows}, async t => {
   const {a, run} = await environment(t);
   const status = () => run(['--home', a, 'status'], '', helper);

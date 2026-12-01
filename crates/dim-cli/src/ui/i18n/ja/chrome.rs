@@ -8,6 +8,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Reconnect {name}" => "{name} に再接続",
         "Resume this view" => "この画面に戻る",
         "Current" => "現在",
+        "Ctrl+X forget pairing" => "Ctrl+X ペアリングを削除",
+        "Forget the saved pairing for {name}?" => "{name} との保存済みのペアリングを削除しますか？",
         "Remembered" => "保存済み",
         "Pairing required" => "ペアリングが必要",
         "New pairing code" => "新しいペアリングコード",

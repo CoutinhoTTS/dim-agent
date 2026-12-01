@@ -8,6 +8,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Reconnect {name}" => "Volver a conectar con {name}",
         "Resume this view" => "Recuperar esta vista",
         "Current" => "Actual",
+        "Ctrl+X forget pairing" => "Ctrl+X olvidar vinculación",
+        "Forget the saved pairing for {name}?" => "¿Olvidar la vinculación guardada con {name}?",
         "Remembered" => "Guardado",
         "Pairing required" => "Se requiere emparejamiento",
         "New pairing code" => "Nuevo código de emparejamiento",

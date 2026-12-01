@@ -8,6 +8,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Reconnect {name}" => "Sambungkan kembali ke {name}",
         "Resume this view" => "Lanjutkan tampilan ini",
         "Current" => "Saat ini",
+        "Ctrl+X forget pairing" => "Ctrl+X lupakan pemasangan",
+        "Forget the saved pairing for {name}?" => "Lupakan pemasangan yang tersimpan untuk {name}?",
         "Remembered" => "Tersimpan",
         "Pairing required" => "Perlu pemasangan",
         "New pairing code" => "Kode pemasangan baru",
