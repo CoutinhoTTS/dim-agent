@@ -1660,6 +1660,7 @@ dependencies = [
  "dim-ocr",
  "dim-report",
  "dim-session-title",
+ "dim-workflow",
  "futures-util",
  "http",
  "image",
