@@ -2104,14 +2104,14 @@ async fn a_callers_response_format_wins_over_the_compatible_default() {
     let (adapter, requests) = scripted(move |_| {
         ok_json(json!({"created": 1, "data": [{"b64_json": base64(PNG_HEADER)}]}))
     });
-    let created = "6f1c2f9e-0000-4000-8000-000000000000";
+    let provider = "aihubmix";
 
     // The control job that asks for nothing runs and carries the default.
     run(
         &adapter,
         job(
-            created,
-            "custom-image",
+            provider,
+            "qwen-image",
             "image",
             "generate",
             json!({"prompt": "a cat"}),
@@ -2119,26 +2119,26 @@ async fn a_callers_response_format_wins_over_the_compatible_default() {
             &dir,
         ),
         "https://router.example.test/v1",
-        "custom-image",
+        "qwen-image",
     )
     .await
     .unwrap();
 
     // An explicit url is refused at submit, on every spelling and every id.
     for (model_id, provider_options) in [
-        ("custom-image", json!({"response_format": "url"})),
+        ("qwen-image", json!({"response_format": "url"})),
         ("gpt-image-2", json!({"response_format": "url"})),
         (
-            "custom-image",
+            "qwen-image",
             json!({"openaiCompatible": {"response_format": "url"}}),
         ),
         (
-            "custom-image",
+            "qwen-image",
             json!({"openaiCompatible": {"response_format": 7}}),
         ),
     ] {
         let task = job(
-            created,
+            provider,
             model_id,
             "image",
             "generate",
@@ -2245,12 +2245,12 @@ async fn an_inline_answering_model_id_sends_no_response_format_through_the_famil
     let reply = png.clone();
     let (adapter, requests) =
         scripted(move |_| ok_json(json!({"created": 1, "data": [{"b64_json": base64(&reply)}]})));
-    let created = "6f1c2f9e-0000-4000-8000-000000000000";
-    for model_id in ["gpt-image-2", "chatgpt-image-1", "custom-image"] {
+    let provider = "aihubmix";
+    for model_id in ["gpt-image-2", "chatgpt-image-1", "qwen-image"] {
         let output = run(
             &adapter,
             job(
-                created,
+                provider,
                 model_id,
                 "image",
                 "generate",
@@ -2269,12 +2269,12 @@ async fn an_inline_answering_model_id_sends_no_response_format_through_the_famil
 
     let requests = requests.lock().unwrap();
     assert_eq!(requests.len(), 3);
-    for (index, model_id) in ["gpt-image-2", "chatgpt-image-1", "custom-image"]
+    for (index, model_id) in ["gpt-image-2", "chatgpt-image-1", "qwen-image"]
         .iter()
         .enumerate()
     {
         let body: Value = serde_json::from_slice(&requests[index].body).unwrap();
-        if model_id.starts_with("custom-") {
+        if model_id.starts_with("qwen-") {
             assert_eq!(
                 body["response_format"], "b64_json",
                 "the control model still asks for inline bytes: {body}"
@@ -2311,7 +2311,7 @@ async fn a_strict_gpt_image_endpoint_never_sees_response_format() {
         }
         ok_json(json!({"created": 1, "data": [{"b64_json": base64(&reply)}]}))
     });
-    let created = "6f1c2f9e-0000-4000-8000-000000000000";
+    let provider = "aihubmix";
     let mut combinations = Vec::new();
     for model_id in ["gpt-image-2", "chatgpt-image-1", "openai/gpt-image-2"] {
         combinations.push((model_id, json!({})));
@@ -2325,7 +2325,7 @@ async fn a_strict_gpt_image_endpoint_never_sees_response_format() {
         let output = run(
             &adapter,
             job(
-                created,
+                provider,
                 model_id,
                 "image",
                 "generate",
@@ -2355,6 +2355,123 @@ async fn a_strict_gpt_image_endpoint_never_sees_response_format() {
             "the output format reaches the wire under the documented spelling: {body}"
         );
     }
+}
+
+#[tokio::test]
+async fn a_created_providers_gpt_image_ids_carry_no_compatible_image_binding() {
+    // A created provider's UUID carries no verified response contract, so
+    // the image operations of an inline-answering id are refused on it:
+    // the binding strips `response_format` for these ids, and the mock is
+    // the gateway that answers data[].url by default when the field is
+    // absent — a shape the package never reads back, so a listed operation
+    // would bill a generation that produces no image. Neither image
+    // operation is listed, submit refuses both before the job exists —
+    // after which no wait can start, as with every image exclusion — and
+    // not one request leaves. A non-prefixed id on the same provider keeps
+    // the family fallback: the exclusion is the inline-answering ids.
+    let created = "6f1c2f9e-0000-4000-8000-000000000000";
+    let adapter = MediaAdapter::new();
+    for model_id in [
+        "gpt-image-2",
+        "chatgpt-image-1",
+        "openai/gpt-image-2",
+        "custom-image",
+    ] {
+        let model = ModelId {
+            provider_id: created.to_owned(),
+            model_id: model_id.to_owned(),
+        };
+        let names = operation_names(&adapter, &model, Some(ModelProtocol::OpenaiCompatible));
+        if model_id == "custom-image" {
+            assert!(
+                names.contains(&"image.generate".to_owned())
+                    && names.contains(&"image.edit".to_owned()),
+                "a non-prefixed id keeps the image operations: {names:?}"
+            );
+        } else {
+            assert!(
+                !names.contains(&"image.generate".to_owned())
+                    && !names.contains(&"image.edit".to_owned()),
+                "{model_id} lists no image operation: {names:?}"
+            );
+            assert!(
+                names.contains(&"video.generate".to_owned()),
+                "the refusal is the image operations alone: {names:?}"
+            );
+        }
+    }
+
+    let dir = work_dir("created-gpt-image");
+    let (scripted_adapter, requests) = scripted(|request| {
+        let body: Value = serde_json::from_slice(&request.body).unwrap();
+        if body.get("response_format").and_then(Value::as_str) == Some("b64_json") {
+            ok_json(json!({"created": 1, "data": [{"b64_json": base64(PNG_HEADER)}]}))
+        } else {
+            // The URL-default gateway: without the field the answer is a
+            // link, never inline bytes.
+            ok_json(json!({"created": 1, "data": [{"url": "https://cdn.example.test/image.png"}]}))
+        }
+    });
+    for (model_id, operation) in [
+        ("gpt-image-2", "generate"),
+        ("gpt-image-2", "edit"),
+        ("chatgpt-image-1", "generate"),
+        ("openai/gpt-image-2", "generate"),
+    ] {
+        let task = job(
+            created,
+            model_id,
+            "image",
+            operation,
+            json!({"prompt": "a cat"}),
+            Vec::new(),
+            &dir,
+        );
+        let error = scripted_adapter
+            .submit(
+                task,
+                connection("https://router.example.test/v1", model_id),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.code,
+            AdapterErrorCode::Unavailable,
+            "{model_id} image.{operation} submit is refused: {error}"
+        );
+    }
+    assert!(
+        requests.lock().unwrap().is_empty(),
+        "a refused combination sends no upstream request"
+    );
+
+    // The control on the same URL-default gateway: the non-prefixed id
+    // still submits and asks for inline bytes, so its image reads back.
+    let output = run(
+        &scripted_adapter,
+        job(
+            created,
+            "custom-image",
+            "image",
+            "generate",
+            json!({"prompt": "a cat"}),
+            Vec::new(),
+            &dir,
+        ),
+        "https://router.example.test/v1",
+        "custom-image",
+    )
+    .await
+    .unwrap();
+    assert_eq!(output.files.len(), 1);
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 1, "only the control job reaches the gateway");
+    let body: Value = serde_json::from_slice(&requests[0].body).unwrap();
+    assert_eq!(
+        body["response_format"], "b64_json",
+        "the non-prefixed id still asks its gateway for inline bytes: {body}"
+    );
 }
 
 #[tokio::test]

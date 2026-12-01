@@ -466,8 +466,8 @@ fn catalog_image_verified(provider_id: &str, model_id: &str) -> bool {
 /// Whether the model id answers inline bytes without being asked. aimux's
 /// openai package omits `response_format` for these prefixes
 /// (aimux-providers 0.7.0 `openai/image/image_model_options.rs`), and the
-/// compatible fallback reads the same rule because the gateways behind it
-/// follow the OpenAI shape.
+/// compatible fallback applies the same prefixes after the vendor
+/// namespace because the gateways behind it follow the OpenAI shape.
 pub(crate) fn answers_inline_bytes_by_default(model_id: &str) -> bool {
     let tail = model_id.rsplit('/').next().unwrap_or(model_id);
     tail.starts_with("gpt-image-") || tail.starts_with("chatgpt-image-")
@@ -561,8 +561,8 @@ impl Vendor {
 /// compatible one would, and a route that no longer matches is the call's
 /// own failure.
 ///
-/// Three word-family exclusions narrow the fallback further. A video model
-/// whose id names the Ark word family (`seedance`, `doubao-seedance`) is
+/// Word-family and contract exclusions narrow the fallback further. A
+/// video model whose id names the Ark word family (`seedance`, `doubao-seedance`) is
 /// refused: the Ark video API is a different route from the compatible
 /// family's `/videos`, and the per-model binding that serves it is a later
 /// slice (#1927). An image model whose id names the Seedream word family
@@ -574,7 +574,15 @@ impl Vendor {
 /// refused unless its endpoint documentation proves the inline shape —
 /// the inline-answering id prefixes, or the schema-verified aihubmix ids —
 /// because the sweep behind this adapter requires every listed-available
-/// image model to read its bytes back (#1927).
+/// image model to read its bytes back (#1927). A created provider's UUID
+/// carries no verified response contract, so its inline-answering image
+/// ids — `gpt-image-` and `chatgpt-image-` after the vendor namespace —
+/// are refused on the whole image operation: the binding strips
+/// `response_format` for those ids, so a gateway that answers image URLs
+/// by default would bill a generation whose answer this build never reads
+/// back, and nothing distinguishes it from a passthrough that answers
+/// bytes. Refusing operations, submit and wait alike is the only listing
+/// that matches the execution (#1927).
 pub fn binding(
     provider_id: &str,
     model_id: &str,
@@ -615,6 +623,16 @@ pub fn binding(
             format: Some("outputFormat"),
             no_retry: true,
         },
+        (true, Operation::Image)
+            if answers_inline_bytes_by_default(model_id)
+                && provider_id != "dimcode-api-oauth"
+                && provider_id != "aihubmix"
+                && provider_id != "zenmux" =>
+        {
+            return Err(dim_modality::AdapterError::unavailable(format!(
+                "The `{model_id}` model's image generation has no verified response contract on this provider"
+            )));
+        }
         (true, Operation::Image) if is_seedream_image_model(model_id) => {
             return Err(dim_modality::AdapterError::unavailable(format!(
                 "The `{model_id}` model's image generation needs its provider's own route"

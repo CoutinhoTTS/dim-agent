@@ -120,9 +120,12 @@ pub fn image_options(job: &Job, binding: &Binding) -> Result<ImageCallOptions, A
     // GPT Image endpoint rejects its presence, so the caller's own copy of
     // the redundant inline value is stripped with the default — the answer
     // is the same bytes. The relay never reaches here because its image
-    // binding is the openai one, which asks on its own. A gateway that
-    // ignores the field and answers `data[].url` alone stays unreadable:
-    // the upstream package has no download for it.
+    // binding is the openai one, which asks on its own. The routes this
+    // omission reaches are only the verified ones: `vendor::binding`
+    // refuses the inline-answering ids on a created provider's UUID, whose
+    // unverified gateway may ignore the field and answer `data[].url`
+    // alone — a shape the package still cannot read, because the upstream
+    // package has no download for it.
     if binding.package == crate::vendor::Package::OpenaiCompatible {
         if crate::vendor::answers_inline_bytes_by_default(&job.model.model_id) {
             options
