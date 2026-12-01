@@ -97,8 +97,9 @@ Malformed commands are `InvalidInput`; branch-input failures retain `AgentError`
 The optional `steer` candidate makes the call checked. The owner runs the
 Session's submit checks through `submitChecksFace` by name, then withdraws and
 writes the replacement in one commit, answering `input_blocked` when a check
-refuses and writing neither; an accepted candidate's reply adds `replacement`
-and `warnings` beside `status`. The face belongs to the generation of
+refuses and writing neither. Only an accepted candidate that wrote a
+replacement adds `replacement` and `warnings` beside `status`; a reply that
+wrote none, `notHeld` included, carries neither. The face belongs to the generation of
 `InputMethods` that provides the table, so a reload of the entry serves the
 checks the Session registered since, never an unloaded generation's. A caller
 that disconnects cancels nothing

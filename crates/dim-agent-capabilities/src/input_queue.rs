@@ -42,8 +42,9 @@ type WithdrawalAnswer = (Withdrawal, Option<Arc<AgentEvent>>);
 ///
 /// The withdrawal's own fields stay at the top level, as [`Withdrawal`]
 /// answers them, so a caller that reads `status` reads the same reply with or
-/// without a candidate. Only a checked Steer adds `replacement` and
-/// `warnings`; a plain withdrawal writes exactly what it wrote before the
+/// without a candidate. Only a candidate that wrote a replacement adds
+/// `replacement` and `warnings`; a plain withdrawal, and a candidate the
+/// queue did not hold, write exactly what a plain withdrawal wrote before the
 /// checks moved into the owner.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -350,6 +351,13 @@ impl InputQueue {
             }
         }
         let (withdrawal, replacement) = self.withdraw_commit(request).await?;
+        // The warnings describe the replacement this call wrote, so a reply
+        // that wrote none carries neither (A.4, Hooks A.6.2).
+        let warnings = if replacement.is_some() {
+            warnings
+        } else {
+            Vec::new()
+        };
         Ok(WithdrawalOutcome {
             withdrawal,
             replacement,

@@ -3265,6 +3265,69 @@ async fn a_plain_routed_withdrawal_answers_the_base_shape() {
     env.close().await;
 }
 
+/// A.6.2 and A.4: warnings describe the replacement the call wrote. A Steer
+/// candidate for an input the queue does not hold answers `notHeld` and
+/// carries neither the replacement nor a warning a check raised for it, while
+/// the same check's warning rides with a candidate the queue did hold.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_not_held_steer_withdrawal_carries_no_warnings() {
+    let env = Env::new().await;
+    let session = env.session().await;
+    let (old, release) = held_input(&env, &session).await;
+    env.sources.set(document(serde_json::json!({
+        "UserPromptSubmit": [command(serde_json::json!({
+            "type": "command", "onFailure": "continue", "command": "exit 1",
+        }))],
+    })));
+    let scope = env
+        .agent
+        .routed_session(session.id())
+        .expect("the Session is loaded")
+        .scope()
+        .clone();
+    let call = |input_id: String| {
+        let scope = scope.clone();
+        async move {
+            scope
+                .line_call(LineCall::new(
+                    "main",
+                    "inputQueue",
+                    "withdraw",
+                    vec![serde_json::json!({
+                        "input_id": input_id,
+                        "steer": {
+                            "user": {"content": [{"type": "text", "text": "checked replacement"}]},
+                            "mode": "steer",
+                        },
+                    })],
+                ))
+                .await
+        }
+    };
+    let not_held = call("not-held".into())
+        .await
+        .expect("the withdrawal answers")
+        .unwrap_or_default();
+    assert_eq!(
+        not_held,
+        serde_json::json!({"status": "notHeld"}),
+        "a withdrawal that wrote no replacement carries no warnings: {not_held}"
+    );
+    let held = call(old.id.clone())
+        .await
+        .expect("the withdrawal answers")
+        .unwrap_or_default();
+    assert_eq!(held["status"], "deleted", "{held}");
+    assert!(
+        held["warnings"]
+            .as_array()
+            .is_some_and(|warnings| !warnings.is_empty()),
+        "the same check's warning rides with the replacement it wrote: {held}"
+    );
+    let _ = release.send(());
+    env.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_steer_retry_runs_checks_without_reserving_the_held_input() {
     for winner in ["steer", "withdraw", "apply"] {
