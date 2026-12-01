@@ -42,6 +42,8 @@ fn select_workflow_owner() {
             while let Some(arg) = args.next() {
                 if arg == "--defaults" {
                     defaults = args.next();
+                } else if let Some(path) = arg.strip_prefix("--defaults=") {
+                    defaults = Some(path.to_string());
                 }
             }
             let configured = defaults.is_some_and(|path| {
