@@ -180,6 +180,61 @@ async fn a_parallel_step_uses_earlier_results() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn two_sessions_each_keep_the_workflow_tool() {
+    let home = home();
+    let script = script();
+    let server = start_with(home.path(), script.clone()).await;
+    let mut client = connect(&server).await;
+    let _first = create_session(&mut client, home.path()).await;
+    let second = create_session(&mut client, home.path()).await;
+    let definition = json!({
+        "schema": "dim.workflow/v1",
+        "name": "second",
+        "description": "Second",
+        "steps": [{"stage": {"id": "one", "prompt": "One"}}]
+    });
+    let _: Value = client
+        .typed(
+            "workflow.save",
+            json!({"source": "user", "document": definition}),
+        )
+        .await
+        .unwrap();
+    script.push(vec![dim_agent_types::ToolCall {
+        id: "c2".into(),
+        name: "workflow".into(),
+        input: json!({"action": "start", "name": "second", "params": {}})
+            .as_object()
+            .unwrap()
+            .clone(),
+    }]);
+    client
+        .rpc(
+            "session.submit",
+            json!({"sessionId": second, "branchId": "main", "text": "start it"}),
+        )
+        .await
+        .unwrap();
+    let run = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let runs: Value = client.typed("workflow.status", json!({})).await.unwrap();
+            if let Some(run) = runs
+                .as_array()
+                .and_then(|runs| runs.first())
+                .filter(|run| run["state"] == json!("completed"))
+            {
+                return run.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the second Session starts a run");
+    assert_eq!(run["started_by"]["kind"], json!("tool"));
+    server.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_completed_run_reports_to_its_starter() {
     let home = home();
     let server = start(home.path()).await;

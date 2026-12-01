@@ -46,23 +46,25 @@ fn select_workflow_owner() {
                     defaults = Some(path.to_string());
                 }
             }
-            let configured = defaults.is_some_and(|path| {
-                std::fs::read_to_string(path)
-                    .ok()
-                    .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-                    .is_some_and(|value| {
-                        ["plugins", "optional"].iter().any(|field| {
-                            value
-                                .get(*field)
-                                .and_then(serde_json::Value::as_object)
-                                .is_some_and(|plugins| plugins.contains_key("workflow"))
-                        })
-                    })
-            });
+            let configured = defaults.is_some_and(|path| workflow_package_configured(&path));
             if configured { "package" } else { "native" }
         }
     };
     let _ = WORKFLOW_OWNER.set(owner);
+}
+
+fn workflow_package_configured(path: &str) -> bool {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .is_some_and(|value| {
+            ["plugins", "optional"].iter().any(|field| {
+                value
+                    .get(*field)
+                    .and_then(serde_json::Value::as_object)
+                    .is_some_and(|plugins| plugins.contains_key("workflow"))
+            })
+        })
 }
 
 /// The product's native plugins, added to the App Server before assembly.
@@ -182,4 +184,20 @@ fn main() {
         return;
     }
     std::process::exit(dim_cli::run_cli());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::workflow_package_configured;
+
+    #[test]
+    fn workflow_package_selection_follows_the_defaults_file() {
+        let path =
+            std::env::temp_dir().join(format!("dim-workflow-owner-{}.json", std::process::id()));
+        std::fs::write(&path, r#"{"plugins":{"workflow":"/tmp/w"}}"#).unwrap();
+        assert!(workflow_package_configured(path.to_str().unwrap()));
+        std::fs::write(&path, r#"{"plugins":{}}"#).unwrap();
+        assert!(!workflow_package_configured(path.to_str().unwrap()));
+        let _ = std::fs::remove_file(path);
+    }
 }

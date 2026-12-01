@@ -859,6 +859,41 @@ mod tests {
     }
 
     #[test]
+    fn legacy_stage_results_survive_the_first_v3_write() {
+        let result = "\\".repeat(64 * 1024);
+        let text = json!({
+            "version": 2,
+            "runs": [{
+                "run_id": "run-a",
+                "name": "review",
+                "source": "user",
+                "definition": v1_definition(),
+                "params": {"task": "a task"},
+                "cwd": "/workspace",
+                "started_by": "management",
+                "created_at": "2026-11-30T00:00:00.000Z",
+                "ended_at": "2026-11-30T00:00:01.000Z",
+                "state": "completed",
+                "stages": [{
+                    "id": "analyze", "step": 0, "state": "completed", "result_text": result
+                }],
+                "log": [],
+                "report": {"state": "none"}
+            }]
+        })
+        .to_string();
+        let store = RunStore::decode(text.as_bytes()).unwrap();
+        assert!(store.runs[0].stages[0].legacy);
+        let encoded = store.encode().unwrap();
+        let reopened = RunStore::decode(encoded.as_bytes()).unwrap();
+        assert_eq!(reopened, store);
+        assert_eq!(
+            reopened.runs[0].stages[0].result_text.as_deref(),
+            Some(result.as_str())
+        );
+    }
+
+    #[test]
     fn unknown_versions_are_rejected() {
         for version in [1, 4] {
             let text = json!({"version": version, "runs": []}).to_string();
