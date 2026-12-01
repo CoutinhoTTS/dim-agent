@@ -2930,7 +2930,11 @@ impl CollaborationSession {
             .await;
         match written {
             Ok(_) => Ok(()),
-            Err(RouteError::NoLine { .. } | RouteError::SessionClosing(_)) if closing => Ok(()),
+            Err(
+                RouteError::NoLine { .. }
+                | RouteError::LineEnded { .. }
+                | RouteError::SessionClosing(_),
+            ) if closing => Ok(()),
             Err(RouteError::Owner { .. }) if closing => Ok(()),
             Err(error) => Err(AgentError::from(error)),
         }

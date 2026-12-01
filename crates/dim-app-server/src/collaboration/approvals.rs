@@ -715,7 +715,11 @@ impl CollaborationSession {
         {
             Ok(reply) => serde_json::from_value(reply.unwrap_or_default())
                 .map_err(|error| RpcError::app(-32603, "approval", error.to_string()))?,
-            Err(RouteError::NoLine { .. } | RouteError::SessionClosing(_)) => {
+            Err(
+                RouteError::NoLine { .. }
+                | RouteError::LineEnded { .. }
+                | RouteError::SessionClosing(_),
+            ) => {
                 return Ok(MemberApprovalDetail::Ended);
             }
             Err(error) => return Err(error.into()),
