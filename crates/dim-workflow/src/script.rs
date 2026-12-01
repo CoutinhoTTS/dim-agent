@@ -123,8 +123,12 @@ pub(crate) async fn execute(
         Ok(input) => input,
         Err(error) => return outcome(RunState::Failed, &error.to_string()),
     };
+    let run_deadline = engine::run_deadline(&run, max_run_ms);
     let permit = tokio::select! {
         _ = token.cancelled() => return outcome(RunState::Stopped, "stopped"),
+        _ = tokio::time::sleep_until(tokio::time::Instant::from_std(run_deadline)) => {
+            return outcome(RunState::Failed, "limit_exceeded: max_run_ms");
+        }
         permit = shared.script_memory.clone().acquire_owned() => match permit {
             Ok(permit) => permit,
             Err(_) => return outcome(RunState::Failed, "service_unavailable"),

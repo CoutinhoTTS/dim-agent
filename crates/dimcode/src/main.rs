@@ -30,41 +30,74 @@ const fn present(value: Option<&'static str>) -> Option<&'static str> {
 
 static WORKFLOW_OWNER: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
 
-/// Chooses one Workflow owner before assembly: an explicit environment
-/// override, otherwise a configured `workflow` package, otherwise native.
-fn select_workflow_owner() {
-    let owner = match std::env::var("DIM_WORKFLOW_OWNER").as_deref() {
-        Ok("package") => "package",
-        Ok("native") => "native",
-        _ => {
-            let mut args = std::env::args().skip(1);
-            let mut defaults = None;
-            while let Some(arg) = args.next() {
-                if arg == "--defaults" {
-                    defaults = args.next();
-                } else if let Some(path) = arg.strip_prefix("--defaults=") {
-                    defaults = Some(path.to_string());
-                }
-            }
-            let configured = defaults.is_some_and(|path| workflow_package_configured(&path));
-            if configured { "package" } else { "native" }
-        }
-    };
-    let _ = WORKFLOW_OWNER.set(owner);
+/// The startup inputs that decide whether a package row loads: the plugin
+/// home PluginManager reads and its optional defaults file.
+#[derive(Default)]
+struct WorkflowSelection {
+    home: Option<std::path::PathBuf>,
+    defaults: Option<std::path::PathBuf>,
 }
 
-fn workflow_package_configured(path: &str) -> bool {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-        .is_some_and(|value| {
-            ["plugins", "optional"].iter().any(|field| {
-                value
-                    .get(*field)
-                    .and_then(serde_json::Value::as_object)
-                    .is_some_and(|plugins| plugins.contains_key("workflow"))
-            })
-        })
+impl WorkflowSelection {
+    fn from_args(args: impl IntoIterator<Item = String>) -> Self {
+        let mut selection = Self::default();
+        let mut args = args.into_iter();
+        while let Some(arg) = args.next() {
+            if arg == "--defaults" {
+                selection.defaults = args.next().map(Into::into);
+            } else if let Some(path) = arg.strip_prefix("--defaults=") {
+                selection.defaults = Some(path.into());
+            } else if arg == "--product-home" {
+                selection.home = args.next().map(Into::into);
+            } else if arg == "--home" {
+                selection
+                    .home
+                    .get_or_insert_with(|| args.next().unwrap_or_default().into());
+            }
+        }
+        selection
+    }
+}
+
+/// Chooses one Workflow owner before assembly: an explicit environment
+/// override, otherwise a `workflow` package row that PluginManager would
+/// load, otherwise native.
+fn select_workflow_owner() -> Result<(), String> {
+    let override_ = match std::env::var("DIM_WORKFLOW_OWNER") {
+        Ok(value) => Some(value),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err("DIM_WORKFLOW_OWNER must be valid UTF-8".into());
+        }
+    };
+    let selection = WorkflowSelection::from_args(std::env::args().skip(1));
+    let owner = workflow_owner(override_.as_deref(), &selection)?;
+    let _ = WORKFLOW_OWNER.set(owner);
+    Ok(())
+}
+
+fn workflow_owner(
+    override_: Option<&str>,
+    selection: &WorkflowSelection,
+) -> Result<&'static str, String> {
+    match override_ {
+        Some("package") => Ok("package"),
+        Some("native") => Ok("native"),
+        Some(other) => Err(format!(
+            "DIM_WORKFLOW_OWNER must be \"package\" or \"native\", got {other:?}"
+        )),
+        None => {
+            let Some(home) = &selection.home else {
+                return Ok("native");
+            };
+            let package = dim_app_server::plugin_manager::package_row_loads(
+                home,
+                selection.defaults.as_deref(),
+                "workflow",
+            )?;
+            Ok(if package { "package" } else { "native" })
+        }
+    }
 }
 
 /// The product's native plugins, added to the App Server before assembly.
@@ -165,7 +198,10 @@ fn main() {
         return;
     }
     if std::env::args().nth(1).as_deref() == Some("app-server") {
-        select_workflow_owner();
+        if let Err(error) = select_workflow_owner() {
+            eprintln!("Error: {error}");
+            std::process::exit(1);
+        }
         let provider = CLIENT_IDS.map(|(cn, global)| {
             dim_oauth::row(dim_oauth::ClientIds {
                 cn: cn.into(),
@@ -188,16 +224,115 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::workflow_package_configured;
+    use super::{WorkflowSelection, workflow_owner};
+    use std::path::{Path, PathBuf};
+
+    fn package(dir: &Path) -> PathBuf {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("index.mjs"), "export {};").unwrap();
+        std::fs::write(
+            dir.join("dim-plugin.json"),
+            r#"{"name":"@dimcode/workflow","version":"1.0.0","code":{"entry":"index.mjs"}}"#,
+        )
+        .unwrap();
+        std::fs::canonicalize(dir).unwrap()
+    }
 
     #[test]
-    fn workflow_package_selection_follows_the_defaults_file() {
-        let path =
-            std::env::temp_dir().join(format!("dim-workflow-owner-{}.json", std::process::id()));
-        std::fs::write(&path, r#"{"plugins":{"workflow":"/tmp/w"}}"#).unwrap();
-        assert!(workflow_package_configured(path.to_str().unwrap()));
-        std::fs::write(&path, r#"{"plugins":{}}"#).unwrap();
-        assert!(!workflow_package_configured(path.to_str().unwrap()));
-        let _ = std::fs::remove_file(path);
+    fn workflow_owner_follows_resolved_plugin_rows() {
+        let home = tempfile::tempdir().unwrap();
+        let package = package(&home.path().join("package"));
+        let defaults = home.path().join("defaults.json");
+        let selection = WorkflowSelection {
+            home: Some(home.path().to_owned()),
+            defaults: Some(defaults.clone()),
+        };
+        std::fs::write(
+            &defaults,
+            serde_json::json!({"plugins": {"workflow": package}}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(workflow_owner(None, &selection).unwrap(), "package");
+
+        std::fs::write(
+            &defaults,
+            serde_json::json!({"optional": {"workflow": package}}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(workflow_owner(None, &selection).unwrap(), "native");
+
+        std::fs::write(
+            home.path().join("plugins.json"),
+            serde_json::json!({
+                "version": 3,
+                "installed": [{
+                    "id": "workflow-1",
+                    "name": "workflow",
+                    "source": {"optional": "workflow"},
+                    "dir": package,
+                    "kinds": ["code"],
+                    "version": "1.0.0"
+                }],
+                "names": {"workflow": {"use": "workflow-1"}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(workflow_owner(None, &selection).unwrap(), "package");
+
+        std::fs::write(
+            home.path().join("plugins.json"),
+            serde_json::json!({
+                "version": 2,
+                "installed": [{
+                    "id": "workflow-1",
+                    "name": "workflow",
+                    "source": {"path": package},
+                    "dir": package,
+                    "kinds": ["code"]
+                }],
+                "names": {"workflow": {"use": "workflow-1"}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(workflow_owner(None, &selection).unwrap(), "package");
+        let installed = WorkflowSelection {
+            home: Some(home.path().to_owned()),
+            defaults: None,
+        };
+        assert_eq!(workflow_owner(None, &installed).unwrap(), "package");
+
+        std::fs::write(
+            home.path().join("plugins.json"),
+            serde_json::json!({
+                "version": 2,
+                "installed": [{
+                    "id": "workflow-1",
+                    "name": "workflow",
+                    "source": {"path": package},
+                    "dir": package,
+                    "kinds": ["code"]
+                }],
+                "names": {"workflow": {"use": "workflow-1", "off": true}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(workflow_owner(None, &selection).unwrap(), "native");
+
+        assert_eq!(
+            workflow_owner(Some("package"), &selection).unwrap(),
+            "package"
+        );
+        assert_eq!(
+            workflow_owner(Some("native"), &selection).unwrap(),
+            "native"
+        );
+        assert!(workflow_owner(Some("typo"), &selection).is_err());
+        assert_eq!(
+            workflow_owner(None, &WorkflowSelection::default()).unwrap(),
+            "native"
+        );
     }
 }

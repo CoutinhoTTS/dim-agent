@@ -1804,7 +1804,6 @@ fn workflow_commands_write_and_enable_against_the_real_owner() {
         .expect("node on PATH");
     let log = fs::File::create(home.0.join("daemon.log")).unwrap();
     let mut daemon = Command::new(&binary)
-        .env("DIM_WORKFLOW_OWNER", "package")
         .arg("--unix")
         .arg(&socket)
         .arg("--no-ws")

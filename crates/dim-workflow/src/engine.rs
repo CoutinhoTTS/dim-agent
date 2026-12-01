@@ -1070,23 +1070,18 @@ pub(crate) async fn execute(
                 Ok(None) => {}
                 Err(error) if reloading(&error.code) => {}
                 Err(error) => {
-                    let written = delivered_id.lock().expect("delivery id").take();
-                    if let Some(input_id) = written {
-                        record_input_event(shared, run_id, stage_id, input_id).await;
-                        if error.code == "cancelled" {
-                            defer_stage_to_settlement(
-                                shared,
-                                run_id,
-                                stage_id,
-                                &session_id,
-                                &submission_id,
-                                &delivered_id,
-                                "reloading",
-                            )
-                            .await;
-                            return;
-                        }
-                        fail_stage(shared, run_id, stage_id, &error.code).await;
+                    let written = delivered_id.lock().expect("delivery id").is_some();
+                    if written {
+                        defer_stage_to_settlement(
+                            shared,
+                            run_id,
+                            stage_id,
+                            &session_id,
+                            &submission_id,
+                            &delivered_id,
+                            &error.code,
+                        )
+                        .await;
                         return;
                     }
                     if error.code == "cancelled" {
@@ -1122,9 +1117,27 @@ pub(crate) async fn execute(
             || std::time::Instant::now() >= run_deadline
             || std::time::Instant::now() >= deadline
         {
-            let written = delivered_id.lock().expect("delivery id").take();
-            if let Some(input_id) = written {
-                record_input_event(shared, run_id, stage_id, input_id).await;
+            let written = delivered_id.lock().expect("delivery id").is_some();
+            if written {
+                let code = if cancel.is_cancelled() {
+                    "reloading"
+                } else if shared.paused() {
+                    "service_unavailable"
+                } else if std::time::Instant::now() >= run_deadline {
+                    "limit_exceeded: max_run_ms"
+                } else {
+                    "limit_exceeded: max_stage_ms"
+                };
+                defer_stage_to_settlement(
+                    shared,
+                    run_id,
+                    stage_id,
+                    &session_id,
+                    &submission_id,
+                    &delivered_id,
+                    code,
+                )
+                .await;
                 return;
             }
         }
@@ -1147,7 +1160,26 @@ pub(crate) async fn execute(
             }
             Err(error) if publication_unknown(&error.code) || reloading(&error.code) => {
                 if cancel.is_cancelled() || shared.paused() {
-                    set_stopped(shared, run_id, stage_id).await;
+                    if delivered_id.lock().expect("delivery id").is_some() {
+                        defer_stage_to_settlement(
+                            shared,
+                            run_id,
+                            stage_id,
+                            &session_id,
+                            &submission_id,
+                            &delivered_id,
+                            if cancel.is_cancelled() {
+                                "reloading"
+                            } else {
+                                "service_unavailable"
+                            },
+                        )
+                        .await;
+                    } else if cancel.is_cancelled() {
+                        set_stopped(shared, run_id, stage_id).await;
+                    } else {
+                        set_lost(shared, run_id, stage_id).await;
+                    }
                     return;
                 }
                 if std::time::Instant::now() >= run_deadline {
@@ -1171,23 +1203,18 @@ pub(crate) async fn execute(
                     Ok(None) => {}
                     Err(error) if reloading(&error.code) => {}
                     Err(error) => {
-                        let written = delivered_id.lock().expect("delivery id").take();
-                        if let Some(input_id) = written {
-                            record_input_event(shared, run_id, stage_id, input_id).await;
-                            if error.code == "cancelled" {
-                                defer_stage_to_settlement(
-                                    shared,
-                                    run_id,
-                                    stage_id,
-                                    &session_id,
-                                    &submission_id,
-                                    &delivered_id,
-                                    "reloading",
-                                )
-                                .await;
-                                return;
-                            }
-                            fail_stage(shared, run_id, stage_id, &error.code).await;
+                        let written = delivered_id.lock().expect("delivery id").is_some();
+                        if written {
+                            defer_stage_to_settlement(
+                                shared,
+                                run_id,
+                                stage_id,
+                                &session_id,
+                                &submission_id,
+                                &delivered_id,
+                                &error.code,
+                            )
+                            .await;
                             return;
                         }
                         if error.code == "cancelled" {
@@ -1248,9 +1275,18 @@ pub(crate) async fn execute(
                 sleep(POLL).await;
             }
             Err(error) => {
-                let written = delivered_id.lock().expect("delivery id").take();
-                if let Some(input_id) = written {
-                    record_input_event(shared, run_id, stage_id, input_id).await;
+                let written = delivered_id.lock().expect("delivery id").is_some();
+                if written {
+                    defer_stage_to_settlement(
+                        shared,
+                        run_id,
+                        stage_id,
+                        &session_id,
+                        &submission_id,
+                        &delivered_id,
+                        &error.code,
+                    )
+                    .await;
                     return;
                 }
                 fail_stage(shared, run_id, stage_id, &error.code).await;
@@ -1515,6 +1551,10 @@ fn floor_boundary(text: &str, mut end: usize) -> usize {
     end
 }
 
+/// Leaves a stage for settlement after delivery became uncertain or the run
+/// stopped. The short lookup covers a write whose acknowledgment raced the
+/// stop: the input may already be committed even though its id was not
+/// recorded, and settlement can then withdraw it instead of losing it.
 async fn defer_stage_to_settlement(
     shared: &Shared,
     run_id: &str,
@@ -2036,7 +2076,7 @@ fn publication_unknown(code: &str) -> bool {
     matches!(code, "publication_unknown" | "PublicationUnknown")
 }
 
-fn run_deadline(run: &Run, max_run_ms: u64) -> std::time::Instant {
+pub(crate) fn run_deadline(run: &Run, max_run_ms: u64) -> std::time::Instant {
     let elapsed = run
         .created_at
         .parse::<jiff::Timestamp>()
@@ -2106,7 +2146,7 @@ pub async fn stop(
 ) -> Result<Run, WorkflowError> {
     let id = run_id.to_string();
     let caller_owned = caller.cloned();
-    let active = update_store(shared, move |store| {
+    let active = match update_store(shared, move |store| {
         if let Some(caller) = &caller_owned {
             let _ = need(store, &id, Some(caller))?;
         }
@@ -2127,7 +2167,14 @@ pub async fn stop(
         }
         Ok(true)
     })
-    .await?;
+    .await
+    {
+        Ok(active) => active,
+        Err(error) => {
+            shared.cancel_run(run_id);
+            return Err(error);
+        }
+    };
     if active {
         shared.cancel_run(run_id);
         for _ in 0..300 {

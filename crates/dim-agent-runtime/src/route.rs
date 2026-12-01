@@ -245,6 +245,12 @@ pub struct SessionScope {
     instance: rutis::host::InstanceId,
 }
 
+impl Drop for SessionScope {
+    fn drop(&mut self) {
+        crate::scope::unregister_session_scope(self.instance);
+    }
+}
+
 impl SessionScope {
     /// The scope of the Session `session` is publishing.
     pub(crate) fn new(

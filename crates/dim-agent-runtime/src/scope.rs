@@ -198,6 +198,13 @@ impl SessionScope {
     }
 }
 
+/// Removes the registry entry of a dropped Session scope.
+pub(crate) fn unregister_session_scope(instance: InstanceId) {
+    if let Some(scopes) = SCOPES.get() {
+        scopes.lock().expect("session scopes").remove(&instance);
+    }
+}
+
 /// Identity of one branch subtree nested in its Session subtree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct BranchScope {

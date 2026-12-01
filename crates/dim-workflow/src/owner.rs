@@ -12,9 +12,7 @@ use crate::store::{CHANGE_TOKEN_FILE, ReportTo, Run, RunStore, STORE_FILE, Start
 use dim_agent_capabilities::methods::{
     Handler, Interruption, MethodCall, MethodDecl, RpcError, params,
 };
-use dim_agent_runtime::{
-    AgentBuilder, Names, PartRegistry, PartScope, PublicService, names::register,
-};
+use dim_agent_runtime::{AgentBuilder, Names, PartRegistry, PartScope, PublicService};
 use dim_agent_types::{PermissionPolicy, PermissionPreset};
 use dim_app_server::ProcessActivity;
 use dim_app_server::methods::ManagementMethods;
@@ -534,7 +532,9 @@ impl DynPlugin for WorkflowPlugin {
 }
 
 pub fn install(builder: &mut AgentBuilder) {
-    register::<WorkflowRuns>(builder.catalog_mut(), None);
+    builder
+        .catalog_mut()
+        .register_shared(dim_agent_runtime::names::name_of::<WorkflowRuns>());
     builder.plugin(|names| Ok(Box::new(WorkflowPlugin::new(names)?)));
 }
 
