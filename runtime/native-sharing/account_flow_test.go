@@ -10,7 +10,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"io"
 	"math/big"
 	"net"
 	"net/http"
@@ -35,6 +34,7 @@ func TestControllerInvitationUsesBrowserOnceAndRejectsAccountChanges(t *testing.
 	}
 	var issuer, redirect, nonce, challenge string
 	var exchanges, refreshes, claims atomic.Int32
+	var failRefresh atomic.Bool
 	var subject atomic.Value
 	subject.Store("alice")
 	mux := http.NewServeMux()
@@ -65,6 +65,10 @@ func TestControllerInvitationUsesBrowserOnceAndRejectsAccountChanges(t *testing.
 		}
 		reply := map[string]any{"access_token": "scoped-access", "refresh_token": "rotated", "token_type": "Bearer", "expires_in": 3600, "scope": "openid profile email fixture.read fixture.connect"}
 		if r.Form.Get("grant_type") == "refresh_token" {
+			if failRefresh.Load() {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
 			if r.Form.Get("refresh_token") != "rotated" {
 				t.Error("wrong refresh")
 			}
@@ -184,6 +188,11 @@ func TestControllerInvitationUsesBrowserOnceAndRejectsAccountChanges(t *testing.
 	if err := writeJSON(path, saved, replaceDurably); err != nil {
 		t.Fatal(err)
 	}
+	failRefresh.Store(true)
+	if _, err := controllerOperation(ctx, dir, listSetup, current, open); !temporaryAccountError(err) {
+		t.Fatal("a temporary token endpoint outage must keep the controller grant retryable")
+	}
+	failRefresh.Store(false)
 	if _, err := controllerOperation(ctx, dir, setup, current, open); err != nil {
 		t.Fatal(err)
 	}
@@ -312,7 +321,8 @@ func TestHostSettingsOwnConsentAndDeviceGrantsAcrossSwitches(t *testing.T) {
 	}
 	var issuer string
 	var grants, requests, refreshes atomic.Int32
-	var rejectCached, logoutDuringList, loggedOut atomic.Bool
+	var rejectCached, logoutDuringList, logoutAfterInvite, loggedOut atomic.Bool
+	var invitations atomic.Int32
 	host, err := deviceExchangeKey(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -364,6 +374,10 @@ func TestHostSettingsOwnConsentAndDeviceGrantsAcrossSwitches(t *testing.T) {
 		respond(w, map[string]any{"authorizedClients": clients})
 	})
 	mux.HandleFunc("POST /v1/remote/devices/fixture/pair-intents", func(w http.ResponseWriter, _ *http.Request) {
+		invitations.Add(1)
+		if logoutAfterInvite.Load() {
+			loggedOut.Store(true)
+		}
 		respond(w, map[string]any{"pairIntent": accountInvitation{DeviceID: "fixture", PairCode: "test-code", QRPayload: "test-qr", ExpiresAt: time.Now().Add(time.Minute)}})
 	})
 	mux.HandleFunc("DELETE /v1/remote/devices/fixture/authorized-clients/b", func(w http.ResponseWriter, _ *http.Request) {
@@ -390,7 +404,7 @@ func TestHostSettingsOwnConsentAndDeviceGrantsAcrossSwitches(t *testing.T) {
 	}
 	action := func(args ...string) hostView {
 		t.Helper()
-		v, err := hostSession(t.Context(), dir, args, nil, io.Discard, owner)
+		v, err := hostSession(t.Context(), dir, args, nil, nil, owner)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -409,6 +423,22 @@ func TestHostSettingsOwnConsentAndDeviceGrantsAcrossSwitches(t *testing.T) {
 	if v := action("invite", login.Owner); v.Invitation == nil || len(v.Devices) != 2 || v.Devices[1].Label != "Desk-2" {
 		t.Fatal("invitation or duplicate device labels missing")
 	}
+	logoutDuringList.Store(true)
+	for _, args := range [][]string{{"invite", login.Owner}, {"revoke", login.Owner, "b", "two"}} {
+		loggedOut.Store(false)
+		v, err := hostSession(t.Context(), dir, args, nil, nil, owner)
+		if err == nil || v.Invitation != nil || len(v.Devices) != 0 || invitations.Load() != 1 || len(clients) != 2 {
+			t.Fatal("a device management operation crossed a login change")
+		}
+	}
+	logoutDuringList.Store(false)
+	loggedOut.Store(false)
+	logoutAfterInvite.Store(true)
+	if v, err := hostSession(t.Context(), dir, []string{"invite", login.Owner}, nil, nil, owner); err == nil || v.Invitation != nil || invitations.Load() != 2 {
+		t.Fatal("an invitation result escaped its initiating login")
+	}
+	logoutAfterInvite.Store(false)
+	loggedOut.Store(false)
 	if v := action("disable", login.Owner); v.Enabled || !v.Authorized || len(action("devices", login.Owner).Devices) != 2 {
 		t.Fatal("disabling access lost grants")
 	}
@@ -417,11 +447,11 @@ func TestHostSettingsOwnConsentAndDeviceGrantsAcrossSwitches(t *testing.T) {
 	}
 	before := requests.Load()
 	var out bytes.Buffer
-	_, err = hostSession(t.Context(), dir, []string{"host-credential"}, &accountOperation{ComputerID: "fixture", Ticket: &accountTicket{}}, &out, owner)
+	_, err = hostSession(t.Context(), dir, []string{"host-credential"}, &accountOperation{ComputerID: "fixture", Ticket: &accountTicket{}}, func(grant rcp.Credentials) error { return json.NewEncoder(&out).Encode(grant) }, owner)
 	if err == nil || out.Len() != 0 || requests.Load() != before {
 		t.Fatal("issued or requested a credential while paused")
 	}
-	if _, err = hostSession(t.Context(), dir, []string{"revoke", login.Owner, "b", "old-generation"}, nil, io.Discard, owner); err == nil {
+	if _, err = hostSession(t.Context(), dir, []string{"revoke", login.Owner, "b", "old-generation"}, nil, nil, owner); err == nil {
 		t.Fatal("revoked a replacement authorization")
 	}
 	if v := action("revoke", login.Owner, "b", "two"); len(v.Devices) != 1 || v.Devices[0].ID != "a" {
@@ -439,7 +469,7 @@ func TestHostSettingsOwnConsentAndDeviceGrantsAcrossSwitches(t *testing.T) {
 	issue := func(allowed bool) {
 		t.Helper()
 		var pipe bytes.Buffer
-		_, err := hostSession(t.Context(), dir, []string{"host-credential"}, &op, &pipe, owner)
+		_, err := hostSession(t.Context(), dir, []string{"host-credential"}, &op, func(grant rcp.Credentials) error { return json.NewEncoder(&pipe).Encode(grant) }, owner)
 		if !allowed {
 			if err == nil || pipe.Len() != 0 {
 				t.Fatal("released a credential after logout")

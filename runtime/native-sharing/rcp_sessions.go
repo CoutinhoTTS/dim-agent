@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/http"
 	"os"
 	"path/filepath"
 
@@ -56,18 +55,31 @@ var rcpSessionRow = rutis.Define(rutis.Plugin[rcpTerminalConfig]{
 	},
 })
 
-func (s *rcpSessions) Open(_ context.Context, far tcp.Far, options struct {
+func (s *rcpSessions) Open(ctx context.Context, far tcp.Far, options struct {
 	MaxMessage int `json:"maxMessage"`
 }) (tcp.Near, error) {
 	if options.MaxMessage <= 0 {
 		return tcp.Near{}, errors.New("missing negotiated RCP message limit")
 	}
-	near, err := s.terminal.open(far, min(options.MaxMessage, maxFrame), true)
-	if err == nil && s.ticketFile != "" {
+	if s.ticketFile == "" {
+		return s.terminal.open(far, min(options.MaxMessage, maxFrame), true)
+	}
+	var near tcp.Near
+	var ticket accountTicket
+	if err := load(s.ticketFile, &ticket); err != nil {
+		return near, err
+	}
+	err := hostTicket(ctx, s.terminal.config.SettingsDir, ticket, func(rcp.Credentials) error {
+		var err error
+		near, err = s.terminal.open(far, min(options.MaxMessage, maxFrame), true)
+		if err != nil {
+			return err
+		}
 		if err = os.WriteFile(filepath.Join(filepath.Dir(s.ticketFile), "attached"), nil, 0600); err != nil {
 			near.End(s.terminal.row, tcp.CloseReason{Kind: "done"})
 		}
-	}
+		return err
+	})
 	return near, err
 }
 
@@ -79,11 +91,11 @@ func (c *accountCredentials) Acquire(ctx context.Context, _ string) (rcp.Credent
 		if err := load(cfg.TicketFile, &ticket); err != nil {
 			return empty, err
 		}
-		v, err := hostTicket(ctx, cfg.AccountDir, ticket)
+		err := hostTicket(ctx, cfg.AccountDir, ticket, func(grant rcp.Credentials) error { empty = grant; return nil })
 		if err != nil {
 			return empty, providerError(err)
 		}
-		return *v.grant, nil
+		return empty, nil
 	}
 	reply, err := savedController(ctx, cfg.AccountDir, "client-credential", cfg.ComputerID, cfg.Generation, cfg.Identity)
 	if err != nil {
@@ -93,16 +105,16 @@ func (c *accountCredentials) Acquire(ctx context.Context, _ string) (rcp.Credent
 }
 
 func providerError(err error) error {
-	var refused managerRefusal
-	if errors.Is(err, errManagerUnavailable) || errors.As(err, &refused) && (refused.status >= 500 || refused.status == http.StatusTooManyRequests || refused.status == http.StatusConflict) {
+	if temporaryAccountError(err) {
 		return rcp.ErrProviderUnavailable
 	}
 	return errors.New("device authorization refused")
 }
 
-func hostTicket(ctx context.Context, dir string, ticket accountTicket) (hostView, error) {
+func hostTicket(ctx context.Context, dir string, ticket accountTicket, deliver func(rcp.Credentials) error) error {
 	op := accountOperation{ComputerID: ticket.ComputerID, AuthorizedClientID: ticket.AuthorizedClientID, Generation: ticket.Generation, Ticket: &ticket}
-	return hostSession(ctx, dir, []string{"host-credential"}, &op, nil, readHostLogin)
+	_, err := hostSession(ctx, dir, []string{"host-credential"}, &op, deliver, readHostLogin)
+	return err
 }
 
 func savedController(ctx context.Context, dir, action, id, generation, identity string) (controllerReply, error) {
@@ -112,7 +124,10 @@ func savedController(ctx context.Context, dir, action, id, generation, identity 
 	}
 	current := func() (accountPrincipal, error) {
 		login, err := readHostLogin(ctx, dir, delegationRequest{})
-		if err != nil || !sameController(login, st.Account) {
+		if err != nil {
+			return accountPrincipal{}, err
+		}
+		if !sameController(login, st.Account) {
 			return accountPrincipal{}, errors.New("the signed-in Dim account changed")
 		}
 		return st.Account, nil

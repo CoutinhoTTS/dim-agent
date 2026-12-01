@@ -263,3 +263,57 @@ fn switching_accounts_closes_the_previous_device_confirmation() {
     assert_eq!(panel.list.selected_id().as_deref(), Some("rcp"));
     assert!(!drawn(&panel, 80).contains("Previous device"));
 }
+
+#[test]
+fn account_invitation_remains_visible_after_viewing_other_authorizations() {
+    let mut panel = RemoteAccess::fixture(status());
+    panel.account = Some(Account {
+        enabled: true,
+        ..Default::default()
+    });
+    panel.route(
+        Page::Invite(
+            Invitation {
+                pair_code: "current-invite".into(),
+                expires_at: jiff::Timestamp::MAX,
+                qr_payload: String::new(),
+            },
+            false,
+        ),
+        Some("devices"),
+    );
+    panel.devices.push(Device {
+        id: "other".into(),
+        label: "Earlier invite".into(),
+        generation: "previous".into(),
+    });
+    panel.pick("devices");
+    assert!(drawn(&panel, 80).contains("Earlier invite"));
+    panel.back();
+    assert!(drawn(&panel, 80).contains("current-invite"));
+}
+
+#[test]
+fn adding_a_device_uses_the_available_method() {
+    let home = tempfile::tempdir().unwrap();
+    let mut panel = RemoteAccess::fixture(status());
+    panel.home = home.path().into();
+    panel.pick("add");
+    assert!(
+        panel
+            .native_pending
+            .as_ref()
+            .is_some_and(|(_, writing)| *writing)
+    );
+    let mut panel = RemoteAccess::empty(home.path().into(), Page::Home);
+    panel.account = Some(Account {
+        owner: Some("current".into()),
+        enabled: true,
+        ..Default::default()
+    });
+    panel.pick("add");
+    assert!(matches!(
+        panel.account_pending,
+        Some((_, HostAction::Invite))
+    ));
+}

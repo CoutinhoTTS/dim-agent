@@ -22,6 +22,7 @@ import (
 )
 
 type accountFixture struct {
+	root    string
 	mu      sync.Mutex
 	control *websocket.Conn
 	results map[string]chan bool
@@ -131,7 +132,7 @@ func (f *accountFixture) manager() http.Handler {
 			w.WriteHeader(403)
 			return
 		}
-		ticket := accountTicket{ID: rand.Text(), ComputerID: f.host.ID, AccountID: "fixture", AuthorizedClientID: c.ID, Generation: c.Generation, ClientDeviceID: c.ClientDeviceID, HostKey: f.host.HostKey, ClientKey: req.ClientPublicKey, ExpiresAt: time.Now().Add(time.Minute), Relay: f.relay}
+		ticket := accountTicket{ID: rand.Text(), ComputerID: f.host.ID, AccountID: "fixture", AuthorizedClientID: c.ID, Generation: c.Generation, ClientDeviceID: c.ClientDeviceID, HostKey: f.host.HostKey, ClientKey: req.ClientPublicKey, ExpiresAt: time.Now().Add(8 * time.Second), Relay: f.relay}
 		done := make(chan bool, 1)
 		f.results[ticket.ID] = done
 		var sent bool
@@ -154,10 +155,18 @@ func (f *accountFixture) manager() http.Handler {
 		}
 		w.WriteHeader(http.StatusConflict)
 	})
-	return mux
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/v1/remote/devices") {
+			if _, err := os.Stat(filepath.Join(f.root, "manager-outage")); err == nil {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+		}
+		mux.ServeHTTP(w, r)
+	})
 }
 
-func pairedRelay() *httptest.Server {
+func pairedRelay(root string) *httptest.Server {
 	var mu sync.Mutex
 	slots := make(map[string]chan *websocket.Conn)
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -188,6 +197,18 @@ func pairedRelay() *httptest.Server {
 			return
 		}
 		defer peer.Close()
+		if os.Rename(filepath.Join(root, "pause-next"), filepath.Join(root, "pair-paused")) == nil {
+			end := time.Now().Add(8 * time.Second)
+			for {
+				if _, err := os.Stat(filepath.Join(root, "resume-pair")); err == nil {
+					break
+				}
+				if time.Now().After(end) {
+					return
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+		}
 		forward := func(from, to *websocket.Conn) {
 			for {
 				kind, b, err := from.ReadMessage()
@@ -238,14 +259,14 @@ func TestAccountDeviceLifecycle(t *testing.T) {
 		}
 	}
 	die(os.WriteFile(filepath.Join(bin, "dimcode"), []byte("#!/bin/sh\nif [ \"$1\" = sharing-account-owner ]; then cat \"$2/fixture-login.json\"; else exec \"$(dirname \"$0\")/dim-ui\" \"$@\"; fi\n"), 0700))
-	relay := pairedRelay()
+	relay := pairedRelay(root)
 	defer relay.Close()
-	f := accountFixture{clients: map[string]accountDevice{}, results: map[string]chan bool{}, relay: "ws" + strings.TrimPrefix(relay.URL, "http")}
+	f := accountFixture{root: root, clients: map[string]accountDevice{}, results: map[string]chan bool{}, relay: "ws" + strings.TrimPrefix(relay.URL, "http")}
 	manager := httptest.NewServer(f.manager())
 	defer manager.Close()
 	login := hostLogin{Owner: "fixture/1", Display: "Fixture", Available: true, Issuer: manager.URL, Manager: manager.URL, Subject: "fixture", Host: &hostClient{"fixture", []string{"openid"}}}
 	token := oauth2.Token{AccessToken: "local-test", TokenType: "Bearer", RefreshToken: "local-test", Expiry: time.Now().Add(time.Hour)}
-	for _, name := range []string{"host", "first", "second"} {
+	for _, name := range []string{"host", "first", "second", "third"} {
 		h := filepath.Join(root, name)
 		dir := filepath.Join(h, "rust", "sharing")
 		die(os.MkdirAll(dir, 0700))

@@ -22,6 +22,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/arcships/rutis-network/link/rcp"
 	"github.com/gofrs/flock"
 )
 
@@ -97,7 +98,7 @@ func accountControl(ctx context.Context, dir string, input io.Reader, output io.
 	if op.Action != "host-credential" || op.Ticket == nil {
 		return errors.New("expected a host connection ticket")
 	}
-	_, err := hostSession(ctx, dir, []string{op.Action}, &op, output, readHostLogin)
+	_, err := hostSession(ctx, dir, []string{op.Action}, &op, func(grant rcp.Credentials) error { return json.NewEncoder(output).Encode(grant) }, readHostLogin)
 	return err
 }
 

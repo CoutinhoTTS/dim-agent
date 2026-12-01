@@ -90,9 +90,9 @@ func mountRCP(ctx, startup context.Context, dir string, cfg rcpTerminalConfig) (
 }
 
 type accountPeer struct {
-	link                              *linkHost
-	generation, clientID, ticket, dir string
-	expires                           time.Time
+	link                                               *linkHost
+	owner, computer, generation, clientID, ticket, dir string
+	expires                                            time.Time
 }
 
 func (p accountPeer) close() { p.link.close(); os.RemoveAll(p.dir) }
@@ -109,7 +109,21 @@ func connectAccount(parent context.Context, dir, id, pin string, args []string, 
 	}
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
-	reply, err := savedController(ctx, dir, "target", id, "", pin)
+	startup, finish := context.WithTimeout(ctx, connectTimeout)
+	defer finish()
+	var reply controllerReply
+	var err error
+	for delay := 250 * time.Millisecond; ; delay = min(2*delay, 2*time.Second) {
+		reply, err = savedController(startup, dir, "target", id, "", pin)
+		if !temporaryAccountError(err) {
+			break
+		}
+		select {
+		case <-startup.Done():
+			return errAccountUnavailable
+		case <-time.After(delay):
+		}
+	}
 	if err != nil {
 		return err
 	}
@@ -120,13 +134,14 @@ func connectAccount(parent context.Context, dir, id, pin string, args []string, 
 	}
 	defer os.RemoveAll(tmp)
 	cfg := rcpTerminalConfig{Role: "client", AccountDir: dir, ComputerID: id, Generation: target.Generation, Identity: installationID(target.Host.HostKey), Endpoint: ep, Ready: filepath.Join(tmp, "ready")}
-	link, err := mountRCP(ctx, ctx, tmp, cfg)
+	link, err := mountRCP(ctx, startup, tmp, cfg)
 	if err != nil {
 		return err
 	}
 	defer link.close()
 	go func() {
-		tick := time.NewTicker(2 * time.Second)
+		lastOK := time.Now()
+		tick := time.NewTicker(accountPoll)
 		defer tick.Stop()
 		for {
 			select {
@@ -136,16 +151,20 @@ func connectAccount(parent context.Context, dir, id, pin string, args []string, 
 				return
 			case <-tick.C:
 			}
-			live, err := savedController(ctx, dir, "target", id, target.Generation, cfg.Identity)
+			check, end := context.WithTimeout(ctx, accountCheckTimeout)
+			live, err := savedController(check, dir, "target", id, target.Generation, cfg.Identity)
+			end()
+			if temporaryAccountError(err) && time.Since(lastOK) < accountGrace {
+				continue
+			}
 			if err != nil || live.principal != reply.principal {
 				cancel()
 				return
 			}
+			lastOK = time.Now()
 		}
 	}()
-	wait, stop := context.WithTimeout(ctx, connectTimeout)
-	defer stop()
-	info, err := link.waitForTerminal(wait, tmp)
+	info, err := link.waitForTerminal(startup, tmp)
 	if err != nil {
 		return err
 	}
