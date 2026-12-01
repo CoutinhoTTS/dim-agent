@@ -881,7 +881,7 @@
     "case": "catalog",
     "steps": [
       {
-        "when": "request with known list scope",
+        "when": "the selected list includes scheduled sessions and excludes ACP sessions",
         "given": [
           {
             "wire": "mobile",
@@ -902,7 +902,7 @@
               "jsonrpc": "2.0",
               "id": 26,
               "method": "session.catalog",
-              "params": {"limit": 10, "withAcpSessions": false, "includeClosed": true}
+              "params": {"limit": 10, "withAcpSessions": false, "includeClosed": true, "withAutomationSessions": true}
             }
           }
         ]
@@ -932,7 +932,25 @@
                     "updatedAt": 2000,
                     "closed": false,
                     "pendingApprovalCount": 0,
-                    "pendingQuestionCount": 0
+                    "pendingQuestionCount": 0,
+                    "origin": "automation"
+                  },
+                  {
+                    "sessionId": "plain",
+                    "cwd": "/example",
+                    "model": {"providerId": "demo", "modelId": "sample"},
+                    "createdAt": 1000,
+                    "running": false,
+                    "sequence": 8,
+                    "attachedClients": 1,
+                    "title": "Example two",
+                    "titleSource": "manual",
+                    "titleRevision": 1,
+                    "updatedAt": 1500,
+                    "closed": false,
+                    "pendingApprovalCount": 0,
+                    "pendingQuestionCount": 0,
+                    "origin": "unknown"
                   }
                 ]
               }
@@ -954,6 +972,16 @@
                     "createdAt": "1970-01-01T00:00:01.000Z",
                     "updatedAt": "1970-01-01T00:00:02.000Z",
                     "activityAt": "1970-01-01T00:00:02.000Z",
+                    "lifecycle": "active",
+                    "executionStatus": "idle",
+                    "source": "scheduled"
+                  },
+                  {
+                    "id": "plain",
+                    "title": "Example two",
+                    "createdAt": "1970-01-01T00:00:01.000Z",
+                    "updatedAt": "1970-01-01T00:00:01.500Z",
+                    "activityAt": "1970-01-01T00:00:01.500Z",
                     "lifecycle": "active",
                     "executionStatus": "idle"
                   }
@@ -2531,7 +2559,8 @@
                     "updatedAt": 2000,
                     "closed": false,
                     "pendingApprovalCount": 0,
-                    "pendingQuestionCount": 0
+                    "pendingQuestionCount": 0,
+                    "origin": "acp"
                   }
                 ],
                 "nextCursor": "page-two"
@@ -2577,9 +2606,60 @@
                     "updatedAt": "1970-01-01T00:00:02.000Z",
                     "activityAt": "1970-01-01T00:00:02.000Z",
                     "lifecycle": "active",
-                    "executionStatus": "idle"
+                    "executionStatus": "idle",
+                    "source": "acp"
                   }
                 ]
+              }
+            }
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "case": "attachment-only-submit",
+    "steps": [
+      {
+        "when": "the uploaded image is already bound to this session and submission; its confirmed native image source has fileId native-image",
+        "given": [
+          {
+            "wire": "mobile",
+            "schema": "SubmitRequest",
+            "frame": {
+              "jsonrpc": "2.0",
+              "id": 3,
+              "method": "submit",
+              "params": {
+                "sessionId": "s",
+                "message": "",
+                "clientMessageId": "00000000-0000-4000-8000-000000000001",
+                "attachments": [{"uploadId": "phone-image", "name": "pixel.png", "size": 68, "mediaType": "image/png"}]
+              }
+            }
+          }
+        ],
+        "expect": [
+          {
+            "wire": "appserver",
+            "schema": "SubmitRequest",
+            "frame": {
+              "jsonrpc": "2.0",
+              "id": 21,
+              "method": "session.submit",
+              "params": {
+                "sessionId": "s",
+                "branchId": "b",
+                "submissionId": "00000000-0000-4000-8000-000000000001",
+                "mode": "queue",
+                "user": {
+                  "content": [
+                    {
+                      "type": "image",
+                      "source": {"type": "file", "mediaType": "image/png", "fileId": "native-image"}
+                    }
+                  ]
+                }
               }
             }
           }

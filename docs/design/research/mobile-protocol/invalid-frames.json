@@ -441,5 +441,79 @@
       "id": 5,
       "params": {"sessionId": "s", "clientMessageId": "client-input", "message": "", "attachments": []}
     }
+  },
+  {
+    "case": "submit-whitespace-without-attachments",
+    "wire": "mobile",
+    "schema": "SubmitRequest",
+    "frame": {
+      "jsonrpc": "2.0",
+      "id": 3,
+      "method": "submit",
+      "params": {"sessionId": "s", "message": "  ", "attachments": []}
+    }
+  },
+  {
+    "case": "submit-explicit-empty-client-id",
+    "wire": "mobile",
+    "schema": "SubmitRequest",
+    "frame": {
+      "jsonrpc": "2.0",
+      "id": 3,
+      "method": "submit",
+      "params": {"sessionId": "s", "message": "Example", "clientMessageId": ""}
+    }
+  },
+  {
+    "case": "submit-attachment-without-client-id",
+    "wire": "mobile",
+    "schema": "SubmitRequest",
+    "frame": {
+      "jsonrpc": "2.0",
+      "id": 3,
+      "method": "submit",
+      "params": {
+        "sessionId": "s",
+        "message": "",
+        "attachments": [{"uploadId": "phone-image", "name": "pixel.png", "size": 68, "mediaType": "image/png"}]
+      }
+    }
+  },
+  {
+    "case": "submit-empty-attachment",
+    "wire": "mobile",
+    "schema": "SubmitRequest",
+    "frame": {
+      "jsonrpc": "2.0",
+      "id": 3,
+      "method": "submit",
+      "params": {
+        "sessionId": "s",
+        "message": "",
+        "clientMessageId": "draft",
+        "attachments": [{"uploadId": "phone-image", "name": "pixel.png", "size": 0, "mediaType": "image/png"}]
+      }
+    }
+  },
+  {
+    "case": "non-decimal-projected-order-key",
+    "wire": "mobile",
+    "schema": "User",
+    "frame": {
+      "jsonrpc": "2.0",
+      "method": "event/message:user",
+      "params": {
+        "sessionId": "s",
+        "message": {
+          "messageId": "[\"s\",\"b\",\"user\",\"e10\"]",
+          "role": "user",
+          "orderKey": "000000000000000a",
+          "createdAt": "1970-01-01T00:00:10.000Z",
+          "updatedAt": "1970-01-01T00:00:10.000Z",
+          "parts": [{"type": "text", "text": "Once"}],
+          "clientMessageId": "00000000-0000-4000-8000-000000000001"
+        }
+      }
+    }
   }
 ]

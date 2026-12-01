@@ -12,7 +12,7 @@
 
 - `S` 指目标电脑选定的 Session，`B` 指该 Session 当前显示的分支。手机业务帧只带 Session 身份时，转换方须通过此次附加保存 B。新开、切换、重连要重新确认。手机的缓存和所有待处理操作同时区分账号、已认证设备、S 和 B。
 - 下文的 `K(...)` 是字符串数组的紧凑 JSON 编码，按给定顺序，无空白，保留字符串大小写。它用于构造手机可往返的标识，例如 `K(S,B,"assistant",request_id)`。协议接收方把整个结果当作字符串。转换方解码后还须核对当前授权、目标和已知记录。JSON-RPC 的 `id` 只在各自连接内关联请求和回复。
-- `time(ms)` 将服务端 Unix 毫秒转为 UTC ISO 8601，保留三位小数。`order(sequence)` 是十进制序号左补零至 16 位，保持手机按字符串排序和 v4 按安全整数排序一致。同一页按 `(orderKey,messageId)` 升序。数据库行号、手机时钟和到达顺序都不能重建这种顺序。
+- `time(ms)` 将服务端 Unix 毫秒转为 UTC ISO 8601，保留三位小数。`order(sequence)` 是十进制序号左补零至 16 位，保持手机按字符串排序和 v4 按安全整数排序一致。手机原有读者可比较其他格式的排序键。本规格的手机 Schema 校验由 v4 转出的消息，其 `orderKey` 限定为 16 个 ASCII 十进制数字。同一页按 `(orderKey,messageId)` 升序。数据库行号、手机时钟和到达顺序都不能重建这种顺序。
 - RCP 承担已认证设备间的连接，`terminalTransport` 打开原生业务流。普通 v4 帧使用 NDJSON，字节块可跨帧或包含多帧。每条新业务连接先 `hello`，以返回的 `protocolVersion/features` 判定内置能力。插件动作还要查询所附加 Session 的 `session.methods.result.methods[].name`。收到授权、拿到业务连接和一次输入成功各有独立的回执。[原生共享](../remote-sharing.md) · [原生业务流](native-terminal-targets.md)
 
 ## 2. 列表、首次打开和翻页
@@ -21,6 +21,7 @@
 | --- | --- | --- |
 | `session.list.params.limit/cursor` | `session.catalog.params.limit/cursor` | 相同目标与筛选下沿用返回的游标。已选择工作区时，将已解析的目标目录填入 `cwd`。工作区散列不能当路径传入。 |
 | `session.list.params.excludeAcp` | `withAcpSessions` | 取反，省略 excludeAcp 时仍允许 ACP。withPreview=true 会过滤没有预览的会话，包括尚无第一条消息的新会话；普通目录省略它。关闭、内部、自动化会话的范围各自确定，翻页固定全部筛选。 |
+| `result.sessions[].source` | `sessions[].origin` | `acp → acp`，`automation → scheduled`。对 `client`、`internal`、`unknown` 或缺失的来源，省略 source。目录范围需要包含计划任务时，查询显式传 `withAutomationSessions:true`。 |
 | `result.sessions[].id/title/createdAt/updatedAt` | `sessions[].sessionId/title/createdAt/updatedAt` | ID 原样，时间用 `time`。列表活动时间亦可用于 `activityAt`。手机 title 必填，未生成标题时采用手机约定的 New session 显示值；目录路径不作标题。 |
 | `lifecycle/executionStatus/pendingInteraction` | `closed/running/pendingApprovalCount/pendingQuestionCount` 及当前分支状态 | 手机 archived 表示会话已经结束，进入只读。v4 closed 仅表示本次服务进程关闭过此会话，重启后可清除。可确定仍开放的会话给 active；仅有进程关闭标记时，完整手机目录行缺少必填的生命周期事实，应报告此范围无法完整转换。已知待审批→waiting_permission，其次待答→waiting_user，其次已知 stopping、running，再是已确认 idle。waiting_permission 或 waiting_user 时给 pendingInteraction:true。待办计数属于其报告的范围，不能据此给其他分支标状态。清单未知不可判 idle。paused 需要独立状态。 |
 | `preview/selectedProviderId/selectedModelId` | `preview`、选中分支 `session.model.get.result.configuration` | 预览有值才传。当前选择使用已采用的模型，展示 provider 优先用 `catalogProviderId`，否则用 `model.providerId`；模型为 `model.modelId`。目录中的创建模型不一定是当前配置。 |
@@ -30,7 +31,7 @@
 | `result.hasMore/beforeMessageId` → 下一次 `params.beforeMessageId` | 页模式、H、排他 `nextBefore` | 手机旧页协议要求有下一页时当前页非空，且 `beforeMessageId == messages[0].messageId`。转换方按当前读取和首条消息标识保存真实 v4 边界。再次收到该消息标识时取回 H 和 `nextBefore`，原样传回 v4。重连后失去对应关系则刷新首屏，不解析消息标识来猜序号。 |
 | `load.result.session/access/historySource` | 当前目录行、独立的读写准入和事实来源 | session 按列表规则。协商 session_load_summary_v1 后，session 必填，id 必须等于所请求的 S。协商 session_read_access_v1 后的 readAccess:true 要求同时返回 access 和 historySource；即使未要求，这两字段也成对出现。只读原因取实际准入，来源按实际读取路径选 live_owner 或 persisted。翻旧页可携带同一 readAccess，但 OlderReply 只承诺历史和分页字段。写权限另行判定。没有持有者或持久化来源证明时不造 `heldBy/historySource`。 |
 
-目录字段及范围由 [v4 会话目录](../appserver/session-catalog.md) 定义。
+目录字段、筛选和来源分别见 [v4 会话目录](../appserver/session-catalog.md) 和 [会话创建来源](../appserver/session-classification.md#31-the-origin)。
 
 **初读交接。** 先装好本地通知处理器。假设 attach 捕获 B 的位置 40，事件 41 在服务端安装监听前提交，因此没有 41 的通知。attach 成功后的历史读返回 H=42。42 的通知与历史重复，43 的通知在读取期间到达。先按历史渲染 41、42，再释放 43。对同一分支同一事件 ID 只应用一次。分支控制状态、可替换预览和待办清单各自有交接点，不能按 H 一起过滤。[订阅安装顺序](../../../crates/dim-app-server/src/connection/subscription.rs) · [读取上界](../../../crates/dim-app-server/src/connection/tree.rs)
 
@@ -69,6 +70,8 @@
 | `session.cancel.params.sessionId/result.ok` | 发送 `session.stop(S,B)`。成功的 `result.sequence` 是停止屏障，可转换为命令已应答 `ok:true`。运行的真实终态等 turn/end。关闭页面、手动断开及程序切后台均不构成 stop。 |
 | `session.fork.params.messageId/result.session` | 手机可省略 messageId 来复制当前会话。若当前显示根分支且可在该截点复制，先取得 session.attach.result.sequence 的根分支头位置，固定为此次复制的截点；指定消息则须能定位根分支上可继承的准确批次边界。满足条件才能发 `session.fork{sessionId,at}`。结果 `sessionId,sequence` 需再读新会话目录行。仅有子分支位置时禁用。创建分支副本无幂等保证，回复丢失时到目录核对，不能自动重发。[复制截点](../appserver/session-deletion-and-fork.md) |
 | `activity.cancel.params.{activityId,kind}` | 手机要求取消一个具体活动。没有等价活动标识与取消入口时留空。不能用 session.stop 扩大取消范围。 |
+
+**普通发送的准入条件。** 手机 `submit` 的 message 必须是字符串。正文含有非空白字符，或至少有一份有效附件，才可发送。纯文字可省略 clientMessageId；转换入口收到显式空值或纯空白标识时保留草稿并报参数错误。有附件时必须提供有效 clientMessageId，且每份引用都必须绑定到原目标和提交。仅发图片时，取得对应原生图片引用后写入 `user.content[]`；无法确认附件时保留草稿，不发 `session.submit`。
 
 **一次发送怎样显示。** 以下时序对应报文样例中的 `run-lifetime`。假设同一分支可能有多笔排队输入。
 

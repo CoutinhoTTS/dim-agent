@@ -436,7 +436,8 @@
             "query": {"type": "string"},
             "withPreview": {"type": "boolean"},
             "includeClosed": {"type": "boolean"},
-            "withAcpSessions": {"type": "boolean"}
+            "withAcpSessions": {"type": "boolean"},
+            "withAutomationSessions": {"type": "boolean"}
           },
           "additionalProperties": false
         }
@@ -474,7 +475,8 @@
                   "closed": {"type": "boolean"},
                   "preview": {"type": "string"},
                   "pendingApprovalCount": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
-                  "pendingQuestionCount": {"type": "integer", "minimum": 0, "maximum": 9007199254740991}
+                  "pendingQuestionCount": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
+                  "origin": {"enum": ["client", "acp", "internal", "unknown", "automation"]}
                 },
                 "additionalProperties": true,
                 "required": [
