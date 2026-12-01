@@ -94,6 +94,14 @@ func sharing(ctx context.Context, dir, endpoint string) error {
 	if err = watcher.Add(dir); err != nil {
 		return err
 	}
+	accountChange := make(chan struct{}, 1)
+	accountCtx, endAccount := context.WithCancel(ctx)
+	accountDone := make(chan struct{})
+	go func() {
+		defer close(accountDone)
+		serveAccountSharing(accountCtx, dir, runtimeDir, endpoint, accountChange)
+	}()
+	defer func() { endAccount(); <-accountDone }()
 	var stopAnnouncing func()
 	var announcements sync.WaitGroup
 	var listener *lanListener
@@ -215,6 +223,13 @@ func sharing(ctx context.Context, dir, endpoint string) error {
 			case err := <-watcher.Errors:
 				return err
 			case event := <-watcher.Events:
+				switch filepath.Base(event.Name) {
+				case "rcp-host.json", "rcp-grants-changed":
+					select {
+					case accountChange <- struct{}{}:
+					default:
+					}
+				}
 				if filepath.Base(event.Name) == "sharing.json" {
 					break waiting
 				}

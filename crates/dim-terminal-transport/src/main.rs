@@ -186,7 +186,8 @@ async fn run_rows(
                 )
                 .await?;
             } else {
-                std::future::pending::<()>().await;
+                rutis_bridge::session::call_service::<()>(&host.root(), "rcpDevice", "wait", ())
+                    .await?;
             }
         } else if mode == "announce" {
             std::future::pending::<()>().await;

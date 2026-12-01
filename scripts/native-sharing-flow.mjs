@@ -767,13 +767,14 @@ test('the negotiated RCP limit carries a larger native request and reply over a 
         privateKey: Buffer.from(keys[i].d, 'base64url').toString('base64'),
         peerKey: Buffer.from(keys[1 - i].x, 'base64url').toString('base64'),
       }), {mode: 0o600});
-      const isolate = {'rutis/sessions': 'device'};
+      const isolate = {'rutis/sessions': 'device', accountLink: 'device'};
       const manifest = path.join(temp, role + '.json');
       await writeFile(manifest, JSON.stringify({id: role, runtimes: {go: {binaries: [helper]}}, rows: [
         {id: 'terminal', name: 'go:dim-rcp-sessions', isolate,
-          config: i === 0 ? {role, endpoint: target} : {role, endpoint: proxy, ready}},
+          config: i === 0 ? {role, endpoint: target, accountDir: b, workingDirectory: temp} : {role, endpoint: proxy, accountDir: temp, ready}},
         {id: 'link', name: 'go:link-rcp', isolate,
-          config: {linkId: 'device', credentialFile, maxMessage: i === 0 ? 4096 : 8192}},
+          config: {linkId: 'device', credentialFile, lifecycleService: 'accountLink', maxMessage: i === 0 ? 4096 : 8192}},
+        {id: 'monitor', name: 'go:dim-rcp-monitor', isolate, config: {host: i === 0}},
       ]}));
       const child = start(['rcp', manifest], kernel);
       const closed = once(child, 'close');
@@ -803,5 +804,52 @@ test('the negotiated RCP limit carries a larger native request and reply over a 
   } finally {
     for (const {child} of mounted) child.stdin.end();
     await Promise.all(mounted.map(({closed}) => closed));
+  }
+});
+
+test('account device lifecycle isolates two active computers', {
+  skip: !process.env.DIM_TEST_RCP_HOMES, timeout: 60_000,
+}, async t => {
+  const root = process.env.DIM_TEST_RCP_HOMES;
+  const {start, run} = await environment(t);
+  const home = name => path.join(root, name, 'rust');
+  const target = path.join(home('host'), 'daemon.sock');
+  const server = start(['app-server', '--home', home('host'), '--model-config', model, '--no-ws', '--unix', target, '--sharing-helper', helper]);
+  await once(server.stdout, 'data');
+  const tunnels = [];
+  async function tunnel(name) {
+    const child = start(['--home', home(name), 'tunnel', 'rcp://host'], helper);
+    const closed = once(child, 'close');
+    tunnels.push({child, closed});
+    child.stdin.write('{"code":"","remember":false}\n');
+    const lines = createInterface({input: child.stdout});
+    const ready = await Promise.race([once(lines, 'line').then(([s]) => JSON.parse(s)), closed.then(() => null)]);
+    if (!ready) return null;
+    return rpc(ready.endpoint);
+  }
+  const direct = await rpc(target);
+  let first, second;
+  try {
+    first = await tunnel('first');
+    second = await tunnel('second');
+    assert.equal(first.hello.instanceId, direct.hello.instanceId);
+    assert.deepEqual(second.hello.features, direct.hello.features);
+    const status = async (...args) => {
+      const result = await run(['--home', home('host'), 'account-host', ...args], '', helper);
+      assert.equal(result.code, 0, result.err);
+      return JSON.parse(result.out);
+    };
+    const {owner} = await status('status');
+    const {devices} = await status('devices', owner);
+    const device = devices.find(d => d.id === 'first');
+    const ended = once(first.stream, 'close');
+    await status('revoke', owner, device.id, device.generation);
+    await ended;
+    assert.equal(await tunnel('first'), null);
+    assert.deepEqual((await second.call('session.active', {})).result, (await direct.call('session.active', {})).result);
+  } finally {
+    for (const peer of [direct, first, second]) peer?.stream.destroy();
+    for (const {child} of tunnels) child.stdin.end();
+    await Promise.all(tunnels.map(t => t.closed));
   }
 });

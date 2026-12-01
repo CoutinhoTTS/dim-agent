@@ -31,6 +31,7 @@ type accountPrincipal struct {
 }
 
 type controllerSetup struct {
+	Identity   string   `json:"-"`
 	ComputerID string   `json:"computerId,omitempty"`
 	Generation string   `json:"generation,omitempty"`
 	Operation  string   `json:"operation"`
@@ -157,6 +158,9 @@ func verifyControllerToken(ctx context.Context, provider *oidc.Provider, clientI
 }
 
 type controllerReply struct {
+	target     accountTarget
+	principal  accountPrincipal
+	devices    []device
 	Credential *rcp.Credentials `json:"credential,omitempty"`
 	Event      string           `json:"event"`
 	ComputerID string           `json:"computerId,omitempty"`
@@ -172,11 +176,11 @@ func controllerOperation(ctx context.Context, dir string, setup controllerSetup,
 		if !validSegment(setup.Code) {
 			return controllerReply{}, errors.New("invalid invitation code")
 		}
-	case "client-credential":
+	case "client-credential", "target":
 		if !validSegment(setup.ComputerID) {
 			return controllerReply{}, errors.New("missing shared computer")
 		}
-	case "computers":
+	case "computers", "paired-computers":
 	default:
 		return controllerReply{}, errors.New("unknown account operation")
 	}
@@ -254,7 +258,7 @@ func controllerOperation(ctx context.Context, dir string, setup controllerSetup,
 				}
 			}
 			if !reuse {
-				if setup.Operation == "client-credential" {
+				if setup.Operation == "client-credential" || setup.Operation == "paired-computers" || setup.Operation == "target" {
 					return controllerReply{}, errors.New("authorize this computer before reconnecting")
 				}
 				token, err = browserGrant(ctx, provider, config, account.Subject, setup.Scopes, open)
@@ -276,12 +280,13 @@ func controllerOperation(ctx context.Context, dir string, setup controllerSetup,
 		if err = check(); err != nil {
 			return controllerReply{}, err
 		}
-		op := accountOperation{Action: setup.Operation, Manager: setup.Manager, AccessToken: grant.Token.AccessToken, Code: setup.Code, ComputerID: setup.ComputerID, Generation: setup.Generation}
+		op := accountOperation{Identity: setup.Identity, Action: setup.Operation, Manager: setup.Manager, AccessToken: grant.Token.AccessToken, Code: setup.Code, ComputerID: setup.ComputerID, Generation: setup.Generation}
 		result, err := op.controllerReply(ctx, dir)
 		if err == nil {
 			if err = check(); err != nil {
 				return controllerReply{}, err
 			}
+			result.principal = account
 			return result, nil
 		}
 		var refusal managerRefusal
@@ -308,6 +313,10 @@ func (op accountOperation) controllerReply(ctx context.Context, dir string) (con
 	if err != nil {
 		return controllerReply{}, err
 	}
+	if op.Action == "target" {
+		target, err := op.accountTarget(ctx, installationID(key.PublicKey().Bytes()))
+		return controllerReply{target: target}, err
+	}
 	hosts, err := op.computers(ctx, installationID(key.PublicKey().Bytes()))
 	if err != nil {
 		return controllerReply{}, err
@@ -315,7 +324,7 @@ func (op accountOperation) controllerReply(ctx context.Context, dir string) (con
 	sort.Slice(hosts, func(i, j int) bool { return hosts[i].ID < hosts[j].ID })
 	devices := make([]device, len(hosts))
 	for i, host := range hosts {
-		devices[i].Name = host.Name
+		devices[i] = device{Name: host.Name, Identity: installationID(host.HostKey), Verified: true, Routes: []route{{"rcp", host.ID}}}
 	}
 	labelDevices(devices)
 	labels := make([]string, len(devices))
@@ -323,7 +332,7 @@ func (op accountOperation) controllerReply(ctx context.Context, dir string) (con
 		labels[i] = d.Label
 	}
 	sort.Strings(labels)
-	return controllerReply{Event: "computers", Computers: labels}, nil
+	return controllerReply{Event: "computers", Computers: labels, devices: devices}, nil
 }
 
 func controllerSession(ctx context.Context, dir string, input io.Reader, output io.Writer) error {

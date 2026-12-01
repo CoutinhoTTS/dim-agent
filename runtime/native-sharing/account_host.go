@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/arcships/rutis-network/link/rcp"
 	"github.com/coreos/go-oidc/v3/oidc"
 	"github.com/gofrs/flock"
 	"golang.org/x/oauth2"
@@ -68,6 +69,9 @@ type authorizedDevice struct {
 	Generation string `json:"generation"`
 }
 type hostView struct {
+	control    *sharingHost
+	grants     []accountDevice
+	grant      *rcp.Credentials
 	Changed    bool               `json:"changed,omitempty"`
 	Available  bool               `json:"available"`
 	Account    string             `json:"account,omitempty"`
@@ -171,7 +175,7 @@ func hostSession(ctx context.Context, dir string, args []string, credential *acc
 		if credential == nil {
 			return view, errors.New("missing connection ticket")
 		}
-	case "status":
+	case "status", "control":
 		if len(args) != 1 {
 			return view, errors.New("invalid status request")
 		}
@@ -220,10 +224,10 @@ func hostSession(ctx context.Context, dir string, args []string, credential *acc
 		return view, err
 	}
 	view.Enabled, view.Authorized = st.Enabled, st.ComputerID != "" && st.Token.RefreshToken != ""
-	if action == "status" {
+	if action == "status" || action == "control" && !view.Enabled {
 		return view, nil
 	}
-	if login.Owner == "" || credential == nil && args[1] != login.Owner || login.Host == nil {
+	if login.Owner == "" || credential == nil && action != "control" && args[1] != login.Owner || login.Host == nil {
 		if credential == nil {
 			view.Changed = true
 			return view, nil
@@ -287,13 +291,22 @@ func hostSession(ctx context.Context, dir string, args []string, credential *acc
 		}
 		op := accountOperation{Action: action, Manager: st.Manager, ComputerID: st.ComputerID, AccessToken: st.Token.AccessToken}
 		result := view
-		if credential != nil {
+		if action == "control" {
+			result.grants, err = op.authorizedClients(ctx)
+			if err == nil {
+				result.control = &st
+			}
+		} else if credential != nil {
 			op.AuthorizedClientID, op.Generation, op.Ticket = credential.AuthorizedClientID, credential.Generation, credential.Ticket
 			grant, issueErr := accountCredential(ctx, dir, op)
 			if issueErr == nil {
 				current, err := owner(ctx, dir, delegationRequest{})
 				if err != nil || current.Owner != login.Owner {
 					return view, errors.New("the signed-in Dim account changed")
+				}
+				if output == nil {
+					view.grant = &grant
+					return view, nil
 				}
 				return view, json.NewEncoder(output).Encode(grant)
 			}
@@ -337,6 +350,9 @@ func (st *sharingHost) apply(ctx context.Context, dir string, args []string, vie
 			return view, err
 		}
 		clients = slices.Delete(clients, idx, idx+1)
+		if err = save(filepath.Join(dir, "rcp-grants-changed"), true); err != nil {
+			return view, err
+		}
 	}
 	sort.Slice(clients, func(i, j int) bool { return clients[i].ID < clients[j].ID })
 	names := make([]device, len(clients))

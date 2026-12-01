@@ -70,31 +70,11 @@ func accountCredential(ctx context.Context, dir string, op accountOperation) (rc
 	case "client-credential":
 		role = "client"
 		clientID := installationID(own)
-		hosts, err := op.computers(ctx, clientID)
+		target, err := op.accountTarget(ctx, clientID)
 		if err != nil {
 			return empty, err
 		}
-		for _, host := range hosts {
-			if host.ID == op.ComputerID {
-				peer = host.HostKey
-				break
-			}
-		}
-		if len(peer) != 32 {
-			return empty, errors.New("shared computer is no longer authorized")
-		}
-		var current struct {
-			Authorization *struct {
-				Generation string `json:"generation"`
-			} `json:"authorization"`
-		}
-		if err = op.call(ctx, http.MethodGet, []string{"devices", op.ComputerID, "authorization"}, url.Values{"clientDeviceId": {clientID}}, nil, &current); err != nil {
-			return empty, err
-		}
-		if current.Authorization == nil || current.Authorization.Generation == "" || op.Generation != "" && current.Authorization.Generation != op.Generation {
-			return empty, errors.New("device authorization changed")
-		}
-		op.Generation = current.Authorization.Generation
+		peer, op.Generation = target.Host.HostKey, target.Generation
 		request := struct {
 			ComputerID     string `json:"computerId"`
 			ClientDeviceID string `json:"clientDeviceId"`
@@ -103,7 +83,7 @@ func accountCredential(ctx context.Context, dir string, op accountOperation) (rc
 		var answer struct {
 			Ticket accountTicket `json:"ticket"`
 		}
-		if err = op.call(ctx, http.MethodPost, []string{"connections"}, nil, request, &answer); err != nil {
+		if err = op.call(ctx, http.MethodPost, []string{"connections"}, url.Values{"awaitHostReady": {"true"}}, request, &answer); err != nil {
 			return empty, err
 		}
 		ticket = answer.Ticket
@@ -156,4 +136,37 @@ func accountCredential(ctx context.Context, dir string, op accountOperation) (rc
 	binding, _ := json.Marshal([]string{ticket.AccountID, ticket.ComputerID, ticket.AuthorizedClientID, ticket.Generation, ticket.ID})
 	digest := sha256.Sum256(binding)
 	return rcp.Credentials{Role: role, Address: address.String(), GrantID: op.Generation, Binding: digest[:], PrivateKey: key.Bytes(), PeerKey: peer, ExpiresAt: ticket.ExpiresAt}, nil
+}
+
+type accountTarget struct {
+	Host       accountComputer
+	Generation string
+}
+
+func (op accountOperation) accountTarget(ctx context.Context, clientID string) (accountTarget, error) {
+	hosts, err := op.computers(ctx, clientID)
+	if err != nil {
+		return accountTarget{}, err
+	}
+	for _, h := range hosts {
+		if h.ID != op.ComputerID {
+			continue
+		}
+		if op.Identity != "" && installationID(h.HostKey) != op.Identity {
+			break
+		}
+		var current struct {
+			Authorization *struct {
+				Generation string `json:"generation"`
+			} `json:"authorization"`
+		}
+		if err = op.call(ctx, http.MethodGet, []string{"devices", op.ComputerID, "authorization"}, url.Values{"clientDeviceId": {clientID}}, nil, &current); err != nil {
+			return accountTarget{}, err
+		}
+		if current.Authorization == nil || current.Authorization.Generation == "" || op.Generation != "" && current.Authorization.Generation != op.Generation {
+			break
+		}
+		return accountTarget{h, current.Authorization.Generation}, nil
+	}
+	return accountTarget{}, errors.New("shared computer authorization changed")
 }

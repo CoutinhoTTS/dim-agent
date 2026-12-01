@@ -4,6 +4,7 @@ go 1.27.4
 
 require (
 	github.com/arcships/rutis-network/discovery/mdns v0.1.2
+	github.com/arcships/rutis-network/link/lifecycle v0.1.0
 	github.com/arcships/rutis-network/link/rcp v0.1.0
 	github.com/arcships/rutis-network/link/tailscale v0.2.0
 	github.com/arcships/rutis-network/link/tcp v0.2.0
@@ -29,7 +30,6 @@ require (
 	github.com/akutz/memconn v0.1.0 // indirect
 	github.com/alexbrainman/sspi v0.0.0-20250919150558-7d374ff0d59e // indirect
 	github.com/anmitsu/go-shlex v0.0.0-20200514113438-38f4b401e2be // indirect
-	github.com/arcships/rutis-network/link/lifecycle v0.1.0 // indirect
 	github.com/aws/aws-sdk-go-v2 v1.47.3 // indirect
 	github.com/aws/aws-sdk-go-v2/config v1.33.9 // indirect
 	github.com/aws/aws-sdk-go-v2/credentials v1.20.9 // indirect
