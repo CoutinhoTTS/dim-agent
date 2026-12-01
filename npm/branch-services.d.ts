@@ -89,7 +89,7 @@ export type ContextUsageError = {
 export interface ContextPreparation {
   /**
    * The current head's budget, for a caller that reaches this line by
-   * id. The caller's own cancellation ends the call it is waiting on.
+   * id: the owner's own read, ended when the caller drops the call.
    * @throws {ContextUsageErrorThrown}
    */
   usageNow(): Promise<ContextUsage>
@@ -834,11 +834,11 @@ export interface SubmitChecksFace {
   /**
    * Runs every registered check for `request` and answers its decision.
    *
-   * The token the checks receive is cancelled only when this future is
-   * dropped, and a withdrawal's method is awaited to its end (a
-   * disconnected caller is answered `interrupted` while the method
-   * settles). A check this operation accepted therefore runs to
-   * completion, and its hook is not terminated by the caller leaving.
+   * The token the checks receive is cancelled when this future is dropped,
+   * so a check ends with the call that asked for it. A caller that
+   * disconnects cancels nothing (session-boundary A.1) and the check runs to
+   * completion; an interruption of the entry's own call drops this call and
+   * ends the check, and nothing is written (Hooks A.6.2).
    * @throws {AgentErrorThrown}
    */
   check(request: SubmitCheckRequest): Promise<SubmitDecision>

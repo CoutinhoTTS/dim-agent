@@ -1276,10 +1276,9 @@ pub mod face {
     #[rutis::service]
     impl ContextPreparation {
         /// The current head's budget, for a caller that reaches this line by
-        /// id. The caller's own cancellation ends the call it is waiting on.
+        /// id: the owner's own read, ended when the caller drops the call.
         pub async fn usage_now(&self) -> std::result::Result<ContextUsage, ContextUsageError> {
-            let cancel = CancellationToken::new();
-            self.0.usage(cancel).await.map_err(ContextUsageError::from)
+            self.0.usage_now().await
         }
     }
 }

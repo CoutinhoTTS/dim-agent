@@ -5073,7 +5073,7 @@ impl BranchLine {
             .scope
             .line_call(LineCall::new(line, "timelineContext", "input", vec![arg]))
             .await
-            .map_err(input_refusal)?;
+            .map_err(|error| input_refusal(line, error))?;
         let write: InputWrite = serde_json::from_value(reply.unwrap_or_default())
             .map_err(|error| AgentError::fault("BranchLine", error.to_string()))?;
         Ok(write.event)
@@ -5358,21 +5358,16 @@ impl BranchLine {
         self.write_load_note(role, parent.as_deref()).await
     }
 }
-/// A refused input write, as its callers already read it: a line that ended —
-/// or one that is gone, which is the same answer to the writer — refuses as
-/// ended, and anything else keeps its own error.
-fn input_refusal(error: RouteError) -> AgentError {
+/// A refused input write to `line`, as its callers already read it: a line
+/// that ended — or one that is gone or closing, which is the same answer to
+/// the writer — refuses as ended, and anything else keeps its own error.
+fn input_refusal(line: &str, error: RouteError) -> AgentError {
+    let ended = || AgentError::BranchEnded(line.to_owned());
     match &error {
-        RouteError::NoLine { line, .. } | RouteError::LineEnded { line, .. } => {
-            AgentError::BranchEnded(line.clone())
-        }
+        RouteError::NoLine { .. } | RouteError::LineEnded { .. } => ended(),
         RouteError::Owner {
-            code: Some(code),
-            message,
-            ..
-        } if code == "BranchEnded" || code == "branch_ended" => {
-            AgentError::BranchEnded(message.clone())
-        }
+            code: Some(code), ..
+        } if code == "BranchEnded" || code == "branch_ended" || code == "Closed" => ended(),
         _ => AgentError::Closed(error.to_string()),
     }
 }
@@ -5618,7 +5613,7 @@ impl BranchTool {
             .line_call(LineCall::new(line, "timelineContext", "input", vec![arg]))
             .await
             .map(|_| ())
-            .map_err(input_refusal)
+            .map_err(|error| input_refusal(line, error))
     }
     /// The calling line's cut and its head.
     fn line_record(&self, id: &str) -> Option<BranchDirectoryEntry> {
