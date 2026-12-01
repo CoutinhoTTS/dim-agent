@@ -1896,7 +1896,93 @@
     "case": "run-lifetime",
     "steps": [
       {
-        "when": "one turn starts",
+        "when": "queue one input on an attached branch; other inputs may be queued",
+        "given": [
+          {
+            "wire": "mobile",
+            "schema": "SubmitRequest",
+            "frame": {
+              "jsonrpc": "2.0",
+              "id": 3,
+              "method": "submit",
+              "params": {
+                "sessionId": "s",
+                "message": "Once",
+                "clientMessageId": "00000000-0000-4000-8000-000000000001"
+              }
+            }
+          }
+        ],
+        "expect": [
+          {
+            "wire": "appserver",
+            "schema": "SubmitRequest",
+            "frame": {
+              "jsonrpc": "2.0",
+              "id": 21,
+              "method": "session.submit",
+              "params": {
+                "sessionId": "s",
+                "branchId": "b",
+                "submissionId": "00000000-0000-4000-8000-000000000001",
+                "text": "Once",
+                "mode": "queue"
+              }
+            }
+          }
+        ]
+      },
+      {
+        "when": "the input is committed; emit its user row while the run that will consume it is unknown",
+        "given": [
+          {
+            "wire": "appserver",
+            "schema": "SubmitReply",
+            "frame": {
+              "jsonrpc": "2.0",
+              "id": 21,
+              "result": {
+                "event": {
+                  "id": "e10",
+                  "sequence": 10,
+                  "create_at": 10000,
+                  "type": "input",
+                  "name": "message",
+                  "data": {
+                    "user": {"content": [{"type": "text", "text": "Once"}]},
+                    "submission_id": "00000000-0000-4000-8000-000000000001",
+                    "mode": "queue"
+                  }
+                }
+              }
+            }
+          }
+        ],
+        "expect": [
+          {
+            "wire": "mobile",
+            "schema": "User",
+            "frame": {
+              "jsonrpc": "2.0",
+              "method": "event/message:user",
+              "params": {
+                "sessionId": "s",
+                "message": {
+                  "messageId": "[\"s\",\"b\",\"user\",\"e10\"]",
+                  "role": "user",
+                  "orderKey": "0000000000000010",
+                  "createdAt": "1970-01-01T00:00:10.000Z",
+                  "updatedAt": "1970-01-01T00:00:10.000Z",
+                  "parts": [{"type": "text", "text": "Once"}],
+                  "clientMessageId": "00000000-0000-4000-8000-000000000001"
+                }
+              }
+            }
+          }
+        ]
+      },
+      {
+        "when": "a turn starts with no observed fact linking it to this input; emit only the run notification",
         "given": [
           {
             "wire": "appserver",

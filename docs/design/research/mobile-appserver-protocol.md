@@ -70,6 +70,16 @@
 | `session.fork.params.messageId/result.session` | 手机可省略 messageId 来复制当前会话。若当前显示根分支且可在该截点复制，先取得 session.attach.result.sequence 的根分支头位置，固定为此次复制的截点；指定消息则须能定位根分支上可继承的准确批次边界。满足条件才能发 `session.fork{sessionId,at}`。结果 `sessionId,sequence` 需再读新会话目录行。仅有子分支位置时禁用。创建分支副本无幂等保证，回复丢失时到目录核对，不能自动重发。[复制截点](../appserver/session-deletion-and-fork.md) |
 | `activity.cancel.params.{activityId,kind}` | 手机要求取消一个具体活动。没有等价活动标识与取消入口时留空。不能用 session.stop 扩大取消范围。 |
 
+**一次发送怎样显示。** 以下时序对应报文样例中的 `run-lifetime`。假设同一分支可能有多笔排队输入。
+
+| 观察到的 v4 数据 | 直连 v4 的手机 | 现有手机业务协议可表达的结果 |
+| --- | --- | --- |
+| 带原 `submissionId` 的 `session.submit.result.event` | 用提交标识找到本地发送项，保存输入事件 ID，显示已受理。 | 可以发布一条 `event/message:user`。受理回执缺少 `submit.result.runId`。 |
+| 随后收到 `turn/start`，带 `turn_id` | 更新该分支的运行状态。 | 可以发布 `event/run:started`。仅凭到达顺序，仍无法给这次 submit 返回 runId。 |
+| 同一轮收到 `turn/end` | 结束这轮的运行状态。 | 可以发布同一 runId 的 `event/run:ended`。原输入归属哪轮仍取决于能关联它的消费记录。 |
+
+直连接入可据此分别实现发送状态和运行状态。若保留现有手机线协议且无法给出必填的 runId，应在发出有副作用的请求前停用或拒绝该入口。时序中的无成功回复用于标记缺失的映射，不能作为让调用方持续等待的产品流程。
+
 在 RPC 层，转换方为每个请求分配本连接 ID，并保留原手机请求 ID 直至完成。请求超时、服务端报告 `submission_unknown` 或其他未保证未提交的错误，只能进入待确认。明确的提交前拒绝可回手机错误并保留草稿，例如 `input_blocked`。错误的公开 message 只保留适宜显示的业务说明，原连接的内部诊断不跨端复制。[提交与查询契约](../../../crates/dim-app-server/README.md#session-submission-errors)
 
 ## 5. 审批与提问
