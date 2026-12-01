@@ -17,7 +17,11 @@ use rutis::Ctx;
 use rutis_bridge::session::{HostDispatch, Reply, Value, caller_row};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::json;
-use std::{future::Future, sync::Arc, sync::atomic::Ordering};
+use std::{
+    collections::BTreeSet,
+    future::Future,
+    sync::{Arc, LazyLock, Mutex, atomic::Ordering},
+};
 
 /// A call by id to a data face of a Session, or of one of its lines.
 #[derive(Debug, Clone, Deserialize)]
@@ -152,6 +156,34 @@ fn launch_error(error: super::CreateSessionError) -> SessionsError {
         super::CreateSessionError::Worktree(error) => SessionsError::Failed {
             message: format!("{}: {}", error.code(), error.message()),
         },
+    }
+}
+
+static LAUNCHES_IN_FLIGHT: LazyLock<Mutex<BTreeSet<String>>> =
+    LazyLock::new(|| Mutex::new(BTreeSet::new()));
+
+struct LaunchFlight(Option<String>);
+
+impl LaunchFlight {
+    fn new(launch_id: Option<String>) -> Self {
+        if let Some(launch_id) = &launch_id {
+            LAUNCHES_IN_FLIGHT
+                .lock()
+                .expect("launch flights")
+                .insert(launch_id.clone());
+        }
+        Self(launch_id)
+    }
+}
+
+impl Drop for LaunchFlight {
+    fn drop(&mut self) {
+        if let Some(launch_id) = &self.0 {
+            LAUNCHES_IN_FLIGHT
+                .lock()
+                .expect("launch flights")
+                .remove(launch_id);
+        }
     }
 }
 
@@ -410,6 +442,7 @@ impl AgentIndex {
         request: LaunchRequest,
     ) -> Result<LaunchReply, SessionsError> {
         let mut reserved = false;
+        let mut reserved_at = None;
         let launch = match &request.launch_id {
             Some(launch_id) => {
                 if launch_id.is_empty() || launch_id.len() > 256 {
@@ -444,6 +477,7 @@ impl AgentIndex {
                         return self.launch_from_key(record, &fingerprint).await;
                     }
                     reserved = true;
+                    reserved_at = Some(now);
                 }
                 Some((launch_id.clone(), fingerprint))
             }
@@ -531,13 +565,15 @@ impl AgentIndex {
                 Ok((host, config, policy))
             })
             .await?;
-        if !reserved
-            && let Some((launch_id, fingerprint)) = &launch
-            && let Some(record) = self
-                .reserve_launch_key(launch_id.clone(), fingerprint.clone(), unix_millis())
+        if !reserved && let Some((launch_id, fingerprint)) = &launch {
+            let now = unix_millis();
+            if let Some(record) = self
+                .reserve_launch_key(launch_id.clone(), fingerprint.clone(), now)
                 .await?
-        {
-            return self.launch_from_key(record, fingerprint).await;
+            {
+                return self.launch_from_key(record, fingerprint).await;
+            }
+            reserved_at = Some(now);
         }
         let origin = request.origin.map(LaunchOrigin::session_origin);
         let launch_key =
@@ -548,8 +584,10 @@ impl AgentIndex {
                     fingerprint: fingerprint.clone(),
                     policy: serde_json::to_string(&policy).unwrap_or_default(),
                     worktree: None,
+                    reserved_at_ms: reserved_at.unwrap_or_default(),
                 });
         let launch_id = launch.as_ref().map(|(launch_id, _)| launch_id.clone());
+        let _flight = LaunchFlight::new(launch_id.clone());
         let index = self.clone();
         let created = tokio::spawn(async move {
             let _activity = activity;
@@ -589,7 +627,8 @@ impl AgentIndex {
             }
         };
         if let Some(launch_id) = launch_id {
-            self.set_launch_published(launch_id).await?;
+            self.set_launch_published(launch_id, session.id().to_owned())
+                .await?;
         }
         Ok(LaunchReply {
             session_id: session.id().to_owned(),
@@ -617,17 +656,25 @@ impl AgentIndex {
             })
             .await?
             .exists;
-        if !exists {
-            return Err(if record.published {
-                SessionsError::SessionClosed {
-                    message: format!("Session {session_id} is closed"),
-                }
-            } else {
-                SessionsError::reloading("launch creation")
+        if !record.published {
+            if LAUNCHES_IN_FLIGHT
+                .lock()
+                .expect("launch flights")
+                .contains(&record.launch_id)
+            {
+                return Err(SessionsError::reloading("launch creation"));
+            }
+            if !exists {
+                self.delete_launch_key(record.launch_id.clone()).await?;
+                return Err(SessionsError::reloading("launch creation"));
+            }
+            if unix_millis().saturating_sub(record.created_at_ms) <= 60_000 {
+                return Err(SessionsError::reloading("launch creation"));
+            }
+        } else if !exists {
+            return Err(SessionsError::SessionClosed {
+                message: format!("Session {session_id} is closed"),
             });
-        }
-        if !record.published && unix_millis().saturating_sub(record.created_at_ms) <= 60_000 {
-            return Err(SessionsError::reloading("launch creation"));
         }
         let policy = record
             .policy

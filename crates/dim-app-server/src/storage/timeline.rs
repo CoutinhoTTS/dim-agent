@@ -2004,6 +2004,7 @@ impl SessionStore {
                     &session,
                     &launch.policy,
                     launch.worktree.as_deref(),
+                    launch.reserved_at_ms,
                     sql_sequence(dim_agent_runtime::core::unix_millis())?,
                 )?;
             }

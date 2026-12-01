@@ -2039,7 +2039,7 @@ impl AgentIndex {
             .await
     }
 
-    pub(crate) async fn set_launch_published(
+    pub(crate) async fn delete_launch_key(
         &self,
         launch_id: String,
     ) -> dim_agent_runtime::Result<()> {
@@ -2047,7 +2047,19 @@ impl AgentIndex {
             .records
             .as_ref()
             .ok_or_else(|| AgentError::InvalidInput("launchId requires the native store".into()))?;
-        store.set_launch_published(launch_id).await
+        store.delete_launch_key(launch_id).await
+    }
+
+    pub(crate) async fn set_launch_published(
+        &self,
+        launch_id: String,
+        session_id: String,
+    ) -> dim_agent_runtime::Result<()> {
+        let store = self
+            .records
+            .as_ref()
+            .ok_or_else(|| AgentError::InvalidInput("launchId requires the native store".into()))?;
+        store.set_launch_published(launch_id, session_id).await
     }
 
     pub(crate) async fn release_launch_key(
