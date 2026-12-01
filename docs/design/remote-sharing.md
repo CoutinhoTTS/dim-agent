@@ -33,10 +33,16 @@
 ```
 
 - `/methods/lan` 管理共享网络和附近发现。用户选择查看 IP 时才展开地址。
-- `/methods/tailscale` 管理系统或内嵌后端、允许的节点或标签。选择内嵌后端时才显示节点名。
+- `/methods/tailscale` 管理系统或内嵌后端、允许的节点或标签。选择内嵌后端时才显示节点名。停留在地址页或配对码页时，地址随监听状态原位更新，当前配对码继续有效。
 - `/methods/rcp` 查看当前 Dim 账号。开启时缺登录才请求登录，已登录但本机缺授权时才显示「授权并开启」。已授权时直接回到首页原行。
 - `/add` 为开启的方式生成邀请。账号邀请默认显示短码，选择「显示二维码」才展开。当前码保留到过期；可从邀请页进入「已授权设备」并返回。只有服务能确认该码的领取记录时，界面才可显示领取成功。过期后原位提供重新生成。局域网手动邀请同屏显示 IP 和完整配对码。
 - `/devices` 按已验证的设备身份列出授权。Enter 打开 `/devices/:deviceId` 查看获准方式。选择撤销时再弹出确认，默认选中取消。成功后回列表，失败留在详情。
+
+```text
+                    ready       key expired       renewed
+Addresses           IP      ->  (empty)       ->  IP
+Pairing code        code, IP -> code          ->  code, IP
+```
 
 Dim 账号远程访问的两个端点均可为原生电脑。共享端授权客户设备，使用端从原生 TUI/CLI 连接共享端 App Server。双方使用既有的 `terminalTransport` 承载原生业务连接以及 UI 回连。[原生终端合同](research/native-terminal-targets.md#posix-连接怎样跨机器)
 
