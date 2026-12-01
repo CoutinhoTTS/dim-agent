@@ -538,27 +538,45 @@ impl TimelineTree {
         // A plain event page reads at the batch boundary; every other shape —
         // a filter, an order, a continuation, selected fields — is the
         // property query's, which keeps them.
+        // A continuation this path produced carries its own binding: reading it
+        // stays on the page path, so the cut never lands inside a batch.
+        let continuation = query
+            .page
+            .as_ref()
+            .and_then(|page| page.after.as_ref())
+            .filter(|cursor| cursor.binding == plain_binding(&line))
+            .and_then(|cursor| match cursor.keys.as_slice() {
+                [QueryValue::Value { value }] => value.as_u64(),
+                _ => None,
+            });
         let plain = matches!(query.query.select, QuerySelect::Events)
             && query.scope != TimelineQueryScope::Chain
             && query.query.filter.is_none()
             && query.query.group_by.is_empty()
             && query.query.pick.is_none()
             && query.query.order_by.is_empty()
-            && query.page.as_ref().is_none_or(|page| page.after.is_none());
+            && (query.page.as_ref().is_none_or(|page| page.after.is_none())
+                || continuation.is_some());
         if !plain {
             return self.query(&line, query).await;
         }
         let head = self
             .head(&line)
             .ok_or_else(|| AgentError::UnknownBranch(line.clone()))?;
-        let after = match &query.from {
-            Some(from) if from.branch_id == line => from.sequence.saturating_sub(1),
-            Some(_) => {
+        let after = match (&query.from, continuation) {
+            (Some(from), None) if from.branch_id == line => from.sequence.saturating_sub(1),
+            (Some(_), None) => {
                 return Err(AgentError::InvalidInput(
                     "an event read starts in the line it reads".into(),
                 ));
             }
-            None => 0,
+            (None, Some(sequence)) => sequence,
+            (None, None) => 0,
+            (Some(_), Some(_)) => {
+                return Err(AgentError::InvalidInput(
+                    "a continuation and a start position cannot both be given".into(),
+                ));
+            }
         };
         let limit = match &query.page {
             Some(page) => usize::try_from(page.limit.get()).unwrap_or(usize::MAX),
@@ -571,28 +589,17 @@ impl TimelineTree {
         // The read ends on an atomic batch boundary: the page and any
         // continuation it hands over share that cutoff.
         let frozen = query.through.unwrap_or(head);
-        // The page stops on an atomic batch boundary; the reply keeps the
-        // cutoff the caller froze, so the continuation reads the rest of it.
-        let page_through = self
-            .page_end(
-                line.clone(),
-                after,
-                u64::try_from(limit).unwrap_or(u64::MAX),
-                frozen,
-            )
-            .await?;
-        let events = self.page(&line, after, limit, page_through).await?;
-        // A page that stopped before the cutoff leaves the rest to the property
-        // query, which answers a continuation the next read can use.
-        let stopped_early = page_through < frozen
-            || events.last().map(|event| event.sequence).unwrap_or(after) < page_through;
-        if stopped_early {
-            let query = TimelineQuery {
-                through: Some(frozen),
-                ..query
-            };
-            return self.query(&line, query).await;
-        }
+        // The page stops on an atomic batch boundary of its own, and the reply
+        // keeps the cutoff the caller froze: a continuation reads the rest of
+        // it from the last sequence this page ended on.
+        let events = self.page(&line, after, limit, frozen).await?;
+        let reached = events.last().map(|event| event.sequence).unwrap_or(after);
+        let next = (reached < frozen).then(|| dim_agent_runtime::QueryCursor {
+            binding: plain_binding(&line),
+            keys: vec![dim_agent_runtime::QueryValue::Value {
+                value: serde_json::json!(reached),
+            }],
+        });
         Ok(TimelineQueryReply {
             through: frozen,
             result: QueryOutput::Events {
@@ -608,7 +615,7 @@ impl TimelineTree {
                     })
                     .collect(),
             },
-            next: None,
+            next,
         })
     }
     /// Ends a raw-event page on an atomic batch boundary without reading its
@@ -5349,6 +5356,12 @@ fn input_refusal(error: RouteError) -> AgentError {
         }
         _ => AgentError::Closed(error.to_string()),
     }
+}
+
+/// The binding a plain event page's continuation carries: `read` reads it back
+/// to continue on the same page path, at an atomic batch boundary.
+fn plain_binding(line: &str) -> String {
+    format!("plain:{line}")
 }
 
 /// The block under `key` in a block query's last row.

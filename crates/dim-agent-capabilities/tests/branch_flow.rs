@@ -7984,6 +7984,73 @@ async fn a_host_lines_end_says_nothing_to_main() {
     soon(agent.close()).await.unwrap();
 }
 
+/// A page that stops inside a two-event batch hands back the batch boundary it
+/// stopped at, so the continuation never starts inside the batch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_plain_page_continues_on_its_batch_boundary() {
+    let probe = Arc::new(Probe::default());
+    let agent = setup(&probe).await;
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
+        .await
+        .unwrap();
+    let timeline = probe.main_timeline.lock().unwrap().clone().unwrap();
+    let input = |text: &str| {
+        EventKind::InputMessage(InputMessageData::text(text, Some(InputMode::Append))).into()
+    };
+    let batch = timeline
+        .append_batch_registered(vec![input("first"), input("second")], |_| Ok(()))
+        .unwrap();
+    let batch_first = batch.first().unwrap().sequence;
+    timeline.append(input("third")).unwrap();
+    let through = timeline.sequence();
+    let tree = session.session_service::<TimelineTree>().unwrap();
+    let mut query = TimelineQuery {
+        scope: TimelineQueryScope::Branch,
+        from: None,
+        through: None,
+        include_publishing: false,
+        query: QuerySpec {
+            filter: None,
+            select: QuerySelect::Events,
+            group_by: vec![],
+            pick: None,
+            order_by: vec![],
+        },
+        page: Some(QueryPage {
+            limit: std::num::NonZeroU64::new(1).unwrap(),
+            after: None,
+        }),
+    };
+    let first = tree.read("main".into(), query.clone()).await.unwrap();
+    let QueryOutput::Events { events } = &first.result else {
+        panic!("expected events")
+    };
+    let page_end = events.last().map(|row| row.position.sequence).unwrap();
+    assert!(
+        page_end < through,
+        "one page cannot cover the frozen cutoff: {events:?}"
+    );
+    let _ = batch_first;
+    assert_eq!(first.through, through, "the implicit cutoff stays fixed");
+    let Some(next) = first.next else {
+        panic!("a page short of its cutoff answers a continuation")
+    };
+    query.page.as_mut().unwrap().after = Some(next);
+    let second = tree.read("main".into(), query).await.unwrap();
+    let QueryOutput::Events { events } = &second.result else {
+        panic!("expected events")
+    };
+    assert_eq!(
+        events.first().map(|row| row.position.sequence),
+        Some(page_end + 1),
+        "the continuation starts right after the page's boundary"
+    );
+    tree.line_page("main".into(), page_end, 1, through)
+        .await
+        .expect("a raw page may start at the boundary this read answered");
+    soon(agent.close()).await.unwrap();
+}
+
 /// A read that is not a plain event page sees only a line that published: a
 /// held opening stays invisible to it too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

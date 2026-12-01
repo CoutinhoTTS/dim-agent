@@ -168,9 +168,9 @@ pub fn line_owner<T: ?Sized + Send + Sync + 'static>(
 impl From<RouteError> for crate::AgentError {
     fn from(error: RouteError) -> Self {
         match error {
-            RouteError::LineEnded { line, .. } | RouteError::NoLine { line, .. } => {
-                crate::AgentError::BranchEnded(line)
-            }
+            RouteError::LineEnded { line, .. } => crate::AgentError::BranchEnded(line),
+            // A line the Session does not hold is not a line that ended.
+            RouteError::NoLine { line, .. } => crate::AgentError::UnknownBranch(line),
             RouteError::NoSession(session) | RouteError::SessionClosing(session) => {
                 crate::AgentError::Closed(session)
             }
@@ -369,10 +369,19 @@ impl SessionScope {
             Ok(_) => {}
             Err(closing) => return Err(closing),
         }
-        line.ok_or_else(|| RouteError::NoLine {
-            session: self.session_id.clone(),
-            line: line_id.to_owned(),
-        })
+        line.map(Ok)
+            .unwrap_or_else(|| match session.published_result(line_id) {
+                // Published but closing, or recorded as ended: the line ended.
+                Ok(_) | Err(crate::AgentError::BranchEnded(_)) => Err(RouteError::LineEnded {
+                    session: self.session_id.clone(),
+                    line: line_id.to_owned(),
+                }),
+                // A line this Session does not hold.
+                Err(_) => Err(RouteError::NoLine {
+                    session: self.session_id.clone(),
+                    line: line_id.to_owned(),
+                }),
+            })
     }
 }
 
