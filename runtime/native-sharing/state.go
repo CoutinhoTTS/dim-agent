@@ -16,17 +16,25 @@ import (
 )
 
 type settings struct {
-	Version  int             `json:"version"`
-	Grant    *pairingCode    `json:"pairing,omitempty"`
-	Tailnet  tailnetSettings `json:"tailscale,omitzero"`
-	Name     string          `json:"name"`
-	Enabled  bool            `json:"enabled"`
-	Identity identity        `json:"identity"`
-	Revision uint64          `json:"revision"`
+	Version    int             `json:"version"`
+	Grant      *pairingCode    `json:"pairing,omitempty"`
+	Tailnet    tailnetSettings `json:"tailscale,omitzero"`
+	Name       string          `json:"name"`
+	LANOff     bool            `json:"lanOff,omitempty"`
+	TailnetOff bool            `json:"tailnetOff,omitempty"`
+	Enabled    bool            `json:"enabled"`
+	Identity   identity        `json:"identity"`
+	Revision   uint64          `json:"revision"`
 }
 
-func (s settings) admissionError(generation string) string {
-	if !s.Enabled {
+func (s settings) methodEnabled(link string) bool {
+	if link == "tailscale" {
+		return s.Enabled && !s.TailnetOff
+	}
+	return link == "lan" && s.Enabled && !s.LANOff
+}
+func (s settings) admissionError(generation, link string) string {
+	if !s.methodEnabled(link) {
 		return "sharing-disabled"
 	}
 	if s.Identity.generation() != generation {
@@ -114,7 +122,7 @@ func editSettings(dir string, edit func(*settings) error) (settings, error) {
 		}
 		s.Version = 2
 		s.Revision++
-	case 2:
+	case 2, 3:
 		if edit == nil {
 			return s, nil
 		}
@@ -141,9 +149,28 @@ func mutate(dir, op, name string) (settings, error) {
 			}
 		}
 		switch op {
+		case "lan", "tailscale":
+			s.Version = 3
+			if name != "on" && name != "off" {
+				return errors.New("expected on or off")
+			}
+			lan, tail := s.methodEnabled("lan"), s.methodEnabled("tailscale")
+			if op == "lan" {
+				lan = name == "on"
+			} else {
+				tail = name == "on"
+			}
+			s.Enabled = lan || tail
+			s.LANOff = s.Enabled && !lan
+			s.TailnetOff = s.Enabled && !tail
+			if !s.Enabled {
+				s.Grant = nil
+			}
 		case "enable":
+			s.LANOff, s.TailnetOff = false, false
 			s.Enabled = true
 		case "disable":
+			s.LANOff, s.TailnetOff = false, false
 			s.Grant = nil
 			s.Enabled = false
 		case "rename":

@@ -12,11 +12,13 @@ import (
 	"path/filepath"
 	"runtime"
 	"syscall"
+	"time"
 
 	"github.com/arcships/rutis-network/discovery/mdns"
 	"github.com/arcships/rutis-network/link/tailscale"
 	"github.com/arcships/rutis-network/link/tcp"
 	"github.com/arcships/rutis/go/rutis/advanced"
+	"golang.org/x/term"
 )
 
 func sibling(name string) string {
@@ -67,6 +69,26 @@ func run(ctx context.Context, args []string) error {
 		return err
 	}
 	switch op {
+	case "account-host":
+		limited, stop := context.WithTimeout(ctx, 30*time.Second)
+		defer stop()
+		view, err := hostSession(limited, dir, rest, nil, io.Discard, readHostLogin)
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(os.Stdout).Encode(view)
+	case "account-client", "account-control":
+		if len(rest) != 0 || term.IsTerminal(int(os.Stdin.Fd())) || term.IsTerminal(int(os.Stdout.Fd())) {
+			return errors.New("account operations require a local request and reply pipe")
+		}
+		if op == "account-control" {
+			limited, stop := context.WithTimeout(ctx, 30*time.Second)
+			defer stop()
+			return accountControl(limited, dir, os.Stdin, os.Stdout)
+		}
+		limited, stop := context.WithTimeout(ctx, 3*time.Minute)
+		defer stop()
+		return controllerSession(limited, dir, os.Stdin, os.Stdout)
 	case "serve":
 		if len(rest) != 1 {
 			return errors.New("missing App Server endpoint")
@@ -125,11 +147,16 @@ func run(ctx context.Context, args []string) error {
 			return err
 		}
 		return json.NewEncoder(os.Stdout).Encode(code)
-	case "status", "enable", "disable", "rename", "reset", "tailscale":
+	case "status", "enable", "disable", "rename", "reset", "tailscale", "method":
 		var s settings
 		var err error
 		if op == "status" {
 			s, err = readSettings(dir)
+		} else if op == "method" {
+			if len(rest) != 2 || (rest[0] != "lan" && rest[0] != "tailscale") {
+				return errors.New("use share method lan|tailscale on|off")
+			}
+			s, err = mutate(dir, rest[0], rest[1])
 		} else if op == "tailscale" {
 			if len(rest) != 2 || (rest[0] != "allow" && rest[0] != "backend") {
 				return errors.New("use share tailscale allow NODE|tag:TAG or share tailscale backend system|HOSTNAME")

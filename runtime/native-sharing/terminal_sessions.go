@@ -47,7 +47,7 @@ func (c *listenerCredentials) Acquire(_ context.Context, role string) (tlsMateri
 	if err != nil {
 		return tlsMaterial{}, err
 	}
-	if reason := st.admissionError(c.generation); reason != "" {
+	if reason := st.admissionError(c.generation, "lan"); reason != "" {
 		return tlsMaterial{}, errors.New(reason)
 	}
 	return c.material, nil
@@ -94,7 +94,7 @@ func (s *terminalSessions) Open(_ context.Context, far tcp.Far) (tcp.Near, error
 			cancel()
 			return tcp.Near{}, err
 		}
-		decision := terminalAdmission{Error: st.admissionError(cfg.Generation)}
+		decision := terminalAdmission{Error: st.admissionError(cfg.Generation, cfg.Link)}
 		if decision.Error == "" {
 			decision.Target = &targetInfo{Name: st.Name, WorkingDirectory: cfg.WorkingDirectory, Link: cfg.Link}
 		}
