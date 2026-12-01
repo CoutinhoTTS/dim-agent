@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"maps"
 	"net/http"
@@ -9,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -66,6 +69,31 @@ func (p *accountPeers) retire(expired map[string]accountPeer) {
 	}
 }
 
+const revokedPrefix = "rcp-revoked-"
+
+func revokedNotice(owner, computer, grant, generation string) string {
+	hash := sha256.Sum256([]byte(owner + "\x00" + computer + "\x00" + grant + "\x00" + generation))
+	return revokedPrefix + hex.EncodeToString(hash[:])
+}
+
+func (p *accountPeers) retireConfirmed(dir string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if !strings.HasPrefix(entry.Name(), revokedPrefix) {
+			continue
+		}
+		for id, peer := range p.snapshot() {
+			if entry.Name() == revokedNotice(peer.owner, peer.computer, id, peer.generation) {
+				p.retire(map[string]accountPeer{id: peer})
+			}
+		}
+		os.Remove(filepath.Join(dir, entry.Name()))
+	}
+}
+
 func serveAccountSharing(ctx context.Context, dir, runtimeDir, endpoint string, changed <-chan struct{}) {
 	peers := &accountPeers{rows: make(map[string]accountPeer)}
 	var done chan struct{}
@@ -84,6 +112,7 @@ func serveAccountSharing(ctx context.Context, dir, runtimeDir, endpoint string, 
 	var retryAt, started time.Time
 	backoff := time.Second
 	for ctx.Err() == nil {
+		peers.retireConfirmed(dir)
 		rows := peers.snapshot()
 		var v hostView
 		var saved sharingHost

@@ -110,6 +110,11 @@ func (f *accountFixture) manager() http.Handler {
 		for k, c := range f.clients {
 			if c.ID == r.PathValue("grant") {
 				delete(f.clients, k)
+				if c.ID == "first" {
+					if err := os.WriteFile(filepath.Join(f.root, "manager-outage"), nil, 0600); err != nil {
+						panic(err)
+					}
+				}
 				reply(w, map[string]bool{"ok": true})
 				return
 			}

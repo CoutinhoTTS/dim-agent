@@ -62,6 +62,7 @@ type sharingHost struct {
 	Enabled                                               bool
 	Scopes                                                []string
 	Token                                                 oauth2.Token
+	Pending                                               *oauth2.Token `json:"pending,omitempty"`
 }
 type authorizedDevice struct {
 	ID         string `json:"id"`
@@ -83,7 +84,7 @@ type hostView struct {
 
 type accountOwner func(context.Context, string, delegationRequest) (hostLogin, error)
 
-func hostToken(ctx context.Context, dir string, login hostLogin, old *oauth2.Token, owner accountOwner) (*oauth2.Token, error) {
+func hostToken(ctx context.Context, dir string, login hostLogin, st *sharingHost, owner accountOwner, persist func() error) (*oauth2.Token, error) {
 	ctx = oidc.ClientContext(ctx, accountIdentityClient())
 	if !trustedEndpoint(login.Issuer) || !trustedEndpoint(login.Manager) || login.Host == nil || login.Host.ClientID == "" || len(login.Host.Scopes) == 0 {
 		return nil, errors.New("invalid Dim account registration")
@@ -97,6 +98,10 @@ func hostToken(ctx context.Context, dir string, login hostLogin, old *oauth2.Tok
 		return nil, errors.New("invalid Dim account endpoints")
 	}
 	var token *oauth2.Token
+	old := st.Pending
+	if old == nil && st.Token.RefreshToken != "" {
+		old = &st.Token
+	}
 	if old != nil {
 		endpoint.AuthStyle = oauth2.AuthStyleInParams
 		cfg := oauth2.Config{ClientID: login.Host.ClientID, Endpoint: endpoint}
@@ -154,12 +159,21 @@ func hostToken(ctx context.Context, dir string, login hostLogin, old *oauth2.Tok
 	if !token.Valid() || token.Expiry.IsZero() || token.RefreshToken == "" || !strings.EqualFold(token.TokenType, "bearer") {
 		return nil, errors.New("invalid account grant")
 	}
+	if old != nil && token != st.Pending {
+		st.Pending = token
+		if err = persist(); err != nil {
+			return nil, err
+		}
+	}
 	who, err := provider.UserInfo(ctx, oauth2.StaticTokenSource(token))
 	if err != nil {
-		return nil, identityError(err, "could not verify remote authorization")
+		if temporaryAccountError(err) {
+			return nil, errAccountUnavailable
+		}
+		return nil, errHostConsent
 	}
 	if who.Subject != login.Subject {
-		return nil, errors.New("remote authorization belongs to another login")
+		return nil, errHostConsent
 	}
 	return token, nil
 }
@@ -270,14 +284,10 @@ func hostSession(ctx context.Context, dir string, args []string, credential *acc
 		return nil
 	}
 	for attempt := 0; ; attempt++ {
-		if !st.Token.Valid() {
-			var old *oauth2.Token
-			if st.Token.RefreshToken != "" {
-				old = &st.Token
-			}
-			token, err := hostToken(ctx, dir, login, old, owner)
+		if st.Pending != nil || !st.Token.Valid() {
+			token, err := hostToken(ctx, dir, login, &st, owner, save)
 			if err != nil {
-				if errors.Is(err, errHostConsent) && old != nil {
+				if errors.Is(err, errHostConsent) && st.Token.RefreshToken != "" {
 					if removeErr := os.Remove(file); removeErr != nil {
 						return view, removeErr
 					}
@@ -292,7 +302,7 @@ func hostSession(ctx context.Context, dir string, args []string, credential *acc
 			}
 			st.Version, st.Owner, st.Issuer, st.Subject, st.Manager, st.ClientID = 1, login.Owner, login.Issuer, login.Subject, login.Manager, login.Host.ClientID
 			st.Scopes = login.Host.Scopes
-			st.Token = *token
+			st.Token, st.Pending = *token, nil
 			if err = save(); err != nil {
 				return view, err
 			}
@@ -370,7 +380,7 @@ func (st *sharingHost) apply(ctx context.Context, dir string, args []string, vie
 			return view, err
 		}
 		clients = slices.Delete(clients, idx, idx+1)
-		if err = save(filepath.Join(dir, "rcp-grants-changed"), true); err != nil {
+		if err = os.WriteFile(filepath.Join(dir, revokedNotice(st.Owner, st.ComputerID, args[2], args[3])), nil, 0600); err != nil {
 			return view, err
 		}
 	}

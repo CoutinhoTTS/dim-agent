@@ -165,6 +165,9 @@ func connectAccount(parent context.Context, dir, id, pin string, args []string, 
 		}
 	}()
 	info, err := link.waitForTerminal(startup, tmp)
+	if errors.Is(err, context.DeadlineExceeded) {
+		return errors.New("the shared computer is not ready; try again")
+	}
 	if err != nil {
 		return err
 	}

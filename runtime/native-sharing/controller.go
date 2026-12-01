@@ -17,6 +17,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/arcships/rutis-network/link/rcp"
@@ -44,13 +45,20 @@ type controllerSetup struct {
 	Code       string   `json:"code"`
 }
 
+type pendingControllerToken struct {
+	Token   oauth2.Token `json:"token"`
+	IDToken string       `json:"idToken,omitempty"`
+	Scope   string       `json:"scope,omitempty"`
+}
+
 type controllerGrant struct {
-	Scopes   []string         `json:"scopes"`
-	Version  int              `json:"version"`
-	Account  accountPrincipal `json:"account"`
-	ClientID string           `json:"clientId"`
-	Manager  string           `json:"manager"`
-	Token    oauth2.Token     `json:"token"`
+	Scopes   []string                `json:"scopes"`
+	Version  int                     `json:"version"`
+	Account  accountPrincipal        `json:"account"`
+	ClientID string                  `json:"clientId"`
+	Manager  string                  `json:"manager"`
+	Token    oauth2.Token            `json:"token"`
+	Pending  *pendingControllerToken `json:"pending,omitempty"`
 }
 
 func accountHTTPClient() *http.Client {
@@ -59,15 +67,17 @@ func accountHTTPClient() *http.Client {
 
 var errAccountUnavailable = errors.New("account service is temporarily unavailable")
 
-type accountIdentityTransport struct{}
+type accountIdentityTransport struct{ unavailable atomic.Bool }
 
-func (accountIdentityTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+func (t *accountIdentityTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	resp, err := http.DefaultTransport.RoundTrip(req)
 	if err != nil {
+		t.unavailable.Store(true)
 		return nil, errAccountUnavailable
 	}
 	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
 		resp.Body.Close()
+		t.unavailable.Store(true)
 		return nil, errAccountUnavailable
 	}
 	return resp, nil
@@ -75,7 +85,7 @@ func (accountIdentityTransport) RoundTrip(req *http.Request) (*http.Response, er
 
 func accountIdentityClient() *http.Client {
 	client := accountHTTPClient()
-	client.Transport = accountIdentityTransport{}
+	client.Transport = &accountIdentityTransport{}
 	return client
 }
 
@@ -175,7 +185,14 @@ func verifyControllerToken(ctx context.Context, provider *oidc.Provider, clientI
 	}
 	id, _ := token.Extra("id_token").(string)
 	if initial || id != "" {
-		claims, err := provider.Verifier(&oidc.Config{ClientID: clientID}).Verify(ctx, id)
+		keys := &accountIdentityTransport{}
+		client := accountHTTPClient()
+		client.Transport = keys
+		verifier := provider.VerifierContext(oidc.ClientContext(ctx, client), &oidc.Config{ClientID: clientID})
+		claims, err := verifier.Verify(ctx, id)
+		if err != nil && (keys.unavailable.Load() || errors.Is(ctx.Err(), context.DeadlineExceeded)) {
+			return errAccountUnavailable
+		}
 		if err != nil || claims.Subject != subject || initial && claims.Nonce != nonce {
 			return errors.New("remote authorization belongs to another login")
 		}
@@ -279,7 +296,7 @@ func controllerOperation(ctx context.Context, dir string, setup controllerSetup,
 	}
 	ctx = oidc.ClientContext(ctx, accountIdentityClient())
 	for {
-		cached := reuse && grant.Token.Valid()
+		cached := reuse && grant.Pending == nil && grant.Token.Valid()
 		if !cached {
 			provider, err := oidc.NewProvider(ctx, account.Issuer)
 			if err != nil {
@@ -293,7 +310,11 @@ func controllerOperation(ctx context.Context, dir string, setup controllerSetup,
 			config := oauth2.Config{ClientID: setup.ClientID, Endpoint: ends, RedirectURL: setup.Redirect, Scopes: append([]string{oidc.ScopeOpenID, "profile", "email"}, setup.Scopes...)}
 			var token *oauth2.Token
 			if reuse {
-				token, err = config.TokenSource(ctx, &grant.Token).Token()
+				source := &grant.Token
+				if pending := grant.Pending; pending != nil {
+					source = pending.Token.WithExtra(map[string]any{"id_token": pending.IDToken, "scope": pending.Scope})
+				}
+				token, err = config.TokenSource(ctx, source).Token()
 				var refused *oauth2.RetrieveError
 				if errors.As(err, &refused) && refused.ErrorCode == "invalid_grant" {
 					if err = os.Remove(path); err != nil {
@@ -302,8 +323,23 @@ func controllerOperation(ctx context.Context, dir string, setup controllerSetup,
 					reuse = false
 				} else if err != nil {
 					return controllerReply{}, identityError(err, "remote authorization could not be refreshed")
-				} else if err = verifyControllerToken(ctx, provider, setup.ClientID, account.Subject, token, "", false, setup.Scopes); err != nil {
-					return controllerReply{}, err
+				} else {
+					if token != source {
+						id, _ := token.Extra("id_token").(string)
+						scope, _ := token.Extra("scope").(string)
+						grant.Pending = &pendingControllerToken{*token, id, scope}
+						if err = writeJSON(path, grant, replaceDurably); err != nil {
+							return controllerReply{}, err
+						}
+					}
+					if err = verifyControllerToken(ctx, provider, setup.ClientID, account.Subject, token, "", false, setup.Scopes); err != nil {
+						if !temporaryAccountError(err) {
+							if removeErr := os.Remove(path); removeErr != nil {
+								return controllerReply{}, removeErr
+							}
+						}
+						return controllerReply{}, err
+					}
 				}
 			}
 			if !reuse {
