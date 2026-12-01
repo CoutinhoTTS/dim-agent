@@ -19,9 +19,9 @@ import (
 )
 
 type terminalSessionConfig struct {
+	clientOptions    methodOptions
 	Link             string    `json:"link,omitempty"`
 	ClientDir        string    `json:"-"`
-	TailnetNode      string    `json:"-"`
 	TLS              *tlsFiles `json:"tls,omitempty"`
 	Ready            string    `json:"ready,omitempty"`
 	Endpoint         string    `json:"endpoint"`
@@ -37,6 +37,7 @@ type tlsMaterial struct {
 }
 
 type listenerCredentials struct {
+	method      string
 	settingsDir string
 	generation  string
 	material    tlsMaterial
@@ -50,7 +51,7 @@ func (c *listenerCredentials) Acquire(_ context.Context, role string) (tlsMateri
 	if err != nil {
 		return tlsMaterial{}, err
 	}
-	if reason := st.admissionError(c.generation, "lan"); reason != "" {
+	if reason := st.admissionError(c.generation, c.method); reason != "" {
 		return tlsMaterial{}, errors.New(reason)
 	}
 	return c.material, nil
@@ -69,7 +70,7 @@ var terminalSessionRow = rutis.Define(rutis.Plugin[terminalSessionConfig]{
 			return errors.New("terminal sessions require a local endpoint and one sharing role")
 		}
 		if cfg.TLS != nil {
-			creds := &listenerCredentials{settingsDir: cfg.SettingsDir, generation: cfg.Generation}
+			creds := &listenerCredentials{settingsDir: cfg.SettingsDir, generation: cfg.Generation, method: cfg.Link}
 			var err error
 			if creds.material.CA, err = os.ReadFile(cfg.TLS.CA); err != nil {
 				return err

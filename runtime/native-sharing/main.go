@@ -6,18 +6,18 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"syscall"
 	"time"
 
-	"github.com/arcships/rutis-network/discovery/mdns"
 	"github.com/arcships/rutis-network/link/rcp"
-	"github.com/arcships/rutis-network/link/tailscale"
-	"github.com/arcships/rutis-network/link/tcp"
+	"github.com/arcships/rutis/go/rutis"
 	"github.com/arcships/rutis/go/rutis/advanced"
 	"golang.org/x/term"
 )
@@ -48,7 +48,15 @@ func main() {
 }
 func run(ctx context.Context, args []string) error {
 	if len(args) > 0 && args[0] != "--home" {
-		return advanced.ServeArgs(args, mdns.Plugin, rcp.Plugin(nil), rcpMonitorRow, rcpSessionRow, tcp.Dial, tcp.Listen, tailscale.Plugin, tailnetSessionRow, terminalSessionRow, registrationRow)
+		plugins := []*rutis.Definition{rcp.Plugin(nil), rcpMonitorRow, rcpSessionRow, terminalSessionRow}
+		for _, id := range slices.Sorted(maps.Keys(sharingMethods)) {
+			for _, plugin := range sharingMethods[id].plugins {
+				if !slices.Contains(plugins, plugin) {
+					plugins = append(plugins, plugin)
+				}
+			}
+		}
+		return advanced.ServeArgs(args, plugins...)
 	}
 	if len(args) < 3 {
 		return errors.New("usage: dim-sharing --home DIR status|enable|disable|rename NAME|pair-code|reset|forget TARGET|tailscale allow|backend VALUE|discover|connect ADDRESS [--pair] [--no-remember] [-- CLI_ARGS...]")
@@ -172,10 +180,10 @@ func run(ctx context.Context, args []string) error {
 		if op == "status" {
 			s, err = readSettings(dir)
 		} else if op == "method" {
-			if len(rest) != 2 || (rest[0] != "lan" && rest[0] != "tailscale") {
-				return errors.New("use share method lan|tailscale on|off")
+			if len(rest) != 2 || (rest[1] != "on" && rest[1] != "off") {
+				return errors.New("use share method METHOD on|off")
 			}
-			s, err = mutate(dir, rest[0], rest[1])
+			s, err = mutate(dir, "method-"+rest[1], rest[0])
 		} else if op == "tailscale" {
 			if len(rest) != 2 || (rest[0] != "allow" && rest[0] != "backend") {
 				return errors.New("use share tailscale allow NODE|tag:TAG or share tailscale backend system|HOSTNAME")

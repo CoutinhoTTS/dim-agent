@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -15,24 +17,54 @@ import (
 	"github.com/gofrs/flock"
 )
 
+type methodOptions struct {
+	Tailnet tailnetSettings `json:"tailscale,omitzero"`
+}
+
 type settings struct {
-	Version    int             `json:"version"`
-	Grant      *pairingCode    `json:"pairing,omitempty"`
-	Tailnet    tailnetSettings `json:"tailscale,omitzero"`
-	Name       string          `json:"name"`
-	LANOff     bool            `json:"lanOff,omitempty"`
-	TailnetOff bool            `json:"tailnetOff,omitempty"`
-	Enabled    bool            `json:"enabled"`
-	Identity   identity        `json:"identity"`
-	Revision   uint64          `json:"revision"`
+	methodOptions
+	Methods    []string     `json:"methods,omitempty"`
+	Version    int          `json:"version"`
+	Grant      *pairingCode `json:"pairing,omitempty"`
+	Name       string       `json:"name"`
+	LANOff     bool         `json:"lanOff,omitempty"`
+	TailnetOff bool         `json:"tailnetOff,omitempty"`
+	Enabled    bool         `json:"enabled"`
+	Identity   identity     `json:"identity"`
+	Revision   uint64       `json:"revision"`
 }
 
 func (s settings) methodEnabled(link string) bool {
-	if link == "tailscale" {
-		return s.Enabled && !s.TailnetOff
+	if !s.Enabled {
+		return false
 	}
-	return link == "lan" && s.Enabled && !s.LANOff
+	if s.Version == 4 {
+		return slices.Contains(s.Methods, link)
+	}
+	switch link {
+	case "lan":
+		return !s.LANOff
+	case "tailscale":
+		return !s.TailnetOff
+	default:
+		return false
+	}
 }
+
+func (s *settings) selectMethods(ids []string) {
+	s.Enabled = len(ids) != 0
+	if !s.Enabled {
+		s.Grant = nil
+	}
+	if s.Version == 4 || slices.ContainsFunc(ids, func(id string) bool { return id != "lan" && id != "tailscale" }) {
+		s.Version, s.Methods = 4, ids
+		s.LANOff, s.TailnetOff = false, false
+		return
+	}
+	s.LANOff = s.Enabled && !slices.Contains(ids, "lan")
+	s.TailnetOff = s.Enabled && !slices.Contains(ids, "tailscale")
+}
+
 func (s settings) admissionError(generation, link string) string {
 	if !s.methodEnabled(link) {
 		return "sharing-disabled"
@@ -122,7 +154,7 @@ func editSettings(dir string, edit func(*settings) error) (settings, error) {
 		}
 		s.Version = 2
 		s.Revision++
-	case 2, 3:
+	case 2, 3, 4:
 		if edit == nil {
 			return s, nil
 		}
@@ -149,30 +181,31 @@ func mutate(dir, op, name string) (settings, error) {
 			}
 		}
 		switch op {
-		case "lan", "tailscale":
-			s.Version = 3
-			if name != "on" && name != "off" {
-				return errors.New("expected on or off")
+		case "method-on", "method-off":
+			if _, ok := sharingMethods[name]; !ok {
+				return fmt.Errorf("unknown sharing method %q", name)
 			}
-			lan, tail := s.methodEnabled("lan"), s.methodEnabled("tailscale")
-			if op == "lan" {
-				lan = name == "on"
+			var ids []string
+			if s.Version == 4 {
+				ids = slices.Clone(s.Methods)
 			} else {
-				tail = name == "on"
+				for _, id := range []string{"lan", "tailscale"} {
+					if s.methodEnabled(id) {
+						ids = append(ids, id)
+					}
+				}
+				s.Version = 3
 			}
-			s.Enabled = lan || tail
-			s.LANOff = s.Enabled && !lan
-			s.TailnetOff = s.Enabled && !tail
-			if !s.Enabled {
-				s.Grant = nil
+			ids = slices.DeleteFunc(ids, func(id string) bool { return id == name })
+			if op == "method-on" {
+				ids = append(ids, name)
 			}
+			slices.Sort(ids)
+			s.selectMethods(ids)
 		case "enable":
-			s.LANOff, s.TailnetOff = false, false
-			s.Enabled = true
+			s.selectMethods(slices.Sorted(maps.Keys(sharingMethods)))
 		case "disable":
-			s.LANOff, s.TailnetOff = false, false
-			s.Grant = nil
-			s.Enabled = false
+			s.selectMethods(nil)
 		case "rename":
 			name = strings.TrimSpace(name)
 			if !validName(name) {

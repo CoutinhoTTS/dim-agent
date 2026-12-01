@@ -443,6 +443,70 @@ test('a remembered shared link carries independent native streams, large frames 
   await share('disable');
 });
 
+test('an additional sharing row can enroll, reconnect and unload independently', { timeout: 180_000 }, async t => {
+  const { temp, a, b, start, run } = await environment(t);
+  const binary = path.join(temp, 'dim-sharing' + suffix);
+  const transport = 'dim-terminal-transport' + suffix;
+  await copyFile(path.join(path.dirname(helper), transport), path.join(temp, transport));
+  const build = spawn('go', ['build', '-mod=readonly', '-trimpath', '-ldflags=-s -w',
+    '-tags', 'sharingmethodfixture', '-o', binary, '.'], {
+    cwd: path.resolve(import.meta.dirname, '../runtime/native-sharing'), env: { ...process.env, CGO_ENABLED: '0' },
+    stdio: 'inherit', signal: t.signal,
+  });
+  assert.equal((await once(build, 'close'))[0], 0);
+  const endpoint = windows ? String.raw`\\.\pipe\dim-test-${randomUUID()}` : path.join(b, 'daemon.sock');
+  const app = start(['app-server', '--home', b, '--model-config', model, '--sharing-helper', binary,
+    windows ? '--pipe' : '--unix', endpoint, '--no-ws']);
+  app.stderr.resume();
+  await once(app.stdout, 'data');
+  async function share(...args) {
+    const reply = await run(['--home', b, ...args], '', binary);
+    assert.equal(reply.code, 0, reply.err);
+    return JSON.parse(reply.out);
+  }
+  async function tunnel(method, address, code = '') {
+    const child = start(['--home', a, 'tunnel', method + '://' + address], binary);
+    const closed = once(child, 'close');
+    child.stdin.write(JSON.stringify({ code, remember: true }) + '\n');
+    const ready = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+    const { value, done } = await ready.next();
+    assert.equal(done, false, 'tunnel closed before authentication');
+    const target = JSON.parse(value);
+    assert.equal(target.link, method);
+    const client = await rpc(target.endpoint);
+    t.after(() => { client.stream.destroy(); child.stdin.end(); });
+    return { client, closed };
+  }
+  const initial = await share('method', 'lan', 'on');
+  assert.deepEqual(initial.types.map(row => row.id), ['lan']);
+  const settingsFile = path.join(b, 'sharing', 'sharing.json');
+  assert.equal(JSON.parse(await readFile(settingsFile, 'utf8')).version, 3);
+  const lan = await tunnel('lan', initial.addresses[0], (await share('pair-code')).code);
+  const { result: { sessionId } } = await lan.client.call('session.create', { cwd: temp });
+  const enabled = await share('method', 'test-tcp', 'on');
+  assert.deepEqual(enabled.types.map(row => row.id), ['lan', 'test-tcp']);
+  assert.deepEqual(enabled.addresses, initial.addresses);
+  assert.deepEqual(enabled.types[1].config, { profile: 'test-tcp' });
+  const extra = await tunnel('test-tcp', enabled.types[1].routes[0], (await share('pair-code')).code);
+  assert.equal((await extra.client.call('session.attach', { sessionId })).result.sessionId, sessionId);
+  const picker = await run(['--home', a, 'known', '--picker'], '', binary);
+  assert.equal(picker.code, 0, picker.err);
+  assert.ok(JSON.parse(picker.out).methods.includes('test-tcp'));
+  const savedSettings = JSON.parse(await readFile(settingsFile, 'utf8'));
+  assert.equal(savedSettings.version, 4);
+  assert.deepEqual(savedSettings.methods, ['lan', 'test-tcp']);
+  const one = await share('method', 'test-tcp', 'off');
+  assert.deepEqual(one.types.map(row => row.id), ['lan']);
+  await extra.closed;
+  assert.equal((await lan.client.call('session.attach', { sessionId })).result.sessionId, sessionId);
+  const again = await share('method', 'test-tcp', 'on');
+  const reconnected = await tunnel('test-tcp', again.types[1].routes[0]);
+  const onlyExtra = await share('method', 'lan', 'off');
+  assert.deepEqual(onlyExtra.types.map(row => row.id), ['test-tcp']);
+  await lan.closed;
+  assert.equal((await reconnected.client.call('session.attach', { sessionId })).result.sessionId, sessionId);
+});
+
 test('a saved address can be paired with a replacement after forgetting the old computer', {timeout: 90_000}, async t => {
   const {temp, a, start, run} = await environment(t);
   async function command(args, input = '', program = cli) {
