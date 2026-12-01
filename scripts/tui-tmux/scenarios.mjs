@@ -1535,7 +1535,7 @@ const scenarios = [
         forget.key('Home', 'Down', 'Down', 'C-x');
         await forget.waitFor('Forget the saved pairing for OfficeFixture-2?');
         forget.key('Escape');
-        await forget.waitFor('OfficeFixture-2');
+        await forget.waitFor(/OfficeFixture-2[^\n]*Remembered/);
         assert.deepEqual(JSON.parse(fs.readFileSync(store)).devices, beforeForget);
         forget.key('Home', 'Down', 'Down', 'C-x');
         await forget.waitFor('Forget the saved pairing for OfficeFixture-2?');
