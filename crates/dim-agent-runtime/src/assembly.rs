@@ -1237,7 +1237,7 @@ impl DynPlugin for SessionScopePlugin {
             for provide in &owner.assembly.values {
                 provide(ctx, &scope)?;
             }
-            let session_scope = Arc::new(crate::SessionScope::new(owner));
+            let session_scope = Arc::new(crate::SessionScope::new(owner, scope.instance));
             crate::SessionScope::register(&session_scope, scope.instance);
             ctx.provide_at(scope.key::<crate::SessionScope>(), session_scope)?;
             {

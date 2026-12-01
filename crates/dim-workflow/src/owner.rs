@@ -567,7 +567,7 @@ pub async fn update_store<T: Send + 'static>(
     change: impl FnOnce(&mut RunStore) -> Result<T, WorkflowError> + Send + 'static,
 ) -> Result<T, WorkflowError> {
     let token = uuid::Uuid::new_v4().to_string();
-    shared
+    let result = shared
         .store
         .with_lock_pair(STORE_FILE, CHANGE_TOKEN_FILE, move |text, _token_text| {
             let mut store = match text {
@@ -588,8 +588,15 @@ pub async fn update_store<T: Send + 'static>(
                 Err(error) => (None, None, Err(WorkflowError::from(error))),
             }
         })
-        .await
-        .map_err(WorkflowError::from)?
+        .await;
+    match result {
+        Ok(value) => value,
+        Err(error) => {
+            let error = WorkflowError::from(error);
+            shared.fail(error.message.clone()).await;
+            Err(error)
+        }
+    }
 }
 
 pub fn now() -> String {

@@ -198,6 +198,17 @@ impl SessionScope {
     }
 }
 
+impl Drop for SessionScope {
+    fn drop(&mut self) {
+        if let Some(scopes) = SCOPES.get() {
+            scopes
+                .lock()
+                .expect("session scopes")
+                .remove(&self.instance);
+        }
+    }
+}
+
 /// Identity of one branch subtree nested in its Session subtree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct BranchScope {
