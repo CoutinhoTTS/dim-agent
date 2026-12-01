@@ -38,15 +38,22 @@ pub enum Withdrawal {
 }
 
 type WithdrawalAnswer = (Withdrawal, Option<Arc<AgentEvent>>);
-/// A committed withdrawal, and the input its `steer` wrote in the same commit.
+/// A committed withdrawal, and what a Steer candidate wrote beside it.
+///
+/// The withdrawal's own fields stay at the top level, as [`Withdrawal`]
+/// answers them, so a caller that reads `status` reads the same reply with or
+/// without a candidate. Only a checked Steer adds `replacement` and
+/// `warnings`; a plain withdrawal writes exactly what it wrote before the
+/// checks moved into the owner.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WithdrawalOutcome {
+    #[serde(flatten)]
     pub withdrawal: Withdrawal,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replacement: Option<Arc<AgentEvent>>,
     /// What the submit checks raised for the replacement this call wrote.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<SubmitWarning>,
 }
 

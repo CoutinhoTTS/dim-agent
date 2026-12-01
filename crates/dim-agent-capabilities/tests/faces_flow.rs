@@ -315,9 +315,9 @@ async fn input_queue_withdraws_as_the_typed_service_does() {
         "neither call writes for an input the queue does not hold"
     );
     assert_eq!(
-        wire["withdrawal"],
+        wire,
         json!({"status": "notHeld"}),
-        "a withdrawal the queue does not hold answers its decision: {wire}"
+        "a withdrawal the queue does not hold answers its decision at the top level: {wire}"
     );
     for submission_id in ["faces-unknown", "rejected-steer"] {
         let mut replacement = InputMessageData::text("unchecked", Some(InputMode::Steer));
@@ -343,7 +343,7 @@ async fn input_queue_withdraws_as_the_typed_service_does() {
         let wire: serde_json::Value =
             decode_value(settle(reply).await.expect("the wire face answers"))
                 .expect("the reply is data");
-        assert_eq!(wire["withdrawal"], json!({"status": "notHeld"}), "{wire}");
+        assert_eq!(wire["status"], "notHeld", "{wire}");
     }
     assert!(
         session

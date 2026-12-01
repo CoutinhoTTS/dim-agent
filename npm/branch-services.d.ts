@@ -770,13 +770,20 @@ export type SubmitWarning = {
   message: string
 }
 
-/** A committed withdrawal, and the input its `steer` wrote in the same commit. */
+/**
+ * A committed withdrawal, and what a Steer candidate wrote beside it.
+ *
+ * The withdrawal's own fields stay at the top level, as [`Withdrawal`]
+ * answers them, so a caller that reads `status` reads the same reply with or
+ * without a candidate. Only a checked Steer adds `replacement` and
+ * `warnings`; a plain withdrawal writes exactly what it wrote before the
+ * checks moved into the owner.
+ */
 export type WithdrawalOutcome = {
-  withdrawal: Withdrawal
   replacement?: import('./plugin.js').BranchEvent | null
   /** What the submit checks raised for the replacement this call wrote. */
   warnings?: SubmitWarning[]
-}
+} & Withdrawal
 
 /**
  * Consumes `input/message` and decides by its mode when Loop may consume

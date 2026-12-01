@@ -3187,19 +3187,81 @@ async fn a_routed_steer_withdrawal_runs_the_session_checks() {
         "a refused candidate writes no withdrawal"
     );
     env.sources.set(document(serde_json::json!({})));
-    let accepted: WithdrawalOutcome = serde_json::from_value(
-        call(old.id.clone())
-            .await
-            .expect("the checks pass")
-            .unwrap_or_default(),
-    )
-    .expect("the owner answers a withdrawal outcome");
+    let reply = call(old.id.clone())
+        .await
+        .expect("the checks pass")
+        .unwrap_or_default();
+    assert_eq!(reply["status"], "deleted", "{reply}");
+    assert!(
+        reply.get("withdrawal").is_none(),
+        "the withdrawal's own fields stay at the top level: {reply}"
+    );
+    assert!(reply.get("replacement").is_some(), "{reply}");
+    let accepted: WithdrawalOutcome =
+        serde_json::from_value(reply).expect("the owner answers a withdrawal outcome");
     assert!(
         matches!(accepted.withdrawal, Withdrawal::Deleted { .. }),
         "an accepted candidate deletes the held input: {accepted:?}"
     );
     assert!(accepted.replacement.is_some(), "and writes its replacement");
     drop(release);
+    env.close().await;
+}
+
+/// A routed plain withdrawal answers the base shape: `status` at the top
+/// level and nothing a checked Steer added, so a caller built against the
+/// base `Withdrawal` reply reads the same field.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_plain_routed_withdrawal_answers_the_base_shape() {
+    let env = Env::new().await;
+    let session = env.session().await;
+    let (old, release) = held_input(&env, &session).await;
+    let scope = env
+        .agent
+        .routed_session(session.id())
+        .expect("the Session is loaded")
+        .scope()
+        .clone();
+    let call = |input_id: String| {
+        let scope = scope.clone();
+        async move {
+            scope
+                .line_call(LineCall::new(
+                    "main",
+                    "inputQueue",
+                    "withdraw",
+                    vec![serde_json::json!({"input_id": input_id})],
+                ))
+                .await
+        }
+    };
+    let deleted = call(old.id.clone())
+        .await
+        .expect("the withdrawal answers")
+        .unwrap_or_default();
+    assert_eq!(deleted["status"], "deleted", "{deleted}");
+    assert!(deleted["sequence"].is_u64(), "{deleted}");
+    let keys: std::collections::BTreeSet<&str> = deleted
+        .as_object()
+        .expect("a withdrawal is an object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        keys,
+        ["sequence", "status"].into_iter().collect(),
+        "a plain withdrawal answers exactly the base fields: {deleted}"
+    );
+    let not_held = call(old.id.clone())
+        .await
+        .expect("the answer")
+        .unwrap_or_default();
+    assert_eq!(
+        not_held,
+        serde_json::json!({"status": "notHeld"}),
+        "{not_held}"
+    );
+    let _ = release.send(());
     env.close().await;
 }
 
