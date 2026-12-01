@@ -1275,6 +1275,9 @@ const scenarios = [
         remote('share', 'tailscale', 'backend', 'office');
         remote('share', 'tailscale', 'allow', 'keyboard-dial-1');
         execFileSync(tui.binary, ['--home', tui.home, 'share', 'tailscale', 'backend', 'keyboard'], {env});
+        const keyboard = execFileSync(path.join(path.dirname(tui.binary), 'dim-sharing'),
+          ['--home', path.join(tui.home, 'rust'), 'known', '--picker'], {env, encoding: 'utf8'});
+        assert.equal(JSON.parse(keyboard).tailscale, true, 'the keyboard node must be signed in before opening the picker');
       }
       const shared = JSON.parse(remote('share', 'enable'));
       try {
