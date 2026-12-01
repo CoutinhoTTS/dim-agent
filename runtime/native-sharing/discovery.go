@@ -143,7 +143,7 @@ type device struct {
 func savedDevices(k known) []device {
 	devices := []device{}
 	for pin, saved := range k.Devices {
-		devices = append(devices, device{Name: saved.Name, Identity: pin, Verified: true, LocalPairing: true, Routes: saved.Routes})
+		devices = append(devices, device{Name: saved.Name, Identity: pin, Verified: true, Routes: saved.Routes})
 	}
 	sort.Slice(devices, func(i, j int) bool {
 		if devices[i].Name == devices[j].Name {
@@ -209,6 +209,9 @@ func listDevices(ctx context.Context, dir string, discover, picker bool) error {
 	}
 	labelDevices(result.Devices)
 	if picker {
+		for i := range result.Devices {
+			_, result.Devices[i].LocalPairing = k.Devices[result.Devices[i].Identity]
+		}
 		return json.NewEncoder(os.Stdout).Encode(result)
 	}
 	return json.NewEncoder(os.Stdout).Encode(result.Devices)

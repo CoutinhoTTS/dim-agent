@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -194,6 +196,16 @@ func verifyControllerToken(ctx context.Context, provider *oidc.Provider, clientI
 	return nil
 }
 
+type accountChoice struct {
+	Label    string `json:"label"`
+	Selector string `json:"selector"`
+}
+
+func accountSelector(id, identity string) string {
+	digest := sha256.Sum256([]byte(id + "\x00" + identity))
+	return "@" + base64.RawURLEncoding.EncodeToString(digest[:])
+}
+
 type controllerReply struct {
 	target     accountTarget
 	principal  accountPrincipal
@@ -201,7 +213,7 @@ type controllerReply struct {
 	Credential *rcp.Credentials `json:"credential,omitempty"`
 	Event      string           `json:"event"`
 	ComputerID string           `json:"computerId,omitempty"`
-	Computers  []string         `json:"computers,omitempty"`
+	Computers  []accountChoice  `json:"computers,omitempty"`
 }
 
 func controllerOperation(ctx context.Context, dir string, setup controllerSetup, current func() (accountPrincipal, error), open func(string) error) (controllerReply, error) {
@@ -364,12 +376,12 @@ func (op accountOperation) controllerReply(ctx context.Context, dir string) (con
 		devices[i] = device{Name: host.Name, Identity: installationID(host.HostKey), Verified: true, Routes: []route{{"rcp", host.ID}}}
 	}
 	labelDevices(devices)
-	labels := make([]string, len(devices))
+	choices := make([]accountChoice, len(devices))
 	for i, d := range devices {
-		labels[i] = d.Label
+		choices[i] = accountChoice{d.Label, accountSelector(hosts[i].ID, d.Identity)}
 	}
-	sort.Strings(labels)
-	return controllerReply{Event: "computers", Computers: labels, devices: devices}, nil
+	sort.SliceStable(choices, func(i, j int) bool { return choices[i].Label < choices[j].Label })
+	return controllerReply{Event: "computers", Computers: choices, devices: devices}, nil
 }
 
 func controllerSession(ctx context.Context, dir string, input io.Reader, output io.Writer) error {

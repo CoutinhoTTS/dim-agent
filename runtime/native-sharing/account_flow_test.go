@@ -35,6 +35,7 @@ func TestControllerInvitationUsesBrowserOnceAndRejectsAccountChanges(t *testing.
 	var issuer, redirect, nonce, challenge string
 	var exchanges, refreshes, claims atomic.Int32
 	var failRefresh atomic.Bool
+	var renamed atomic.Bool
 	var subject atomic.Value
 	subject.Store("alice")
 	mux := http.NewServeMux()
@@ -102,7 +103,12 @@ func TestControllerInvitationUsesBrowserOnceAndRejectsAccountChanges(t *testing.
 		if !strings.HasPrefix(r.URL.Query().Get("clientDeviceId"), "dim-") || r.Header.Get("Authorization") != "Bearer scoped-access" {
 			t.Error("missing installation or authorization")
 		}
-		send(w, map[string]any{"devices": []accountComputer{{ID: "b", Name: "Desk", HostKey: make([]byte, 32)}, {ID: "a", Name: "Desk", HostKey: make([]byte, 32)}}})
+		hosts := []accountComputer{{ID: "b", Name: "Desk", HostKey: make([]byte, 32)}, {ID: "a", Name: "Desk", HostKey: make([]byte, 32)}}
+		if renamed.Load() {
+			hosts = hosts[:1]
+			hosts[0].Name = "Desk-1"
+		}
+		send(w, map[string]any{"devices": hosts})
 	})
 	mux.HandleFunc("/v1/remote/pair-intents/", func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer scoped-access" {
@@ -176,8 +182,13 @@ func TestControllerInvitationUsesBrowserOnceAndRejectsAccountChanges(t *testing.
 	listSetup := setup
 	listSetup.Operation, listSetup.Code = "computers", ""
 	listed, err := controllerOperation(ctx, dir, listSetup, current, open)
-	if err != nil || visits != 1 || strings.Join(listed.Computers, ",") != "Desk-1,Desk-2" {
+	if err != nil || visits != 1 || len(listed.Computers) != 2 || listed.Computers[0].Label != "Desk-1" || listed.Computers[1].Label != "Desk-2" || listed.Computers[0].Selector == listed.Computers[1].Selector {
 		t.Fatalf("list after claim: %v %v", listed.Computers, err)
+	}
+	renamed.Store(true)
+	after, err := controllerOperation(ctx, dir, listSetup, current, open)
+	if err != nil || len(after.Computers) != 1 || after.Computers[0].Label != "Desk-1" || after.Computers[0].Selector != listed.Computers[1].Selector {
+		t.Fatal("reassigning the displayed label reassigned the shell selector")
 	}
 	path := filepath.Join(dir, "rcp-controller.json")
 	var saved controllerGrant

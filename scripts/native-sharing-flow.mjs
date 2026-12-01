@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { createPrivateKey, generateKeyPairSync, randomBytes, randomUUID, X509Certificate } from 'node:crypto';
+import { createHash, createPrivateKey, generateKeyPairSync, randomBytes, randomUUID, X509Certificate } from 'node:crypto';
 import tls from 'node:tls';
 import { once } from 'node:events';
 import { chmod, copyFile, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises';
@@ -872,7 +872,11 @@ test('account device lifecycle isolates two active computers', {
     assert.equal(selected.verified, true);
     assert.ok(!selected.localPairing);
     assert.ok(!found.methods.includes('rcp'));
-    const command = await run(['--home', path.dirname(home('first')), 'share', 'account', 'connect', selected.label, '--', 'mcp', 'list']);
+    const endpoint = selected.routes.find(r => r.type === 'rcp').endpoint;
+    const selector = '@' + createHash('sha256').update(endpoint + '\0' + selected.identity).digest('base64url');
+    const connect = target => run(['--home', path.dirname(home('first')), 'share', 'account', 'connect', target, '--', 'mcp', 'list']);
+    assert.notEqual((await connect(selected.label)).code, 0);
+    const command = await connect(selector);
     assert.equal(command.code, 0, command.err);
     first = await tunnel('first');
     second = await tunnel('second');

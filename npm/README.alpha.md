@@ -35,7 +35,7 @@ Dim's original source uses MIT. See `NOTICE` for distribution attribution. Nativ
 
 For Dim account access, enable **Dim account remote access** under **Settings → Remote access** on the hosting computer. Choose **Add device** to show its invitation. On the other computer, sign in and run `dima share account claim` to enter the code. Open `/devices`, select the authorized computer, then open a Session or choose a directory to start one. Select **This computer** to return. The host can remove a device under **Authorized devices**.
 
-For a shell command, use `dima share account computers` to see the available names, then run `dima share account connect "Office" -- mcp list` with the displayed name.
+For a shell command, use `dima share account computers` to list authorized computers. Copy the selector beside the computer name and use it in `dima share account connect SELECTOR -- mcp list`. The selector stays with the same computer when names change.
 
 On the computer you want to control, open `/settings → Remote access` and turn on **Allow connections to this computer**, or run `dima share enable` in a shell. Select **New pairing code** or run `dima share pair-code` to get a code for one computer. It expires in five minutes. Generating another code replaces the unused one. Sharing starts off and stays available when you exit the TUI while the App Server is running.
 

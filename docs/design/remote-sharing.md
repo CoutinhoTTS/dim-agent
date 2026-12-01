@@ -59,7 +59,7 @@ B：已授权设备 → A → 撤销确认
 
 ### 3.2 使用端：选择电脑
 
-从 `/devices` 可选择当前 Dim 账号已授权给本机的电脑。选择时核对授权和设备公钥。进入远端后沿用原生的会话列表、目录选择、附件和返回本机操作。在共享端的「已授权设备」中撤销访问。Shell 用户可用 `share account computers` 取得当前显示名，然后运行 `share account connect NAME [-- CLI_ARGS...]`。
+从 `/devices` 可选择当前 Dim 账号已授权给本机的电脑。选择时核对授权和设备公钥。进入远端后沿用原生的会话列表、目录选择、附件和返回本机操作。在共享端的「已授权设备」中撤销访问。Shell 用户可用 `share account computers` 复制电脑名旁的稳定选择符，然后运行 `share account connect SELECTOR [-- CLI_ARGS...]`。选择符同时绑定账号服务中的电脑 ID 和公钥指纹；其他设备的增删或重命名不会改变目标。
 
 ```text
 电脑
