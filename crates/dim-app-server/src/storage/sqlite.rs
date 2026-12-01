@@ -1315,6 +1315,7 @@ pub fn take_upgrade_steps(database: &Path) -> Vec<(&'static str, u64)> {
 
 /// One durable `sessions.launch` idempotency record. `session_id` is absent
 /// while a launch owns the reservation but has not committed its Session.
+#[derive(Clone)]
 pub(crate) struct LaunchKeyInput {
     pub launch_id: String,
     pub fingerprint: String,

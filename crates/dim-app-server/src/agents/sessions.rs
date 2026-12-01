@@ -20,7 +20,7 @@ use serde_json::json;
 use std::{
     collections::BTreeSet,
     future::Future,
-    sync::{Arc, LazyLock, Mutex, atomic::Ordering},
+    sync::{Arc, Mutex, atomic::Ordering},
 };
 
 /// A call by id to a data face of a Session, or of one of its lines.
@@ -159,27 +159,27 @@ fn launch_error(error: super::CreateSessionError) -> SessionsError {
     }
 }
 
-static LAUNCHES_IN_FLIGHT: LazyLock<Mutex<BTreeSet<String>>> =
-    LazyLock::new(|| Mutex::new(BTreeSet::new()));
-
-struct LaunchFlight(Option<String>);
+struct LaunchFlight {
+    launch_id: Option<String>,
+    flights: Arc<Mutex<BTreeSet<String>>>,
+}
 
 impl LaunchFlight {
-    fn new(launch_id: Option<String>) -> Self {
+    fn new(flights: Arc<Mutex<BTreeSet<String>>>, launch_id: Option<String>) -> Self {
         if let Some(launch_id) = &launch_id {
-            LAUNCHES_IN_FLIGHT
+            flights
                 .lock()
                 .expect("launch flights")
                 .insert(launch_id.clone());
         }
-        Self(launch_id)
+        Self { launch_id, flights }
     }
 }
 
 impl Drop for LaunchFlight {
     fn drop(&mut self) {
-        if let Some(launch_id) = &self.0 {
-            LAUNCHES_IN_FLIGHT
+        if let Some(launch_id) = &self.launch_id {
+            self.flights
                 .lock()
                 .expect("launch flights")
                 .remove(launch_id);
@@ -187,10 +187,30 @@ impl Drop for LaunchFlight {
     }
 }
 
+#[derive(Serialize)]
+struct LaunchFingerprint<'a> {
+    agent: &'a Option<String>,
+    cwd: &'a str,
+    model: &'a Option<ModelId>,
+    policy: &'a Option<PermissionPolicy>,
+    starter: &'a Option<SessionRef>,
+    origin: &'a Option<LaunchOrigin>,
+    title: &'a Option<String>,
+    worktree: &'a Option<crate::protocol::CreateWorktree>,
+}
+
 fn launch_fingerprint(request: &LaunchRequest) -> Result<String, SessionsError> {
-    let mut copy = request.clone();
-    copy.launch_id = None;
-    serde_json::to_string(&copy)
+    let fingerprint = LaunchFingerprint {
+        agent: &request.agent,
+        cwd: &request.cwd,
+        model: &request.model,
+        policy: &request.policy,
+        starter: &request.starter,
+        origin: &request.origin,
+        title: &request.title,
+        worktree: &request.worktree,
+    };
+    serde_json::to_string(&fingerprint)
         .map_err(|error| SessionsError::rejected(format!("launchId fingerprint: {error}")))
 }
 
@@ -460,17 +480,22 @@ impl AgentIndex {
                     if record.session_id.is_some() {
                         return self.launch_from_key(record, &fingerprint).await;
                     }
-                    let now = unix_millis();
-                    if now.saturating_sub(record.created_at_ms) <= 60_000 {
+                    if self
+                        .launches_in_flight
+                        .lock()
+                        .expect("launch flights")
+                        .contains(launch_id)
+                    {
                         return Err(SessionsError::reloading("launch reservation"));
                     }
+                    let now = unix_millis();
                     if let Some(record) = self
                         .reclaim_launch_key(
                             launch_id.clone(),
                             fingerprint.clone(),
                             record.created_at_ms,
                             now,
-                            60_000,
+                            0,
                         )
                         .await?
                     {
@@ -576,23 +601,27 @@ impl AgentIndex {
             reserved_at = Some(now);
         }
         let origin = request.origin.map(LaunchOrigin::session_origin);
+        let policy_text =
+            serde_json::to_string(&policy).map_err(|error| SessionsError::Failed {
+                message: format!("the effective launch policy: {error}"),
+            })?;
         let launch_key =
             launch
                 .as_ref()
                 .map(|(launch_id, fingerprint)| crate::storage::LaunchKeyInput {
                     launch_id: launch_id.clone(),
                     fingerprint: fingerprint.clone(),
-                    policy: serde_json::to_string(&policy).unwrap_or_default(),
+                    policy: policy_text.clone(),
                     worktree: None,
                     reserved_at_ms: reserved_at.unwrap_or_default(),
                 });
         let launch_id = launch.as_ref().map(|(launch_id, _)| launch_id.clone());
-        let flight = LaunchFlight::new(launch_id.clone());
+        let flight = LaunchFlight::new(self.launches_in_flight.clone(), launch_id.clone());
         let index = self.clone();
         let created = tokio::spawn(async move {
             let _flight = flight;
             let _activity = activity;
-            let created = index
+            let created = match index
                 .create_with_worktree(
                     &host,
                     config,
@@ -600,21 +629,41 @@ impl AgentIndex {
                     origin.unwrap_or(SessionOrigin::Internal),
                     request.worktree,
                     &index.stopping,
-                    launch_key,
+                    launch_key.clone(),
                 )
-                .await?;
+                .await
+            {
+                Ok(created) => created,
+                Err(error) => {
+                    if let Some(launch_key) = &launch_key
+                        && !matches!(
+                            error,
+                            super::CreateSessionError::Agent(AgentError::Reloading(_))
+                        )
+                    {
+                        let _ = index
+                            .release_launch_key(
+                                launch_key.launch_id.clone(),
+                                launch_key.reserved_at_ms,
+                            )
+                            .await;
+                    }
+                    return Err(error);
+                }
+            };
             index.retain_versions();
+            if let Some(launch_key) = &launch_key {
+                index
+                    .set_launch_published(launch_key.launch_id.clone(), created.0.id().to_owned())
+                    .await
+                    .map_err(super::CreateSessionError::Agent)?;
+            }
             Ok::<_, super::CreateSessionError>(created)
         })
         .await;
         let created = match created {
             Ok(created) => created,
             Err(error) => {
-                if let Some(launch_id) = launch_id {
-                    let _ = self
-                        .release_launch_key(launch_id, reserved_at.unwrap_or_default())
-                        .await;
-                }
                 return Err(SessionsError::Failed {
                     message: error.to_string(),
                 });
@@ -622,19 +671,8 @@ impl AgentIndex {
         };
         let (session, worktree) = match created {
             Ok(created) => created,
-            Err(error) => {
-                if let Some(launch_id) = launch_id {
-                    let _ = self
-                        .release_launch_key(launch_id, reserved_at.unwrap_or_default())
-                        .await;
-                }
-                return Err(launch_error(error));
-            }
+            Err(error) => return Err(launch_error(error)),
         };
-        if let Some(launch_id) = launch_id {
-            self.set_launch_published(launch_id, session.id().to_owned())
-                .await?;
-        }
         Ok(LaunchReply {
             session_id: session.id().to_owned(),
             policy,
@@ -662,7 +700,8 @@ impl AgentIndex {
             .await?
             .exists;
         if !record.published {
-            if LAUNCHES_IN_FLIGHT
+            if self
+                .launches_in_flight
                 .lock()
                 .expect("launch flights")
                 .contains(&record.launch_id)
@@ -678,9 +717,6 @@ impl AgentIndex {
                 .await?;
                 return Err(SessionsError::reloading("launch creation"));
             }
-            if unix_millis().saturating_sub(record.created_at_ms) <= 60_000 {
-                return Err(SessionsError::reloading("launch creation"));
-            }
         } else if !exists {
             return Err(SessionsError::SessionClosed {
                 message: format!("Session {session_id} is closed"),
@@ -689,12 +725,22 @@ impl AgentIndex {
         let policy = record
             .policy
             .as_deref()
-            .and_then(|text| serde_json::from_str(text).ok())
-            .ok_or_else(|| SessionsError::reloading("launch policy"))?;
+            .ok_or_else(|| SessionsError::Failed {
+                message: "the stored launch policy is missing".into(),
+            })
+            .and_then(|text| {
+                serde_json::from_str(text).map_err(|error| SessionsError::Failed {
+                    message: format!("the stored launch policy is invalid: {error}"),
+                })
+            })?;
         let worktree = record
             .worktree
             .as_deref()
-            .and_then(|text| serde_json::from_str(text).ok());
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|error| SessionsError::Failed {
+                message: format!("the stored launch worktree is invalid: {error}"),
+            })?;
         Ok(LaunchReply {
             session_id,
             policy,
