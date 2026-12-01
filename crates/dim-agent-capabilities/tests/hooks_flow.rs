@@ -14,6 +14,7 @@ use dim_agent_capabilities::{
         ExecShellRuntime, HostFacts, HostPlatform, OutputEncoding, ShellEdition, ShellSource,
         ShellStatus, testing,
     },
+    input_queue::{Withdrawal, WithdrawalOutcome},
     methods::{RpcError, SessionMethods},
     model_provider::ModelProviderPlugin,
     permission::{CommandRules, ReadCommandRules},
@@ -2918,6 +2919,82 @@ async fn a_blocked_steer_writes_nothing_and_the_old_input_still_applies() {
         last_request(&env.model).contains("old"),
         "the model did not see the old input"
     );
+    env.close().await;
+}
+
+/// A part that reaches the queue's operation directly meets the Session's
+/// submit checks: a blocked Steer candidate answers `input_blocked` and writes
+/// nothing, and one the checks pass writes its replacement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_routed_steer_withdrawal_runs_the_session_checks() {
+    let env = Env::new().await;
+    let session = env.session().await;
+    let (old, release) = held_input(&env, &session).await;
+    let scope = env
+        .agent
+        .routed_session(session.id())
+        .expect("the Session is loaded")
+        .scope()
+        .clone();
+    let withdrawal = |input_id: &str| InputWithdrawData {
+        input_id: input_id.into(),
+        reason: None,
+        steer: Some(InputMessageData {
+            user: Some(UserInput {
+                content: vec![ContentBlock::Text {
+                    text: "checked replacement".into(),
+                }],
+            }),
+            mode: Some(InputMode::Steer),
+            ..Default::default()
+        }),
+    };
+    let call = |input_id: String| {
+        let scope = scope.clone();
+        async move {
+            scope
+                .line_call(LineCall::new(
+                    "main",
+                    "inputQueue",
+                    "withdrawChecked",
+                    vec![
+                        serde_json::to_value(withdrawal(&input_id)).expect("a withdrawal is data"),
+                    ],
+                ))
+                .await
+        }
+    };
+    env.sources.set(document(serde_json::json!({
+        "UserPromptSubmit": [command(serde_json::json!({
+            "type": "command", "command": "exit 2",
+        }))],
+    })));
+    let refused = call(old.id.clone()).await;
+    assert!(
+        matches!(&refused, Err(RouteError::Owner { code: Some(code), .. }) if code == "InputBlocked"),
+        "a blocked Steer candidate is refused by the checks: {refused:?}"
+    );
+    assert!(
+        !events(&session)
+            .await
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::InputWithdraw(_))),
+        "a refused candidate writes no withdrawal"
+    );
+    env.sources.set(document(serde_json::json!({})));
+    let accepted: WithdrawalOutcome = serde_json::from_value(
+        call(old.id.clone())
+            .await
+            .expect("the checks pass")
+            .unwrap_or_default(),
+    )
+    .expect("the owner answers a withdrawal outcome");
+    assert!(
+        matches!(accepted.withdrawal, Withdrawal::Deleted { .. }),
+        "an accepted candidate deletes the held input: {accepted:?}"
+    );
+    assert!(accepted.replacement.is_some(), "and writes its replacement");
+    drop(release);
     env.close().await;
 }
 
