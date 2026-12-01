@@ -269,6 +269,8 @@ impl Shared {
 }
 
 /// The `workflowRuns` data face the Session tool calls.
+pub(crate) struct WorkflowCaller(pub String);
+
 pub struct WorkflowRuns {
     shared: Arc<Shared>,
 }
@@ -280,13 +282,13 @@ impl WorkflowRuns {
     /// Serves the declared cross-language union and replaces the request's
     /// Session with the calling row's trusted scope.
     pub async fn call(&self, ctx: &Ctx, mut request: RunRequest) -> Value {
-        let Some(scope) = ctx.get::<dim_agent_runtime::SessionScope>() else {
+        let Some(caller) = ctx.get::<WorkflowCaller>() else {
             return json!({
                 "code": "run_not_found",
                 "message": "the calling Session could not be established",
             });
         };
-        request.caller.session_id = scope.session_id();
+        request.caller.session_id = caller.0.clone();
         self.call_local(request).await
     }
 
@@ -554,53 +556,42 @@ pub async fn read_store(shared: &Shared) -> Result<RunStore, WorkflowError> {
 }
 
 pub async fn read_token(shared: &Shared) -> Result<String, WorkflowError> {
-    match shared.store.read_bytes(CHANGE_TOKEN_FILE).await {
-        Ok(Some(bytes)) => String::from_utf8(bytes)
-            .map_err(|_| WorkflowError::new("invalid_data", "workflow change token is not UTF-8")),
-        Ok(None) => Ok(String::new()),
-        Err(error) => Err(WorkflowError::from(error)),
-    }
-}
-
-async fn bump_token(shared: &Shared) -> Result<(), WorkflowError> {
-    let next = uuid::Uuid::new_v4().to_string();
     shared
         .store
-        .write_stream(CHANGE_TOKEN_FILE, std::io::Cursor::new(next.into_bytes()))
+        .with_lock(CHANGE_TOKEN_FILE, |text| (None, text.map(str::to_owned)))
         .await
         .map_err(WorkflowError::from)
+        .map(|text| text.unwrap_or_default())
 }
 
 pub async fn update_store<T: Send + 'static>(
     shared: &Shared,
     change: impl FnOnce(&mut RunStore) -> Result<T, WorkflowError> + Send + 'static,
 ) -> Result<T, WorkflowError> {
-    let value = shared
+    let token = uuid::Uuid::new_v4().to_string();
+    shared
         .store
-        .with_lock(STORE_FILE, move |text| {
+        .with_lock_pair(STORE_FILE, CHANGE_TOKEN_FILE, move |text, _token_text| {
             let mut store = match text {
                 None => RunStore { runs: Vec::new() },
                 Some(text) => match RunStore::decode(text.as_bytes()) {
                     Ok(store) => store,
-                    Err(error) => return (None, Err(WorkflowError::from(error))),
+                    Err(error) => {
+                        return (None, None, Err(WorkflowError::from(error)));
+                    }
                 },
             };
             let value = match change(&mut store) {
                 Ok(value) => value,
-                Err(error) => return (None, Err(error)),
+                Err(error) => return (None, None, Err(error)),
             };
             match store.encode() {
-                Ok(text) => (Some(text), Ok(value)),
-                Err(error) => (None, Err(WorkflowError::from(error))),
+                Ok(text) => (Some(text), Some(token), Ok(value)),
+                Err(error) => (None, None, Err(WorkflowError::from(error))),
             }
         })
         .await
-        .map_err(WorkflowError::from)??;
-    if let Err(error) = bump_token(shared).await {
-        shared.fail(error.message.clone()).await;
-        return Err(error);
-    }
-    Ok(value)
+        .map_err(WorkflowError::from)?
 }
 
 pub fn now() -> String {

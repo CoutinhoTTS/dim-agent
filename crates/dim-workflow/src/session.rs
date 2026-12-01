@@ -71,6 +71,7 @@ impl DynPlugin for WorkflowSession {
                     .config,
             );
             let identity = ctx.require_at(&self.identity)?;
+            ctx.provide(crate::owner::WorkflowCaller(identity.session_id()))?;
             let closing = ctx.cancellation_token();
             guide.register(
                 ctx,
