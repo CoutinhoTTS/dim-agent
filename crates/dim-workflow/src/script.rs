@@ -37,7 +37,6 @@ const FACTORY: &str = r#"
     }
     __host.queued(1);
     await new Promise((resolve) => waiting.push(resolve));
-    __host.queued(-1);
   };
   const release = () => {
     const next = waiting.shift();
@@ -49,7 +48,8 @@ const FACTORY: &str = r#"
   };
   return {
     stage: async (request) => {
-      if (pending >= 16) {
+      const queued = pending >= 16;
+      if (queued) {
         await acquire();
       } else {
         pending += 1;
@@ -75,6 +75,9 @@ const FACTORY: &str = r#"
         }
         return value.value;
       } finally {
+        if (queued) {
+          __host.queued(-1);
+        }
         release();
       }
     },
