@@ -55,6 +55,40 @@ func accountHTTPClient() *http.Client {
 	return &http.Client{Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 }
 
+var errAccountUnavailable = errors.New("account service is temporarily unavailable")
+
+type accountIdentityTransport struct{}
+
+func (accountIdentityTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := http.DefaultTransport.RoundTrip(req)
+	if err != nil {
+		return nil, errAccountUnavailable
+	}
+	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
+		resp.Body.Close()
+		return nil, errAccountUnavailable
+	}
+	return resp, nil
+}
+
+func accountIdentityClient() *http.Client {
+	client := accountHTTPClient()
+	client.Transport = accountIdentityTransport{}
+	return client
+}
+
+func temporaryAccountError(err error) bool {
+	var refusal managerRefusal
+	return errors.Is(err, errAccountUnavailable) || errors.Is(err, errManagerUnavailable) || errors.Is(err, context.DeadlineExceeded) || errors.As(err, &refusal) && (refusal.status >= 500 || refusal.status == http.StatusTooManyRequests || refusal.status == http.StatusConflict)
+}
+
+func identityError(err error, message string) error {
+	if temporaryAccountError(err) {
+		return errAccountUnavailable
+	}
+	return errors.New(message)
+}
+
 func trustedEndpoint(address string) bool {
 	u, err := url.Parse(address)
 	if err != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
@@ -151,7 +185,10 @@ func verifyControllerToken(ctx context.Context, provider *oidc.Provider, clientI
 		}
 	}
 	who, err := provider.UserInfo(ctx, oauth2.StaticTokenSource(token))
-	if err != nil || who.Subject != subject {
+	if err != nil {
+		return identityError(err, "the remote account identity could not be verified")
+	}
+	if who.Subject != subject {
 		return errors.New("the remote account identity could not be verified")
 	}
 	return nil
@@ -228,13 +265,13 @@ func controllerOperation(ctx context.Context, dir string, setup controllerSetup,
 			return controllerReply{}, err
 		}
 	}
-	ctx = oidc.ClientContext(ctx, accountHTTPClient())
+	ctx = oidc.ClientContext(ctx, accountIdentityClient())
 	for {
 		cached := reuse && grant.Token.Valid()
 		if !cached {
 			provider, err := oidc.NewProvider(ctx, account.Issuer)
 			if err != nil {
-				return controllerReply{}, errors.New("the account issuer is unavailable")
+				return controllerReply{}, identityError(err, "invalid account issuer")
 			}
 			ends := provider.Endpoint()
 			if !trustedEndpoint(ends.AuthURL) || !trustedEndpoint(ends.TokenURL) || !trustedEndpoint(provider.UserInfoEndpoint()) {
@@ -252,7 +289,7 @@ func controllerOperation(ctx context.Context, dir string, setup controllerSetup,
 					}
 					reuse = false
 				} else if err != nil {
-					return controllerReply{}, errors.New("remote authorization could not be refreshed")
+					return controllerReply{}, identityError(err, "remote authorization could not be refreshed")
 				} else if err = verifyControllerToken(ctx, provider, setup.ClientID, account.Subject, token, "", false, setup.Scopes); err != nil {
 					return controllerReply{}, err
 				}

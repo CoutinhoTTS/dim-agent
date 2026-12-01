@@ -73,7 +73,7 @@ func run(ctx context.Context, args []string) error {
 	case "account-host":
 		limited, stop := context.WithTimeout(ctx, 30*time.Second)
 		defer stop()
-		view, err := hostSession(limited, dir, rest, nil, io.Discard, readHostLogin)
+		view, err := hostSession(limited, dir, rest, nil, nil, readHostLogin)
 		if err != nil {
 			return err
 		}

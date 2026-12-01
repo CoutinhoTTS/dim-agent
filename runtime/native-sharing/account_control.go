@@ -3,11 +3,13 @@ package main
 import (
 	"context"
 	"errors"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -21,34 +23,129 @@ type accountControlEvent struct {
 	AwaitHostReady bool          `json:"awaitHostReady"`
 }
 
+const (
+	accountPoll         = 2 * time.Second
+	accountCheckTimeout = 3 * time.Second
+	accountGrace        = 16 * time.Second
+)
+
+type accountPeers struct {
+	mu   sync.Mutex
+	rows map[string]accountPeer
+}
+
+func (p *accountPeers) snapshot() map[string]accountPeer {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return maps.Clone(p.rows)
+}
+
+func (p *accountPeers) replace(id string, next accountPeer) {
+	p.mu.Lock()
+	old, exists := p.rows[id]
+	p.rows[id] = next
+	p.mu.Unlock()
+	if exists {
+		old.close()
+	}
+}
+
+func (p *accountPeers) retire(expired map[string]accountPeer) {
+	p.mu.Lock()
+	for id, peer := range expired {
+		if p.rows[id].link != peer.link {
+			delete(expired, id)
+			continue
+		}
+		delete(p.rows, id)
+		peer.link.stop()
+	}
+	p.mu.Unlock()
+	for _, peer := range expired {
+		peer.close()
+	}
+}
+
 func serveAccountSharing(ctx context.Context, dir, runtimeDir, endpoint string, changed <-chan struct{}) {
+	peers := &accountPeers{rows: make(map[string]accountPeer)}
+	var done chan struct{}
+	var stop context.CancelFunc
+	var connected *sharingHost
+	defer func() {
+		if done != nil {
+			stop()
+			<-done
+		}
+		peers.retire(peers.snapshot())
+	}()
+	tick := time.NewTicker(accountPoll)
+	defer tick.Stop()
+	lastOK := time.Now()
+	var retryAt, started time.Time
 	backoff := time.Second
 	for ctx.Err() == nil {
+		rows := peers.snapshot()
+		var v hostView
 		var saved sharingHost
-		if load(filepath.Join(dir, "rcp-host.json"), &saved) == nil && saved.Enabled {
-			v, err := hostSession(ctx, dir, []string{"control"}, nil, nil, readHostLogin)
-			if err == nil && v.control != nil {
-				start := time.Now()
-				_ = accountPresence(ctx, dir, runtimeDir, endpoint, v, changed)
-				if time.Since(start) > 30*time.Second {
-					backoff = time.Second
-				}
+		err := load(filepath.Join(dir, "rcp-host.json"), &saved)
+		if err == nil && saved.Enabled {
+			check, cancel := context.WithTimeout(ctx, accountCheckTimeout)
+			v, err = hostSession(check, dir, []string{"control"}, nil, nil, readHostLogin)
+			cancel()
+		}
+		now := time.Now()
+		temporary := temporaryAccountError(err) && now.Sub(lastOK) < accountGrace
+		if err == nil {
+			lastOK = now
+		}
+		for key, p := range rows {
+			_, attachErr := os.Stat(filepath.Join(p.dir, "attached"))
+			allowed := temporary || v.control != nil && p.owner == v.Owner && p.computer == v.control.ComputerID && slices.ContainsFunc(v.grants, func(d accountDevice) bool {
+				return d.ID == key && d.Generation == p.generation && d.ClientDeviceID == p.clientID
+			})
+			if allowed && p.link.active(ctx) == nil && !(now.After(p.expires) && errors.Is(attachErr, os.ErrNotExist)) {
+				delete(rows, key)
 			}
-		} else {
-			backoff = time.Second
+		}
+		peers.retire(rows)
+		if done != nil && !temporary && (v.control == nil || v.Owner != connected.Owner || v.control.ComputerID != connected.ComputerID || v.control.Token.AccessToken != connected.Token.AccessToken) {
+			stop()
+		}
+		if done == nil && v.control != nil && !now.Before(retryAt) {
+			control, cancel := context.WithCancel(ctx)
+			stop = cancel
+			connected = v.control
+			started = now
+			done = make(chan struct{})
+			go func(finished chan struct{}) {
+				defer close(finished)
+				defer cancel()
+				_ = accountPresence(control, ctx, dir, runtimeDir, endpoint, v, peers)
+			}(done)
 		}
 		select {
 		case <-ctx.Done():
 			return
 		case <-changed:
-			backoff = time.Second
-		case <-time.After(backoff):
-			backoff = min(30*time.Second, 2*backoff)
+		case <-tick.C:
+		case <-done:
+			stop()
+			done = nil
+			if time.Since(started) >= 30*time.Second {
+				backoff = time.Second
+			}
+			if v.control != nil && connected.Token.AccessToken == v.control.Token.AccessToken {
+				retryAt = time.Now().Add(backoff)
+				backoff = min(2*backoff, 30*time.Second)
+			} else {
+				retryAt = time.Time{}
+				backoff = time.Second
+			}
 		}
 	}
 }
 
-func accountPresence(parent context.Context, dir, runtimeDir, endpoint string, v hostView, changed <-chan struct{}) error {
+func accountPresence(parent, lifetime context.Context, dir, runtimeDir, endpoint string, v hostView, peers *accountPeers) error {
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	state := v.control
@@ -103,6 +200,8 @@ func accountPresence(parent context.Context, dir, runtimeDir, endpoint string, v
 		return err
 	}
 	ws.SetReadLimit(64 << 10)
+	ws.SetReadDeadline(time.Now().Add(35 * time.Second))
+	ws.SetPongHandler(func(string) error { return ws.SetReadDeadline(time.Now().Add(35 * time.Second)) })
 	events := make(chan accountControlEvent)
 	go func() {
 		defer close(events)
@@ -118,15 +217,6 @@ func accountPresence(parent context.Context, dir, runtimeDir, endpoint string, v
 			}
 		}
 	}()
-	peers := map[string]accountPeer{}
-	defer func() {
-		cancel()
-		for _, p := range peers {
-			p.close()
-		}
-	}()
-	refresh := time.NewTicker(2 * time.Second)
-	defer refresh.Stop()
 	heartbeat := time.NewTicker(10 * time.Second)
 	defer heartbeat.Stop()
 	wd, err := os.Getwd()
@@ -138,6 +228,9 @@ func accountPresence(parent context.Context, dir, runtimeDir, endpoint string, v
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-heartbeat.C:
+			if err := ws.WriteControl(websocket.PingMessage, nil, time.Now().Add(3*time.Second)); err != nil {
+				return err
+			}
 			if err := write(struct {
 				Type string `json:"type"`
 			}{"control.heartbeat"}); err != nil {
@@ -152,24 +245,23 @@ func accountPresence(parent context.Context, dir, runtimeDir, endpoint string, v
 				continue
 			}
 			t := e.Ticket
+			rows := peers.snapshot()
 			code := ""
 			if t.ComputerID != state.ComputerID || t.AccountID == "" || !validSegment(t.ID) || !time.Now().Before(t.ExpiresAt) {
 				code = "host_not_ready"
-			} else if old, exists := peers[t.AuthorizedClientID]; exists && old.ticket == t.ID {
+			} else if old, exists := rows[t.AuthorizedClientID]; exists && old.ticket == t.ID {
 				continue
-			} else if !exists && len(peers) >= maxAccountPeers {
-				code = "host_busy"
-			} else if _, err := hostTicket(ctx, dir, t); err != nil {
+			} else if !exists && len(rows) >= maxAccountPeers {
+				code = "host_not_ready"
+			} else if err := hostTicket(ctx, dir, t, nil); err != nil {
 				code = "host_not_ready"
 			} else {
-				p, err := mountHostTicket(ctx, dir, runtimeDir, endpoint, wd, t)
+				p, err := mountHostTicket(lifetime, ctx, dir, runtimeDir, endpoint, wd, t)
 				if err != nil {
 					code = "host_not_ready"
 				} else {
-					if exists {
-						old.close()
-					}
-					peers[t.AuthorizedClientID] = p
+					p.owner, p.computer = v.Owner, state.ComputerID
+					peers.replace(t.AuthorizedClientID, p)
 				}
 			}
 			if e.AwaitHostReady {
@@ -187,28 +279,11 @@ func accountPresence(parent context.Context, dir, runtimeDir, endpoint string, v
 					return err
 				}
 			}
-			continue
-		case <-changed:
-		case <-refresh.C:
-		}
-		now, err := hostSession(ctx, dir, []string{"control"}, nil, nil, readHostLogin)
-		if err != nil || now.control == nil || now.Owner != v.Owner || now.control.ComputerID != state.ComputerID || now.control.Token.AccessToken != state.Token.AccessToken {
-			return errors.New("account presence changed")
-		}
-		for key, p := range peers {
-			allowed := slices.ContainsFunc(now.grants, func(d accountDevice) bool {
-				return d.ID == key && d.Generation == p.generation && d.ClientDeviceID == p.clientID
-			})
-			_, attached := os.Stat(filepath.Join(p.dir, "attached"))
-			if !allowed || p.link.active(ctx) != nil || time.Now().After(p.expires) && attached != nil {
-				p.close()
-				delete(peers, key)
-			}
 		}
 	}
 }
 
-func mountHostTicket(ctx context.Context, dir, runtimeDir, endpoint, wd string, t accountTicket) (accountPeer, error) {
+func mountHostTicket(ctx, startup context.Context, dir, runtimeDir, endpoint, wd string, t accountTicket) (accountPeer, error) {
 	tmp, err := os.MkdirTemp(runtimeDir, "rcp-")
 	if err != nil {
 		return accountPeer{}, err
@@ -219,7 +294,7 @@ func mountHostTicket(ctx context.Context, dir, runtimeDir, endpoint, wd string, 
 		return accountPeer{}, err
 	}
 	cfg := rcpTerminalConfig{Role: "daemon", AccountDir: dir, TicketFile: file, Endpoint: endpoint, WorkingDirectory: wd}
-	link, err := mountRCP(ctx, ctx, tmp, cfg)
+	link, err := mountRCP(ctx, startup, tmp, cfg)
 	if err != nil {
 		os.RemoveAll(tmp)
 		return accountPeer{}, err

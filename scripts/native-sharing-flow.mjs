@@ -841,10 +841,36 @@ test('account device lifecycle isolates two active computers', {
     };
     const {owner} = await status('status');
     const {devices} = await status('devices', owner);
+    const saved = path.join(home('host'), 'sharing', 'rcp-host.json');
+    const state = JSON.parse(await readFile(saved));
+    state.Token.access_token = 'renewed-test-token';
+    await writeFile(saved + '.next', JSON.stringify(state), {mode: 0o600});
+    await rename(saved + '.next', saved);
+    const offline = path.join(root, 'manager-outage');
+    await writeFile(offline, '');
+    await delay(4300);
+    await rm(offline);
+    await delay(4500);
+    for (const peer of [first, second]) {
+      assert.deepEqual((await peer.call('session.active', {})).result, (await direct.call('session.active', {})).result);
+    }
+    await writeFile(path.join(root, 'pause-next'), '');
+    const pending = tunnel('third');
+    const limit = Date.now() + 7000;
+    while (!(await readdir(root)).includes('pair-paused')) {
+      assert.ok(Date.now() < limit, 'expected an authorized pair to reach the relay');
+      await delay(30);
+    }
+    const third = devices.find(d => d.id === 'third');
+    await status('revoke', owner, third.id, third.generation);
+    await writeFile(path.join(root, 'resume-pair'), '');
+    assert.equal(await pending, null, 'a revoked pending pair must not expose the terminal');
     const device = devices.find(d => d.id === 'first');
     const ended = once(first.stream, 'close');
+    const revokedAt = Date.now();
     await status('revoke', owner, device.id, device.generation);
     await ended;
+    assert.ok(Date.now() - revokedAt < 24000, 'revoked terminal remained connected');
     assert.equal(await tunnel('first'), null);
     assert.deepEqual((await second.call('session.active', {})).result, (await direct.call('session.active', {})).result);
   } finally {

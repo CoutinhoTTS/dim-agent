@@ -48,7 +48,7 @@ func readHostLogin(ctx context.Context, dir string, request delegationRequest) (
 	cmd.Stdin = bytes.NewReader(data)
 	out, err := cmd.Output()
 	if err != nil {
-		return login, errors.New("Dim account is unavailable")
+		return login, errAccountUnavailable
 	}
 	if err = json.Unmarshal(out, &login); err != nil {
 		return login, errors.New("invalid local account response")
@@ -71,7 +71,6 @@ type authorizedDevice struct {
 type hostView struct {
 	control    *sharingHost
 	grants     []accountDevice
-	grant      *rcp.Credentials
 	Changed    bool               `json:"changed,omitempty"`
 	Available  bool               `json:"available"`
 	Account    string             `json:"account,omitempty"`
@@ -85,13 +84,13 @@ type hostView struct {
 type accountOwner func(context.Context, string, delegationRequest) (hostLogin, error)
 
 func hostToken(ctx context.Context, dir string, login hostLogin, old *oauth2.Token, owner accountOwner) (*oauth2.Token, error) {
-	ctx = oidc.ClientContext(ctx, accountHTTPClient())
+	ctx = oidc.ClientContext(ctx, accountIdentityClient())
 	if !trustedEndpoint(login.Issuer) || !trustedEndpoint(login.Manager) || login.Host == nil || login.Host.ClientID == "" || len(login.Host.Scopes) == 0 {
 		return nil, errors.New("invalid Dim account registration")
 	}
 	provider, err := oidc.NewProvider(ctx, login.Issuer)
 	if err != nil {
-		return nil, errors.New("Dim account service is unavailable")
+		return nil, identityError(err, "invalid Dim account service")
 	}
 	endpoint := provider.Endpoint()
 	if !trustedEndpoint(endpoint.TokenURL) || !trustedEndpoint(provider.UserInfoEndpoint()) {
@@ -107,7 +106,7 @@ func hostToken(ctx context.Context, dir string, login hostLogin, old *oauth2.Tok
 			if errors.As(err, &rejected) && rejected.ErrorCode == "invalid_grant" {
 				return nil, errHostConsent
 			}
-			return nil, errors.New("could not refresh account access")
+			return nil, identityError(err, "could not refresh account access")
 		}
 	} else {
 		settings, err := readSettings(dir)
@@ -156,7 +155,10 @@ func hostToken(ctx context.Context, dir string, login hostLogin, old *oauth2.Tok
 		return nil, errors.New("invalid account grant")
 	}
 	who, err := provider.UserInfo(ctx, oauth2.StaticTokenSource(token))
-	if err != nil || who.Subject != login.Subject {
+	if err != nil {
+		return nil, identityError(err, "could not verify remote authorization")
+	}
+	if who.Subject != login.Subject {
 		return nil, errors.New("remote authorization belongs to another login")
 	}
 	return token, nil
@@ -164,7 +166,7 @@ func hostToken(ctx context.Context, dir string, login hostLogin, old *oauth2.Tok
 
 var errHostConsent = errors.New("authorize remote access again")
 
-func hostSession(ctx context.Context, dir string, args []string, credential *accountOperation, output io.Writer, owner accountOwner) (hostView, error) {
+func hostSession(ctx context.Context, dir string, args []string, credential *accountOperation, deliver func(rcp.Credentials) error, owner accountOwner) (hostView, error) {
 	var view hostView
 	if len(args) == 0 {
 		return view, errors.New("missing account operation")
@@ -303,6 +305,9 @@ func hostSession(ctx context.Context, dir string, args []string, credential *acc
 		if action == "control" {
 			result.grants, err = op.authorizedClients(ctx)
 			if err == nil {
+				err = checkOwner()
+			}
+			if err == nil {
 				result.control = &st
 			}
 		} else if credential != nil {
@@ -312,11 +317,10 @@ func hostSession(ctx context.Context, dir string, args []string, credential *acc
 				if err := checkOwner(); err != nil {
 					return hostView{}, err
 				}
-				if output == nil {
-					view.grant = &grant
-					return view, nil
+				if deliver != nil {
+					return view, deliver(grant)
 				}
-				return view, json.NewEncoder(output).Encode(grant)
+				return view, nil
 			}
 			err = issueErr
 		} else {
