@@ -4,7 +4,7 @@
 `sessions.call({ sessionId, lineId, service: "timelineContext", method, args })`
 ([ADR 027](../../adr/027-cross-scope-access-by-id.md)).
 
-Status: Optional package implemented. Overall design: [overview §4](../overview.md#4-plugin-catalog); scope: [ADR 002](../../adr/002-plugin-scope.md) (process + Session). Phase: P2. Language: TypeScript first ([overview Appendix C](../overview.md#appendix-c-implementation-language)). Native v2 (Rust + `rquickjs`) is a P3 proposal in [§10](#10-native-workflow-v2-proposal); it is not delivered and does not replace the package.
+Status: Native v2 implemented and installed by the product; the TypeScript package remains a compatibility owner. Overall design: [overview §4](../overview.md#4-plugin-catalog); scope: [ADR 002](../../adr/002-plugin-scope.md) (process + Session). Phase: P2/P3. Native v2 (Rust + `rquickjs`) is implemented in [§10](#10-native-workflow-v2); the product installs it by default.
 
 **Delivery boundary.** The optional [Workflow package](../../../runtime/plugins/workflow/README.md) implements definition sources, the run engine, Session tool and management methods through the existing public bindings. Its SDK and actual Node/App Server flows map to [Appendix D](../../../runtime/plugins/workflow/README.md#acceptance-coverage), including live admission authority, source trust, stop, retention and background report recovery. Native retention covers deletion/read/replace failures, protected references and minute retries without active runs. Installation is explicit under §1.3; Agents idle unloading (#126) remains required before shipping repeated stage creation. No core or rutis change is needed.
 
@@ -422,9 +422,9 @@ Rules: [principles §1 and §4](../../architecture/rust-agent/principles.md), [A
 
 None. Use the delivered C3/C4, S2, Settings and pluginFiles contracts. Appendix F distinguishes verified bindings from package acceptance. A report-once requirement implies no idempotency extension, generation token or new registry. P3 resource-node behavior remains outside this implementation scope. The v2 proposal raises no local requirement (§10.11); its member target is #2382.
 
-## 10. Native Workflow v2 (proposal)
+## 10. Native Workflow v2
 
-Status: **Proposed; not implemented.** This section does not replace §1–§9 or Appendices A–D until §10.10 passes and the product selects one owner (§10.1). The optional TypeScript package remains the only implementation. Tracked in [#1588](https://github.com/arcships/dim/issues/1588). The proposal's scope is **local stage execution**; cross-App-Server delegation is a declared dependency on [#2382](https://github.com/arcships/dim/issues/2382), not delivered here.
+Status: **Implemented; product selects the native owner by default.** The TypeScript package remains selectable for compatibility through `DIM_WORKFLOW_OWNER=package`, and the two owners are never installed together (§10.1). Tracked in [#1588](https://github.com/arcships/dim/issues/1588). The scope is **local stage execution**; cross-App-Server delegation is a declared dependency on [#2382](https://github.com/arcships/dim/issues/2382), not delivered here.
 
 ### 10.1 What changes
 
@@ -440,7 +440,7 @@ Status: **Proposed; not implemented.** This section does not replace §1–§9 o
 
 Unchanged: ownership (process run engine, Session tool), definition sources and their trust rules, the `sessions` stage path, report-once, retention, the policy cap (A17), the markers and their guide entry.
 
-The product selects exactly one owner. The TypeScript package and the native owner are never installed together, and selecting the native owner withdraws the package's management namespace, Settings source and tool before the native one registers ([#1356](https://github.com/arcships/dim/issues/1356), [#1091](https://github.com/arcships/dim/issues/1091)).
+The product selects exactly one owner. `DIM_WORKFLOW_OWNER=package` selects the TypeScript package and skips native installation; otherwise the native owner is installed and logs `workflow owner: native`. The two owners are never installed together, and the native owner owns the management namespace, Settings source and tool ([#1356](https://github.com/arcships/dim/issues/1356), [#1091](https://github.com/arcships/dim/issues/1091)).
 
 ### 10.2 Definition `dim.workflow/v2`
 
