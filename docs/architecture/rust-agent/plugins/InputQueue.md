@@ -98,8 +98,10 @@ Malformed commands are `InvalidInput`; branch-input failures retain `AgentError`
 
 `withdraw` is the one entrance: for a Steer candidate it runs the Session's
 submit checks through `submitChecksFace` by name, then withdraws and writes the
-replacement, answering `input_blocked` when a check refuses. A caller that
-disconnects cancels nothing
+replacement, answering `input_blocked` when a check refuses. The face belongs
+to the generation of `InputMethods` that provides the table, so a reload of the
+entry serves the checks the Session registered since, never an unloaded
+generation's. A caller that disconnects cancels nothing
 ([session-boundary A.1](../../../design/contracts/session-boundary.md#a1-method-contributions)),
 so the check it started runs to completion and the entry writes or refuses the
 input. An interruption of the entry's own call ends the check:

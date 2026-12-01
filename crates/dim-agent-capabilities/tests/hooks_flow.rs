@@ -3010,6 +3010,123 @@ async fn an_interrupted_entry_ends_the_check_and_writes_nothing() {
     env.close().await;
 }
 
+/// A reloaded `InputMethods` serves the check table its own generation owns:
+/// the branch's `submitChecksFace` is not the unloaded generation's, so a
+/// check the Session registered since the reload still decides a Steer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reloaded_entry_serves_the_current_check_table() {
+    let env = Env::new().await;
+    let session = env.session().await;
+    let (old, release) = held_input(&env, &session).await;
+    env.sources.set(document(serde_json::json!({
+        "UserPromptSubmit": [command(serde_json::json!({"type": "command", "command": "exit 2"}))],
+    })));
+    let scope = env
+        .agent
+        .routed_session(session.id())
+        .expect("the Session is loaded")
+        .scope()
+        .clone();
+    let request = serde_json::json!({"entry": "steer", "branchId": "main",
+        "user": {"content": [{"type": "text", "text": "checked replacement"}]},
+        "mode": "steer"});
+    let decision = |request: serde_json::Value| {
+        let scope = scope.clone();
+        async move {
+            scope
+                .call(SessionCall::new("submitChecksFace", "check", vec![request]))
+                .await
+        }
+    };
+    let blocked = |reply: &Option<serde_json::Value>| {
+        reply
+            .as_ref()
+            .is_some_and(|decision| decision["kind"] == "block")
+    };
+    let before = decision(request.clone()).await.expect("the check runs");
+    assert!(
+        blocked(&before),
+        "the check blocks before the reload: {before:?}"
+    );
+
+    let diagnostics = session.diagnostics().expect("the Session scope");
+    let hooks = diagnostics
+        .plugins
+        .iter()
+        .find(|plugin| plugin.name == "HooksSession")
+        .expect("the part that registers the check")
+        .id;
+    let before_generation = env
+        .agent
+        .root()
+        .view(hooks)
+        .expect("its view")
+        .state()
+        .generation;
+    let id = diagnostics
+        .plugins
+        .iter()
+        .find(|plugin| plugin.name == "InputMethods")
+        .expect("the InputMethods part")
+        .id;
+    env.agent
+        .root()
+        .view(id)
+        .expect("the part's view")
+        .restart()
+        .await
+        .expect("the part restarts");
+
+    // The parts that register checks reload behind the entry; once they are
+    // back, the face the branch resolves must see them.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let after = loop {
+        if let Ok(Some(decision)) = decision(request.clone()).await
+            && blocked(&Some(decision.clone()))
+        {
+            break decision;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the reloaded entry never served the current check table"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    assert!(blocked(&Some(after.clone())), "{after:?}");
+    // The part that registered the check reloaded behind the entry, so the
+    // answer above can only come from the table this generation provides.
+    let after_generation = env
+        .agent
+        .root()
+        .view(hooks)
+        .expect("its view")
+        .state()
+        .generation;
+    assert_ne!(
+        before_generation, after_generation,
+        "the checks did not re-register, so this case proves nothing"
+    );
+
+    let refused = withdraw(
+        &session,
+        serde_json::json!({"sessionId": session.id(), "branchId": "main",
+            "inputId": old.id, "steer": {"content": [{"type": "text", "text": "checked replacement"}]}}),
+    )
+    .await
+    .expect_err("the current checks refuse the candidate");
+    assert_eq!(app_error(&refused), "input_blocked");
+    let local = branch_events(&session, "main", ..).await.unwrap();
+    assert!(
+        !local.iter().any(|event| matches!(
+            &event.kind,
+            EventKind::InputWithdraw(data) if data.input_id == old.id
+        )),
+        "a refused candidate after the reload wrote the withdrawal"
+    );
+    let _ = release.send(());
+    env.close().await;
+}
+
 /// A part that reaches the queue's operation directly meets the Session's
 /// submit checks: a blocked Steer candidate answers `input_blocked` and writes
 /// nothing, and one the checks pass writes its replacement.

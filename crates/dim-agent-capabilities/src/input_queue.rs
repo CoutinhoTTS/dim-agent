@@ -751,12 +751,14 @@ impl DynPlugin for InputMethodsPlugin {
             let methods = ctx.require_at(&self.methods)?;
             let checks = Arc::new(SubmitChecks::default());
             ctx.provide_at(self.checks.clone(), checks.clone())?;
-            // The check-only face under the name a branch resolves; a reload
-            // keeps the face the instance already holds.
-            let face_key = rutis::host::Key::<SubmitChecksFace>::of().instance(self.session);
-            if ctx.get_at(&face_key).is_none() {
-                ctx.provide_at(face_key, Arc::new(SubmitChecksFace(checks.clone())))?;
-            }
+            // The check-only face a branch resolves by name, over this
+            // generation's table: the generation that provided the table owns
+            // the face, so a reload cannot leave branches reading an unloaded
+            // generation's checks.
+            ctx.provide_at(
+                rutis::host::Key::<SubmitChecksFace>::of().instance(self.session),
+                Arc::new(SubmitChecksFace(checks.clone())),
+            )?;
             ctx.provide_at::<dyn rutis_bridge::session::HostDispatch>(
                 rutis_bridge::session::host_key_in("submitChecks", self.session),
                 checks.clone(),
