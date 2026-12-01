@@ -65,6 +65,12 @@ struct Setup<'a> {
 }
 
 #[derive(Deserialize)]
+struct Computer {
+    label: String,
+    selector: String,
+}
+
+#[derive(Deserialize)]
 #[serde(tag = "event", rename_all = "camelCase")]
 enum Event {
     Account,
@@ -73,7 +79,7 @@ enum Event {
     },
     Computers {
         #[serde(default)]
-        computers: Vec<String>,
+        computers: Vec<Computer>,
     },
     Claimed,
 }
@@ -93,9 +99,20 @@ pub(crate) async fn run(
     locale: Locale,
     arguments: &[String],
 ) -> Result<i32> {
+    if let [op, selector, rest @ ..] = arguments
+        && op == "connect"
+    {
+        let status = tokio::process::Command::from(super::command(&options.home)?)
+            .args(["account-connect", selector])
+            .args(rest)
+            .kill_on_drop(true)
+            .status()
+            .await?;
+        return Ok(status.code().unwrap_or(1));
+    }
     let operation = match arguments {
         [op] if matches!(op.as_str(), "claim" | "computers") => op.as_str(),
-        _ => return Err("Use share account claim or share account computers.".into()),
+        _ => return Err("Use share account claim, computers, or connect SELECTOR.".into()),
     };
     let mut local = options.clone();
     local.action = crate::args::Action::Chat;
@@ -166,8 +183,12 @@ pub(crate) async fn run(
             println!("No authorized computers")
         }
         ("computers", Some(Event::Computers { computers })) => {
-            for name in computers {
-                println!("{}", crate::sanitize::safe(&name));
+            for computer in computers {
+                println!(
+                    "{}  {}",
+                    computer.selector,
+                    crate::sanitize::safe_line(&computer.label)
+                );
             }
         }
         _ => return Err("The account service did not confirm the operation.".into()),

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { createPrivateKey, generateKeyPairSync, randomBytes, randomUUID, X509Certificate } from 'node:crypto';
+import { createHash, createPrivateKey, generateKeyPairSync, randomBytes, randomUUID, X509Certificate } from 'node:crypto';
 import tls from 'node:tls';
 import { once } from 'node:events';
 import { chmod, copyFile, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises';
@@ -57,6 +57,39 @@ async function rejectDifferentComputer(start, home, address, code) {
   const [exit] = await closed;
   assert.notEqual(exit, 0);
   assert.match(diagnostic, /pin-mismatch/);
+}
+
+async function verifyUpload(proxy, second, sessionId) {
+  const upload = 'native.uploadSessionFile';
+  assert.ok(second.hello.features.includes(upload));
+  const bytes = Buffer.alloc(16 * 1024 * 1024);
+  for (let offset = 0; offset < bytes.length; offset++) bytes[offset] = offset % 251;
+  const header = {sessionId, name: '记录 1.bin', byteLength: bytes.length, image: false};
+  const refused = await rpc(proxy);
+  const tooLarge = await refused.call(upload, {...header, byteLength: bytes.length + 1});
+  assert.equal(tooLarge.error.data.appError, 'attachment_too_large');
+  refused.stream.destroy();
+  const short = await rpc(proxy);
+  const shortReady = short.receive(message => message.method === upload + '.ready');
+  short.stream.write(JSON.stringify({jsonrpc: '2.0', id: 2, method: upload, params: header}) + '\n');
+  await shortReady;
+  short.stream.end(bytes.subarray(0, 100));
+  const partial = await short.receive(message => message.id === 2);
+  assert.equal(partial.error.code, -32602);
+  assert.match(partial.error.message, /ended before the declared length/);
+  short.stream.destroy();
+  const binary = await rpc(proxy);
+  const admitted = binary.receive(message => message.method === upload + '.ready');
+  binary.stream.write(JSON.stringify({jsonrpc: '2.0', id: 2, method: upload, params: header}) + '\n');
+  await admitted;
+  binary.stream.write(bytes.subarray(0, 17));
+  assert.ok((await second.call('session.active', {})).result.some(s => s.sessionId === sessionId));
+  binary.stream.write(bytes.subarray(17));
+  const receipt = await binary.receive(message => message.id === 2);
+  assert.ok(receipt.result, JSON.stringify(receipt.error));
+  assert.equal(receipt.result.bytes, bytes.length);
+  assert.deepEqual(await readFile(receipt.result.path), bytes);
+  binary.stream.destroy();
 }
 
 test('a remembered shared link carries independent native streams, large frames and revocation', { skip: windows, timeout: 90_000 }, async (t) => {
@@ -253,33 +286,7 @@ test('a remembered shared link carries independent native streams, large frames 
   const complete = await second.call('workspace.files.complete', {cwd: folder, query: 'readme'});
   assert.deepEqual(complete.result.candidates.map(({insertText, absolutePath, dir, image}) =>
     [insertText, absolutePath, dir, image]), [['readme.txt', await realpath(file), false, false]]);
-  const upload = 'native.uploadSessionFile';
-  assert.ok(second.hello.features.includes(upload));
-  const bytes = Buffer.alloc(16 * 1024 * 1024);
-  for (let offset = 0; offset < bytes.length; offset++) bytes[offset] = offset % 251;
-  const header = {sessionId, name: '记录 1.bin', byteLength: bytes.length, image: false};
-  const refused = await rpc(proxy);
-  const tooLarge = await refused.call(upload, {...header, byteLength: bytes.length + 1});
-  assert.equal(tooLarge.error.data.appError, 'attachment_too_large');
-  refused.stream.destroy();
-  const short = await rpc(proxy);
-  const shortReady = short.receive(message => message.method === upload + '.ready');
-  short.stream.write(JSON.stringify({jsonrpc: '2.0', id: 2, method: upload, params: header}) + '\n');
-  await shortReady;
-  short.stream.end(bytes.subarray(0, 100));
-  short.stream.destroy();
-  const binary = await rpc(proxy);
-  const admitted = binary.receive(message => message.method === upload + '.ready');
-  binary.stream.write(JSON.stringify({jsonrpc: '2.0', id: 2, method: upload, params: header}) + '\n');
-  await admitted;
-  binary.stream.write(bytes.subarray(0, 17));
-  assert.equal((await second.call('session.active', {})).result[0].sessionId, sessionId);
-  binary.stream.write(bytes.subarray(17));
-  const receipt = await binary.receive(message => message.id === 2);
-  assert.ok(receipt.result, JSON.stringify(receipt.error));
-  assert.equal(receipt.result.bytes, bytes.length);
-  assert.deepEqual(await readFile(receipt.result.path), bytes);
-  binary.stream.destroy();
+  await verifyUpload(proxy, second, sessionId);
   const active = (await second.call('session.active', {})).result;
   assert.deepEqual(active.map(s => [s.sessionId, s.cwd, s.running]), [[session.sessionId, await realpath(temp), false]]);
   const notice = first.receive(message => message.method === 'session.event' && message.params.sessionId === session.sessionId);
@@ -805,16 +812,43 @@ test('the negotiated RCP limit carries a larger native request and reply over a 
     for (const {child} of mounted) child.stdin.end();
     await Promise.all(mounted.map(({closed}) => closed));
   }
+  const file = path.join(temp, 'client-grant.json');
+  const grant = JSON.parse(await readFile(file, 'utf8'));
+  for (const [reason, expected] of [
+    ['version', 'incompatible RCP version'], ['credential', 'device authorization refused'],
+  ]) {
+    const address = new URL(grant.address);
+    address.pathname = '/' + reason;
+    address.searchParams.set('ticket', randomBytes(24).toString('hex'));
+    grant.address = address.toString();
+    await writeFile(file, JSON.stringify(grant), {mode: 0o600});
+    const child = start(['rcp', path.join(temp, 'client.json')], kernel);
+    let diagnostics = '';
+    for (const stream of [child.stdout, child.stderr]) stream.on('data', chunk => { diagnostics += chunk; });
+    const [code] = await once(child, 'close');
+    assert.notEqual(code, 0);
+    assert.ok(diagnostics.includes(expected), 'missing link refusal diagnostic: ' + reason);
+    for (const sensitive of [address.searchParams.get('ticket'), grant.privateKey, grant.binding]) {
+      assert.ok(!diagnostics.includes(sensitive), 'refusal included connection credentials');
+    }
+  }
 });
 
 test('account device lifecycle isolates two active computers', {
-  skip: !process.env.DIM_TEST_RCP_HOMES, timeout: 60_000,
+  skip: !process.env.DIM_TEST_RCP_HOMES, timeout: 120_000,
 }, async t => {
   const root = process.env.DIM_TEST_RCP_HOMES;
-  const {start, run} = await environment(t);
+  const {start, run, temp} = await environment(t);
+  let tui;
+  if (process.env.DIM_TEST_RCP_TMUX === '1') {
+    const {TmuxCase} = await import('./tui-tmux/harness.mjs');
+    tui = new TmuxCase({name: 'rcp-native-terminal', binary: cli, root: path.join(temp, 'ui')});
+    await tui.setup({respond: () => ({text: 'Account terminal reply.'})});
+    t.after(() => tui.close());
+  }
   const home = name => path.join(root, name, 'rust');
   const target = path.join(home('host'), 'daemon.sock');
-  const server = start(['app-server', '--home', home('host'), '--model-config', model, '--no-ws', '--unix', target, '--sharing-helper', helper]);
+  const server = start(['app-server', '--home', home('host'), '--model-config', tui?.modelFile ?? model, '--no-ws', '--unix', target, '--sharing-helper', helper]);
   await once(server.stdout, 'data');
   const tunnels = [];
   async function tunnel(name) {
@@ -825,15 +859,43 @@ test('account device lifecycle isolates two active computers', {
     const lines = createInterface({input: child.stdout});
     const ready = await Promise.race([once(lines, 'line').then(([s]) => JSON.parse(s)), closed.then(() => null)]);
     if (!ready) return null;
-    return rpc(ready.endpoint);
+    return { ...await rpc(ready.endpoint), endpoint: ready.endpoint };
   }
   const direct = await rpc(target);
   let first, second;
   try {
+    const picker = await run(['--home', home('first'), 'discover', '--picker'], '', helper);
+    assert.equal(picker.code, 0, picker.err);
+    const found = JSON.parse(picker.out);
+    const selected = found.devices.find(d => d.routes.some(route => route.type === 'rcp'));
+    assert.equal(selected.label, 'host');
+    assert.equal(selected.verified, true);
+    assert.ok(!selected.localPairing);
+    assert.ok(!found.methods.includes('rcp'));
+    const endpoint = selected.routes.find(r => r.type === 'rcp').endpoint;
+    const selector = '@' + createHash('sha256').update(endpoint + '\0' + selected.identity).digest('base64url');
+    const connect = target => run(['--home', path.dirname(home('first')), 'share', 'account', 'connect', target, '--', 'mcp', 'list']);
+    assert.notEqual((await connect(selected.label)).code, 0);
+    const command = await connect(selector);
+    assert.equal(command.code, 0, command.err);
     first = await tunnel('first');
     second = await tunnel('second');
     assert.equal(first.hello.instanceId, direct.hello.instanceId);
     assert.deepEqual(second.hello.features, direct.hello.features);
+    const created = await first.call('session.create', {cwd: temp});
+    const sessionId = created.result.sessionId;
+    assert.equal((await first.call('session.attach', {sessionId})).result.sessionId, sessionId);
+    const notice = first.receive(m => m.method === 'session.event' && m.params.sessionId === sessionId);
+    assert.ok((await second.call('session.submit', {sessionId, text: 'Native account test'})).result);
+    await notice;
+    const stopped = await second.call('session.stop', {sessionId});
+    assert.ifError(stopped.error);
+    const catalog = await direct.call('session.catalog', {limit: 20});
+    assert.ok(catalog.result.sessions.some(row => row.sessionId === sessionId));
+    const failure = 'absent.native.account';
+    assert.deepEqual((await first.call(failure, {})).error, (await direct.call(failure, {})).error);
+    await verifyUpload(first.endpoint, second, sessionId);
+    await verifyUpload(target, direct, sessionId);
     const status = async (...args) => {
       const result = await run(['--home', home('host'), 'account-host', ...args], '', helper);
       assert.equal(result.code, 0, result.err);
@@ -875,6 +937,55 @@ test('account device lifecycle isolates two active computers', {
     await rm(offline);
     assert.equal(await tunnel('first'), null);
     assert.deepEqual((await second.call('session.active', {})).result, (await direct.call('session.active', {})).result);
+    if (tui) {
+      second.stream.destroy();
+      tunnels[1].child.stdin.end();
+      await tunnels[1].closed;
+      const term = await tui.launch(['--fullscreen'], {
+        command: [cli, '--home', path.dirname(home('second')), '--model-config', tui.modelFile],
+        waitForComposer: true, cols: 110, rows: 40,
+      });
+      async function computers() {
+        term.key('C-o');
+        await term.waitFor(/Commands|Suggestions|Command Palette/);
+        term.send('devices');
+        term.key('Enter');
+        await term.waitFor(/\bhost\s+Dim account remote access[^\n]*\n[^\n]*Add by address/);
+      }
+      await computers();
+      term.key('End', 'Up', 'Enter');
+      await term.waitFor('host · Sessions');
+      term.key('End', 'Enter');
+      await term.waitFor('Enter a path…');
+      term.key('End', 'Enter');
+      await term.waitFor('Directory path');
+      term.send(temp);
+      term.key('Enter');
+      await term.waitFor('Enter a path…');
+      term.key('End', 'Up', 'Enter');
+      await term.waitFor('host:');
+      await term.sendPrompt('Message from the account terminal');
+      await term.waitFor('Account terminal reply.');
+      await computers();
+      term.key('Home', 'Enter');
+      await term.waitForAbsent('host:');
+      await term.waitFor('local / fixture-model');
+      for (let i = 0; i < 4 && term.capture().includes('closes at /'); i++) {
+        term.key('Escape');
+        await delay(50);
+      }
+      await term.waitForAbsent('closes at /');
+      await term.untilComposer();
+      await computers();
+      term.key('End', 'Up', 'Enter');
+      await term.waitFor('host · Sessions');
+      term.key('Home', 'Enter');
+      await term.waitFor('host:');
+      await term.waitFor('Message from the account terminal');
+      const active = await direct.call('session.active', {});
+      const cwd = await realpath(temp);
+      assert.ok(active.result.some(s => s.cwd === cwd));
+    }
   } finally {
     for (const peer of [direct, first, second]) peer?.stream.destroy();
     for (const {child} of tunnels) child.stdin.end();

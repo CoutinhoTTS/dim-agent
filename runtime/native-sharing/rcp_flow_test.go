@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/gorilla/websocket"
@@ -16,6 +17,7 @@ import (
 func TestPackagedRCP(t *testing.T) {
 	host, client := make(chan *websocket.Conn, 1), make(chan *websocket.Conn, 1)
 	stop := make(chan struct{})
+	var versions, credentials atomic.Int32
 	upgrader := websocket.Upgrader{}
 	relay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		send, receive := host, client
@@ -32,6 +34,21 @@ func TestPackagedRCP(t *testing.T) {
 			return
 		}
 		defer conn.Close()
+		var refusal byte
+		switch r.URL.Path {
+		case "/version":
+			versions.Add(1)
+			refusal = 1
+		case "/credential":
+			credentials.Add(1)
+			refusal = 2
+		}
+		if refusal != 0 {
+			if _, _, err := conn.ReadMessage(); err == nil {
+				_ = conn.WriteMessage(websocket.BinaryMessage, []byte{'R', 'C', 'P', 'E', refusal})
+			}
+			return
+		}
 		select {
 		case send <- conn:
 		case <-stop:
@@ -65,5 +82,8 @@ func TestPackagedRCP(t *testing.T) {
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	if err := cmd.Run(); err != nil {
 		t.Fatal(err)
+	}
+	if versions.Load() != 1 || credentials.Load() != 2 {
+		t.Fatalf("handshake attempts before permanent refusal: version=%d, credential=%d", versions.Load(), credentials.Load())
 	}
 }
