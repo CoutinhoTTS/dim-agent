@@ -130,35 +130,35 @@ func (pending *pairOfferState) redeem(request pairProof) (pairReply, error) {
 	if err != nil {
 		return pairReply{Error: "pairing-code-invalid"}, nil
 	}
-	var reply pairReply
-	_, err = editSettings(pending.dir, func(s *settings) error {
+	confirmed := hmac.Equal(proof, request.Proof)
+	s, err := editSettings(pending.dir, func(s *settings) error {
 		if reason := s.admissionError(pending.generation); reason != "" {
 			return admissionRefusal(reason)
 		}
 		if s.Grant == nil || s.Grant.Code != pending.grant.Code || !s.Grant.ExpiresAt.Equal(pending.grant.ExpiresAt) || !time.Now().Before(s.Grant.ExpiresAt) {
 			return errPairingCode
 		}
-		if !hmac.Equal(proof, request.Proof) {
+		if !confirmed {
 			s.Grant.Failures++
-			if s.Grant.Failures >= 8 {
-				s.Grant = nil
+			if s.Grant.Failures < 8 {
+				return nil
 			}
-			reply.Error = "pairing-code-invalid"
-			return nil
 		}
-		c := s.Identity.credential()
-		reply.Sealed = seal.Seal(nil, nil, c.Secret, c.Pin)
 		s.Grant = nil
 		return nil
 	})
-	if errors.Is(err, errPairingCode) {
+	if errors.Is(err, errPairingCode) || (err == nil && !confirmed) {
 		return pairReply{Error: "pairing-code-invalid"}, nil
 	}
 	var refusal admissionRefusal
 	if errors.As(err, &refusal) {
 		return pairReply{Error: string(refusal)}, nil
 	}
-	return reply, err
+	if err != nil {
+		return pairReply{}, err
+	}
+	c := s.Identity.credential()
+	return pairReply{Sealed: seal.Seal(nil, nil, c.Secret, c.Pin)}, nil
 }
 
 type pairInput struct {

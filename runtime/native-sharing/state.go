@@ -50,6 +50,10 @@ func load(path string, dst any) error {
 	return json.Unmarshal(data, dst)
 }
 func save(path string, data any) error {
+	return writeJSON(path, data, os.Rename)
+}
+
+func writeJSON(path string, data any, replace func(string, string) error) error {
 	f, err := os.CreateTemp(filepath.Dir(path), ".sharing-*")
 	if err != nil {
 		return err
@@ -66,7 +70,7 @@ func save(path string, data any) error {
 	if ce != nil {
 		return ce
 	}
-	return os.Rename(f.Name(), path)
+	return replace(f.Name(), path)
 }
 func storedSettings(dir string) (settings, error) {
 	var s settings
@@ -121,7 +125,7 @@ func editSettings(dir string, edit func(*settings) error) (settings, error) {
 	if err = edit(&s); err != nil {
 		return s, err
 	}
-	return s, save(filepath.Join(dir, "sharing.json"), s)
+	return s, writeJSON(filepath.Join(dir, "sharing.json"), s, replaceDurably)
 }
 func validName(name string) bool {
 	return name != "" && len(name) <= 63 && utf8.ValidString(name) && strings.IndexFunc(name, unicode.IsControl) < 0

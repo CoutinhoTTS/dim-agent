@@ -169,13 +169,9 @@ func connect(ctx context.Context, dir, address string, rememberDevice, fresh boo
 		}
 		input := &pairInput{Code: code}
 		if confirmed != "" {
-			if request != nil && request.Identity != "" || address == known.Devices[confirmed].Name {
-				input.Expected, err = encoding.DecodeString(confirmed)
-				if err != nil || len(input.Expected) != pinSize {
-					return errors.New("invalid selected computer identity")
-				}
-			} else {
-				routes = routes[:1]
+			input.Expected, err = encoding.DecodeString(confirmed)
+			if err != nil || len(input.Expected) != pinSize {
+				return errors.New("invalid selected computer identity")
 			}
 		}
 		pair = lanPairing{Input: input}

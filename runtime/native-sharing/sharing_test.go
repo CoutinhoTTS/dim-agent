@@ -14,6 +14,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -170,17 +171,38 @@ func TestPairingCodesExpireAndCanBeRedeemedOnceAcrossConnections(t *testing.T) {
 	if (len(a.Sealed) > 0) == (len(b.Sealed) > 0) {
 		t.Fatal("exactly one of two clients must claim the code")
 	}
-	expired, proof := start(issue())
-	_, err = editSettings(dir, func(s *settings) error { s.Grant.ExpiresAt = time.Now().Add(-time.Second); return nil })
-	if err != nil {
-		t.Fatal(err)
-	}
-	if r, err := expired.redeem(proof); err != nil || r.Error != "pairing-code-invalid" {
-		t.Fatal("expired exchange was accepted", err)
-	}
-	if o, _, err := offerPairing(dir, gen); err != nil || o.Error != "pairing-code-invalid" {
-		t.Fatal("expired code started a new exchange", err)
-	}
+	t.Run("a failed directory sync does not release the credential", func(t *testing.T) {
+		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			t.Skip("requires unprivileged Unix directory permissions")
+		}
+		pending, proof := start(issue())
+		if err := os.Chmod(dir, 0300); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := os.Chmod(dir, 0700); err != nil {
+				t.Error(err)
+			}
+		})
+		reply, err := pending.redeem(proof)
+		if !errors.Is(err, os.ErrPermission) || len(reply.Sealed) != 0 {
+			t.Fatal("redemption must withhold the credential when persistence fails", err)
+		}
+		stored, err := readSettings(dir)
+		if err != nil || stored.Grant != nil {
+			t.Fatal("expected the spent state to have been renamed before the sync failed", err)
+		}
+	})
+	synctest.Test(t, func(t *testing.T) {
+		expired, proof := start(issue())
+		time.Sleep(time.Until(expired.grant.ExpiresAt))
+		if r, err := expired.redeem(proof); err != nil || r.Error != "pairing-code-invalid" {
+			t.Fatal("expired exchange was accepted", err)
+		}
+		if o, _, err := offerPairing(dir, gen); err != nil || o.Error != "pairing-code-invalid" {
+			t.Fatal("expired code started a new exchange", err)
+		}
+	})
 	code = issue()
 	normalized, err := normalizeCode(strings.ToLower(strings.ReplaceAll(code, "-", "")))
 	if err != nil || normalized != code {

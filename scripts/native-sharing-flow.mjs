@@ -422,6 +422,16 @@ test('a remembered shared link carries independent native streams, large frames 
   const restart = await run(['--home', a, 'share', 'connect', reopened.addresses[0], '--', 'mcp', 'list']);
   assert.equal(restart.code, 0, restart.err);
   assert.deepEqual(JSON.parse(await readFile(knownFile, 'utf8')).devices[pin].certificate, previousCertificate);
+  const lastCode = await issue();
+  const lastPair = await run(['--home', guest, 'share', 'connect', reopened.addresses[0], '--no-remember', '--', 'mcp', 'list'], lastCode + '\n');
+  assert.equal(lastPair.code, 0, lastPair.err);
+  process.kill(supervisor, 'SIGKILL');
+  await waitForDiagnostic('starting repaired helper');
+  assert.ok(!('pairing' in JSON.parse(await readFile(settingsFile, 'utf8'))));
+  const recovered = await share('rename', name);
+  const spent = await run(['--home', guest, 'share', 'connect', recovered.addresses[0], '--', 'mcp', 'list'], lastCode + '\n');
+  assert.notEqual(spent.code, 0);
+  assert.match(spent.err, /invalid or expired/i);
   await share('disable');
 });
 
@@ -647,5 +657,12 @@ test('paired LAN and tailnet routes reconnect to the same native server', {
     process.kill(supervisor, 'SIGCONT');
     await reset;
   }
-
+  const fresh = await share(b, 'pair-code');
+  const repaired = await run(['--home', a, 'share', 'connect', lan, '--pair', '--', 'mcp', 'list'], fresh.code + '\n');
+  assert.equal(repaired.code, 0, repaired.err);
+  const store = JSON.parse(await readFile(path.join(a, 'rust', 'sharing', 'devices.json')));
+  assert.deepEqual(Object.keys(store.devices), [pin]);
+  assert.equal(store.devices[pin].preferred, 'tailscale');
+  await tunnel(name, 'tailscale', async client =>
+    assert.equal((await client.call('session.attach', {sessionId})).result.sessionId, sessionId));
 });
