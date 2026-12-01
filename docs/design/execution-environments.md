@@ -2,7 +2,7 @@
 
 Scope: process (endpoint) and Session (kernel). Issue: [#2366](https://github.com/arcships/dim/issues/2366). Delivery status belongs in the issue.
 
-Related: [remote plugins](research/remote-plugins.md), [remote sharing](remote-sharing.md), [resource and store services](resource-faces.md), [service faces](service-faces.md), [multiple nodes](overview.md#63-multiple-nodes), [agent environment awareness](agent-environment.md), [plugin contract](plugin-contract.md), [How Dim uses rutis](rutis-usage.md), [Session tool contributions](../architecture/rust-agent/tool-contributions.md), [ADR 002](../adr/002-plugin-scope.md), [ADR 003](../adr/003-approval-scope.md), [ADR 014](../adr/014-file-access-facts.md).
+Related: [remote plugins](research/remote-plugins.md), [remote sharing](remote-sharing.md), [resource and store services](resource-faces.md), [service faces](service-faces.md), [multiple nodes](overview.md#63-multiple-nodes), [agent environment awareness](agent-environment.md), [model-facing prompts](model-prompts.md), [plugin contract](plugin-contract.md), [How Dim uses rutis](rutis-usage.md), [Session tool contributions](../architecture/rust-agent/tool-contributions.md), [ADR 002](../adr/002-plugin-scope.md), [ADR 003](../adr/003-approval-scope.md), [ADR 014](../adr/014-file-access-facts.md).
 
 Baseline: rutis 0.25.0; [rutis-network](https://github.com/arcships/rutis-network) `link/tcp` and `link/tailscale` v0.2.0, `discovery/mdns` v0.1.2.
 
@@ -18,7 +18,7 @@ Terms: the **kernel** is the App Server process that owns Sessions (not a rutis 
 | --- | --- |
 | R1 | The kernel has no workspace of its own; every file and process operation happens on an endpoint. |
 | R2 | Endpoints are plural, heterogeneous and first-class: device, server, sandbox; different OS, shell, capabilities, availability and trust. |
-| R3 | The agent sees every authorized endpoint, its static capabilities and its current state through `<dim-state>`, and names an endpoint for every action. |
+| R3 | The agent sees every authorized endpoint, its static capabilities and its current state through the keyed `<dim-state key="endpoints">` input, and names an endpoint for every action. |
 | R4 | One task can work across endpoints (read a log on the laptop, build on the VPS, test in the sandbox, report). |
 | R5 | Trust, permission and approval are per endpoint. The user's computer is sensitive; a sandbox is disposable. |
 | R6 | An offline endpoint fails only its own actions; no silent fallback. |
@@ -28,7 +28,7 @@ Terms: the **kernel** is the App Server process that owns Sessions (not a rutis 
 ### 1.2 What this document owns
 
 - The endpoint object: identity, manifest, operations, state, lifecycle and trust.
-- How endpoints appear in the model's context: names, manifest, path syntax, tool calls, results, errors, facts and presence.
+- How endpoints appear in the model's context: names, manifest, path syntax, tool calls, results, errors, facts, the catalog and its live state.
 - How the kernel and an endpoint divide state and decisions.
 - Which existing modules belong to the endpoint and which stay in the kernel.
 - The multi-endpoint rules and the non-goals.
@@ -74,7 +74,7 @@ A rename is a user action with a notice; history keeps the name it recorded. The
 
 ### 2.2 Manifest
 
-The manifest is the endpoint's public description. It is small enough for the system prompt; detailed facts are read on demand.
+The manifest is the endpoint's public description. The Session's authorized catalog is assembled from manifests and live state into one keyed `<dim-state>` input (§3.2); detailed facts are read on demand.
 
 | Field | Example |
 | --- | --- |
@@ -84,13 +84,13 @@ The manifest is the endpoint's public description. It is small enough for the sy
 | `trust` | `sensitive` (user device), `standard` (server), `disposable` (sandbox) |
 | `version` | Endpoint protocol and tool-manifest version |
 
-Runtime state — online or offline, the current generation and any capability that changes — is not part of the manifest. It is delivered through `<dim-state>` (§3.7); an on-demand `endpoints` detail read returns the current state under the same authorization scope.
+Runtime state — online or offline, the current generation and any capability that changes — is not part of the manifest. It is delivered through the keyed `<dim-state key="endpoints">` input (§3.7); an on-demand `endpoints` detail read returns the current state under the same authorization scope.
 
 Trust is a property of the endpoint, not a rank in the model's view: a sensitive endpoint asks more before a write; a disposable one is cheaper to use. All endpoints are peers in the agent's plan.
 
 ### 2.3 Operations
 
-Every operation is data, addressed by endpoint-scoped ids. No operation carries `sessionId`, `branchId` or any Timeline concept. `info` is an on-demand detail read; it may return the current state, but the automatic view is the `<dim-state>` snapshot (§3.7).
+Every operation is data, addressed by endpoint-scoped ids. No operation carries `sessionId`, `branchId` or any Timeline concept. `info` is an on-demand detail read; it may return the current state, but the automatic view is the keyed `<dim-state key="endpoints">` input (§3.7).
 
 ```text
 info() -> manifest + host facts
@@ -129,8 +129,8 @@ Rules:
 ### 2.5 Lifecycle
 
 - `start` / `attach` / `detach` / `stop`; a reconnect is a new generation.
-- Presence changes enter the model as inputs, in the shape [agent-environment](agent-environment.md) already defines for `<dim-state>` snapshots.
-- An offline endpoint fails only its pending actions with `endpoint_offline`; it never falls back to another endpoint and never holds the kernel Pending.
+- Catalog and state changes replace the keyed `<dim-state key="endpoints">` input (§3.2, §3.7).
+- An offline endpoint fails only actions that were not dispatched with `endpoint_offline`; it never falls back to another endpoint and never holds the kernel Pending.
 - **Unknown result.** A request that was sent but not answered before the generation ended is `unknown`, with the original invocation and endpoint attribution. The kernel does not report cancellation or success and does not resend or redirect it. “Did not run” is used only when dispatch was ruled out.
 - A task known to be running on the old generation is reported as not surviving the reconnect; the kernel does not re-execute it.
 
@@ -139,7 +139,7 @@ Rules:
 - **The connection boundary is independent of tool approval.** Enrollment, identity binding, revocation and a restricted service allowlist apply before any operation is dispatched. Tool approval is not a substitute for the connection boundary.
 - **Enrollment and identity.** The user enrolls an endpoint; an Ed25519 key or client certificate identifies it, and the connection identity is bound to the enrolled record. Unknown or revoked peers are rejected before a business stream starts. Revocation removes current visibility and dispatch access; an in-flight request settles as unknown (§2.5), and history keeps its recorded attribution.
 - **Host-trusted and restricted peers.** Only endpoints the user explicitly enrolls as host-trusted (typically the user's own devices and servers) qualify for host-level trust. A less-trusted endpoint (a sandbox, a shared machine) requires a restricted connection with an explicit allowlist in both directions: the kernel may call only the operations in the endpoint manifest, and the endpoint may call only the kernel services explicitly allowed, normally none. A rutis link session must not export the kernel's shared service catalog to an endpoint.
-- **Carrier.** The carrier is a rutis-network link row (`link/tcp`, `link/websocket`, `link/tailscale`; `discovery/mdns` for discovery) with the identity and admission model of [remote sharing](remote-sharing.md) §4.2–§4.3 where it applies. Execution endpoints do not use the sharing rows.
+- **Carrier.** The carrier is a rutis-network link row (`link/tcp`, `link/tailscale`, `link/websocket` — the #1290 row, not part of the current sharing baseline; `discovery/mdns` for discovery) with the identity and admission model of [remote sharing](remote-sharing.md) §4.2–§4.3 where it applies. Execution endpoints do not use the sharing rows.
 - Approval and permission are kernel-side. The endpoint returns resolved paths and path facts; the kernel applies [ADR 014](../adr/014-file-access-facts.md) and the Session's preset.
 - Permissions are per endpoint: a root, grant or rule confirmed for one endpoint does not authorize another.
 - The model sees names, static manifest fields and trust; never addresses, tokens or credentials.
@@ -161,26 +161,36 @@ This section is the contract between the endpoint model and the model's context.
 
 Short, stable, unique, lower-case: `laptop`, `vps`, `sandbox-1`. Endpoint ids, addresses and credentials never appear. If a name is ambiguous, the user resolves it; the model never invents one.
 
-### 3.2 Manifest in the system prompt
+### 3.2 Instructions in the system prompt, catalog in keyed state
+
+The System prefix is static for the Session ([model-prompts §3](model-prompts.md#3-channels)), so it carries only instructions. The authorized catalog and its live state are one keyed `<dim-state>` input: it is replaced on change and replayed after a compaction.
+
+System (static):
 
 ```text
 ## Endpoints
-
-| name      | kind    | os / shell          | capabilities       | trust      |
-|-----------|---------|---------------------|--------------------|------------|
-| laptop    | device  | macOS 15 / zsh      | fs, exec, pty, gui | sensitive  |
-| vps       | server  | Ubuntu 24.04 / bash | fs, exec, pty, gpu | standard   |
-| sandbox-1 | sandbox | Linux / bash        | fs, exec           | disposable |
 
 Paths are written <endpoint>:<absolute-path>, for example vps:/srv/app/src/lib.rs.
 Every action names its endpoint. Never infer an endpoint from a previous action.
 When the user omits the endpoint, ask; do not guess.
 Cross-endpoint data moves only with transfer; state what moved where.
-Current state is in <dim-state>, not this table. Use the latest snapshot before a long operation; if the endpoint is offline, re-plan and say so.
 Sensitive endpoints (laptop) need explicit user intent before writes.
+The authorized catalog and current state are in <dim-state key="endpoints">.
 ```
 
-The table is static: it carries no online state, generation or dynamic capability. Current state and its changes arrive only through the existing `<dim-state>` input ([agent-environment](agent-environment.md)), not from this table. Detailed facts (installed toolchains, disk, roots) are read through an `endpoints` tool on demand; its detail view and change notifications use the same authorization scope as the manifest. Revocation removes current visibility and dispatch access without rewriting recorded attribution.
+Keyed state (replaced on change, replayed after compaction):
+
+```text
+<dim-state key="endpoints">
+| name      | kind    | os / shell          | capabilities       | state   | trust      |
+|-----------|---------|---------------------|--------------------|---------|------------|
+| laptop    | device  | macOS 15 / zsh      | fs, exec, pty, gui | online  | sensitive  |
+| vps       | server  | Ubuntu 24.04 / bash | fs, exec, pty, gpu | online  | standard   |
+| sandbox-1 | sandbox | Linux / bash        | fs, exec           | offline | disposable |
+</dim-state>
+```
+
+The keyed state is the current authorized set. Adding, removing, revoking or changing an endpoint replaces it, so the next model request sees the new set, and a compaction with no change replays the same set. Revocation removes the endpoint from the catalog and from detail and dispatch; history keeps the recorded attribution. The `endpoints` tool is an on-demand detail read under the same authorization scope; it is not the automatic catalog. The key and the block shape are protocol; the wording is the endpoint owner's.
 
 ### 3.3 Path syntax
 
@@ -241,7 +251,7 @@ endpoint vps disconnected after the command was sent; the outcome is unknown.
 The command was not retried or redirected.
 ```
 
-“Did not run” is used only when dispatch was ruled out. A request that was sent but not answered is unknown: keep the original invocation and endpoint attribution, do not report cancellation or success, and do not resend or redirect it. A state quoted in an error is the state at the failure; the standing view is the `<dim-state>` snapshot.
+“Did not run” is used only when dispatch was ruled out. A request that was sent but not answered is unknown: keep the original invocation and endpoint attribution, do not report cancellation or success, and do not resend or redirect it. A state quoted in an error is the state at the failure; the standing view is the keyed `<dim-state key="endpoints">` input.
 
 ```text
 write refused: vps:/srv/app/x was not read in this session.
@@ -257,15 +267,11 @@ Read it first.
 - Compaction keeps endpoint names; it does not merge same-named paths from different endpoints.
 - History keeps the endpoint after it goes offline; a task that did not survive the connection is recorded as such, not re-attributed.
 
-### 3.7 Presence
+### 3.7 Catalog and state changes
 
-An endpoint coming online or going offline is delivered as an input, not inferred by the model:
+An endpoint coming online or going offline — or being added, removed, revoked or reconnected — replaces the keyed `<dim-state key="endpoints">` input (§3.2). It is not a separate unkeyed snapshot: the catalog and its live state have one source, and a compaction with no change replays it.
 
-```text
-endpoint vps went offline at 14:02.
-```
-
-This is the existing `<dim-state>` snapshot shape from [agent-environment](agent-environment.md); it adds no event type. The static manifest in §3.2 never carries state: the snapshot is the only source of current state, and the `endpoints` tool detail and change notifications use the same authorization scope. A reconnect states the new generation; old task ids are reported invalid. Revocation removes the endpoint from current visibility and dispatch; history keeps the recorded attribution.
+The `endpoints` tool detail and its change notifications use the same authorization scope. A reconnect states the new generation; old task ids are reported invalid. Revocation removes the endpoint from the catalog and from dispatch; history keeps the recorded attribution.
 
 ### 3.8 Guidance rules
 
@@ -273,7 +279,7 @@ This is the existing `<dim-state>` snapshot shape from [agent-environment](agent
 2. Paths in output are `<endpoint>:<absolute-path>`.
 3. Never infer an endpoint from a previous action; never switch silently.
 4. Cross-endpoint data moves only through `transfer`; say what moved where.
-5. Current state is in `<dim-state>`, not the static manifest. Before a long operation, use the latest snapshot; if the endpoint is offline, re-plan and tell the user.
+5. The authorized catalog and current state are in `<dim-state key="endpoints">`; it is replayed after a compaction. Read it before acting; if the endpoint is offline, re-plan and tell the user.
 6. Do not treat one endpoint's file contents as another's.
 7. A write to a sensitive endpoint needs explicit user intent.
 8. Keep the endpoint in results and in the reply to the user.
@@ -340,7 +346,7 @@ The adapter is the tool owner's binding, not a separate wiring plugin ([ADR 002 
 | Transfer | Source read and destination write are authorized independently; without both, no data moves. |
 | Movement | Cross-endpoint bytes move only through an explicit, visible `transfer`. |
 | Disconnect | A sent but unanswered request is unknown; no cancellation, success, retry or redirect. |
-| State | Current state only through `<dim-state>`; the manifest is static. |
+| State | The authorized catalog and current state are one keyed `<dim-state key="endpoints">` input, replaced on change and replayed after compaction. |
 | Revocation | Removes current visibility and dispatch access; history keeps the recorded attribution. |
 | Failure | An offline endpoint fails only its actions; the agent re-plans; no fallback. |
 | Audit | Every action is attributable to an endpoint in history. |
@@ -350,9 +356,10 @@ The adapter is the tool owner's binding, not a separate wiring plugin ([ADR 002 
 ## 6. Relationship to existing design
 
 - [#1288](https://github.com/arcships/dim/issues/1288) and [remote plugins](research/remote-plugins.md) own the mechanism: a rutis session over a channel, the leaf/runtime role, and what can cross. This document is the endpoint model above that mechanism; it does not define a second protocol.
-- [Remote sharing](remote-sharing.md) and the rutis-network link rows own the connection layer: `link/tcp`, `link/websocket`, `link/tailscale` and `discovery/mdns`, with enrollment, identity verification and admission. An execution endpoint is not a sharing row; this document defines its restricted admission profile and service allowlist. Baseline: link/tcp and link/tailscale v0.2.0, discovery/mdns v0.1.2, rutis 0.25.0.
+- [Remote sharing](remote-sharing.md) and the rutis-network link rows own the connection layer: the released `link/tcp` and `link/tailscale` v0.2.0 and `discovery/mdns` v0.1.2, plus `link/websocket` as the [#1290](https://github.com/arcships/dim/issues/1290) row, with enrollment, identity verification and admission. An execution endpoint is not a sharing row; this document defines its restricted admission profile and service allowlist. Baseline: rutis 0.25.0.
 - [#1290](https://github.com/arcships/dim/issues/1290) is the WebSocket link; it is one link row, not a second boundary protocol. [#1293](https://github.com/arcships/dim/issues/1293) and [#1294](https://github.com/arcships/dim/issues/1294) are the Rust/Node/Python runtime hosts.
 - [#1295](https://github.com/arcships/dim/issues/1295) (`hostPlatform`), [#1297](https://github.com/arcships/dim/issues/1297) (`fsHost`) and [#1296](https://github.com/arcships/dim/issues/1296) (resource leaf) own the operations this endpoint exposes. Their documents are authoritative for the shapes; this document only says which side owns them.
+- [Model-facing prompts](model-prompts.md) owns the channel contract: the System prefix is static for the Session, and a keyed `<dim-state>` is replaced on change and replayed after a compaction. The catalog uses the keyed form; the instructions use the System form.
 - [Multiple nodes](overview.md#63-multiple-nodes) currently describes one `SessionConfig.resourceNode` per Session. This document proposes an endpoint set and per-action targeting instead. If accepted, that section needs the corresponding change; it is not edited here.
 - [RemoteGateway](plugins/RemoteGateway.md) is the client plane (phones, Web) and never the endpoint plane. The two planes stay separate.
 - [#1204](https://github.com/arcships/dim/issues/1204) (closed, NOT_PLANNED) was the earlier single-environment version of this requirement. This document is the multi-endpoint version.
@@ -372,7 +379,7 @@ Observable flows; tests follow once the direction is agreed.
 9. **Reconnect**: a new generation invalidates old task ids; a running task is reported as not surviving; facts are settled, not re-executed.
 10. **History and compaction**: endpoint names survive compaction; offline endpoints remain attributed.
 11. **Client**: approvals, results, the task list and file links show the endpoint; qualified paths are recognized.
-12. **Dynamic state**: the static manifest never changes with online state; `<dim-state>` reports the change; revocation removes current visibility and dispatch while history keeps the attribution.
+12. **Catalog change and compaction**: adding or revoking an endpoint updates the keyed `<dim-state key="endpoints">` input for the next model request in the same Session; the revoked endpoint loses detail and dispatch while history keeps its attribution; a compaction with no change replays the same catalog.
 
 Material uncertainties: transfer semantics (§8), endpoint enrollment and the restricted allowlist, unknown-result settlement, and how endpoint output files are opened by clients.
 
@@ -382,7 +389,7 @@ Material uncertainties: transfer semantics (§8), endpoint enrollment and the re
 2. Is the kernel's own machine an implicit endpoint, or just another endpoint? (A migration can register it as the default endpoint.)
 3. `transfer`: kernel-mediated store-and-forward, or endpoint-to-endpoint? What are resume, checksum and overwrite semantics? Source read and destination write approvals are required (§2.7), but how they are presented is open.
 4. How do clients show and open endpoint output files: stream through the kernel, fetch from the endpoint, or store a reference in Session files?
-5. Is the manifest capability list static, or discovered and refreshed? A change is delivered through `<dim-state>`; the exact capability granularity is open.
+5. Is the manifest capability list static, or discovered and refreshed? A change is delivered through the keyed `<dim-state key="endpoints">` input; the exact capability granularity is open.
 6. What is the first slice: exec only, or exec and fs together?
 7. Does a Session ever need a default endpoint for user convenience, and if so, is it only a UI focus rather than an implicit tool target?
 8. When one endpoint serves several Sessions: the per-path write lock and the search index are shared by machine; the task table and persistent shell may need an opaque run key. Decide the partition and whether the endpoint keeps one lock domain per machine/workspace or per Session.
@@ -400,10 +407,10 @@ Rules: [design rules](../architecture/rust-agent/principles.md) §1 and §4, the
 | §4.3 Intervene before a write only through before callbacks | Not applicable: the endpoint adds no before callback; admission is the existing Permission/Approval path. |
 | §4.4 Core mechanisms carry no business meaning | Endpoint identity, manifest and operations are generic execution data; no business semantics are added to the runtime or transport. |
 | §4.5 Read the whole batch before deciding | Not applicable: the endpoint decides nothing from Timeline events. |
-| §4.6 Model context only from handed-over events | Endpoint results enter as tool results; current endpoint state enters only as `<dim-state>` inputs; the static manifest carries no state. |
+| §4.6 Model context only from handed-over events | Endpoint results enter as tool results; the catalog and current state enter as the keyed `<dim-state key="endpoints">` input; the on-demand detail is a tool result; no other path. |
 | §4.7 Plugins interact only through public events and services | The kernel-side adapter uses the endpoint service; no wiring module; the endpoint depends on no kernel service. |
 | §4.8 Generic requirements to mechanism owners | §10. |
-| §4.9 Only facts later decisions use enter the Timeline | Facts carry the endpoint because later decisions and history need it; state changes use the existing input snapshot, not a new event. |
+| §4.9 Only facts later decisions use enter the Timeline | Facts carry the endpoint because later decisions and history need it; the catalog and state changes use the keyed input, not a new event. |
 | §1 Capability and App Server boundary | The endpoint is a process/resource plugin, not a Capability; it adds no model-visible capability beyond the tools the kernel declares. |
 | §7.1 Design three questions | Resources: processes, files, PTYs, outputs, locks, index. Lifecycle: connection generation, start/attach/detach/stop, offline settlement. Operations: `execute`, `start/wait/cancel/output`, `resolve`, the file family and events. |
 | §7.2 Owner checks | The endpoint owns its machine-bound state; the kernel owns Session/Timeline/approval/context; the link owner admits the connection; the endpoint owner keeps the enrollment record. No state has two owners. |
@@ -426,7 +433,7 @@ Format: [design rules §4 rule 8](../architecture/rust-agent/principles.md).
 | Tool target and attribution | `endpoint` in tool calls, tool results, errors and facts; the tool owner's schema and fact producers | ToolRegistry / tool contributions / Timeline fact producers | new sub-issue |
 | Dispatch-time authorization | Approval bound to the verified endpoint, operation and resolved scope; invalidation on change or revocation; ids grant no access; transfer dual approval | Permission / Approval / ToolExecutor | new sub-issue |
 | Unknown-result settlement | A sent but unanswered request records an unknown result with its original invocation and endpoint; no automatic retry or redirect | ToolExecutor / Timeline | new sub-issue |
-| Endpoint state source | Current endpoint state and changes delivered through `<dim-state>`; the manifest stays static; detail and notifications share the authorization scope | agent-environment / Prompt | new sub-issue |
+| Endpoint catalog state | One keyed `<dim-state key="endpoints">` input: the authorized catalog plus live state, replaced on add/remove/revoke/change and replayed after compaction; detail and notifications share the authorization scope | endpoint owner (writes); Prompt (keyed channel) | new sub-issue |
 | Output and Session files | Endpoint-qualified output paths; how a client opens them; Session-file references | SessionFiles | new sub-issue |
 | Permission and approval | Endpoint in approval data and permission rules; per-endpoint roots and grants | Permission / Approval | new sub-issue |
 | Overview update | Replace the single `resourceNode` with the endpoint set/per-action target | [overview §6.3](overview.md#63-multiple-nodes) | this issue |
