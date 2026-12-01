@@ -546,7 +546,12 @@ impl TimelineTree {
             .and_then(|page| page.after.as_ref())
             .filter(|cursor| cursor.binding == plain_binding(&line))
             .and_then(|cursor| match cursor.keys.as_slice() {
-                [QueryValue::Value { value }] => value.as_u64(),
+                // A page's continuation carries where it stopped and the
+                // cutoff it read at, so the next page keeps that cutoff.
+                [
+                    QueryValue::Value { value },
+                    QueryValue::Value { value: through },
+                ] => Some((value.as_u64()?, through.as_u64()?)),
                 _ => None,
             });
         let plain = matches!(query.query.select, QuerySelect::Events)
@@ -563,15 +568,15 @@ impl TimelineTree {
         let head = self
             .head(&line)
             .ok_or_else(|| AgentError::UnknownBranch(line.clone()))?;
-        let after = match (&query.from, continuation) {
-            (Some(from), None) if from.branch_id == line => from.sequence.saturating_sub(1),
+        let (after, carried) = match (&query.from, continuation) {
+            (Some(from), None) if from.branch_id == line => (from.sequence.saturating_sub(1), None),
             (Some(_), None) => {
                 return Err(AgentError::InvalidInput(
                     "an event read starts in the line it reads".into(),
                 ));
             }
-            (None, Some(sequence)) => sequence,
-            (None, None) => 0,
+            (None, Some((sequence, through))) => (sequence, Some(through)),
+            (None, None) => (0, None),
             (Some(_), Some(_)) => {
                 return Err(AgentError::InvalidInput(
                     "a continuation and a start position cannot both be given".into(),
@@ -588,7 +593,8 @@ impl TimelineTree {
         };
         // The read ends on an atomic batch boundary: the page and any
         // continuation it hands over share that cutoff.
-        let frozen = query.through.unwrap_or(head);
+        // A continuation keeps the cutoff the page before it read at.
+        let frozen = carried.or(query.through).unwrap_or(head);
         // The page stops on an atomic batch boundary of its own, and the reply
         // keeps the cutoff the caller froze: a continuation reads the rest of
         // it from the last sequence this page ended on.
@@ -596,9 +602,14 @@ impl TimelineTree {
         let reached = events.last().map(|event| event.sequence).unwrap_or(after);
         let next = (reached < frozen).then(|| dim_agent_runtime::QueryCursor {
             binding: plain_binding(&line),
-            keys: vec![dim_agent_runtime::QueryValue::Value {
-                value: serde_json::json!(reached),
-            }],
+            keys: vec![
+                dim_agent_runtime::QueryValue::Value {
+                    value: serde_json::json!(reached),
+                },
+                dim_agent_runtime::QueryValue::Value {
+                    value: serde_json::json!(frozen),
+                },
+            ],
         });
         Ok(TimelineQueryReply {
             through: frozen,

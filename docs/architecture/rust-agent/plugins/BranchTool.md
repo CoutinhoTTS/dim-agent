@@ -35,7 +35,7 @@ descendant which is, is refused, because ending a line ends every line below it.
 
 No events of its own: the tree writes `branch/create`, `branch/start` and
 `branch/end`; a call writes its result, and `message` and `end` write their
-inputs through `TimelineTree.input` (`end` the final message before the
+inputs through `timelineContext.input` (`end` the final message before the
 command it writes). The input is one
 action-based object, `{action, prompt?, at?, to?, content?, mode?, branch?,
 after?, limit?}`, with `action` required and no other properties; risk stays
@@ -50,7 +50,7 @@ the calling line's BranchLine are found per
 call; the registration is withdrawn when this part unloads, and a reloaded
 TimelineTree reloads it with the services it injects.
 
-`read` first resolves the raw page’s complete-batch endpoint through `TimelineTree.page_end`, then queries only display fields within that range through `TimelineTree.query`. It does not decode model requests, tool-call inputs or tool-result content. Both the raw-event limit and continuation remain batch based. It renders one item each: input,
+`read` first resolves the raw page’s complete-batch endpoint through `TimelineTree.pageEnd`, then queries only display fields within that range through `TimelineTree.read`. It does not decode model requests, tool-call inputs or tool-result content. Both the raw-event limit and continuation remain batch based. It renders one item each: input,
 text, tool call, tool result and turn end. A tool result whose call lies on an
 earlier page carries no name: each page is rendered on its own. A tool
 result with declared effects carries them on its item, absent when the

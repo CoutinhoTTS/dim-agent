@@ -118,7 +118,7 @@ Timeline::query(TimelineQuery) -> Result<TimelineQueryReply>
 Session::query(...) / Branch::query(...)   // forward, published bound
 
 // ended line
-TimelineTree::pageEnd(id: String, after: u64, limit: usize, through: u64) -> Result<Vec<Arc<AgentEvent>>>
+TimelineTree::pageEnd(id: String, after: u64, limit: usize, through: u64) -> Result<u64>  // the batch boundary a page stops at
 TimelineTree::read(line: String, TimelineQuery) -> Result<TimelineQueryReply>   // window anchors and pages
 TimelineTree::batchEnd(id: String, sequence: u64) -> Result<()>                 // a window page's ends
 

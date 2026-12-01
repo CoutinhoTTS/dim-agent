@@ -96,10 +96,11 @@ A `notHeld` decision never creates a replacement. Plain withdrawal waits for its
 result's publication; an unconfirmed accepted outcome is `PublicationUnknown`.
 Malformed commands are `InvalidInput`; branch-input failures retain `AgentError` codes.
 
-The Rust-only `withdraw_checked` implementation accepts the checked command from
-InputMethods and returns the decision plus its optional committed event. It is
-not a data-face operation; checks, warnings and publication confirmation stay at
-the existing Session entry.
+`withdraw_checked` is the queue's own operation: for a Steer candidate it runs
+the Session's submit checks through `submitChecksFace` by name, then withdraws
+and writes the replacement, answering `input_blocked` when a check refuses. The
+warnings ride with the outcome, and `session.input.withdraw` confirms
+publication before returning its receipt (A.4).
 
 ### Events and lifetime
 

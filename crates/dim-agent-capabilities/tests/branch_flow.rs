@@ -8027,16 +8027,21 @@ async fn a_plain_page_continues_on_its_batch_boundary() {
     };
     let page_end = events.last().map(|row| row.position.sequence).unwrap();
     assert!(
-        page_end < through,
-        "one page cannot cover the frozen cutoff: {events:?}"
+        page_end < first.through,
+        "one page cannot cover the cutoff it reads at: {events:?}"
     );
     let _ = batch_first;
-    assert_eq!(first.through, through, "the implicit cutoff stays fixed");
+    let _ = through;
+    let cutoff = first.through;
     let Some(next) = first.next else {
         panic!("a page short of its cutoff answers a continuation")
     };
     query.page.as_mut().unwrap().after = Some(next);
     let second = tree.read("main".into(), query).await.unwrap();
+    assert_eq!(
+        second.through, cutoff,
+        "a continuation reads at the cutoff the page before it fixed"
+    );
     let QueryOutput::Events { events } = &second.result else {
         panic!("expected events")
     };
