@@ -9,7 +9,7 @@ Registers the namespace `session.input` with the Session's `sessionMethods`:
 `session.input.pending` ([contract](../../../design/input-state-read.md), including
 the opt-in [block-presence read](../../../design/input-state-read.md#block-presence-extension)) and
 `session.input.withdraw` for every branch of its Session, served through that
-branch's InputQueue. It also provides the Session table `submitChecks`
+branch's InputQueue. It also provides the Session table `submitChecks`, and the check-only face `submitChecksFace` a branch resolves for the same checks
 ([`SubmitChecks`](../../../../crates/dim-agent-capabilities/src/input_queue.rs)):
 Session parts call `submitChecks.register(name, check)` from their own `apply`.
 Native and cross-language callers use `submitChecks.check({entry, branchId, user?, mode}, cancelled)`
@@ -74,6 +74,7 @@ observable input queue.
 | --- | --- |
 | `B:Dispatcher` | Hand off restored queue state to live input/turn/interrupt transitions. |
 | `B:Timeline` | Commit withdrawal commands and atomic application or withdrawal results. |
+| `S:SessionScope` | Run the Session's submit checks by name (`submitChecksFace.check`) before a Steer candidate is adopted. |
 
 ### Data face
 

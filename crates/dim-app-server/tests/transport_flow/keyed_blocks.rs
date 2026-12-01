@@ -256,13 +256,10 @@ async fn a_deleted_input_leaves_the_key_at_its_earlier_live_block_or_absent() {
         .unwrap();
     let queue = session.service::<InputQueue>("main").unwrap();
     let outcome = queue
-        .withdraw_checked(dim_agent_capabilities::input_queue::CheckedWithdrawal {
-            withdrawal: InputWithdrawData {
-                input_id: held.id.clone(),
-                reason: Some("withdrawn while held".into()),
-                steer: None,
-            },
-            checked: true,
+        .withdraw_checked(InputWithdrawData {
+            input_id: held.id.clone(),
+            reason: Some("withdrawn while held".into()),
+            steer: None,
         })
         .await
         .unwrap();

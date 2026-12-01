@@ -3626,7 +3626,7 @@ async fn buffered_text_is_committed_once_a_second_old() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_held_input_is_withdrawn_once_and_an_applied_one_is_not() {
-    use dim_agent_capabilities::input_queue::{CheckedWithdrawal, InputQueue, Withdrawal};
+    use dim_agent_capabilities::input_queue::{InputQueue, Withdrawal};
     tokio::time::timeout(FLOW_GUARD, async {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let entered = Arc::new(Notify::new());
@@ -3677,17 +3677,8 @@ async fn a_held_input_is_withdrawn_once_and_an_applied_one_is_not() {
             reason: Some("user removed it".into()),
             steer: None,
         };
-        // These callers stand in for `session.input.withdraw`, which marks a
-        // withdrawal it checked.
-        let checked = |withdrawal: InputWithdrawData| CheckedWithdrawal {
-            withdrawal,
-            checked: true,
-        };
 
-        let outcome = queue
-            .withdraw_checked(checked(withdraw(&first.id)))
-            .await
-            .unwrap();
+        let outcome = queue.withdraw_checked(withdraw(&first.id)).await.unwrap();
         let Withdrawal::Deleted { sequence } = outcome.withdrawal else {
             panic!("held input not deleted: {outcome:?}")
         };
@@ -3695,7 +3686,7 @@ async fn a_held_input_is_withdrawn_once_and_an_applied_one_is_not() {
         assert!(replacement.is_none());
         assert_eq!(
             queue
-                .withdraw_checked(checked(withdraw(&first.id)))
+                .withdraw_checked(withdraw(&first.id))
                 .await
                 .unwrap()
                 .withdrawal,
@@ -3703,7 +3694,7 @@ async fn a_held_input_is_withdrawn_once_and_an_applied_one_is_not() {
         );
         assert_eq!(
             queue
-                .withdraw_checked(checked(withdraw("unknown")))
+                .withdraw_checked(withdraw("unknown"))
                 .await
                 .unwrap()
                 .withdrawal,
@@ -3723,7 +3714,7 @@ async fn a_held_input_is_withdrawn_once_and_an_applied_one_is_not() {
         }
         assert_eq!(
             queue
-                .withdraw_checked(checked(withdraw(&steered.id)))
+                .withdraw_checked(withdraw(&steered.id))
                 .await
                 .unwrap()
                 .withdrawal,
@@ -3735,18 +3726,13 @@ async fn a_held_input_is_withdrawn_once_and_an_applied_one_is_not() {
             }],
         };
         let outcome = queue
-            .withdraw_checked(CheckedWithdrawal {
-                withdrawal: InputWithdrawData {
-                    steer: Some(InputMessageData {
-                        user: Some(user),
-                        mode: Some(InputMode::Steer),
-                        ..Default::default()
-                    }),
-                    ..withdraw(&second.id)
-                },
-                // This caller stands in for `session.input.withdraw`, which
-                // checked the Steer candidate first.
-                checked: true,
+            .withdraw_checked(InputWithdrawData {
+                steer: Some(InputMessageData {
+                    user: Some(user),
+                    mode: Some(InputMode::Steer),
+                    ..Default::default()
+                }),
+                ..withdraw(&second.id)
             })
             .await
             .unwrap();
@@ -3754,12 +3740,9 @@ async fn a_held_input_is_withdrawn_once_and_an_applied_one_is_not() {
         let replacement = outcome.replacement.unwrap();
         assert!(
             queue
-                .withdraw_checked(CheckedWithdrawal {
-                    withdrawal: InputWithdrawData {
-                        steer: Some(InputMessageData::text("x", Some(InputMode::Queue))),
-                        ..withdraw(&second.id)
-                    },
-                    checked: true,
+                .withdraw_checked(InputWithdrawData {
+                    steer: Some(InputMessageData::text("x", Some(InputMode::Queue))),
+                    ..withdraw(&second.id)
                 })
                 .await
                 .is_err()
@@ -4273,7 +4256,7 @@ async fn a_handover_input_written_while_idle_starts_no_turn() {
 /// turn's end writes no second deletion.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_withdrawn_handover_input_is_deleted_once() {
-    use dim_agent_capabilities::input_queue::{CheckedWithdrawal, InputQueue, Withdrawal};
+    use dim_agent_capabilities::input_queue::{InputQueue, Withdrawal};
     tokio::time::timeout(FLOW_GUARD, async {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let entered = Arc::new(Notify::new());
@@ -4301,13 +4284,10 @@ async fn a_withdrawn_handover_input_is_deleted_once() {
         queue_consumed_through(&session, handover.sequence).await;
         let queue = session.service::<InputQueue>("main").unwrap();
         let outcome = queue
-            .withdraw_checked(CheckedWithdrawal {
-                withdrawal: InputWithdrawData {
-                    input_id: handover.id.clone(),
-                    reason: Some("user removed it".into()),
-                    steer: None,
-                },
-                checked: true,
+            .withdraw_checked(InputWithdrawData {
+                input_id: handover.id.clone(),
+                reason: Some("user removed it".into()),
+                steer: None,
             })
             .await
             .unwrap();

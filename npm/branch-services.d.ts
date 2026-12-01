@@ -760,19 +760,22 @@ export type Withdrawal =
   | /** Unknown, already applied or already deleted: nothing was written. */ { status: "notHeld" }
 
 /**
- * A withdrawal the caller marked as checked by the Session's submit checks.
- * Only `session.input.withdraw` sets the marker; a Steer candidate without it
- * is refused, because the checks belong to another scope.
+ * One piece of work a submit check did not do, attributed to the check that
+ * raised it (Hooks A.6.2). A caller shows it; the model never reads it.
  */
-export type CheckedWithdrawal = {
-  withdrawal: InputWithdrawData
-  checked?: boolean
+export type SubmitWarning = {
+  /** The name the raising check was registered under. */
+  check: string
+  /** What it did not do, as one sentence. */
+  message: string
 }
 
 /** A committed withdrawal, and the input its `steer` wrote in the same commit. */
 export type WithdrawalOutcome = {
   withdrawal: Withdrawal
   replacement?: import('./plugin.js').BranchEvent | null
+  /** What the submit checks raised for the replacement this call wrote. */
+  warnings?: SubmitWarning[]
 }
 
 /**
@@ -800,15 +803,51 @@ export interface InputQueue {
    * A Steer result is committed; callers confirm publication before exposing a receipt.
    * Plain withdrawals wait for publication here.
    *
-   * A Steer candidate must carry [`CheckedWithdrawal::checked`]: this
-   * operation cannot run the Session's submit checks, which live in the
-   * Session scope, so it refuses one that no checked caller marked. The
-   * marker states that `session.input.withdraw` ran the checks; it is a
-   * contract between the trusted in-process parts, not a guard against a
-   * part that forges it.
+   * A Steer candidate runs the Session's submit checks here, through
+   * `submitChecksFace` by name: a part that reaches this operation directly
+   * gets the same checks a submission does, so no caller can skip them.
    * @throws {AgentErrorThrown}
    */
-  withdrawChecked(request: CheckedWithdrawal): Promise<WithdrawalOutcome>
+  withdrawChecked(request: InputWithdrawData): Promise<WithdrawalOutcome>
+}
+
+/** The operator-input entry that asks the submit checks (Hooks A.6.2). */
+export type SubmitEntry =
+  | /** Rpc `session.submit`. */ "submit"
+  | /** Rpc `session.branch_create`, whose prompt becomes the branch's first input. */ "branch"
+  | /** `session.input.withdraw` with `steer`. */ "steer"
+
+/** The input an entry is about to write, as its checks see it (Hooks A.6.2). */
+export type SubmitCheckRequest = {
+  entry: SubmitEntry
+  branchId: string
+  /** The operator's own content; `session.branch_create` passes the prompt. */
+  user?: UserInput | null
+  mode: InputMode
+}
+
+/**
+ * What the table decided for the input (Hooks A.6.2): every check that ran,
+ * combined in name order. A block ends the table's work and carries neither
+ * blocks nor warnings.
+ */
+export type SubmitDecision =
+  | /** The input may be written. */ { kind: "proceed"; blocks: string[]; warnings: SubmitWarning[] }
+  | /** The input must not be written; the message is the caller's error. */ { kind: "block"; message: string }
+
+/**
+ * The check-only face of [`SubmitChecks`], the name `submitChecksFace` a
+ * branch resolves: it exposes `check` and no `register`, so reaching it by
+ * name cannot add a check. The registry itself stays a Session part's own
+ * table.
+ */
+export interface SubmitChecksFace {
+  /**
+   * Runs every registered check for `request` and answers its decision. A
+   * caller that drops the call drops the checks with it.
+   * @throws {AgentErrorThrown}
+   */
+  check(request: SubmitCheckRequest): Promise<SubmitDecision>
 }
 
 /**
@@ -1756,6 +1795,7 @@ export type BranchRefusal =
 /** A failure reported to a Session. Framework failures carry their diagnostic text. */
 export type SessionFault =
   | { invalidInput: string }
+  | /** A submit check refused the input. */ { inputBlocked: string }
   | { closed: string }
   | { unknownBranch: string }
   | { branchEnded: string }
@@ -2405,7 +2445,7 @@ export interface UiResources {
 }
 
 /** What a method returning `Err(AgentError)` throws. */
-export type AgentErrorThrown = RustError<"AgentError", "InvalidInput" | "Closed" | "UnknownBranch" | "BranchEnded" | "BranchRefused" | "Storage" | "PublicationUnknown" | "Build" | "Cancelled" | "Reloading" | "AmbiguousSubmission" | "PartialSubmission" | "Fault" | "Framework" | "Multiple", undefined>
+export type AgentErrorThrown = RustError<"AgentError", "InvalidInput" | "Closed" | "UnknownBranch" | "InputBlocked" | "BranchEnded" | "BranchRefused" | "Storage" | "PublicationUnknown" | "Build" | "Cancelled" | "Reloading" | "AmbiguousSubmission" | "PartialSubmission" | "Fault" | "Framework" | "Multiple", undefined>
 
 /** What a method returning `Err(ApprovalRespondError)` throws. */
 export type ApprovalRespondErrorThrown = RustError<"ApprovalRespondError", "Unknown" | "Cancelled" | "Closed", undefined>
@@ -2485,6 +2525,7 @@ export interface Services {
   hostPlatform: HostPlatform
   execShellSettingsHost: ExecShellSettingsHost
   inputQueue: InputQueue
+  submitChecksFace: SubmitChecksFace
   reservedMethods: ReservedMethods
   permission: Permission
   initialPromptConfiguration: InitialPromptConfiguration
@@ -2542,6 +2583,7 @@ export type SessionFaces = {
   sessionLanguage: SessionLanguage
   sessionLoader: SessionLoader
   skillsConfig: SkillsConfig
+  submitChecksFace: SubmitChecksFace
   timelineTree: Omit<TimelineTree, 'create'>
   toolHost: Omit<ToolHost, 'execute'>
   uiResources: Omit<UiResources, 'publishFile' | 'withdraw'>

@@ -150,6 +150,7 @@ impl RpcError {
                 "Submission identity belongs to multiple inputs",
             ),
             "BranchEnded" => Self::app(-32000, "branch_ended", message),
+            "InputBlocked" => Self::app(-32000, "input_blocked", message),
             _ => Self::wire(-32603, "Session operation failed"),
         }
     }
@@ -195,6 +196,7 @@ impl From<AgentError> for RpcError {
             AgentError::PublicationUnknown(_) => "PublicationUnknown",
             AgentError::AmbiguousSubmission(_) => "AmbiguousSubmission",
             AgentError::BranchEnded(_) => "BranchEnded",
+            AgentError::InputBlocked(_) => "InputBlocked",
             _ => "",
         };
         Self::agent(variant, error.to_string())
