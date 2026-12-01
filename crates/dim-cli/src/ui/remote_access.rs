@@ -81,7 +81,7 @@ impl RemoteAccess {
             let _ = tx.send(result);
         });
         self.loading = Some((rx, writing));
-        self.page = Page::Settings;
+        self.settings();
     }
     pub fn tick(&mut self) -> bool {
         if matches!(&self.page, Page::Code(code) if jiff::Timestamp::now() >= code.expires_at) {
@@ -114,12 +114,12 @@ impl RemoteAccess {
         }
         self.refresh_after = std::time::Instant::now() + std::time::Duration::from_secs(3);
         if matches!(self.page, Page::Settings) {
-            self.refresh();
+            self.settings();
         }
         true
     }
-    /// The rows the settings page shows for the current status.
-    fn refresh(&mut self) {
+    fn settings(&mut self) {
+        self.page = Page::Settings;
         let selected = self.list.selected_id();
         let mut items = Vec::new();
         let mut notes = Vec::new();
@@ -164,6 +164,7 @@ impl RemoteAccess {
             .as_ref()
             .and_then(|s| s.types.iter().find(|l| l.id == LinkKind::Tailscale))
         else {
+            self.settings();
             return;
         };
         self.list = Self::list();
@@ -214,10 +215,7 @@ impl RemoteAccess {
                 _ => {}
             },
             Page::Tailnet => match self.list.handle_key(key) {
-                Event::Close => {
-                    self.page = Page::Settings;
-                    self.refresh();
-                }
+                Event::Close => self.settings(),
                 Event::Pick { id, .. } => {
                     if let Some(link) = self
                         .status
@@ -239,7 +237,7 @@ impl RemoteAccess {
                 _ => {}
             },
             Page::Name(name) => match key.code {
-                KeyCode::Esc => self.page = Page::Settings,
+                KeyCode::Esc => self.settings(),
                 KeyCode::Enter => {
                     let name = name.clone();
                     self.request(vec!["rename".into(), name])
@@ -252,12 +250,12 @@ impl RemoteAccess {
             },
             Page::Reset => match key.code {
                 KeyCode::Char('y') => self.request(vec!["reset".into()]),
-                KeyCode::Char('n') | KeyCode::Esc | KeyCode::Enter => self.page = Page::Settings,
+                KeyCode::Char('n') | KeyCode::Esc | KeyCode::Enter => self.settings(),
                 _ => {}
             },
             Page::Code(_) | Page::Expired => {
                 if matches!(key.code, KeyCode::Esc | KeyCode::Enter) {
-                    self.page = Page::Settings
+                    self.settings()
                 }
             }
             Page::Addresses(kind) => {
@@ -265,7 +263,7 @@ impl RemoteAccess {
                     if *kind == LinkKind::Tailscale {
                         self.tailnet()
                     } else {
-                        self.page = Page::Settings
+                        self.settings()
                     }
                 }
             }
@@ -385,7 +383,7 @@ impl RemoteAccess {
             refresh_after: std::time::Instant::now(),
             loading: None,
         };
-        panel.refresh();
+        panel.settings();
         panel
     }
 }
@@ -431,6 +429,32 @@ mod tests {
         assert!(!drawn.contains("192.168.1.42:7443"), "{drawn}");
         assert!(!drawn.contains("192.168.2.42:7443"), "{drawn}");
         assert!(drawn.contains("LAN"), "{drawn}");
+    }
+
+    #[test]
+    fn returning_from_the_name_editor_shows_the_latest_toggle_state() {
+        let mut panel = RemoteAccess::fixture(status());
+        let key = |code| KeyEvent::new(code, crate::ui::terminal::Modifiers::NONE);
+        panel.handle_key(key(KeyCode::Down));
+        panel.handle_key(key(KeyCode::Enter));
+        let (tx, rx) = channel();
+        panel.loading = Some((rx, false));
+        let mut disabled = status();
+        disabled.enabled = false;
+        disabled.types.clear();
+        assert!(tx.send(Ok(Reply::Status(disabled))).is_ok());
+        assert!(panel.tick());
+        assert!(drawn(&panel, 80).contains("Enter save"));
+        panel.handle_key(key(KeyCode::Esc));
+        let screen = drawn(&panel, 80);
+        assert!(
+            screen
+                .lines()
+                .any(|line| line.contains("Allow connections to this computer")
+                    && line.contains("off")),
+            "{screen}"
+        );
+        assert!(!screen.contains("New pairing code"), "{screen}");
     }
 
     #[test]
