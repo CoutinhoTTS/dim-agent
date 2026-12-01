@@ -425,9 +425,10 @@ func TestLANEnrollmentChecksProofKeyIssuerAndReset(t *testing.T) {
 		t.Fatal(err)
 	}
 	request := enrollmentRequest{Operation: "enroll", Secret: s.Identity.Secret, CSR: csr}
+	var binding *tcp.ChannelBinding
 	issue := func(r enrollmentRequest) enrollmentReply {
 		t.Helper()
-		reply, err := s.Identity.enroll(r, ca.cert.Raw)
+		reply, err := s.Identity.enroll(r, ca.cert.Raw, binding)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -448,6 +449,45 @@ func TestLANEnrollmentChecksProofKeyIssuerAndReset(t *testing.T) {
 	damaged.CSR[len(csr)-1] ^= 1
 	if issue(damaged).Error != "admission-malformed" {
 		t.Fatal("invalid CSR was accepted")
+	}
+	bound := enrollmentRequest{Operation: boundEnrollment, CSR: csr}
+	dir := t.TempDir()
+	dial := registrationSessions{row: t.Context(), cfg: registrationConfig{ExchangeDir: dir}}
+	pending := enrollmentRequest{Operation: boundEnrollment, Secret: s.Identity.Secret, CSR: csr}
+	for _, binding = range []*tcp.ChannelBinding{nil, {Type: "other", Data: make([]byte, 32)}, {Type: "tls-exporter", Data: make([]byte, 31)}} {
+		if err := save(filepath.Join(dir, "request.json"), pending); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := dial.Open(t.Context(), tcp.Far{ChannelBinding: binding}); !errors.Is(err, admissionRefusal("channel-binding-unavailable")) {
+			t.Fatalf("client opened bound enrollment without a usable exporter: %v", err)
+		}
+		if issue(bound).Error != "channel-binding-unavailable" {
+			t.Fatal("bound enrollment requires the RFC 9266 exporter")
+		}
+	}
+	binding = &tcp.ChannelBinding{Type: "tls-exporter", Data: make([]byte, 32)}
+	if err := save(filepath.Join(dir, "request.json"), pending); err != nil {
+		t.Fatal(err)
+	}
+	bound = enrollmentRequest{}
+	near, err := dial.Open(t.Context(), tcp.Far{ChannelBinding: binding, Send: func(frame []byte) error {
+		return json.Unmarshal(frame, &bound)
+	}, Close: func(tcp.CloseReason) {}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer near.End(t.Context(), tcp.CloseReason{})
+	if bound.Operation != boundEnrollment || len(bound.Secret) != 0 || len(issue(bound).Certificate) == 0 {
+		t.Fatal("client must authorize the CSR with a connection proof alone")
+	}
+	bound.CSR = damaged.CSR
+	if issue(bound).Error != "admission-denied" {
+		t.Fatal("enrollment proof must cover the submitted CSR")
+	}
+	bound.CSR = csr
+	bound.Secret = s.Identity.Secret
+	if issue(bound).Error != "admission-denied" {
+		t.Fatal("bound enrollment accepted a reusable secret")
 	}
 	s, err = mutate(server, "reset", "")
 	if err != nil {
