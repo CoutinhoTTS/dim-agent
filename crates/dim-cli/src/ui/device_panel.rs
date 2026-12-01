@@ -184,6 +184,23 @@ impl DevicePanel {
         self.list.set_items(Ok(items), selected.as_deref());
         self.page = Page::Computers(found);
     }
+    pub fn disconnected(&mut self) {
+        self.disconnected = true;
+        if let Page::Computers(devices) = &mut self.page {
+            let devices = std::mem::take(devices);
+            self.found(Picker {
+                devices,
+                tailscale: self.tailnet_available,
+            });
+        } else if self
+            .target
+            .as_ref()
+            .is_some_and(|t| t.id == self.current.id)
+            && matches!(self.page, Page::Sessions(_) | Page::Directories)
+        {
+            self.computers();
+        }
+    }
     fn select_device(&mut self, key: &str) {
         let Page::Computers(devices) = &self.page else {
             return;
@@ -246,7 +263,7 @@ impl DevicePanel {
                     .await?
             };
             if target.id == current.id
-                && (resume || target.address != current.address)
+                && (resume || disconnected || target.address != current.address)
                 && let Some((cwd, id)) = view
             {
                 return Ok(Reply::Opened(Box::new(target.open(cwd, id).await?)));
@@ -544,7 +561,7 @@ impl DevicePanel {
         let (title, shown) = match field {
             Field::Address(LinkKind::Lan) => (t("Computer address"), input.text().into()),
             Field::Address(LinkKind::Tailscale) => {
-                ("Tailscale · MagicDNS / IP", input.text().into())
+                ("Tailscale · MagicDNS / IPv4", input.text().into())
             }
             Field::Path => (t("Directory path"), input.text().into()),
             Field::Token(_) => (t("Sharing token"), "*".repeat(input.text().chars().count())),

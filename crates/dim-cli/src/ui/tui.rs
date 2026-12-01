@@ -3889,10 +3889,12 @@ impl App {
                 self.restore_unsent();
                 self.failure = Some(message);
                 self.run_started = None;
-                if self.target.as_ref().is_some_and(|t| t.address.is_some())
-                    && !matches!(self.prompt, Some(Prompt::Devices(_)))
-                {
-                    self.open_devices(false);
+                if self.target.as_ref().is_some_and(|t| t.address.is_some()) {
+                    if let Some(Prompt::Devices(panel)) = &mut self.prompt {
+                        panel.disconnected();
+                    } else {
+                        self.open_devices(false);
+                    }
                 }
             }
             Update::RemoteDraftPrepared {

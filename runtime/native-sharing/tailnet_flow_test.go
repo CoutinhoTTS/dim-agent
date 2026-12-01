@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"slices"
 	"testing"
 	"time"
 
@@ -42,10 +43,10 @@ func TestPackagedTailnet(t *testing.T) {
 				return
 			case <-ticker.C:
 				for _, peer := range control.AllNodes() {
-					if peer.Hostinfo.Hostname() == "bravo" {
-						peer.Tags = []string{"tag:dim-share"}
+					tag := map[string]string{"bravo": "tag:dim-share", "alpha-dial-1": "tag:dim-client"}[peer.Hostinfo.Hostname()]
+					if tag != "" && !slices.Contains(peer.Tags, tag) {
+						peer.Tags = append(slices.Clone(peer.Tags), tag)
 						control.UpdateNode(peer)
-						return
 					}
 				}
 			}
@@ -57,6 +58,14 @@ func TestPackagedTailnet(t *testing.T) {
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	if err := cmd.Run(); err != nil {
 		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	if clientTailnetStatus(t.Context(), dir, "picker") == nil {
+		t.Fatal("the picker must offer an authenticated embedded node")
+	}
+	control.SetExpireAllNodes(true)
+	if clientTailnetStatus(t.Context(), dir, "picker") != nil {
+		t.Fatal("the picker offered an expired embedded node with saved state")
 	}
 }
 

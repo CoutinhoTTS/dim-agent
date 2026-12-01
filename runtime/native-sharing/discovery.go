@@ -14,6 +14,7 @@ import (
 	"slices"
 	"sort"
 	"strconv"
+	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/net/tsaddr"
 	"time"
 
@@ -171,34 +172,27 @@ func listDevices(ctx context.Context, dir string, discover, picker bool) error {
 	if err != nil {
 		return err
 	}
-	available := false
-	if st.Tailnet.Node != "" {
-		_, statErr := os.Stat(filepath.Join(dir, "tsnet", "dial-1", "tailscaled.state"))
-		available = statErr == nil || os.Getenv("TS_AUTHKEY") != "" || os.Getenv("TS_AUTH_KEY") != ""
-	} else {
-		_, err := systemTailnet(ctx)
-		available = err == nil
-	}
+	tailnet := clientTailnetStatus(ctx, dir, st.Tailnet.Node)
 	devices := savedDevices(k)
-	if !available {
+	if tailnet == nil {
 		for i := range devices {
 			devices[i].Routes = slices.DeleteFunc(devices[i].Routes, func(r route) bool { return r.Type == "tailscale" })
 		}
 		devices = slices.DeleteFunc(devices, func(d device) bool { return len(d.Routes) == 0 })
 	}
 	if discover {
-		devices, err = browse(ctx, devices, dir, st.Tailnet.Node, available)
+		devices, err = browse(ctx, devices, tailnet)
 		if err != nil {
 			return err
 		}
 	}
 	if picker {
-		return json.NewEncoder(os.Stdout).Encode(pickerResult{devices, available})
+		return json.NewEncoder(os.Stdout).Encode(pickerResult{devices, tailnet != nil})
 	}
 	return json.NewEncoder(os.Stdout).Encode(devices)
 }
 
-func browse(ctx context.Context, devices []device, dir, node string, tailnet bool) ([]device, error) {
+func browse(ctx context.Context, devices []device, tailnet *ipnstate.Status) ([]device, error) {
 	var observed bytes.Buffer
 	window, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
@@ -241,8 +235,8 @@ func browse(ctx context.Context, devices []device, dir, node string, tailnet boo
 			devices = append(devices, candidate)
 		}
 	}
-	if tailnet {
-		for _, candidate := range tailnetCandidates(window, dir, node) {
+	if tailnet != nil {
+		for _, candidate := range tailnetCandidates(tailnet) {
 			if !seen[candidate.Routes[0]] {
 				devices = append(devices, candidate)
 			}

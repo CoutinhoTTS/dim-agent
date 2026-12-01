@@ -53,23 +53,24 @@ func (cfg tailnetSettings) validate() error {
 
 var systemTailnetAPI local.Client
 
-func systemTailnet(ctx context.Context) (string, error) {
+func systemTailnet(ctx context.Context) (*ipnstate.Status, error) {
 	check, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
 	st, err := systemTailnetAPI.StatusWithoutPeers(check)
 	if err != nil {
-		return "", errors.New("tailscaled-unavailable")
+		return nil, errors.New("tailscaled-unavailable")
+	}
+	return st, tailnetReady(st)
+}
+
+func tailnetReady(st *ipnstate.Status) error {
+	if st.Self != nil && (st.Self.Expired || st.Self.KeyExpiry != nil && !st.Self.KeyExpiry.IsZero() && !time.Now().Before(*st.Self.KeyExpiry)) {
+		return errors.New("node-key-expired")
 	}
 	if st.BackendState != "Running" || st.Self == nil || len(st.TailscaleIPs) == 0 {
-		return "", errors.New("tailnet-not-ready")
+		return errors.New("tailnet-not-ready")
 	}
-	if st.Self.Expired {
-		return "", errors.New("node-key-expired")
-	}
-	if name := strings.TrimSuffix(st.Self.DNSName, "."); name != "" {
-		return name, nil
-	}
-	return st.TailscaleIPs[0].String(), nil
+	return nil
 }
 
 var errTailnetAllow = errors.New("choose an allowed tailnet node or tag")
@@ -80,10 +81,15 @@ func (cfg tailnetSettings) listener(ctx context.Context, dir string) (tailnetLin
 	if cfg.Node != "" {
 		link.Node = &embeddedNode{cfg.Node, filepath.Join(dir, "tsnet", "listen")}
 	} else {
-		var err error
-		name, err = systemTailnet(ctx)
+		st, err := systemTailnet(ctx)
 		if err != nil {
 			return link, "", err
+		}
+		ip := st.TailscaleIPs[0].String()
+		link.Listen = net.JoinHostPort(ip, tailnetPort)
+		name = strings.TrimSuffix(st.Self.DNSName, ".")
+		if name == "" {
+			name = ip
 		}
 	}
 	if cfg.Allow == "" {
@@ -168,24 +174,35 @@ func connectTailnet(ctx, startup context.Context, dir, address string, cfg termi
 	return h, info, nil
 }
 
-func tailnetCandidates(ctx context.Context, dir, node string) []device {
+func clientTailnetStatus(ctx context.Context, dir, node string) *ipnstate.Status {
+	check, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	var st *ipnstate.Status
 	var err error
 	if node == "" {
-		st, err = systemTailnetAPI.Status(ctx)
+		st, err = systemTailnetAPI.Status(check)
 	} else {
-		candidate, lock, e := leaseTailnetNode(ctx, dir, node)
-		if e != nil {
+		candidate, lock, leaseErr := leaseTailnetNode(check, dir, node)
+		if leaseErr != nil {
 			return nil
 		}
 		defer lock.Unlock()
+		if os.Getenv("TS_AUTHKEY") == "" && os.Getenv("TS_AUTH_KEY") == "" {
+			if _, err := os.Stat(filepath.Join(candidate.StateDir, "tailscaled.state")); err != nil {
+				return nil
+			}
+		}
 		server := &tsnet.Server{Dir: candidate.StateDir, Hostname: candidate.Hostname}
 		defer server.Close()
-		st, err = server.Up(ctx)
+		st, err = server.Up(check)
 	}
-	if err != nil || st.BackendState != "Running" {
+	if err != nil || tailnetReady(st) != nil {
 		return nil
 	}
+	return st
+}
+
+func tailnetCandidates(st *ipnstate.Status) []device {
 	var result []device
 	for _, peer := range st.Peer {
 		if peer == nil || !peer.InNetworkMap || !peer.Online || peer.Expired || peer.Tags == nil || !slices.Contains(peer.Tags.AsSlice(), "tag:dim-share") {
@@ -210,11 +227,11 @@ func serveTailnet(ctx context.Context, settingsDir, runtimeDir, endpoint string,
 			listener.close()
 		}
 	}()
-	var previousName string
+	var boundAddress string
 	for ctx.Err() == nil {
 		link, name, err := st.Tailnet.listener(ctx, settingsDir)
 		status := linkTypeStatus{ID: "tailscale", State: "unavailable", Routes: []string{}, Config: linkSettings{tailnetSettings: st.Tailnet}}
-		if listener != nil && (err != nil || name != previousName) {
+		if listener != nil && err == nil && link.Listen != boundAddress {
 			listener.close()
 			listener = nil
 		}
@@ -232,11 +249,13 @@ func serveTailnet(ctx context.Context, settingsDir, runtimeDir, endpoint string,
 				status.State = "needs-config"
 			}
 		} else {
-			exited = listener.done
+			boundAddress = link.Listen
 			status.State = "ready"
 			status.Routes = []string{name}
 		}
-		previousName = name
+		if listener != nil {
+			exited = listener.done
+		}
 		select {
 		case updates <- status:
 		case <-ctx.Done():
