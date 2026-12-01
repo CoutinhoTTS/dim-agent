@@ -1425,7 +1425,9 @@ async fn settle_unfinished_stages(shared: &Shared, run_id: &str) {
         return;
     };
     for stage in &run.stages {
-        if stage.state.is_terminal() {
+        let recoverable = matches!(stage.state, StageState::Failed | StageState::Lost)
+            && (stage.input_event_id.is_some() || stage.submission_id.is_some());
+        if stage.state.is_terminal() && !recoverable {
             continue;
         }
         let Some(session_id) = stage.session_id.as_deref() else {
