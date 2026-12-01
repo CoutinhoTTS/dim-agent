@@ -34,7 +34,7 @@ func TestControllerInvitationUsesBrowserOnceAndRejectsAccountChanges(t *testing.
 	}
 	var issuer, redirect, nonce, challenge string
 	var exchanges, refreshes, claims atomic.Int32
-	var failRefresh atomic.Bool
+	var failRefresh, failKeys, failInfo, badSignature atomic.Bool
 	var subject atomic.Value
 	subject.Store("alice")
 	mux := http.NewServeMux()
@@ -52,6 +52,10 @@ func TestControllerInvitationUsesBrowserOnceAndRejectsAccountChanges(t *testing.
 	})
 	enc := base64.RawURLEncoding.EncodeToString
 	mux.HandleFunc("/keys", func(w http.ResponseWriter, r *http.Request) {
+		if failKeys.Load() {
+			w.WriteHeader(503)
+			return
+		}
 		send(w, map[string]any{"keys": []any{map[string]string{"alg": "RS256", "kty": "RSA", "kid": "test", "use": "sig", "n": enc(key.N.Bytes()), "e": enc(big.NewInt(int64(key.E)).Bytes())}}})
 	})
 	mux.HandleFunc("/token", func(w http.ResponseWriter, r *http.Request) {
@@ -69,30 +73,42 @@ func TestControllerInvitationUsesBrowserOnceAndRejectsAccountChanges(t *testing.
 				w.WriteHeader(http.StatusBadGateway)
 				return
 			}
-			if r.Form.Get("refresh_token") != "rotated" {
+			expected := "rotated"
+			if refreshes.Load() > 0 {
+				expected = "new-rotation"
+			}
+			if r.Form.Get("refresh_token") != expected {
 				t.Error("wrong refresh")
 			}
 			refreshes.Add(1)
+			reply["refresh_token"] = "new-rotation"
 		} else {
 			if oauth2.S256ChallengeFromVerifier(r.Form.Get("code_verifier")) != challenge || r.Form.Get("redirect_uri") != redirect || r.Form.Get("code") != "fixture-code" {
 				t.Error("invalid PKCE exchange")
 				return
 			}
 			exchanges.Add(1)
-			now := time.Now()
-			body, _ := json.Marshal(map[string]any{"iss": issuer, "sub": subject.Load(), "aud": "controller", "exp": now.Add(time.Minute).Unix(), "iat": now.Unix(), "nonce": nonce})
-			unsigned := enc([]byte(`{"alg":"RS256","kid":"test"}`)) + "." + enc(body)
-			sum := sha256.Sum256([]byte(unsigned))
-			sig, err := rsa.SignPKCS1v15(rand.Reader, key, crypto.SHA256, sum[:])
-			if err != nil {
-				t.Error(err)
-				return
-			}
-			reply["id_token"] = unsigned + "." + enc(sig)
 		}
+		now := time.Now()
+		body, _ := json.Marshal(map[string]any{"iss": issuer, "sub": subject.Load(), "aud": "controller", "exp": now.Add(time.Minute).Unix(), "iat": now.Unix(), "nonce": nonce})
+		unsigned := enc([]byte(`{"alg":"RS256","kid":"test"}`)) + "." + enc(body)
+		sum := sha256.Sum256([]byte(unsigned))
+		sig, err := rsa.SignPKCS1v15(rand.Reader, key, crypto.SHA256, sum[:])
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		if badSignature.Load() {
+			sig[0] ^= 1
+		}
+		reply["id_token"] = unsigned + "." + enc(sig)
 		send(w, reply)
 	})
 	mux.HandleFunc("/userinfo", func(w http.ResponseWriter, r *http.Request) {
+		if failInfo.Load() {
+			w.WriteHeader(502)
+			return
+		}
 		if r.Header.Get("Authorization") != "Bearer scoped-access" {
 			t.Error("missing scoped token")
 		}
@@ -193,12 +209,35 @@ func TestControllerInvitationUsesBrowserOnceAndRejectsAccountChanges(t *testing.
 		t.Fatal("a temporary token endpoint outage must keep the controller grant retryable")
 	}
 	failRefresh.Store(false)
+	failKeys.Store(true)
+	if _, err := controllerOperation(ctx, dir, setup, current, open); !temporaryAccountError(err) || refreshes.Load() != 1 || claims.Load() != 2 {
+		t.Fatal("signing key outage used or lost a pending renewal")
+	}
+	failKeys.Store(false)
+	failInfo.Store(true)
+	if _, err := controllerOperation(ctx, dir, setup, current, open); !temporaryAccountError(err) || refreshes.Load() != 1 || claims.Load() != 2 {
+		t.Fatal("UserInfo outage used or exchanged the pending renewal")
+	}
+	failInfo.Store(false)
+
 	if _, err := controllerOperation(ctx, dir, setup, current, open); err != nil {
 		t.Fatal(err)
 	}
 	if visits != 1 || refreshes.Load() != 1 || claims.Load() != 3 {
 		t.Fatal("expired access should refresh once")
 	}
+	if err := load(path, &saved); err != nil {
+		t.Fatal(err)
+	}
+	saved.Token.Expiry = time.Now().Add(-time.Minute)
+	if err := writeJSON(path, saved, replaceDurably); err != nil {
+		t.Fatal(err)
+	}
+	badSignature.Store(true)
+	if _, err := controllerOperation(ctx, dir, setup, current, open); err == nil || temporaryAccountError(err) || claims.Load() != 3 {
+		t.Fatal("an invalid refreshed identity must stop authorization")
+	}
+	badSignature.Store(false)
 	account.Generation++
 	subject.Store("other")
 	if _, err := controllerOperation(ctx, dir, setup, current, open); err == nil || claims.Load() != 3 {
@@ -321,7 +360,7 @@ func TestHostSettingsOwnConsentAndDeviceGrantsAcrossSwitches(t *testing.T) {
 	}
 	var issuer string
 	var grants, requests, refreshes atomic.Int32
-	var rejectCached, logoutDuringList, logoutAfterInvite, loggedOut atomic.Bool
+	var rejectCached, logoutDuringList, logoutAfterInvite, loggedOut, failHostInfo atomic.Bool
 	var invitations atomic.Int32
 	host, err := deviceExchangeKey(dir)
 	if err != nil {
@@ -358,7 +397,13 @@ func TestHostSettingsOwnConsentAndDeviceGrantsAcrossSwitches(t *testing.T) {
 		}
 		respond(w, map[string]any{"access_token": "test-0", "refresh_token": "renew-0", "token_type": "Bearer", "expires_in": 3600})
 	})
-	mux.HandleFunc("GET /userinfo", func(w http.ResponseWriter, _ *http.Request) { respond(w, map[string]string{"sub": "account"}) })
+	mux.HandleFunc("GET /userinfo", func(w http.ResponseWriter, _ *http.Request) {
+		if failHostInfo.Load() {
+			w.WriteHeader(503)
+			return
+		}
+		respond(w, map[string]string{"sub": "account"})
+	})
 	mux.HandleFunc("POST /v1/remote/devices/register", func(w http.ResponseWriter, _ *http.Request) {
 		respond(w, map[string]any{"device": registeredDevice{"fixture"}})
 	})
@@ -490,6 +535,13 @@ func TestHostSettingsOwnConsentAndDeviceGrantsAcrossSwitches(t *testing.T) {
 	if err := writeJSON(file, saved, replaceDurably); err != nil {
 		t.Fatal(err)
 	}
+	failHostInfo.Store(true)
+	var admitted bool
+	_, err = hostSession(t.Context(), dir, []string{"host-credential"}, &op, func(rcp.Credentials) error { admitted = true; return nil }, owner)
+	if !temporaryAccountError(err) || admitted || refreshes.Load() != 1 {
+		t.Fatal("unverified host token reached terminal admission")
+	}
+	failHostInfo.Store(false)
 	issue(true)
 	rejectCached.Store(true)
 	issue(true)

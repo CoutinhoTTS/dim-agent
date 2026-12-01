@@ -870,7 +870,9 @@ test('account device lifecycle isolates two active computers', {
     const revokedAt = Date.now();
     await status('revoke', owner, device.id, device.generation);
     await ended;
-    assert.ok(Date.now() - revokedAt < 24000, 'revoked terminal remained connected');
+    assert.ok(Date.now() - revokedAt < 8000, 'locally revoked terminal remained connected during a manager outage');
+    assert.ok((await second.call('session.active', {})).result);
+    await rm(offline);
     assert.equal(await tunnel('first'), null);
     assert.deepEqual((await second.call('session.active', {})).result, (await direct.call('session.active', {})).result);
   } finally {

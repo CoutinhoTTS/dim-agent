@@ -12,6 +12,7 @@ import (
 	"reflect"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -223,8 +224,8 @@ func sharing(ctx context.Context, dir, endpoint string) error {
 			case err := <-watcher.Errors:
 				return err
 			case event := <-watcher.Events:
-				switch filepath.Base(event.Name) {
-				case "rcp-host.json", "rcp-grants-changed":
+				name := filepath.Base(event.Name)
+				if name == "rcp-host.json" || strings.HasPrefix(name, revokedPrefix) {
 					select {
 					case accountChange <- struct{}{}:
 					default:
