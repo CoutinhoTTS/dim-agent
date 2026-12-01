@@ -489,10 +489,16 @@ const V52_ADDITIONS: &[&str] = &[
 const V56_ADDITIONS: &[&str] = &[
     "CREATE INDEX session_catalog_by_workspace ON session_catalog(cwd, updated_at_ms DESC, session_id)",
 ];
+const V57_ADDITIONS: &[&str] = &[
+    "CREATE TABLE session_launch_keys (launch_id TEXT NOT NULL PRIMARY KEY, fingerprint TEXT NOT NULL, session_id TEXT, policy TEXT, worktree TEXT, published INTEGER NOT NULL DEFAULT 0 CHECK(published IN (0, 1)), created_at_ms INTEGER NOT NULL CHECK(created_at_ms >= 0))",
+];
 
 /// Takes a live store back to before v55: the worktree table without the
 /// recorded source and without the index over it.
 fn drop_v55(connection: &Connection) {
+    connection
+        .execute_batch("DROP TABLE IF EXISTS session_launch_keys")
+        .unwrap();
     let has_source = connection
         .query_row(
             "SELECT 1 FROM pragma_table_info('session_worktrees') WHERE name='source_cwd'",
@@ -523,6 +529,9 @@ fn drop_v55(connection: &Connection) {
 /// the workspace index v56 added; fixtures that take a live store back to an
 /// earlier format call this.
 fn drop_v51(connection: &Connection) {
+    connection
+        .execute_batch("DROP TABLE IF EXISTS session_launch_keys")
+        .unwrap();
     drop_v55(connection);
     connection
         .execute_batch("DROP INDEX IF EXISTS session_catalog_by_workspace")
@@ -557,6 +566,9 @@ fn drop_v51(connection: &Connection) {
 }
 
 fn drop_v40(connection: &Connection) {
+    connection
+        .execute_batch("DROP TABLE IF EXISTS session_launch_keys")
+        .unwrap();
     drop_v51(connection);
     connection
         .execute_batch("DROP INDEX IF EXISTS timeline_events_branch_interrupts")
@@ -622,6 +634,7 @@ fn schema_of(version: u32) -> Vec<String> {
         .chain(V52_ADDITIONS.iter().filter(|_| version >= 52))
         .chain(["CREATE INDEX session_worktrees_origins ON session_worktrees(session_id, repository, root) WHERE source_cwd IS NOT NULL"].iter().filter(|_| version >= 55))
         .chain(V56_ADDITIONS.iter().filter(|_| version >= 56))
+        .chain(V57_ADDITIONS.iter().filter(|_| version >= 57))
         .chain(["CREATE INDEX timeline_events_branch_interrupts ON timeline_events(session_id, branch_id, sequence) WHERE kind = 'stop/interrupt' AND json_extract(body, '$.record.event.data.scope') = 'branch'"].iter().filter(|_| version >= 47))
         .filter(|sql| version <= 24 || !sql.starts_with("CREATE INDEX timeline_events_by_end "))
         .map(|sql| sql.replace("(version = 13)", &format!("(version = {version})")))
@@ -740,6 +753,18 @@ fn v15_store(path: &std::path::Path) -> Connection {
 /// Whether the store has the schema object `name`.
 /// The schema statements of a store, sorted.
 fn schema(connection: &Connection) -> Vec<String> {
+    let version = connection
+        .query_row("SELECT version FROM agent_store_format", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .optional()
+        .unwrap()
+        .unwrap_or(0);
+    if version < 57 {
+        connection
+            .execute_batch("DROP TABLE IF EXISTS session_launch_keys")
+            .unwrap();
+    }
     let mut statements: Vec<String> = connection
         .prepare(
             "SELECT sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' \
