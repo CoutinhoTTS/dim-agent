@@ -2466,7 +2466,11 @@ async fn a_created_providers_gpt_image_ids_carry_no_compatible_image_binding() {
     .unwrap();
     assert_eq!(output.files.len(), 1);
     let requests = requests.lock().unwrap();
-    assert_eq!(requests.len(), 1, "only the control job reaches the gateway");
+    assert_eq!(
+        requests.len(),
+        1,
+        "only the control job reaches the gateway"
+    );
     let body: Value = serde_json::from_slice(&requests[0].body).unwrap();
     assert_eq!(
         body["response_format"], "b64_json",
