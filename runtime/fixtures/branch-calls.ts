@@ -28,7 +28,7 @@ export async function readByCalls(
     method: 'withdraw',
     args: [{ input_id: inputId }],
   })
-  const status: string = withdrawn.status
+  const status: string = withdrawn.withdrawal.status
   const sequence = await scope.lineCall({
     lineId: 'main',
     service: 'timeline',
