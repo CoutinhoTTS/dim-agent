@@ -312,7 +312,8 @@ func TestHostSettingsOwnConsentAndDeviceGrantsAcrossSwitches(t *testing.T) {
 	}
 	var issuer string
 	var grants, requests, refreshes atomic.Int32
-	var rejectCached, logoutDuringList, loggedOut atomic.Bool
+	var rejectCached, logoutDuringList, logoutAfterInvite, loggedOut atomic.Bool
+	var invitations atomic.Int32
 	host, err := deviceExchangeKey(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -364,6 +365,10 @@ func TestHostSettingsOwnConsentAndDeviceGrantsAcrossSwitches(t *testing.T) {
 		respond(w, map[string]any{"authorizedClients": clients})
 	})
 	mux.HandleFunc("POST /v1/remote/devices/fixture/pair-intents", func(w http.ResponseWriter, _ *http.Request) {
+		invitations.Add(1)
+		if logoutAfterInvite.Load() {
+			loggedOut.Store(true)
+		}
 		respond(w, map[string]any{"pairIntent": accountInvitation{DeviceID: "fixture", PairCode: "test-code", QRPayload: "test-qr", ExpiresAt: time.Now().Add(time.Minute)}})
 	})
 	mux.HandleFunc("DELETE /v1/remote/devices/fixture/authorized-clients/b", func(w http.ResponseWriter, _ *http.Request) {
@@ -409,6 +414,22 @@ func TestHostSettingsOwnConsentAndDeviceGrantsAcrossSwitches(t *testing.T) {
 	if v := action("invite", login.Owner); v.Invitation == nil || len(v.Devices) != 2 || v.Devices[1].Label != "Desk-2" {
 		t.Fatal("invitation or duplicate device labels missing")
 	}
+	logoutDuringList.Store(true)
+	for _, args := range [][]string{{"invite", login.Owner}, {"revoke", login.Owner, "b", "two"}} {
+		loggedOut.Store(false)
+		v, err := hostSession(t.Context(), dir, args, nil, io.Discard, owner)
+		if err == nil || v.Invitation != nil || len(v.Devices) != 0 || invitations.Load() != 1 || len(clients) != 2 {
+			t.Fatal("a device management operation crossed a login change")
+		}
+	}
+	logoutDuringList.Store(false)
+	loggedOut.Store(false)
+	logoutAfterInvite.Store(true)
+	if v, err := hostSession(t.Context(), dir, []string{"invite", login.Owner}, nil, io.Discard, owner); err == nil || v.Invitation != nil || invitations.Load() != 2 {
+		t.Fatal("an invitation result escaped its initiating login")
+	}
+	logoutAfterInvite.Store(false)
+	loggedOut.Store(false)
 	if v := action("disable", login.Owner); v.Enabled || !v.Authorized || len(action("devices", login.Owner).Devices) != 2 {
 		t.Fatal("disabling access lost grants")
 	}

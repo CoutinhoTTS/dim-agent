@@ -72,7 +72,6 @@ enum Page {
     Addresses(&'static str),
     NativeCode(&'static str, PairingCode),
     Invite(Invitation, bool),
-    Added(String),
     Expired(&'static str),
 }
 #[derive(Clone, Copy, PartialEq)]
@@ -83,7 +82,6 @@ enum HostAction {
     Disable,
     Devices,
     Invite,
-    Poll,
     Revoke,
 }
 impl HostAction {
@@ -93,13 +91,13 @@ impl HostAction {
             Self::Authorize => "authorize",
             Self::Enable => "enable",
             Self::Disable => "disable",
-            Self::Devices | Self::Poll => "devices",
+            Self::Devices => "devices",
             Self::Invite => "invite",
             Self::Revoke => "revoke",
         }
     }
     fn writing(self) -> bool {
-        !matches!(self, Self::Status | Self::Devices | Self::Poll)
+        !matches!(self, Self::Status | Self::Devices)
     }
 }
 enum Reply {
@@ -143,6 +141,7 @@ pub struct RemoteAccess {
     native: Option<Status>,
     account: Option<Account>,
     devices: Vec<Device>,
+    return_invitation: Option<Invitation>,
     devices_loaded: bool,
     native_pending: Option<(Pending, bool)>,
     account_pending: Option<(Pending, HostAction)>,
@@ -174,6 +173,7 @@ impl RemoteAccess {
             native: None,
             account: None,
             devices: vec![],
+            return_invitation: None,
             devices_loaded: false,
             native_pending: None,
             account_pending: None,
@@ -196,7 +196,7 @@ impl RemoteAccess {
         if self
             .account_pending
             .as_ref()
-            .is_some_and(|(_, a)| matches!(a, HostAction::Devices | HostAction::Poll))
+            .is_some_and(|(_, a)| matches!(a, HostAction::Devices))
         {
             self.account_pending = None;
         }
@@ -416,11 +416,6 @@ impl RemoteAccess {
                 }
                 "Pairing code"
             }
-            Page::Added(label) => {
-                items.push(info_row(crate::sanitize::safe_line(label)));
-                items.push(row("done", "Done", ""));
-                "Device authorized"
-            }
             Page::Devices => {
                 items.extend(
                     self.devices
@@ -464,6 +459,7 @@ impl RemoteAccess {
                 if !invite.qr_payload.is_empty() {
                     items.push(row("qr", "Show QR code", "›"));
                 }
+                items.push(row("devices", "Authorized devices", "›"));
                 "Account invitation"
             }
             Page::Expired(_) => {
@@ -507,10 +503,7 @@ impl RemoteAccess {
     }
     fn preferred_invite(&mut self) {
         let first = self.methods().next();
-        if self.native.is_some()
-            && self.account.is_some()
-            && let Some((id, _)) = first
-        {
+        if let Some((id, _)) = first {
             self.add(id);
         }
     }
@@ -560,7 +553,15 @@ impl RemoteAccess {
             Page::Lan => self.route(Page::Home, Some("lan")),
             Page::Tailnet => self.route(Page::Home, Some("tailscale")),
             Page::Account | Page::AfterLogin | Page::Consent => self.route(Page::Home, Some("rcp")),
-            Page::Devices => self.route(Page::Home, Some("devices")),
+            Page::Devices => {
+                if let Some(invite) = self.return_invitation.take()
+                    && self.on("rcp")
+                {
+                    self.route(Page::Invite(invite, false), Some("devices"));
+                } else {
+                    self.route(Page::Home, Some("devices"));
+                }
+            }
             Page::Add => self.route(Page::Home, Some("add")),
             Page::Device(d) => {
                 let id = d.id.clone();
@@ -589,7 +590,7 @@ impl RemoteAccess {
                     self.route(*previous, Some("switch"));
                 }
             }
-            Page::Invite(_, false) | Page::Added(_) => self.route(Page::Home, Some("add")),
+            Page::Invite(_, false) => self.route(Page::Home, Some("add")),
             Page::Expired(_) | Page::NativeCode(..) => self.route(Page::Home, Some("add")),
         }
         Effect::None
@@ -620,7 +621,12 @@ impl RemoteAccess {
                 }
                 self.preferred_invite();
             }
-            (Page::Added(_), "done") => return self.back(),
+            (Page::Invite(_, false), "devices") => {
+                if let Page::Invite(invite, _) = std::mem::replace(&mut self.page, Page::Devices) {
+                    self.return_invitation = Some(invite);
+                }
+                self.devices();
+            }
             (Page::Invite(..) | Page::NativeCode(..), "switch") => {
                 let prev = std::mem::replace(&mut self.page, Page::Add);
                 let id = if let Page::NativeCode(id, _) = &prev {
@@ -753,6 +759,7 @@ impl RemoteAccess {
             return true;
         }
         let mut changed = false;
+        let waiting_for_method = matches!(self.page, Page::Add) && self.methods().next().is_none();
         for host in [false, true] {
             let polled = if host {
                 self.account_pending.as_ref().map(|(r, _)| r.try_recv())
@@ -790,6 +797,9 @@ impl RemoteAccess {
                         .account
                         .as_ref()
                         .is_some_and(|previous| previous.owner != a.owner);
+                    if owner_changed || !a.enabled {
+                        self.return_invitation = None;
+                    }
                     if owner_changed {
                         self.devices.clear();
                         self.devices_loaded = false;
@@ -803,13 +813,12 @@ impl RemoteAccess {
                                     | Page::Device(_)
                                     | Page::Revoke(_)
                                     | Page::Invite(..)
-                                    | Page::Added(_)
                             );
                     let enabled = a.enabled;
                     let invite = a.invitation.take();
                     let devices = std::mem::take(&mut a.devices);
                     self.account = Some(a);
-                    if changed || action == HostAction::Poll && !enabled {
+                    if changed || matches!(self.page, Page::Invite(..)) && !enabled {
                         self.devices.clear();
                         self.devices_loaded = false;
                         self.route(Page::Home, Some("rcp"));
@@ -829,22 +838,8 @@ impl RemoteAccess {
                     }
                     if matches!(
                         action,
-                        HostAction::Devices
-                            | HostAction::Invite
-                            | HostAction::Poll
-                            | HostAction::Revoke
+                        HostAction::Devices | HostAction::Invite | HostAction::Revoke
                     ) {
-                        if action == HostAction::Poll
-                            && matches!(self.page, Page::Invite(..))
-                            && let Some(d) = devices.iter().find(|d| {
-                                !self
-                                    .devices
-                                    .iter()
-                                    .any(|old| old.id == d.id && old.generation == d.generation)
-                            })
-                        {
-                            self.route(Page::Added(d.label.clone()), None);
-                        }
                         self.devices = devices;
                         self.devices_loaded = true;
                     }
@@ -879,21 +874,19 @@ impl RemoteAccess {
             changed = true;
         }
         if changed {
-            if matches!(self.page, Page::Add) && self.error.is_none() && !self.writing() {
+            if waiting_for_method && matches!(self.page, Page::Add) && !self.writing() {
                 self.preferred_invite();
             }
             self.redraw();
         }
         if !self.writing() && Instant::now() >= self.refresh {
             self.refresh = Instant::now() + Duration::from_secs(3);
-            if matches!(self.page, Page::Invite(..)) && self.account_pending.is_none() {
-                self.host(HostAction::Poll, None);
-            }
             if matches!(
                 self.page,
                 Page::Home
                     | Page::Account
                     | Page::Add
+                    | Page::Invite(..)
                     | Page::Consent
                     | Page::Devices
                     | Page::Device(_)
