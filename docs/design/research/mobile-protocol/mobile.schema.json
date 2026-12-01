@@ -129,10 +129,10 @@
     "Message": {
       "type": "object",
       "properties": {
-        "messageId": {"type": "string"},
+        "messageId": {"type": "string", "minLength": 1, "pattern": "^\\S(?:[\\s\\S]*\\S)?$"},
         "clientMessageId": {"type": "string"},
         "role": {"enum": ["user", "assistant", "tool_result"]},
-        "orderKey": {"type": "string"},
+        "orderKey": {"type": "string", "minLength": 1, "pattern": "^\\S(?:[\\s\\S]*\\S)?$"},
         "createdAt": {"type": "string", "format": "date-time"},
         "updatedAt": {"type": "string", "format": "date-time"},
         "workStartedAt": {"type": "string", "format": "date-time"},
@@ -151,13 +151,19 @@
         "lifecycle": {"enum": ["active", "archived"]},
         "executionStatus": {"enum": ["idle", "running", "waiting_permission", "waiting_user", "paused", "stopping"]},
         "activityAt": {"type": "string", "format": "date-time"},
-        "preview": {"type": "string"},
+        "preview": {"type": "string", "minLength": 1},
         "selectedModelId": {"type": "string"},
         "selectedProviderId": {"type": "string"},
-        "pendingInteraction": {"type": "boolean"}
+        "pendingInteraction": {"type": "boolean"},
+        "source": {"enum": ["acp", "scheduled"]},
+        "currentModeId": {"enum": ["agent", "goal"]},
+        "toolApprovalMode": {"enum": ["auto", "normal", "approve-for-me"]},
+        "reasoningEffort": {"enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max", "on"]},
+        "serviceTier": {"enum": ["default", "priority", "auto", "flex"]}
       },
       "additionalProperties": false,
-      "required": ["id", "title", "updatedAt", "lifecycle", "executionStatus"]
+      "required": ["id", "title", "updatedAt", "lifecycle", "executionStatus"],
+      "dependentRequired": {"selectedModelId": ["selectedProviderId"], "selectedProviderId": ["selectedModelId"]}
     },
     "ListRequest": {
       "type": "object",
@@ -177,7 +183,7 @@
         }
       },
       "additionalProperties": false,
-      "required": ["jsonrpc", "id", "method", "params"]
+      "required": ["jsonrpc", "id", "method"]
     },
     "ListReply": {
       "type": "object",
@@ -189,7 +195,7 @@
           "properties": {
             "sessions": {"type": "array", "items": {"$ref": "#/$defs/Session"}},
             "hasMore": {"type": "boolean"},
-            "nextCursor": {"type": "string"}
+            "nextCursor": {"type": "string", "minLength": 1}
           },
           "additionalProperties": false,
           "required": ["sessions"],
@@ -254,13 +260,16 @@
               ]
             },
             "hasMore": {"type": "boolean"},
-            "beforeMessageId": {"type": "string"}
+            "beforeMessageId": {"type": "string"},
+            "historySource": {"enum": ["live_owner", "persisted"]},
+            "heldBy": {"type": "string"}
           },
           "additionalProperties": false,
           "required": ["messages"],
           "if": {"required": ["hasMore"], "properties": {"hasMore": {"const": true}}},
-          "then": {"required": ["beforeMessageId"]},
-          "else": {"not": {"required": ["beforeMessageId"]}}
+          "then": {"required": ["beforeMessageId"], "properties": {"messages": {"minItems": 1}}},
+          "else": {"not": {"required": ["beforeMessageId"]}},
+          "dependentRequired": {"access": ["historySource"], "historySource": ["access"]}
         }
       },
       "additionalProperties": false,
@@ -280,7 +289,7 @@
             "projectId": {"type": "string"},
             "limit": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
             "readAccess": {"type": "boolean"},
-            "beforeMessageId": {"type": "string"}
+            "beforeMessageId": {"type": "string", "minLength": 1, "pattern": "^\\S(?:[\\s\\S]*\\S)?$"}
           },
           "additionalProperties": false,
           "required": ["sessionId", "beforeMessageId"]
@@ -304,7 +313,7 @@
           "additionalProperties": false,
           "required": ["messages"],
           "if": {"required": ["hasMore"], "properties": {"hasMore": {"const": true}}},
-          "then": {"required": ["beforeMessageId"]},
+          "then": {"required": ["beforeMessageId"], "properties": {"messages": {"minItems": 1}}},
           "else": {"not": {"required": ["beforeMessageId"]}}
         }
       },
@@ -371,7 +380,7 @@
           "properties": {
             "sessionId": {"type": "string"},
             "message": {"type": "string"},
-            "clientMessageId": {"type": "string"},
+            "clientMessageId": {"type": "string", "minLength": 1},
             "attachments": {
               "type": "array",
               "items": {
@@ -388,7 +397,11 @@
             }
           },
           "additionalProperties": false,
-          "required": ["sessionId", "message", "clientMessageId"]
+          "required": ["sessionId", "message", "clientMessageId"],
+          "anyOf": [
+            {"properties": {"message": {"type": "string", "pattern": "\\S"}}},
+            {"required": ["attachments"], "properties": {"attachments": {"minItems": 1}}}
+          ]
         }
       },
       "additionalProperties": false,
@@ -437,10 +450,28 @@
               }
             },
             "selectedProviderId": {"type": "string"},
-            "selectedModelId": {"type": "string"}
+            "selectedModelId": {"type": "string"},
+            "endpointId": {"type": "string"},
+            "projectId": {"type": "string"},
+            "executionTargetId": {"type": "string"},
+            "currentModeId": {"enum": ["agent", "goal"]},
+            "goalObjective": {"type": "string"},
+            "reasoningEffort": {"enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max", "on"]},
+            "serviceTier": {"enum": ["default", "priority", "auto", "flex"]},
+            "toolApprovalMode": {"enum": ["auto", "normal", "approve-for-me"]}
           },
           "additionalProperties": false,
-          "required": ["message"]
+          "required": ["message"],
+          "dependentRequired": {"selectedModelId": ["selectedProviderId"], "selectedProviderId": ["selectedModelId"]},
+          "allOf": [
+            {
+              "if": {"required": ["currentModeId"], "properties": {"currentModeId": {"const": "goal"}}},
+              "then": {
+                "required": ["goalObjective"],
+                "properties": {"goalObjective": {"type": "string", "pattern": "\\S"}}
+              }
+            }
+          ]
         }
       },
       "additionalProperties": false,
@@ -904,14 +935,24 @@
             "snapshot": {
               "type": "object",
               "properties": {
-                "providerId": {"type": "string"},
-                "modelId": {"type": "string"},
+                "providerId": {"type": "string", "minLength": 1},
+                "modelId": {"type": "string", "minLength": 1},
                 "usedTokens": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
                 "contextWindowTokens": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
                 "estimated": {"type": "boolean"}
               },
               "additionalProperties": false,
-              "required": ["providerId", "modelId", "usedTokens", "contextWindowTokens", "estimated"]
+              "required": ["providerId", "modelId", "usedTokens", "contextWindowTokens", "estimated"],
+              "allOf": [
+                {
+                  "if": {
+                    "type": "object",
+                    "required": ["estimated"],
+                    "properties": {"estimated": {"const": false}}
+                  },
+                  "then": {"properties": {"usedTokens": {"minimum": 1}}}
+                }
+              ]
             },
             "usage": {
               "type": "object",

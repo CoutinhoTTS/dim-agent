@@ -412,7 +412,13 @@
         {"$ref": "#/$defs/ToolUse"},
         {"$ref": "#/$defs/ToolCall"},
         {"$ref": "#/$defs/ToolStart"},
-        {"$ref": "#/$defs/ToolResultEvent"}
+        {"$ref": "#/$defs/ToolResultEvent"},
+        {"$ref": "#/$defs/Applied"},
+        {"$ref": "#/$defs/Deleted"},
+        {"$ref": "#/$defs/Withdraw"},
+        {"$ref": "#/$defs/ModelOutputEnd"},
+        {"$ref": "#/$defs/ToolCompleted"},
+        {"$ref": "#/$defs/Interrupt"}
       ]
     },
     "CatalogRequest": {
@@ -424,7 +430,7 @@
         "params": {
           "type": "object",
           "properties": {
-            "limit": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 200},
             "cursor": {"type": "string"},
             "cwd": {"type": "string"},
             "query": {"type": "string"},
@@ -621,11 +627,22 @@
             "branchId": {"type": "string"},
             "through": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
             "limit": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
-            "before": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
-            "latestTurn": {"type": "boolean"}
+            "before": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
+            "latestTurn": {"type": "boolean"},
+            "after": {"type": "integer", "minimum": 0, "maximum": 9007199254740991}
           },
           "additionalProperties": false,
-          "required": ["sessionId", "branchId"]
+          "required": ["sessionId", "branchId"],
+          "allOf": [
+            {"not": {"required": ["after", "before"]}},
+            {
+              "if": {"type": "object", "required": ["latestTurn"], "properties": {"latestTurn": {"const": true}}},
+              "then": {
+                "not": {"required": ["after"]},
+                "properties": {"limit": {"type": "integer", "minimum": 1, "maximum": 4096}}
+              }
+            }
+          ]
         }
       },
       "additionalProperties": false,
@@ -639,7 +656,7 @@
         "result": {
           "type": "object",
           "properties": {
-            "events": {"type": "array", "items": {"$ref": "#/$defs/MappedEvent"}},
+            "events": {"type": "array", "items": {"$ref": "#/$defs/ProductEvent"}},
             "through": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
             "nextAfter": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
             "done": {"type": "boolean"},
@@ -707,13 +724,41 @@
             "branchId": {"type": "string"},
             "through": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
             "limit": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
-            "before": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
+            "before": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
             "latestTurn": {"type": "boolean"},
             "tail": {"type": "boolean"},
-            "transcript": {"type": "boolean"}
+            "transcript": {"type": "boolean"},
+            "after": {"type": "integer", "minimum": 0, "maximum": 9007199254740991}
           },
           "additionalProperties": false,
-          "required": ["sessionId", "branchId"]
+          "required": ["sessionId", "branchId"],
+          "allOf": [
+            {"not": {"required": ["after", "before"]}},
+            {
+              "if": {"type": "object", "required": ["latestTurn"], "properties": {"latestTurn": {"const": true}}},
+              "then": {
+                "not": {"required": ["after"]},
+                "properties": {"limit": {"type": "integer", "minimum": 1, "maximum": 4096}}
+              }
+            },
+            {
+              "if": {"type": "object", "required": ["tail"], "properties": {"tail": {"const": true}}},
+              "then": {
+                "not": {"required": ["after"]},
+                "properties": {
+                  "latestTurn": {"const": false},
+                  "limit": {"type": "integer", "minimum": 1, "maximum": 4096}
+                }
+              }
+            },
+            {
+              "if": {"type": "object", "required": ["transcript"], "properties": {"transcript": {"const": true}}},
+              "then": {
+                "required": ["tail"],
+                "properties": {"tail": {"const": true}, "limit": {"type": "integer", "minimum": 1, "maximum": 256}}
+              }
+            }
+          ]
         }
       },
       "additionalProperties": false,
@@ -729,7 +774,7 @@
           "properties": {
             "items": {
               "type": "array",
-              "items": {"oneOf": [{"$ref": "#/$defs/MappedEvent"}, {"$ref": "#/$defs/Compaction"}]}
+              "items": {"oneOf": [{"$ref": "#/$defs/ProductEvent"}, {"$ref": "#/$defs/Compaction"}]}
             },
             "through": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
             "nextAfter": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
@@ -756,10 +801,32 @@
             "sessionId": {"type": "string"},
             "branchId": {"type": "string"},
             "submissionId": {"type": "string", "format": "uuid"},
-            "text": {"type": "string"},
+            "text": {"type": "string", "minLength": 1},
             "user": {
               "type": "object",
-              "properties": {"content": {"type": "array", "items": {"$ref": "#/$defs/ContentBlock"}}},
+              "properties": {
+                "content": {
+                  "type": "array",
+                  "items": {"$ref": "#/$defs/ContentBlock"},
+                  "minItems": 1,
+                  "contains": {
+                    "oneOf": [
+                      {
+                        "type": "object",
+                        "properties": {"type": {"const": "text"}, "text": {"type": "string", "minLength": 1}},
+                        "additionalProperties": false,
+                        "required": ["type", "text"]
+                      },
+                      {
+                        "type": "object",
+                        "properties": {"type": {"const": "image"}, "source": {"type": "object"}},
+                        "additionalProperties": false,
+                        "required": ["type", "source"]
+                      }
+                    ]
+                  }
+                }
+              },
               "additionalProperties": false,
               "required": ["content"]
             },
@@ -1082,7 +1149,7 @@
           "properties": {
             "sessionId": {"type": "string"},
             "branchId": {"type": "string"},
-            "event": {"$ref": "#/$defs/MappedEvent"}
+            "event": {"$ref": "#/$defs/ProductEvent"}
           },
           "additionalProperties": false,
           "required": ["sessionId", "branchId", "event"]
@@ -1617,6 +1684,231 @@
       },
       "additionalProperties": false,
       "required": ["jsonrpc", "id", "error"]
-    }
+    },
+    "Applied": {
+      "type": "object",
+      "properties": {
+        "id": {"type": "string"},
+        "sequence": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
+        "create_at": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
+        "type": {"const": "input"},
+        "name": {"const": "applied"},
+        "data": {
+          "type": "object",
+          "properties": {"input_id": {"type": "string"}, "mode": {"enum": ["queue", "steer", "append"]}},
+          "additionalProperties": false,
+          "required": ["input_id"]
+        },
+        "tags": {"type": "array", "items": {"type": "string"}},
+        "parent_call_id": {"type": "string"}
+      },
+      "additionalProperties": false,
+      "required": ["id", "sequence", "create_at", "type", "name", "data"]
+    },
+    "Deleted": {
+      "type": "object",
+      "properties": {
+        "id": {"type": "string"},
+        "sequence": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
+        "create_at": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
+        "type": {"const": "input"},
+        "name": {"const": "deleted"},
+        "data": {
+          "type": "object",
+          "properties": {"input_id": {"type": "string"}},
+          "additionalProperties": false,
+          "required": ["input_id"]
+        },
+        "tags": {"type": "array", "items": {"type": "string"}},
+        "parent_call_id": {"type": "string"}
+      },
+      "additionalProperties": false,
+      "required": ["id", "sequence", "create_at", "type", "name", "data"]
+    },
+    "Withdraw": {
+      "type": "object",
+      "properties": {
+        "id": {"type": "string"},
+        "sequence": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
+        "create_at": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
+        "type": {"const": "input"},
+        "name": {"const": "withdraw"},
+        "data": {
+          "type": "object",
+          "properties": {
+            "input_id": {"type": "string"},
+            "reason": {"type": "string"},
+            "steer": {
+              "type": "object",
+              "properties": {
+                "user": {
+                  "type": "object",
+                  "properties": {"content": {"type": "array", "items": {"$ref": "#/$defs/ContentBlock"}}},
+                  "additionalProperties": false,
+                  "required": ["content"]
+                },
+                "blocks": {"type": "array", "items": {"type": "object"}},
+                "submission_id": {"type": "string"},
+                "mode": {"enum": ["queue", "steer", "append"]},
+                "handover": {
+                  "type": "object",
+                  "properties": {"turn_id": {"type": "string"}, "request_id": {"type": "string"}},
+                  "additionalProperties": false,
+                  "required": ["turn_id", "request_id"]
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "additionalProperties": false,
+          "required": ["input_id"]
+        },
+        "tags": {"type": "array", "items": {"type": "string"}},
+        "parent_call_id": {"type": "string"}
+      },
+      "additionalProperties": false,
+      "required": ["id", "sequence", "create_at", "type", "name", "data"]
+    },
+    "ModelOutputEnd": {
+      "type": "object",
+      "properties": {
+        "id": {"type": "string"},
+        "sequence": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
+        "create_at": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
+        "type": {"const": "step"},
+        "name": {"const": "model-output-end"},
+        "data": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "turn_id": {"type": "string"},
+                "request_id": {"type": "string"},
+                "status": {"const": "completed"},
+                "finish_reason": {"enum": ["end_turn", "tool_use", "stop_sequence"]}
+              },
+              "additionalProperties": false,
+              "required": ["turn_id", "request_id", "status", "finish_reason"]
+            },
+            {
+              "type": "object",
+              "properties": {
+                "turn_id": {"type": "string"},
+                "request_id": {"type": "string"},
+                "status": {"const": "failed"},
+                "error": {"type": "string"},
+                "budget": {"type": "object"},
+                "presentation": {"type": "object"},
+                "failure": {"type": "object"}
+              },
+              "additionalProperties": false,
+              "required": ["turn_id", "request_id", "status", "error"]
+            },
+            {
+              "type": "object",
+              "properties": {
+                "turn_id": {"type": "string"},
+                "request_id": {"type": "string"},
+                "status": {"const": "cancelled"},
+                "reason": {"type": "string"}
+              },
+              "additionalProperties": false,
+              "required": ["turn_id", "request_id", "status", "reason"]
+            }
+          ]
+        },
+        "tags": {"type": "array", "items": {"type": "string"}},
+        "parent_call_id": {"type": "string"}
+      },
+      "additionalProperties": false,
+      "required": ["id", "sequence", "create_at", "type", "name", "data"]
+    },
+    "ToolCompleted": {
+      "type": "object",
+      "properties": {
+        "id": {"type": "string"},
+        "sequence": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
+        "create_at": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
+        "type": {"const": "step"},
+        "name": {"const": "tool-completed"},
+        "data": {
+          "type": "object",
+          "properties": {
+            "turn_id": {"type": "string"},
+            "request_id": {"type": "string"},
+            "call_id": {"type": "string"},
+            "call_event_id": {"type": "string"},
+            "result": {"$ref": "#/$defs/ToolResult"}
+          },
+          "additionalProperties": false,
+          "required": ["turn_id", "request_id", "call_id", "call_event_id", "result"]
+        },
+        "tags": {"type": "array", "items": {"type": "string"}},
+        "parent_call_id": {"type": "string"}
+      },
+      "additionalProperties": false,
+      "required": ["id", "sequence", "create_at", "type", "name", "data"]
+    },
+    "Interrupt": {
+      "type": "object",
+      "properties": {
+        "id": {"type": "string"},
+        "sequence": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
+        "create_at": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
+        "type": {"const": "stop"},
+        "name": {"const": "interrupt"},
+        "data": {
+          "type": "object",
+          "properties": {"reason": {"type": "string"}, "scope": {"enum": ["turn", "branch"]}},
+          "additionalProperties": false,
+          "required": ["reason", "scope"]
+        },
+        "tags": {"type": "array", "items": {"type": "string"}},
+        "parent_call_id": {"type": "string"}
+      },
+      "additionalProperties": false,
+      "required": ["id", "sequence", "create_at", "type", "name", "data"]
+    },
+    "OtherProductEvent": {
+      "type": "object",
+      "properties": {
+        "id": {"type": "string"},
+        "sequence": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
+        "create_at": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
+        "type": {"type": "string"},
+        "name": {"type": "string"},
+        "data": {"type": "object"},
+        "tags": {"type": "array", "items": {"type": "string"}},
+        "parent_call_id": {"type": "string"}
+      },
+      "additionalProperties": false,
+      "required": ["id", "sequence", "create_at", "type", "name", "data"],
+      "description": "The envelope of other v4 product facts. Their owners define data. Do not project an arbitrary payload as phone content.",
+      "oneOf": [
+        {"properties": {"type": {"const": "exec"}, "name": {"enum": ["started", "ended"]}}},
+        {
+          "properties": {
+            "type": {"const": "context"},
+            "name": {"enum": ["configured", "scope", "compact", "compaction", "compaction-start"]}
+          }
+        },
+        {"properties": {"type": {"const": "permission"}, "name": {"enum": ["changed"]}}},
+        {"properties": {"type": {"const": "model"}, "name": {"enum": ["usage"]}}},
+        {
+          "properties": {
+            "type": {"const": "branch"},
+            "name": {"enum": ["create", "start", "create-failed", "end", "ended", "default"]}
+          }
+        },
+        {
+          "properties": {
+            "type": {"const": "collaboration"},
+            "name": {"enum": ["request", "cancel", "close", "message", "delivered", "result"]}
+          }
+        },
+        {"properties": {"type": {"const": "session"}, "name": {"enum": ["forked"]}}}
+      ]
+    },
+    "ProductEvent": {"oneOf": [{"$ref": "#/$defs/MappedEvent"}, {"$ref": "#/$defs/OtherProductEvent"}]}
   }
 }

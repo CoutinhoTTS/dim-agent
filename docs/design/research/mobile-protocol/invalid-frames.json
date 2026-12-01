@@ -152,5 +152,294 @@
         ]
       }
     }
+  },
+  {
+    "case": "half-access-pair",
+    "wire": "mobile",
+    "schema": "LoadReply",
+    "frame": {"jsonrpc": "2.0", "id": 1, "result": {"messages": [], "access": {"mode": "interactive"}}}
+  },
+  {
+    "case": "transcript-without-tail",
+    "wire": "appserver",
+    "schema": "DisplayRequest",
+    "frame": {
+      "jsonrpc": "2.0",
+      "id": 1,
+      "method": "session.history.display",
+      "params": {"sessionId": "s", "branchId": "b", "transcript": true}
+    }
+  },
+  {
+    "case": "oversize-transcript",
+    "wire": "appserver",
+    "schema": "DisplayRequest",
+    "frame": {
+      "jsonrpc": "2.0",
+      "id": 1,
+      "method": "session.history.display",
+      "params": {"sessionId": "s", "branchId": "b", "tail": true, "transcript": true, "limit": 257}
+    }
+  },
+  {
+    "case": "backward-position-zero",
+    "wire": "appserver",
+    "schema": "HistoryRequest",
+    "frame": {
+      "jsonrpc": "2.0",
+      "id": 1,
+      "method": "session.history",
+      "params": {"sessionId": "s", "branchId": "b", "before": 0}
+    }
+  },
+  {
+    "case": "two-paging-directions",
+    "wire": "appserver",
+    "schema": "HistoryRequest",
+    "frame": {
+      "jsonrpc": "2.0",
+      "id": 1,
+      "method": "session.history",
+      "params": {"sessionId": "s", "branchId": "b", "before": 11, "after": 3}
+    }
+  },
+  {
+    "case": "invalid-known-control-event",
+    "wire": "appserver",
+    "schema": "SessionEvent",
+    "frame": {
+      "jsonrpc": "2.0",
+      "method": "session.event",
+      "params": {
+        "sessionId": "s",
+        "branchId": "b",
+        "event": {"id": "e17", "sequence": 17, "create_at": 17000, "type": "input", "name": "applied", "data": {}}
+      }
+    }
+  },
+  {
+    "case": "empty-native-input",
+    "wire": "appserver",
+    "schema": "SubmitRequest",
+    "frame": {
+      "jsonrpc": "2.0",
+      "id": 1,
+      "method": "session.submit",
+      "params": {
+        "sessionId": "s",
+        "branchId": "b",
+        "submissionId": "00000000-0000-4000-8000-000000000001",
+        "text": ""
+      }
+    }
+  },
+  {
+    "case": "another-submission",
+    "request": {
+      "wire": "appserver",
+      "schema": "LookupRequest",
+      "frame": {
+        "jsonrpc": "2.0",
+        "id": 21,
+        "method": "session.input_lookup",
+        "params": {"sessionId": "s", "branchId": "b", "submissionId": "00000000-0000-4000-8000-000000000001"}
+      }
+    },
+    "wire": "appserver",
+    "schema": "LookupReply",
+    "frame": {
+      "jsonrpc": "2.0",
+      "id": 21,
+      "result": {
+        "status": "accepted",
+        "event": {
+          "id": "e10",
+          "sequence": 10,
+          "create_at": 10000,
+          "type": "input",
+          "name": "message",
+          "data": {"user": {"content": [{"type": "text", "text": "Once"}]}, "submission_id": "other-input"}
+        }
+      }
+    }
+  },
+  {
+    "case": "absent-negotiated-access",
+    "request": {
+      "wire": "mobile",
+      "schema": "LoadRequest",
+      "frame": {
+        "jsonrpc": "2.0",
+        "id": 15,
+        "method": "session.load",
+        "params": {"sessionId": "s", "readAccess": true}
+      }
+    },
+    "wire": "mobile",
+    "schema": "LoadReply",
+    "frame": {"jsonrpc": "2.0", "id": 15, "result": {"messages": []}}
+  },
+  {
+    "case": "absent-negotiated-summary",
+    "mobileCapabilities": ["session_load_summary_v1"],
+    "request": {
+      "wire": "mobile",
+      "schema": "LoadRequest",
+      "frame": {
+        "jsonrpc": "2.0",
+        "id": 15,
+        "method": "session.load",
+        "params": {"sessionId": "s", "readAccess": true}
+      }
+    },
+    "wire": "mobile",
+    "schema": "LoadReply",
+    "frame": {
+      "jsonrpc": "2.0",
+      "id": 15,
+      "result": {
+        "messages": [],
+        "hasMore": false,
+        "access": {"mode": "read_only", "reason": "access_unconfirmed"},
+        "historySource": "live_owner"
+      }
+    }
+  },
+  {
+    "case": "another-session-summary",
+    "request": {
+      "wire": "mobile",
+      "schema": "LoadRequest",
+      "frame": {
+        "jsonrpc": "2.0",
+        "id": 15,
+        "method": "session.load",
+        "params": {"sessionId": "s", "readAccess": true}
+      }
+    },
+    "wire": "mobile",
+    "schema": "LoadReply",
+    "frame": {
+      "jsonrpc": "2.0",
+      "id": 15,
+      "result": {
+        "messages": [],
+        "hasMore": false,
+        "access": {"mode": "read_only", "reason": "access_unconfirmed"},
+        "historySource": "live_owner",
+        "session": {
+          "id": "other",
+          "title": "Example",
+          "createdAt": "1970-01-01T00:00:01.000Z",
+          "updatedAt": "1970-01-01T00:00:02.000Z",
+          "activityAt": "1970-01-01T00:00:02.000Z",
+          "lifecycle": "active",
+          "executionStatus": "idle"
+        }
+      }
+    }
+  },
+  {
+    "case": "transcript-next-after-is-not-high-water",
+    "request": {
+      "wire": "appserver",
+      "schema": "DisplayRequest",
+      "frame": {
+        "jsonrpc": "2.0",
+        "id": 13,
+        "method": "session.history.display",
+        "params": {
+          "sessionId": "s",
+          "branchId": "b",
+          "tail": true,
+          "transcript": true,
+          "limit": 16,
+          "through": 42,
+          "before": 41
+        }
+      }
+    },
+    "wire": "appserver",
+    "schema": "DisplayReply",
+    "frame": {
+      "jsonrpc": "2.0",
+      "id": 13,
+      "result": {
+        "items": [
+          {
+            "id": "e5",
+            "sequence": 5,
+            "create_at": 5000,
+            "type": "input",
+            "name": "message",
+            "data": {"user": {"content": [{"type": "text", "text": "Earlier"}]}}
+          }
+        ],
+        "through": 42,
+        "nextBefore": 5,
+        "nextAfter": 5,
+        "done": true
+      }
+    }
+  },
+  {
+    "case": "paged-request-returned-unpaged-result",
+    "request": {
+      "wire": "mobile",
+      "schema": "ListRequest",
+      "frame": {"jsonrpc": "2.0", "id": 6, "method": "session.list", "params": {"limit": 10, "excludeAcp": true}}
+    },
+    "wire": "mobile",
+    "schema": "ListReply",
+    "frame": {
+      "jsonrpc": "2.0",
+      "id": 6,
+      "result": {
+        "sessions": [
+          {
+            "id": "s",
+            "title": "Example",
+            "createdAt": "1970-01-01T00:00:01.000Z",
+            "updatedAt": "1970-01-01T00:00:02.000Z",
+            "activityAt": "1970-01-01T00:00:02.000Z",
+            "lifecycle": "active",
+            "executionStatus": "idle"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "case": "partial-model-selection",
+    "wire": "mobile",
+    "schema": "CreateRequest",
+    "frame": {
+      "jsonrpc": "2.0",
+      "method": "session.create_and_submit",
+      "id": 4,
+      "params": {"message": "Example", "selectedProviderId": "demo"}
+    }
+  },
+  {
+    "case": "missing-goal-objective",
+    "wire": "mobile",
+    "schema": "CreateRequest",
+    "frame": {
+      "jsonrpc": "2.0",
+      "method": "session.create_and_submit",
+      "id": 4,
+      "params": {"message": "Example", "currentModeId": "goal"}
+    }
+  },
+  {
+    "case": "empty-mobile-steer",
+    "wire": "mobile",
+    "schema": "SteerRequest",
+    "frame": {
+      "jsonrpc": "2.0",
+      "method": "session.steer",
+      "id": 5,
+      "params": {"sessionId": "s", "clientMessageId": "client-input", "message": "", "attachments": []}
+    }
   }
 ]

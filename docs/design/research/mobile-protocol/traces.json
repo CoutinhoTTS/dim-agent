@@ -264,7 +264,7 @@
                 ],
                 "through": 42,
                 "nextBefore": 5,
-                "nextAfter": 40,
+                "nextAfter": 42,
                 "done": true
               }
             }
@@ -902,13 +902,13 @@
               "jsonrpc": "2.0",
               "id": 26,
               "method": "session.catalog",
-              "params": {"limit": 10, "withAcpSessions": false, "withPreview": true, "includeClosed": true}
+              "params": {"limit": 10, "withAcpSessions": false, "includeClosed": true}
             }
           }
         ]
       },
       {
-        "when": "title, current attention and default-branch model are known for this row",
+        "when": "session is known to be open and idle; its title and current attention are known",
         "given": [
           {
             "wire": "appserver",
@@ -1044,7 +1044,12 @@
           }
         ]
       },
-      {"when": "connection lost before create reply; no session id available", "reset": ["appserver"], "given": [], "expect": []}
+      {
+        "when": "connection lost before create reply; no session id available",
+        "reset": ["appserver"],
+        "given": [],
+        "expect": []
+      }
     ]
   },
   {
@@ -1690,7 +1695,7 @@
         ]
       },
       {
-        "when": "executor publishes result",
+        "when": "single call finishes before its batch",
         "given": [
           {
             "wire": "appserver",
@@ -1706,12 +1711,13 @@
                   "sequence": 30,
                   "create_at": 30000,
                   "type": "step",
-                  "name": "tool-result",
+                  "name": "tool-completed",
                   "data": {
                     "request_id": "r",
                     "turn_id": "t",
                     "call_event_id": "e28",
-                    "results": [{"call_id": "c", "result": {"content": "Hi", "isError": false}}]
+                    "call_id": "c",
+                    "result": {"content": "Hi", "isError": false}
                   }
                 }
               }
@@ -1734,6 +1740,37 @@
             }
           }
         ]
+      },
+      {
+        "when": "the authoritative batch does not notify completion twice",
+        "given": [
+          {
+            "wire": "appserver",
+            "schema": "SessionEvent",
+            "frame": {
+              "jsonrpc": "2.0",
+              "method": "session.event",
+              "params": {
+                "sessionId": "s",
+                "branchId": "b",
+                "event": {
+                  "id": "e31",
+                  "sequence": 31,
+                  "create_at": 31000,
+                  "type": "step",
+                  "name": "tool-result",
+                  "data": {
+                    "request_id": "r",
+                    "turn_id": "t",
+                    "call_event_id": "e28",
+                    "results": [{"call_id": "c", "result": {"content": "Hi", "isError": false}}]
+                  }
+                }
+              }
+            }
+          }
+        ],
+        "expect": []
       }
     ]
   },
@@ -1926,6 +1963,538 @@
               "jsonrpc": "2.0",
               "method": "event/run:ended",
               "params": {"sessionId": "s", "runId": "[\"s\",\"b\",\"run\",\"t\"]"}
+            }
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "case": "known-control-events",
+    "steps": [
+      {
+        "when": "control facts never create another user message; the affected input is outside this view",
+        "given": [
+          {
+            "wire": "appserver",
+            "schema": "SessionEvent",
+            "frame": {
+              "jsonrpc": "2.0",
+              "method": "session.event",
+              "params": {
+                "sessionId": "s",
+                "branchId": "b",
+                "event": {
+                  "id": "e17",
+                  "sequence": 17,
+                  "create_at": 17000,
+                  "type": "input",
+                  "name": "applied",
+                  "data": {"input_id": "e16", "mode": "queue"}
+                }
+              }
+            }
+          },
+          {
+            "wire": "appserver",
+            "schema": "SessionEvent",
+            "frame": {
+              "jsonrpc": "2.0",
+              "method": "session.event",
+              "params": {
+                "sessionId": "s",
+                "branchId": "b",
+                "event": {
+                  "id": "e22",
+                  "sequence": 22,
+                  "create_at": 22000,
+                  "type": "step",
+                  "name": "model-output-end",
+                  "data": {"turn_id": "t", "request_id": "r", "status": "completed", "finish_reason": "end_turn"}
+                }
+              }
+            }
+          },
+          {
+            "wire": "appserver",
+            "schema": "SessionEvent",
+            "frame": {
+              "jsonrpc": "2.0",
+              "method": "session.event",
+              "params": {
+                "sessionId": "s",
+                "branchId": "b",
+                "event": {
+                  "id": "e30",
+                  "sequence": 30,
+                  "create_at": 30000,
+                  "type": "stop",
+                  "name": "interrupt",
+                  "data": {"scope": "turn", "reason": "Example"}
+                }
+              }
+            }
+          },
+          {
+            "wire": "appserver",
+            "schema": "SessionEvent",
+            "frame": {
+              "jsonrpc": "2.0",
+              "method": "session.event",
+              "params": {
+                "sessionId": "s",
+                "branchId": "b",
+                "event": {
+                  "id": "e31",
+                  "sequence": 31,
+                  "create_at": 31000,
+                  "type": "input",
+                  "name": "withdraw",
+                  "data": {"input_id": "e15"}
+                }
+              }
+            }
+          },
+          {
+            "wire": "appserver",
+            "schema": "SessionEvent",
+            "frame": {
+              "jsonrpc": "2.0",
+              "method": "session.event",
+              "params": {
+                "sessionId": "s",
+                "branchId": "b",
+                "event": {
+                  "id": "e32",
+                  "sequence": 32,
+                  "create_at": 32000,
+                  "type": "input",
+                  "name": "deleted",
+                  "data": {"input_id": "e15"}
+                }
+              }
+            }
+          }
+        ],
+        "expect": []
+      }
+    ]
+  },
+  {
+    "case": "negotiated-read-access",
+    "steps": [
+      {
+        "when": "read access negotiated; live owner confirmed, write access unconfirmed",
+        "given": [
+          {
+            "wire": "mobile",
+            "schema": "LoadRequest",
+            "frame": {
+              "jsonrpc": "2.0",
+              "id": 15,
+              "method": "session.load",
+              "params": {"sessionId": "s", "readAccess": true}
+            }
+          }
+        ],
+        "expect": [
+          {
+            "wire": "appserver",
+            "schema": "AttachRequest",
+            "frame": {
+              "jsonrpc": "2.0",
+              "id": 31,
+              "method": "session.attach",
+              "params": {"sessionId": "s", "display": true}
+            }
+          }
+        ]
+      },
+      {
+        "when": "attach completed",
+        "given": [
+          {
+            "wire": "appserver",
+            "schema": "AttachReply",
+            "frame": {
+              "jsonrpc": "2.0",
+              "id": 31,
+              "result": {
+                "sessionId": "s",
+                "cwd": "/example",
+                "model": {"providerId": "demo", "modelId": "sample"},
+                "createdAt": 1000,
+                "running": false,
+                "sequence": 0,
+                "attachedClients": 1,
+                "title": "Example",
+                "titleSource": "manual",
+                "titleRevision": 1,
+                "defaultBranch": {"branchId": "b", "sequence": 0}
+              }
+            }
+          }
+        ],
+        "expect": [
+          {
+            "wire": "appserver",
+            "schema": "DisplayRequest",
+            "frame": {
+              "jsonrpc": "2.0",
+              "id": 32,
+              "method": "session.history.display",
+              "params": {"sessionId": "s", "branchId": "b", "tail": true, "transcript": true, "limit": 32}
+            }
+          }
+        ]
+      },
+      {
+        "when": "empty history for the live session; no write grant established",
+        "given": [
+          {
+            "wire": "appserver",
+            "schema": "DisplayReply",
+            "frame": {
+              "jsonrpc": "2.0",
+              "id": 32,
+              "result": {"items": [], "through": 0, "nextAfter": 0, "done": true}
+            }
+          }
+        ],
+        "expect": [
+          {
+            "wire": "mobile",
+            "schema": "LoadReply",
+            "frame": {
+              "jsonrpc": "2.0",
+              "id": 15,
+              "result": {
+                "messages": [],
+                "hasMore": false,
+                "access": {"mode": "read_only", "reason": "access_unconfirmed"},
+                "historySource": "live_owner"
+              }
+            }
+          }
+        ]
+      }
+    ],
+    "mobileCapabilities": ["session_read_access_v1"]
+  },
+  {
+    "case": "operator-content",
+    "steps": [
+      {
+        "when": "input contains an operator marker and an appended runtime block",
+        "given": [
+          {
+            "wire": "appserver",
+            "schema": "SessionEvent",
+            "frame": {
+              "jsonrpc": "2.0",
+              "method": "session.event",
+              "params": {
+                "sessionId": "s",
+                "branchId": "b",
+                "event": {
+                  "id": "e14",
+                  "sequence": 14,
+                  "create_at": 14000,
+                  "type": "input",
+                  "name": "message",
+                  "data": {
+                    "user": {
+                      "content": [
+                        {"type": "text", "text": "<dim-hooks>operator example</dim-hooks>"},
+                        {"type": "text", "text": "<dim-hooks>synthetic context</dim-hooks>"},
+                        {"type": "text", "text": "after"}
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          }
+        ],
+        "expect": [
+          {
+            "wire": "mobile",
+            "schema": "User",
+            "frame": {
+              "jsonrpc": "2.0",
+              "method": "event/message:user",
+              "params": {
+                "sessionId": "s",
+                "message": {
+                  "messageId": "[\"s\",\"b\",\"user\",\"e14\"]",
+                  "role": "user",
+                  "orderKey": "0000000000000014",
+                  "createdAt": "1970-01-01T00:00:14.000Z",
+                  "updatedAt": "1970-01-01T00:00:14.000Z",
+                  "parts": [
+                    {"type": "text", "text": "<dim-hooks>operator example</dim-hooks>"},
+                    {"type": "text", "text": "after"}
+                  ]
+                }
+              }
+            }
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "case": "reused-rpc-id",
+    "steps": [
+      {
+        "when": "lookup issued on the old connection",
+        "given": [],
+        "expect": [
+          {
+            "wire": "appserver",
+            "schema": "LookupRequest",
+            "frame": {
+              "jsonrpc": "2.0",
+              "id": 21,
+              "method": "session.input_lookup",
+              "params": {"sessionId": "s", "branchId": "b", "submissionId": "00000000-0000-4000-8000-000000000001"}
+            }
+          }
+        ]
+      },
+      {
+        "when": "new connection after hello and attach",
+        "reset": ["appserver"],
+        "given": [],
+        "expect": [
+          {
+            "wire": "appserver",
+            "schema": "LookupRequest",
+            "frame": {
+              "jsonrpc": "2.0",
+              "id": 21,
+              "method": "session.input_lookup",
+              "params": {"sessionId": "s", "branchId": "b", "submissionId": "00000000-0000-4000-8000-000000000001"}
+            }
+          }
+        ]
+      },
+      {
+        "when": "old connection delivers a late reply",
+        "given": [
+          {
+            "wire": "appserver",
+            "schema": "LookupReply",
+            "frame": {"jsonrpc": "2.0", "id": 21, "result": {"status": "unknown"}},
+            "generation": 0
+          }
+        ],
+        "expect": []
+      },
+      {
+        "when": "same numeric id on the current connection",
+        "given": [
+          {
+            "wire": "appserver",
+            "schema": "LookupReply",
+            "frame": {"jsonrpc": "2.0", "id": 21, "result": {"status": "unknown"}}
+          }
+        ],
+        "expect": []
+      }
+    ]
+  },
+  {
+    "case": "ambiguous-receipt",
+    "steps": [
+      {
+        "when": "restore a draft saved before first write and query its original target",
+        "given": [],
+        "expect": [
+          {
+            "wire": "appserver",
+            "schema": "LookupRequest",
+            "frame": {
+              "jsonrpc": "2.0",
+              "id": 21,
+              "method": "session.input_lookup",
+              "params": {"sessionId": "s", "branchId": "b", "submissionId": "00000000-0000-4000-8000-000000000001"}
+            }
+          }
+        ]
+      },
+      {
+        "when": "identity matches several inputs; keep the conflict and do not resend",
+        "given": [
+          {
+            "wire": "appserver",
+            "schema": "ErrorReply",
+            "frame": {
+              "jsonrpc": "2.0",
+              "id": 21,
+              "error": {
+                "code": -32000,
+                "message": "Submission identity belongs to multiple inputs",
+                "data": {"appError": "submission_ambiguous"}
+              }
+            }
+          }
+        ],
+        "expect": []
+      }
+    ]
+  },
+  {
+    "case": "overlapping-thinking",
+    "steps": [
+      {
+        "when": "two root requests already have overlapping lifetimes on the same phone session",
+        "given": [
+          {
+            "wire": "appserver",
+            "schema": "SessionEvent",
+            "frame": {
+              "jsonrpc": "2.0",
+              "method": "session.event",
+              "params": {
+                "sessionId": "s",
+                "branchId": "b",
+                "event": {
+                  "id": "e24",
+                  "sequence": 24,
+                  "create_at": 24000,
+                  "type": "step",
+                  "name": "thinking",
+                  "data": {"request_id": "r", "turn_id": "t", "delta": "Plan"}
+                }
+              }
+            }
+          },
+          {
+            "wire": "appserver",
+            "schema": "SessionEvent",
+            "frame": {
+              "jsonrpc": "2.0",
+              "method": "session.event",
+              "params": {
+                "sessionId": "s",
+                "branchId": "b",
+                "event": {
+                  "id": "e25",
+                  "sequence": 25,
+                  "create_at": 24000,
+                  "type": "step",
+                  "name": "thinking",
+                  "data": {"request_id": "r2", "turn_id": "t", "delta": "Plan"}
+                }
+              }
+            }
+          }
+        ],
+        "expect": []
+      }
+    ]
+  },
+  {
+    "case": "unpaged-directory",
+    "steps": [
+      {
+        "when": "legacy full list with known open-session metadata",
+        "given": [
+          {
+            "wire": "mobile",
+            "schema": "ListRequest",
+            "frame": {"jsonrpc": "2.0", "id": 1, "method": "session.list"}
+          }
+        ],
+        "expect": [
+          {
+            "wire": "appserver",
+            "schema": "CatalogRequest",
+            "frame": {
+              "jsonrpc": "2.0",
+              "id": 2,
+              "method": "session.catalog",
+              "params": {"withAcpSessions": true, "limit": 1}
+            }
+          }
+        ]
+      },
+      {
+        "when": "first page has a continuation; do not send a partial list",
+        "given": [
+          {
+            "wire": "appserver",
+            "schema": "CatalogReply",
+            "frame": {
+              "jsonrpc": "2.0",
+              "id": 2,
+              "result": {
+                "sessions": [
+                  {
+                    "sessionId": "s",
+                    "cwd": "/example",
+                    "model": {"providerId": "demo", "modelId": "sample"},
+                    "createdAt": 1000,
+                    "running": false,
+                    "sequence": 8,
+                    "attachedClients": 1,
+                    "title": "Example",
+                    "titleSource": "manual",
+                    "titleRevision": 1,
+                    "updatedAt": 2000,
+                    "closed": false,
+                    "pendingApprovalCount": 0,
+                    "pendingQuestionCount": 0
+                  }
+                ],
+                "nextCursor": "page-two"
+              }
+            }
+          }
+        ],
+        "expect": [
+          {
+            "wire": "appserver",
+            "schema": "CatalogRequest",
+            "frame": {
+              "jsonrpc": "2.0",
+              "id": 3,
+              "method": "session.catalog",
+              "params": {"withAcpSessions": true, "limit": 1, "cursor": "page-two"}
+            }
+          }
+        ]
+      },
+      {
+        "when": "no additional rows remain after catalog changes during paging",
+        "given": [
+          {
+            "wire": "appserver",
+            "schema": "CatalogReply",
+            "frame": {"jsonrpc": "2.0", "id": 3, "result": {"sessions": []}}
+          }
+        ],
+        "expect": [
+          {
+            "wire": "mobile",
+            "schema": "ListReply",
+            "frame": {
+              "jsonrpc": "2.0",
+              "id": 1,
+              "result": {
+                "sessions": [
+                  {
+                    "id": "s",
+                    "title": "Example",
+                    "createdAt": "1970-01-01T00:00:01.000Z",
+                    "updatedAt": "1970-01-01T00:00:02.000Z",
+                    "activityAt": "1970-01-01T00:00:02.000Z",
+                    "lifecycle": "active",
+                    "executionStatus": "idle"
+                  }
+                ]
+              }
             }
           }
         ]
