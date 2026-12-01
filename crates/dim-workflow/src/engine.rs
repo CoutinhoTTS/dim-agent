@@ -782,7 +782,23 @@ pub(crate) async fn admit(
         }
         admission = shared.admission.lock() => admission,
     };
-    let fault_guard = shared.fault_lock.read().await;
+    let fault_guard = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            set_stopped(shared, run_id, &stage.id).await;
+            return;
+        }
+        _ = tokio::time::sleep_until(tokio::time::Instant::from_std(launch_deadline)) => {
+            let reason = if run_deadline <= deadline {
+                "limit_exceeded: max_run_ms"
+            } else {
+                "limit_exceeded: max_stage_ms"
+            };
+            fail_stage(shared, run_id, &stage.id, reason).await;
+            return;
+        }
+        guard = shared.fault_lock.read() => guard,
+    };
     if shared.faulted() {
         drop(fault_guard);
         fail_stage(shared, run_id, &stage.id, "service_unavailable").await;
@@ -1037,7 +1053,16 @@ pub(crate) async fn execute(
                 || std::time::Instant::now() >= run_deadline
                 || std::time::Instant::now() >= deadline)
         {
-            match lookup(shared, &session_id, DEFAULT_BRANCH_ID, &submission_id).await {
+            match lookup_before(
+                shared,
+                &session_id,
+                &submission_id,
+                run_deadline,
+                deadline,
+                cancel,
+            )
+            .await
+            {
                 Ok(Some(id)) => {
                     input_id = Some(id);
                     break;
@@ -1048,6 +1073,10 @@ pub(crate) async fn execute(
                     let written = delivered_id.lock().expect("delivery id").take();
                     if let Some(input_id) = written {
                         record_input_event(shared, run_id, stage_id, input_id).await;
+                        return;
+                    }
+                    if error.code == "cancelled" {
+                        set_stopped(shared, run_id, stage_id).await;
                         return;
                     }
                     if !uncertain_delivery(&error.code) {
@@ -1102,7 +1131,16 @@ pub(crate) async fn execute(
                     fail_stage(shared, run_id, stage_id, "limit_exceeded: max_run_ms").await;
                     return;
                 }
-                match lookup(shared, &session_id, DEFAULT_BRANCH_ID, &submission_id).await {
+                match lookup_before(
+                    shared,
+                    &session_id,
+                    &submission_id,
+                    run_deadline,
+                    deadline,
+                    cancel,
+                )
+                .await
+                {
                     Ok(Some(id)) => {
                         input_id = Some(id);
                         break;
@@ -1113,6 +1151,10 @@ pub(crate) async fn execute(
                         let written = delivered_id.lock().expect("delivery id").take();
                         if let Some(input_id) = written {
                             record_input_event(shared, run_id, stage_id, input_id).await;
+                            return;
+                        }
+                        if error.code == "cancelled" {
+                            set_stopped(shared, run_id, stage_id).await;
                             return;
                         }
                         if !uncertain_delivery(&error.code) {
@@ -1473,7 +1515,7 @@ async fn settle_unfinished_stages(shared: &Shared, run_id: &str) {
                 Ok(true)
             );
         }
-        if !settled {
+        if !settled && input_id.is_some() {
             settled = stop_line(shared, session_id, DEFAULT_BRANCH_ID, "workflow closing")
                 .await
                 .is_ok();
@@ -1825,6 +1867,30 @@ async fn record_input_event(shared: &Shared, run_id: &str, stage_id: &str, input
     .await
     {
         shared.fail(error.message).await;
+    }
+}
+
+async fn lookup_before(
+    shared: &Shared,
+    session_id: &str,
+    submission_id: &str,
+    run_deadline: std::time::Instant,
+    deadline: std::time::Instant,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<Option<String>, WorkflowError> {
+    let bound = run_deadline.min(deadline);
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(WorkflowError::new("cancelled", "stage lookup was cancelled")),
+        _ = tokio::time::sleep_until(tokio::time::Instant::from_std(bound)) => Err(WorkflowError::new(
+            if run_deadline <= deadline {
+                "limit_exceeded: max_run_ms"
+            } else {
+                "limit_exceeded: max_stage_ms"
+            },
+            "stage lookup reached its deadline",
+        )),
+        found = lookup(shared, session_id, DEFAULT_BRANCH_ID, submission_id) => found,
     }
 }
 
