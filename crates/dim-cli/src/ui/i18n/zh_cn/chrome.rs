@@ -1,12 +1,66 @@
 pub fn lookup(english: &str) -> Option<&'static str> {
     Some(match english {
+        "Done" => "完成",
+        "Account sharing changed." => "账号共享状态已更改。",
+        "Dim account remote access" => "Dim 账号远程访问",
+        "Add device" => "添加设备",
+        "Authorized devices" => "已授权设备",
+        "Allow connections" => "允许连接",
+        "Revoke all local pairings" => "撤销所有本地配对",
+        "Disconnect LAN and Tailscale terminals and require pairing again?" => {
+            "断开局域网和 Tailscale 终端并要求重新配对？"
+        }
+        "Account sharing is unavailable in this build." => "此版本未配置账号远程访问。",
+        "Authorize and enable" => "授权并开启",
+        "Enable a connection method first." => "请先开启一种连接方式。",
+        "No authorized devices" => "暂无已授权设备",
+        "Revoke access" => "撤销授权",
+        "Device authorization" => "设备授权",
+        "Revoke access?" => "撤销授权？",
+        "Show QR code" => "显示二维码",
+        "Account invitation" => "账号邀请",
+        "Generate a new code" => "重新生成",
+        "Device authorized" => "设备已授权",
+        "Enlarge the terminal to show the QR code." => "放大终端以显示二维码。",
+        "Space toggle · Enter open · Esc back" => "空格 开关 · Enter 详情 · Esc 返回",
+        "↑↓ move · Enter select · Esc back" => "↑↓ 选择 · Enter 确定 · Esc 返回",
+        "Sharing helper stopped." => "共享进程已停止。",
         "Computers" => "电脑",
         "Reconnect {name}" => "重新连接 {name}",
         "Resume this view" => "恢复当前会话界面",
         "Current" => "当前",
+        "Ctrl+X forget pairing" => "Ctrl+X 忘记配对",
+        "Forget the saved pairing for {name}?" => "忘记与 {name} 的本机配对记录？",
         "Remembered" => "已记住",
-        "Token required" => "需要 Token",
+        "Pairing required" => "需要配对",
+        "New pairing code" => "生成配对码",
+        "Pairing code" => "配对码",
+        "Revoke all pairings" => "撤销所有配对",
+        "Disconnect all shared terminals and require pairing again?" => {
+            "断开所有共享终端并要求重新配对？"
+        }
+        "Valid for five minutes and one computer." => "五分钟内有效，仅供一台电脑使用。",
+        "Pairing code expired." => "配对码已过期。",
+        "Enter the pairing code shown on the other computer" => "请输入另一台电脑上显示的配对码",
+        "Pairing code is invalid or expired. Generate a new code on the other computer." => {
+            "配对码无效或已过期，请在另一台电脑上生成新码。"
+        }
+        "Pairing was reset. Generate a new code on the other computer." => {
+            "配对已重置，请在另一台电脑上生成新码。"
+        }
         "Add by address…" => "按地址添加…",
+        "Connection method" => "连接方式",
+        "Backend" => "后端",
+        "Allowed node or tag" => "允许的节点或标签",
+        "Backend (system or node hostname)" => "后端（system 或节点主机名）",
+        "Pairing" => "配对",
+        "Terminal" => "终端",
+        "Ready" => "可用",
+        "Starting…" => "正在启动…",
+        "Tailscale is not running" => "Tailscale 未运行",
+        "Sign in to Tailscale" => "请登录 Tailscale",
+        "Tailscale node key expired" => "Tailscale 节点密钥已过期",
+        "Choose an allowed node or tag" => "请选择允许的节点或标签",
         "LAN or Tailscale" => "局域网或 Tailscale",
         "Connecting…" => "正在连接…",
         "New session…" => "新建会话…",
@@ -27,12 +81,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Remote access" => "远程访问",
         "Allow connections to this computer" => "允许其他电脑连接本机",
         "Computer name" => "电脑名称",
-        "Sharing token" => "共享 Token",
         "Addresses" => "地址",
-        "Reset sharing token" => "重置共享 Token",
-        "Disconnect all shared terminals and issue a new token?" => {
-            "断开所有已连接的远程终端并生成新 Token？"
-        }
         "y confirm · Esc cancel" => "y 确认 · Esc 取消",
         "Enter save · Esc cancel" => "Enter 保存 · Esc 取消",
         "Beginning of conversation" => "已到对话开头",

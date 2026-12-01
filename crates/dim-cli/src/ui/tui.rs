@@ -1483,6 +1483,7 @@ struct App {
     /// The `/settings` row a picker was opened from: closing the picker
     /// goes back to it.
     settings_return: Option<Setting>,
+    remote_login_return: bool,
     /// A surface was opened from the Permissions page: closing it goes back
     /// to the page, as Process isolation and Command rules do.
     permissions_return: Option<ApprovalsPanel>,
@@ -1969,6 +1970,7 @@ impl App {
             service_tiers: false,
             jump: None,
             settings_return: None,
+            remote_login_return: false,
             permissions_return: None,
             models_return: None,
             mouse,
@@ -2149,13 +2151,19 @@ impl App {
         let (Some(runtime), Some(target)) = (self.devices.clone(), self.target.clone()) else {
             return;
         };
-        let reconnect = self.failure.is_some().then(|| {
+        let reconnect = target.address.as_ref().map(|_| {
             (
                 self.cwd_key.clone(),
                 (!self.session_id.is_empty()).then(|| self.session_id.clone()),
             )
         });
-        let mut panel = DevicePanel::new(runtime, target, self.local_return.clone(), reconnect);
+        let mut panel = DevicePanel::new(
+            runtime,
+            target,
+            self.local_return.clone(),
+            reconnect,
+            self.failure.is_some(),
+        );
         if current_sessions {
             panel.current_sessions();
         }
@@ -3883,10 +3891,12 @@ impl App {
                 self.restore_unsent();
                 self.failure = Some(message);
                 self.run_started = None;
-                if self.target.as_ref().is_some_and(|t| t.address.is_some())
-                    && !matches!(self.prompt, Some(Prompt::Devices(_)))
-                {
-                    self.open_devices(false);
+                if self.target.as_ref().is_some_and(|t| t.address.is_some()) {
+                    if let Some(Prompt::Devices(panel)) = &mut self.prompt {
+                        panel.disconnected();
+                    } else {
+                        self.open_devices(false);
+                    }
                 }
             }
             Update::RemoteDraftPrepared {
@@ -5499,6 +5509,10 @@ impl App {
                     seed,
                 };
             }
+            Effect::RemoteAccessLogin => {
+                self.remote_login_return = true;
+                self.run_command("login", "");
+            }
             Effect::OauthStart(start) => self.host.send(Command::OauthStart(start)),
             Effect::OauthCancel => self.host.send(Command::OauthCancel),
             Effect::OauthBack => {}
@@ -5515,14 +5529,20 @@ impl App {
                 if provider_id == DIM_OAUTH_ID {
                     self.signed_in = true;
                 }
-                let mut models = ModelsPanel::new();
-                if provider_id == crate::login::CHATGPT_PROVIDER_ID {
-                    let effect = models.paste("OpenAI ChatGPT");
-                    self.prompt = Some(Prompt::Models(Box::new(models)));
-                    self.apply_effect(effect);
+                if std::mem::take(&mut self.remote_login_return) {
+                    self.open_prompt(Prompt::RemoteAccess(Box::new(
+                        super::remote_access::RemoteAccess::after_login(self.home.clone()),
+                    )));
                 } else {
-                    self.prompt = Some(Prompt::Models(Box::new(models)));
-                    self.host.send(Command::ListModels);
+                    let mut models = ModelsPanel::new();
+                    if provider_id == crate::login::CHATGPT_PROVIDER_ID {
+                        let effect = models.paste("OpenAI ChatGPT");
+                        self.prompt = Some(Prompt::Models(Box::new(models)));
+                        self.apply_effect(effect);
+                    } else {
+                        self.prompt = Some(Prompt::Models(Box::new(models)));
+                        self.host.send(Command::ListModels);
+                    }
                 }
             }
             Effect::OpenModels => {
@@ -5623,6 +5643,11 @@ impl App {
         {
             panel.set_policy(self.permission_policy.as_ref());
             self.open_prompt(Prompt::Approvals(panel));
+        }
+        if self.prompt.is_none() && std::mem::take(&mut self.remote_login_return) {
+            self.open_prompt(Prompt::RemoteAccess(Box::new(
+                super::remote_access::RemoteAccess::account_details(self.home.clone()),
+            )));
         }
         if self.prompt.is_none()
             && let Some(setting) = self.settings_return.take()

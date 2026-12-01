@@ -1,5 +1,34 @@
 pub fn lookup(english: &str) -> Option<&'static str> {
     Some(match english {
+        "Done" => "完了",
+        "Account sharing changed." => "アカウントの共有状態が変わりました。",
+        "Dim account remote access" => "Dim アカウントのリモートアクセス",
+        "Add device" => "デバイスを追加",
+        "Authorized devices" => "許可済みデバイス",
+        "Allow connections" => "接続を許可",
+        "Revoke all local pairings" => "ローカルのペアリングをすべて解除",
+        "Disconnect LAN and Tailscale terminals and require pairing again?" => {
+            "LAN と Tailscale の端末を切断して再ペアリングを求めますか？"
+        }
+        "Account sharing is unavailable in this build." => {
+            "このビルドではアカウント共有を利用できません。"
+        }
+        "Authorize and enable" => "許可して有効化",
+        "Enable a connection method first." => "先に接続方法を有効にしてください。",
+        "No authorized devices" => "許可済みデバイスはありません",
+        "Revoke access" => "許可を取り消す",
+        "Device authorization" => "デバイスの許可",
+        "Revoke access?" => "許可を取り消しますか？",
+        "Show QR code" => "QR コードを表示",
+        "Account invitation" => "アカウントの招待",
+        "Generate a new code" => "コードを再生成",
+        "Device authorized" => "デバイスを許可しました",
+        "Enlarge the terminal to show the QR code." => {
+            "QR コードを表示するには端末を広げてください。"
+        }
+        "Space toggle · Enter open · Esc back" => "Space 切替 · Enter 詳細 · Esc 戻る",
+        "↑↓ move · Enter select · Esc back" => "↑↓ 移動 · Enter 選択 · Esc 戻る",
+        "Sharing helper stopped." => "共有プロセスが停止しました。",
         "Your Dim plan has expired; Dim-hosted models are unavailable" => {
             "Dim プランの有効期限が切れたため、Dim がホストするモデルは利用できません。"
         }
@@ -8,9 +37,42 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Reconnect {name}" => "{name} に再接続",
         "Resume this view" => "この画面に戻る",
         "Current" => "現在",
+        "Ctrl+X forget pairing" => "Ctrl+X ペアリングを削除",
+        "Forget the saved pairing for {name}?" => "{name} との保存済みのペアリングを削除しますか？",
         "Remembered" => "保存済み",
-        "Token required" => "トークンが必要",
+        "Pairing required" => "ペアリングが必要",
+        "New pairing code" => "新しいペアリングコード",
+        "Pairing code" => "ペアリングコード",
+        "Revoke all pairings" => "すべてのペアリングを解除",
+        "Disconnect all shared terminals and require pairing again?" => {
+            "すべての共有端末を切断し、再ペアリングを要求しますか？"
+        }
+        "Valid for five minutes and one computer." => {
+            "5 分間有効で、1 台のコンピューターに使用できます。"
+        }
+        "Pairing code expired." => "ペアリングコードの有効期限が切れました。",
+        "Enter the pairing code shown on the other computer" => {
+            "もう一方のコンピューターに表示されたペアリングコードを入力してください"
+        }
+        "Pairing code is invalid or expired. Generate a new code on the other computer." => {
+            "コードが無効か期限切れです。もう一方のコンピューターで新しいコードを発行してください。"
+        }
+        "Pairing was reset. Generate a new code on the other computer." => {
+            "ペアリングがリセットされました。もう一方のコンピューターで新しいコードを発行してください。"
+        }
         "Add by address…" => "アドレスで追加…",
+        "Connection method" => "接続方式",
+        "Backend" => "バックエンド",
+        "Allowed node or tag" => "許可するノードまたはタグ",
+        "Backend (system or node hostname)" => "バックエンド（system またはノードのホスト名）",
+        "Pairing" => "ペアリング",
+        "Terminal" => "端末",
+        "Ready" => "利用可能",
+        "Starting…" => "起動中…",
+        "Tailscale is not running" => "Tailscale が停止しています",
+        "Sign in to Tailscale" => "Tailscale にログインしてください",
+        "Tailscale node key expired" => "Tailscale のノードキーの有効期限が切れました",
+        "Choose an allowed node or tag" => "許可するノードまたはタグを選択してください",
         "LAN or Tailscale" => "LAN または Tailscale",
         "Connecting…" => "接続中…",
         "New session…" => "新しいセッション…",
@@ -30,12 +92,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Remote access" => "リモートアクセス",
         "Allow connections to this computer" => "このコンピューターへの接続を許可",
         "Computer name" => "コンピューター名",
-        "Sharing token" => "共有トークン",
         "Addresses" => "アドレス",
-        "Reset sharing token" => "共有トークンをリセット",
-        "Disconnect all shared terminals and issue a new token?" => {
-            "すべてのリモート端末を切断し、新しいトークンを発行しますか？"
-        }
         "y confirm · Esc cancel" => "y 確定 · Esc キャンセル",
         "Enter save · Esc cancel" => "Enter 保存 · Esc キャンセル",
         "Loading…" => "読み込み中…",

@@ -400,7 +400,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.windows == 'true' || needs.changes.outputs.windows_native == 'true' || needs.changes.outputs.sharing == 'true'
     runs-on: [self-hosted, windows, x64]
-    timeout-minutes: 15
+    timeout-minutes: ${{ needs.changes.outputs.sharing == 'true' && 30 || 15 }}
     env:
       CARGO_INCREMENTAL: "0"
       CARGO_TARGET_DIR: ${{ github.workspace }}/../.dim-windows-cli-target
@@ -543,6 +543,10 @@ jobs:
         with:
           go-version-file: runtime/native-sharing/go.mod
           cache: false
+      - name: Verify concurrent pairing code redemption on Windows
+        if: needs.changes.outputs.sharing == 'true'
+        working-directory: runtime/native-sharing
+        run: go test -mod=readonly -run '^TestPairingCodesExpireAndCanBeRedeemedOnceAcrossConnections$' .
       - name: Verify shared daemon shutdown from the Windows CLI
         if: needs.changes.outputs.sharing == 'true'
         shell: powershell
@@ -1090,6 +1094,8 @@ jobs:
           node scripts/build-sharing.mjs "$bin"
           cargo build --locked -p dim-app-server --example sharing-shutdown-fixture
           DIM_SHARING_TEST_CLI="$bin/dimcode" node --test scripts/native-sharing-flow.mjs
+          (cd runtime/native-sharing && DIM_SHARING_TEST_CLI="$bin/dimcode" go test -mod=readonly -race -tags rcpintegration -run 'Test(PackagedRCP|AccountDeviceLifecycle)$' -count=1 .)
+          (cd runtime/native-sharing && DIM_SHARING_TEST_CLI="$bin/dimcode" go test -mod=readonly -tags tailnetintegration -run "^TestPackagedTailnet$" -count=1 .)
   macos-native:
     needs: changes
     if: (github.event_name == 'pull_request' && needs.changes.outputs.rust == 'true') || needs.changes.outputs.macos_scripts == 'true'

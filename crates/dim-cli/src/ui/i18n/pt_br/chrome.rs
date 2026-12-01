@@ -1,5 +1,34 @@
 pub fn lookup(english: &str) -> Option<&'static str> {
     Some(match english {
+        "Done" => "Concluir",
+        "Account sharing changed." => "O compartilhamento da conta mudou.",
+        "Dim account remote access" => "Acesso remoto pela conta Dim",
+        "Add device" => "Adicionar dispositivo",
+        "Authorized devices" => "Dispositivos autorizados",
+        "Allow connections" => "Permitir conexões",
+        "Revoke all local pairings" => "Revogar todos os pareamentos locais",
+        "Disconnect LAN and Tailscale terminals and require pairing again?" => {
+            "Desconectar os terminais LAN e Tailscale e exigir novo pareamento?"
+        }
+        "Account sharing is unavailable in this build." => {
+            "O acesso pela conta está indisponível nesta versão."
+        }
+        "Authorize and enable" => "Autorizar e ativar",
+        "Enable a connection method first." => "Ative primeiro um método de conexão.",
+        "No authorized devices" => "Nenhum dispositivo autorizado",
+        "Revoke access" => "Revogar acesso",
+        "Device authorization" => "Autorização do dispositivo",
+        "Revoke access?" => "Revogar acesso?",
+        "Show QR code" => "Mostrar código QR",
+        "Account invitation" => "Convite da conta",
+        "Generate a new code" => "Gerar novo código",
+        "Device authorized" => "Dispositivo autorizado",
+        "Enlarge the terminal to show the QR code." => {
+            "Amplie o terminal para mostrar o código QR."
+        }
+        "Space toggle · Enter open · Esc back" => "Espaço alternar · Enter abrir · Esc voltar",
+        "↑↓ move · Enter select · Esc back" => "↑↓ mover · Enter selecionar · Esc voltar",
+        "Sharing helper stopped." => "O processo de compartilhamento parou.",
         "Your Dim plan has expired; Dim-hosted models are unavailable" => {
             "Seu plano Dim expirou. Os modelos hospedados pela Dim estão indisponíveis."
         }
@@ -8,9 +37,42 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Reconnect {name}" => "Reconectar a {name}",
         "Resume this view" => "Retomar esta tela",
         "Current" => "Atual",
+        "Ctrl+X forget pairing" => "Ctrl+X esquecer pareamento",
+        "Forget the saved pairing for {name}?" => "Esquecer o pareamento salvo com {name}?",
         "Remembered" => "Salvo",
-        "Token required" => "Token necessário",
+        "Pairing required" => "Pareamento necessário",
+        "New pairing code" => "Novo código de pareamento",
+        "Pairing code" => "Código de pareamento",
+        "Revoke all pairings" => "Revogar todos os pareamentos",
+        "Disconnect all shared terminals and require pairing again?" => {
+            "Desconectar todos os terminais compartilhados e exigir novo pareamento?"
+        }
+        "Valid for five minutes and one computer." => {
+            "Válido por cinco minutos para um computador."
+        }
+        "Pairing code expired." => "O código de pareamento expirou.",
+        "Enter the pairing code shown on the other computer" => {
+            "Digite o código de pareamento exibido no outro computador"
+        }
+        "Pairing code is invalid or expired. Generate a new code on the other computer." => {
+            "O código é inválido ou expirou. Gere um novo código no outro computador."
+        }
+        "Pairing was reset. Generate a new code on the other computer." => {
+            "O pareamento foi redefinido. Gere um novo código no outro computador."
+        }
         "Add by address…" => "Adicionar por endereço…",
+        "Connection method" => "Método de conexão",
+        "Backend" => "Backend",
+        "Allowed node or tag" => "Nó ou tag permitidos",
+        "Backend (system or node hostname)" => "Backend (system ou nome do host do nó)",
+        "Pairing" => "Pareamento",
+        "Terminal" => "Terminal",
+        "Ready" => "Disponível",
+        "Starting…" => "Iniciando…",
+        "Tailscale is not running" => "O Tailscale não está em execução",
+        "Sign in to Tailscale" => "Entre no Tailscale",
+        "Tailscale node key expired" => "A chave do nó do Tailscale expirou",
+        "Choose an allowed node or tag" => "Escolha um nó ou uma tag permitidos",
         "LAN or Tailscale" => "LAN ou Tailscale",
         "Connecting…" => "Conectando…",
         "New session…" => "Nova sessão…",
@@ -30,12 +92,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Remote access" => "Acesso remoto",
         "Allow connections to this computer" => "Permitir conexões com este computador",
         "Computer name" => "Nome do computador",
-        "Sharing token" => "Token de compartilhamento",
         "Addresses" => "Endereços",
-        "Reset sharing token" => "Redefinir o token de compartilhamento",
-        "Disconnect all shared terminals and issue a new token?" => {
-            "Desconectar todos os terminais remotos e gerar um novo token?"
-        }
         "y confirm · Esc cancel" => "y confirmar · Esc cancelar",
         "Enter save · Esc cancel" => "Enter salvar · Esc cancelar",
         "Loading…" => "Carregando…",

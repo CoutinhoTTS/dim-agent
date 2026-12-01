@@ -1,5 +1,32 @@
 pub fn lookup(english: &str) -> Option<&'static str> {
     Some(match english {
+        "Done" => "완료",
+        "Account sharing changed." => "계정 공유 상태가 변경되었습니다.",
+        "Dim account remote access" => "Dim 계정 원격 액세스",
+        "Add device" => "기기 추가",
+        "Authorized devices" => "승인된 기기",
+        "Allow connections" => "연결 허용",
+        "Revoke all local pairings" => "모든 로컬 페어링 해제",
+        "Disconnect LAN and Tailscale terminals and require pairing again?" => {
+            "LAN 및 Tailscale 터미널 연결을 끊고 다시 페어링할까요?"
+        }
+        "Account sharing is unavailable in this build." => {
+            "이 빌드에서는 계정 공유를 사용할 수 없습니다."
+        }
+        "Authorize and enable" => "승인하고 켜기",
+        "Enable a connection method first." => "먼저 연결 방식을 켜세요.",
+        "No authorized devices" => "승인된 기기 없음",
+        "Revoke access" => "접근 권한 취소",
+        "Device authorization" => "기기 승인",
+        "Revoke access?" => "접근 권한을 취소할까요?",
+        "Show QR code" => "QR 코드 표시",
+        "Account invitation" => "계정 초대",
+        "Generate a new code" => "새 코드 생성",
+        "Device authorized" => "기기 승인됨",
+        "Enlarge the terminal to show the QR code." => "QR 코드를 보려면 터미널을 확대하세요.",
+        "Space toggle · Enter open · Esc back" => "Space 전환 · Enter 열기 · Esc 뒤로",
+        "↑↓ move · Enter select · Esc back" => "↑↓ 이동 · Enter 선택 · Esc 뒤로",
+        "Sharing helper stopped." => "공유 프로세스가 중지되었습니다.",
         "Your Dim plan has expired; Dim-hosted models are unavailable" => {
             "Dim 요금제가 만료되어 Dim에서 호스팅하는 모델을 사용할 수 없습니다."
         }
@@ -8,9 +35,42 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Reconnect {name}" => "{name}에 다시 연결",
         "Resume this view" => "이 화면 복원",
         "Current" => "현재",
+        "Ctrl+X forget pairing" => "Ctrl+X 페어링 삭제",
+        "Forget the saved pairing for {name}?" => "{name}의 저장된 페어링을 삭제할까요?",
         "Remembered" => "저장됨",
-        "Token required" => "토큰 필요",
+        "Pairing required" => "페어링 필요",
+        "New pairing code" => "새 페어링 코드",
+        "Pairing code" => "페어링 코드",
+        "Revoke all pairings" => "모든 페어링 해제",
+        "Disconnect all shared terminals and require pairing again?" => {
+            "공유 터미널을 모두 연결 해제하고 다시 페어링할까요?"
+        }
+        "Valid for five minutes and one computer." => {
+            "5분 동안 컴퓨터 한 대에서 사용할 수 있습니다."
+        }
+        "Pairing code expired." => "페어링 코드가 만료되었습니다.",
+        "Enter the pairing code shown on the other computer" => {
+            "다른 컴퓨터에 표시된 페어링 코드를 입력하세요"
+        }
+        "Pairing code is invalid or expired. Generate a new code on the other computer." => {
+            "코드가 잘못되었거나 만료되었습니다. 다른 컴퓨터에서 새 코드를 발급하세요."
+        }
+        "Pairing was reset. Generate a new code on the other computer." => {
+            "페어링이 초기화되었습니다. 다른 컴퓨터에서 새 코드를 발급하세요."
+        }
         "Add by address…" => "주소로 추가…",
+        "Connection method" => "연결 방식",
+        "Backend" => "백엔드",
+        "Allowed node or tag" => "허용할 노드 또는 태그",
+        "Backend (system or node hostname)" => "백엔드(system 또는 노드 호스트 이름)",
+        "Pairing" => "페어링",
+        "Terminal" => "터미널",
+        "Ready" => "사용 가능",
+        "Starting…" => "시작 중…",
+        "Tailscale is not running" => "Tailscale이 실행 중이지 않습니다",
+        "Sign in to Tailscale" => "Tailscale에 로그인하세요",
+        "Tailscale node key expired" => "Tailscale 노드 키가 만료되었습니다",
+        "Choose an allowed node or tag" => "허용할 노드 또는 태그를 선택하세요",
         "LAN or Tailscale" => "LAN 또는 Tailscale",
         "Connecting…" => "연결 중…",
         "New session…" => "새 세션…",
@@ -30,12 +90,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Remote access" => "원격 접근",
         "Allow connections to this computer" => "이 컴퓨터에 연결 허용",
         "Computer name" => "컴퓨터 이름",
-        "Sharing token" => "공유 토큰",
         "Addresses" => "주소",
-        "Reset sharing token" => "공유 토큰 재설정",
-        "Disconnect all shared terminals and issue a new token?" => {
-            "모든 원격 터미널의 연결을 끊고 새 토큰을 발급할까요?"
-        }
         "y confirm · Esc cancel" => "y 확인 · Esc 취소",
         "Enter save · Esc cancel" => "Enter 저장 · Esc 취소",
         "Loading…" => "불러오는 중…",
