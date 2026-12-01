@@ -28,12 +28,15 @@ type embeddedNode struct {
 	Hostname string `json:"hostname"`
 	StateDir string `json:"stateDir"`
 }
+
 type tailnetLink struct {
-	Dial      string        `json:"dial,omitempty"`
-	Listen    string        `json:"listen,omitempty"`
-	AllowPeer string        `json:"allowPeer,omitempty"`
-	AllowTag  string        `json:"allowTag,omitempty"`
-	Node      *embeddedNode `json:"tsnet,omitempty"`
+	ConnectionPolicy string        `json:"connectionPolicy,omitempty"`
+	ReadinessService string        `json:"readinessService,omitempty"`
+	Dial             string        `json:"dial,omitempty"`
+	Listen           string        `json:"listen,omitempty"`
+	AllowPeer        string        `json:"allowPeer,omitempty"`
+	AllowTag         string        `json:"allowTag,omitempty"`
+	Node             *embeddedNode `json:"tsnet,omitempty"`
 }
 
 func (cfg tailnetSettings) validate() error {
@@ -77,7 +80,7 @@ func tailnetReady(st *ipnstate.Status) error {
 var errTailnetAllow = errors.New("choose an allowed tailnet node or tag")
 
 func (cfg tailnetSettings) listener(ctx context.Context, dir string) (tailnetLink, string, error) {
-	link := tailnetLink{Listen: ":" + tailnetPort}
+	link := tailnetLink{Listen: ":" + tailnetPort, ConnectionPolicy: "independent", ReadinessService: "tailnetReadiness"}
 	name := cfg.Node
 	if cfg.Node != "" {
 		link.Node = &embeddedNode{cfg.Node, filepath.Join(dir, "tsnet", "listen")}
@@ -108,7 +111,7 @@ func mountTailnet(ctx, startup context.Context, dir string, link tailnetLink, cf
 	isolate := map[string]string{"rutis/sessions": "dim-tailnet"}
 	rows := []linkRow{{ID: "terminal", Name: "go:dim-tailnet-sessions", Config: cfg, Isolate: isolate},
 		{ID: "tailscale", Name: "go:link-tailscale", Config: link, Isolate: isolate}}
-	return mountLink(ctx, startup, dir, "tailnet", rows, link.Listen != "")
+	return mountLink(ctx, startup, dir, "tailnet", rows, link.Listen != "", link.ReadinessService)
 }
 
 func leaseTailnetNode(ctx context.Context, dir, name string) (*embeddedNode, *flock.Flock, error) {
@@ -272,8 +275,12 @@ func serveTailnet(ctx context.Context, settingsDir, runtimeDir, endpoint string,
 			}
 		} else {
 			boundAddress = link.Listen
-			status.State = "ready"
-			status.Routes = []string{name}
+			snapshot := listener.readiness.Load()
+			status.State = snapshot.State
+			status.Error = snapshot.Reason
+			if snapshot.State == "ready" {
+				status.Routes = []string{name}
+			}
 		}
 		if listener != nil {
 			exited = listener.done

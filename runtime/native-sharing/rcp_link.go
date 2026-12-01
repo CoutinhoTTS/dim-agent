@@ -86,7 +86,7 @@ func mountRCP(ctx, startup context.Context, dir string, cfg rcpTerminalConfig) (
 		{ID: "link", Name: "go:link-rcp", Isolate: isolate, Inject: []string{"rutis/sessions", "accountCredentials"}, Config: rcpLinkConfig{"device", 256 << 10, "accountCredentials", "accountLink"}},
 		{ID: "monitor", Name: "go:dim-rcp-monitor", Isolate: isolate, Config: rcpMonitorConfig{cfg.Role == "daemon"}},
 	}
-	return mountLink(ctx, startup, dir, "rcp", rows, true)
+	return mountLink(ctx, startup, dir, "rcp", rows, true, "")
 }
 
 type accountPeer struct {

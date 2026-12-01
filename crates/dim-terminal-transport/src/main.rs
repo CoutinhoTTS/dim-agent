@@ -149,7 +149,7 @@ async fn run() -> Result<(), Error> {
 async fn run_rows(
     path: &std::path::Path,
     mode: &std::ffi::OsStr,
-    services: impl Iterator<Item = std::ffi::OsString>,
+    mut services: impl Iterator<Item = std::ffi::OsString>,
 ) -> Result<(), Error> {
     use rutis_host::{config::HostConfig, host::Host};
     let config = HostConfig::read(path)?;
@@ -177,17 +177,23 @@ async fn run_rows(
             };
             println!("{}", serde_json::to_string(&status)?);
             ready?;
-            if mode == "tailnet" {
-                rutis_bridge::session::call_service::<()>(
-                    &host.root(),
-                    "tailnetSession",
-                    "wait",
-                    (),
-                )
-                .await?;
+            let session = if mode == "tailnet" {
+                "tailnetSession"
             } else {
-                rutis_bridge::session::call_service::<()>(&host.root(), "rcpDevice", "wait", ())
-                    .await?;
+                "rcpDevice"
+            };
+            let root = host.root();
+            let ended = rutis_bridge::session::call_service::<()>(&root, session, "wait", ());
+            if mode == "tailnet"
+                && let Some(name) = services.next()
+            {
+                let name = name.to_str().ok_or("invalid readiness service")?;
+                tokio::select! {
+                    result = ended => result?,
+                    result = report_tailnet_readiness(&host, name) => result?,
+                }
+            } else {
+                ended.await?;
             }
         } else if mode == "announce" {
             std::future::pending::<()>().await;
@@ -260,6 +266,26 @@ async fn wait_for_rows(host: &rutis_host::host::Host) -> Result<(), Error> {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     Ok(())
+}
+
+async fn report_tailnet_readiness(host: &rutis_host::host::Host, name: &str) -> Result<(), Error> {
+    #[derive(serde::Deserialize, serde::Serialize)]
+    struct Readiness {
+        state: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    }
+    let root = host.root();
+    loop {
+        let status: Readiness = rutis_bridge::session::call_service(&root, name, "status", ())
+            .await
+            .unwrap_or_else(|_| Readiness {
+                state: "unknown".into(),
+                reason: Some("status-unavailable".into()),
+            });
+        println!("{}", serde_json::to_string(&status)?);
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+    }
 }
 
 async fn report_link(host: &rutis_host::host::Host) -> Result<(), Error> {

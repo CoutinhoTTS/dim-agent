@@ -319,13 +319,14 @@ test('a remembered shared link carries independent native streams, large frames 
     const pairingCode = await issue();
     const stage = await mkdtemp(path.join(temp, 'handoff-'));
     const saved = await readFile(knownFile, 'utf8');
+    let completed;
     const pending = run(['--home', path.join(a, 'rust'), 'connect', address, '--pair', '--', 'mcp', 'list'],
-      pairingCode + '\n', heldHelper, {DIM_TEST_STAGE: stage, DIM_TEST_TRANSPORT: path.join(path.dirname(helper), 'dim-terminal-transport')});
-    for (let i = 0; i < 100; i++) {
-      if ((await readdir(stage)).includes('dialing')) break;
+      pairingCode + '\n', heldHelper, {DIM_TEST_STAGE: stage, DIM_TEST_TRANSPORT: path.join(path.dirname(helper), 'dim-terminal-transport')})
+      .then(result => (completed = result));
+    while (!(await readdir(stage)).includes('dialing')) {
+      assert.ok(!completed, completed?.err || 'connection ended before the business dial');
       await delay(50);
     }
-    assert.ok((await readdir(stage)).includes('dialing'), 'registration completed before the business dial was held');
     return async reason => {
       if (reason === 'offline') await writeFile(path.join(stage, 'drop'), '');
       await writeFile(path.join(stage, 'resume'), '');
@@ -623,7 +624,7 @@ test('daemon stop reports the same cleanup result through direct and shared conn
 });
 
 test('paired LAN and tailnet routes reconnect to the same native server', {
-  skip: !process.env.DIM_TEST_TAILNET, timeout: 120_000,
+  skip: !process.env.DIM_TEST_TAILNET, timeout: 180_000,
 }, async t => {
   const {temp, a, b, env, start, run} = await environment(t);
   const busy = createServer();
@@ -694,6 +695,7 @@ test('paired LAN and tailnet routes reconnect to the same native server', {
     const ready = JSON.parse(value);
     assert.equal(ready.identity, pin);
     assert.equal(ready.link, kind);
+    if (addr.startsWith('tailscale://')) assert.equal(ready.address, addr);
     const client = await rpc(ready.endpoint);
     try {
       return await use(client);
@@ -746,8 +748,72 @@ test('paired LAN and tailnet routes reconnect to the same native server', {
   const store = JSON.parse(await readFile(path.join(a, 'rust', 'sharing', 'devices.json')));
   assert.deepEqual(Object.keys(store.devices), [pin]);
   assert.equal(store.devices[pin].preferred, 'tailscale');
-  await tunnel(name, 'tailscale', async client =>
-    assert.equal((await client.call('session.attach', {sessionId})).result.sessionId, sessionId));
+  await tunnel(name, 'tailscale', async client => {
+    const off = await share(b, 'method', 'lan', 'off');
+    assert.deepEqual(off.types.map(row => row.id), ['tailscale']);
+    assert.equal((await client.call('session.attach', {sessionId})).result.sessionId, sessionId);
+    await share(b, 'method', 'lan', 'on');
+  });
+  await tunnel(address, 'lan', async client => {
+    const off = await share(b, 'method', 'tailscale', 'off');
+    assert.deepEqual(off.types.map(row => row.id), ['lan']);
+    assert.equal((await client.call('session.attach', {sessionId})).result.sessionId, sessionId);
+    await share(b, 'method', 'tailscale', 'on');
+  });
+
+  await t.test('same-node handoff and live listener readiness', {
+    skip: !process.env.DIM_TEST_TAILNET_CONTROL,
+  }, async () => {
+    const guest = path.join(temp, 'guest');
+    await share(guest, 'tailscale', 'backend', 'guest');
+    const via = process.env.DIM_TEST_TAILNET_HANDOFF;
+    async function changeTailnet(action) {
+      const response = await fetch(process.env.DIM_TEST_TAILNET_CONTROL + '/' + action, {method: 'POST'});
+      assert.equal(response.status, 204);
+    }
+    const claim = () => run(['--home', guest, 'share', 'connect', via, '--', 'mcp', 'list'], wrongCode + '\n');
+    const forgotten = await run(['--home', a, 'share', 'forget', name]);
+    assert.equal(forgotten.code, 0, forgotten.err);
+    await share(b, 'tailscale', 'allow', 'handoff');
+    const viaCode = await share(b, 'pair-code');
+    const viaPair = await connect(via, viaCode.code + '\n');
+    assert.equal(viaPair.code, 0, viaPair.err);
+    for (const allow of ['handoff', 'tag:dim-handoff']) {
+      await share(b, 'tailscale', 'allow', allow);
+      await tunnel(via, 'tailscale', async first => {
+        await changeTailnet('cancel-candidate');
+        const cancelled = await claim();
+        assert.notEqual(cancelled.code, 0);
+        assert.doesNotMatch(cancelled.err, /invalid or expired/i);
+        assert.equal((await first.call('session.attach', {sessionId})).result.sessionId, sessionId);
+        const refused = await claim();
+        assert.notEqual(refused.code, 0);
+        assert.match(refused.err, /invalid or expired/i);
+        assert.equal((await first.call('session.attach', {sessionId})).result.sessionId, sessionId);
+        await tunnel(via, 'tailscale', async second =>
+          assert.equal((await second.call('session.attach', {sessionId})).result.sessionId, sessionId));
+        assert.equal((await first.call('session.attach', {sessionId})).result.sessionId, sessionId);
+      });
+    }
+    for (const [op, state] of [['expire', 'unavailable'], ['renew', 'ready']]) {
+      await changeTailnet(op);
+      const deadline = Date.now() + 35_000;
+      for (;;) {
+        const link = (await share(b, 'status')).types.find(row => row.id === 'tailscale');
+        if (link?.state === state) {
+          if (op === 'expire') {
+            assert.equal(link.error, 'node-key-expired');
+            assert.deepEqual(link.routes, []);
+          } else {
+            assert.ok(link.routes.length);
+          }
+          break;
+        }
+        assert.ok(Date.now() < deadline, JSON.stringify(link));
+        await delay(200);
+      }
+    }
+  });
 });
 
 test('the negotiated RCP limit carries a larger native request and reply over a relay', {

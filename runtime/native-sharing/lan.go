@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/arcships/rutis-network/link/tcp"
@@ -47,18 +48,24 @@ type linkRow struct {
 	Inject  []string          `json:"inject,omitempty"`
 }
 type linkHost struct {
-	endpoint string
-	dir      string
-	bound    string
-	stop     context.CancelFunc
-	done     chan struct{}
-	err      error
+	readiness atomic.Pointer[listenerReadiness]
+	endpoint  string
+	dir       string
+	bound     string
+	stop      context.CancelFunc
+	done      chan struct{}
+	err       error
 }
 
 func (h *linkHost) close() {
 	h.stop()
 	<-h.done
 	os.RemoveAll(h.dir)
+}
+
+type listenerReadiness struct {
+	State  string `json:"state"`
+	Reason string `json:"reason,omitempty"`
 }
 
 type rowStatus struct {
@@ -161,10 +168,10 @@ func mountLAN(ctx, startup context.Context, dir, name, provider string, link lin
 		isolate[link.CredentialService] = "dim-terminal"
 		rows[1].Inject = []string{"rutis/sessions", link.CredentialService}
 	}
-	return mountLink(ctx, startup, dir, "link", rows, name == "go:link-tcp-listen")
+	return mountLink(ctx, startup, dir, "link", rows, name == "go:link-tcp-listen", "")
 }
 
-func mountLink(ctx, startup context.Context, dir, mode string, rows []linkRow, listening bool) (*linkHost, error) {
+func mountLink(ctx, startup context.Context, dir, mode string, rows []linkRow, listening bool, readinessService string) (*linkHost, error) {
 	tmp, err := os.MkdirTemp(dir, ".link-")
 	if err != nil {
 		return nil, err
@@ -180,7 +187,11 @@ func mountLink(ctx, startup context.Context, dir, mode string, rows []linkRow, l
 		return nil, err
 	}
 	run, stop := context.WithCancel(ctx)
-	cmd := exec.CommandContext(run, sibling("dim-terminal-transport"), mode, file)
+	args := []string{mode, file}
+	if readinessService != "" {
+		args = append(args, readinessService)
+	}
+	cmd := exec.CommandContext(run, sibling("dim-terminal-transport"), args...)
 	cmd.Dir = tmp
 	if listening {
 		cmd.Stderr = os.Stderr
@@ -205,8 +216,27 @@ func mountLink(ctx, startup context.Context, dir, mode string, rows []linkRow, l
 	ready := make(chan rowStatus, 1)
 	go func() {
 		var state rowStatus
-		decodeErr := json.NewDecoder(output).Decode(&state)
+		decoder := json.NewDecoder(output)
+		decodeErr := decoder.Decode(&state)
+		watch := readinessService != "" && state.Phase == "mounted"
+		readReadiness := func() error {
+			var snapshot listenerReadiness
+			if err := decoder.Decode(&snapshot); err != nil {
+				return err
+			}
+			h.readiness.Store(&snapshot)
+			return nil
+		}
+		if watch {
+			decodeErr = readReadiness()
+		}
+		if decodeErr != nil {
+			state.Phase = "failed"
+		}
 		ready <- state
+		for watch && decodeErr == nil {
+			decodeErr = readReadiness()
+		}
 		h.err = errors.Join(decodeErr, cmd.Wait())
 		close(h.done)
 	}()
