@@ -701,9 +701,10 @@ impl CollaborationSession {
             return Err(RpcError::invalid("Approval identity must not be empty"));
         }
         // The one classification every caller of a named line reads.
-        if dim_agent_runtime::line_selection(&self.scope, &p.branch_id)
-            != dim_agent_runtime::LineSelection::Live
-        {
+        if !matches!(
+            dim_agent_runtime::line_selection(&self.scope, &p.branch_id),
+            dim_agent_runtime::LineSelection::Live
+        ) {
             return Ok(MemberApprovalDetail::Ended);
         }
         let pending: Vec<ApprovalRequestData> = match self

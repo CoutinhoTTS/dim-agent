@@ -518,7 +518,7 @@ ShellInput 用 Rust 实现，为 dim-agent-capabilities 的 `shell_input` 模块
 | 命令构造 | `HostPlatform::spawn(SpawnRequest, cancelled)` 从 `command` 与 `cwd` 构造命令、自行读取当前 shell，返回 `SpawnReply { taskId, outputPath }` 或 `HostPlatformError`（`shell_unavailable`、`spawn_failed`）。准备完成后、写记录和 fork 前检查 `cancelled`；close 与 launch 由 ShellInput 的 launch gate 定序 |
 | 进程 | host 持有任务：`wait` 给出终态与有界预览，`output` 给出游标之后的分页文本，`tail` 给出有界尾部，`kill` 停止任务 |
 | 运行任务 | ShellInput 自己的 `TaskTracker`，与 `SessionMethods` 跟踪的调用分开；每个任务持有 host task id，观察 `ctx.cancelled()` 和 `SessionLifecycle::closing()`；`ctx.effect` 登记等待该跟踪器的卸载清理函数。调用的取消令牌、本代的取消令牌和 Session 阶段在第二次准入时于登记表锁内读取，卸载清理函数在同一把锁内关闭跟踪器。`SessionLifecycle::take_hold()` 返回的 `SessionHold` 也在那里取得，保存在运行的登记项中，任务在运行的最后一个事实之后清除该登记项 |
-| 记录的输入（A.3） | `TimelineTree::line(branch_id)?.input(..)` |
+| 记录的输入（A.3） | `timelineContext.input(..)` |
 | 进程日志 | `tracing` span `shell.run`，带 `session_id`、`branch_id` 与 `run_id`，运行结束时记录 `outcome` |
 
 ```rust

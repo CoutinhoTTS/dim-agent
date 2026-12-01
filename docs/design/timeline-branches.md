@@ -1,6 +1,6 @@
 # Timeline branches
 
-The [target Session tree binding](contracts/runtime-owner-operations.md) replaces the retired `timelineTree` calls with `timelineTree` operations: a line's own input is `timelineContext.input`, the directory is `directory()`/`line()`, and history is `read()`/`pageEnd()`. The catalog entry and consumer injections change together. Operations named below are the ones the generated declarations carry.
+The [target Session tree binding](contracts/runtime-owner-operations.md) replaces the retired `treeCommands` calls with `timelineTree` operations: a line's own input is `timelineContext.input`, the directory is `directory()`/`line()`, and history is `read()`/`pageEnd()`. The catalog entry and consumer injections change together. Operations named below are the ones the generated declarations carry.
 
 Status: Accepted ([#427](https://github.com/arcships/dim/issues/427)). This document holds both the requirements and the design: §1–§3 answer #427's questions, and §4 onward is the design. Scope: the TimelineTree plugin (TimelineTree, TreeTimeline, BranchTool, plus a new branch part for BranchLine), one App Server built-in method, one core event, one `BranchSource` kind, the CLI TUI, the Web workspace, and a rewrite of [design rules §2](../architecture/rust-agent/principles.md#2-作用域的含义). Language: Rust. Chinese: [中文](../zh/design/timeline-branches.md).
 

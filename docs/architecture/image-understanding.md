@@ -26,7 +26,7 @@ the format rule of the route that serves the target now. The tool is risk
 | `S:GuideEntries` | Explain image routing and references through the input guide. |
 
 These are the existing owners' faces, not new services. The tool consumes only
-`timelineTree.query` with published chain scope, `sessionFiles.read`,
+`timelineTree.read` with published chain scope, `sessionFiles.read`,
 `modalityTargets.resolve`, `auxiliaryModel.complete`, `modelSelectionHost.resolve`
 and the registration routes of ToolRegistry and GuideEntries. See their owner
 contracts rather than a separate image-specific model or storage interface. A

@@ -460,7 +460,7 @@ InputQueue 仍是拥有决定的分支 Capability；InputMethods 仍是 Session 
 | `input` | 线数据面的 `timelineContext.input(InputMessageData)`，返回 `InputWrite { event, written }`（线已持有该标识时返回已提交的输入，`written: false`）；key 为 `InputBlock::Raw { key: Some(name), retire }` |
 | `lookup` | `timelineContext.lookup(submission_id)`，与 `session.input_lookup` 共用：读线的提交标识索引，等待找到的输入发布 |
 | `history` | `RoutedSession::line(branch).sequence()`，低于 `at_least` 时以 `future_sequence` 失败，然后 `AgentIndex::history_page(id, branch, after, limit, through)` |
-| `withdraw` | `Session::service::<InputQueue>(branch)` 后调用 `InputQueue::withdraw(InputWithdrawData { input_id, reason, steer: None }) -> Result<Withdrawal, AgentError>`。数据面只允许普通撤回，返回 `Deleted { sequence }` 或 `NotHeld`。`InputMethods` 为已检查的 Steer 候选调用仅限 Rust 的 `withdraw_checked`，保留提交事件并确认发布后才返回回执（A.4）。 |
+| `withdraw` | `Session::service::<InputQueue>(branch)` 后调用 `InputQueue::withdraw(InputWithdrawData { input_id, reason, steer }) -> Result<WithdrawalOutcome, AgentError>`，返回 `Deleted { sequence }` 或 `NotHeld`，以及它写入的 replacement 和检查的 warnings。带 Steer 时 owner 经 `submitChecksFace.check` 先跑 Session 的提交检查，被拒答 `input_blocked`。`InputMethods` 保留提交事件并确认发布后才返回回执（A.4）。 |
 | `pending` | 在持有者的线句柄上捕获 `line.publication().sequence()`，通过 `line.dispatch_watch()` 等待分发达到该序号并观察发布关闭，再调用该线的 `InputQueue` 和 `InputQueue::pending(input_id) -> bool`：该分支自己的队列回答 §2 的规则；它不持有的 id 为 `false` |
 | `stop`、`idle` | 线数据面的 `timelineContext.stop(reason)`、`timelineContext.idle()` |
 | `delete` | `AgentIndex::delete(id)`（S5c，crate 内部使用）：准入闸门、关闭、`SessionStore::delete_session`、遗忘 |

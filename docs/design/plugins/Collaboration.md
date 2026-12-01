@@ -1,6 +1,6 @@
 # Collaboration
 
-The [target Session tree binding](../contracts/runtime-owner-operations.md) replaces the retired `timelineTree` calls with `timelineTree` operations: a line's own input is `timelineContext.input`, the directory is `directory()`/`line()`, and history is `read()`/`pageEnd()`. The catalog entry and consumer injections change together. Operations named below are the ones the generated declarations carry.
+The [target Session tree binding](../contracts/runtime-owner-operations.md) replaces the retired `treeCommands` calls with `timelineTree` operations: a line's own input is `timelineContext.input`, the directory is `directory()`/`line()`, and history is `read()`/`pageEnd()`. The catalog entry and consumer injections change together. Operations named below are the ones the generated declarations carry.
 
 Status: Draft ([#551](https://github.com/arcships/dim/issues/551)). Rules: [design rules](../../architecture/rust-agent/principles.md) §1, §4 and §5, [ADR 002](../../adr/002-plugin-scope.md). Scope: Session and branch. Language: Rust. The capability is [collaboration.rs](../../../crates/dim-app-server/src/collaboration.rs).
 

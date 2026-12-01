@@ -375,7 +375,10 @@ fn line_face_error<'a>(
             "session_invalid_input",
             "branchId names no line of this Session",
         ),
-        dim_agent_runtime::LineSelection::Live => RpcError::from(error),
+        // A closing Session closes its lines: that failure keeps its own code.
+        dim_agent_runtime::LineSelection::Live | dim_agent_runtime::LineSelection::Closing => {
+            RpcError::from(error)
+        }
     }
 }
 

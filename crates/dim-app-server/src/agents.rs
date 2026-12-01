@@ -661,7 +661,11 @@ fn held_line(
         Err(error) => Err(match routed.selection(line) {
             dim_agent_runtime::LineSelection::Ended => AgentError::BranchEnded(line.to_owned()),
             dim_agent_runtime::LineSelection::Absent => AgentError::UnknownBranch(line.to_owned()),
-            dim_agent_runtime::LineSelection::Live => AgentError::Closed(error.to_string()),
+            // A Session that is closing or gone closes its lines: the caller
+            // reads `Closed`, as the route answers.
+            dim_agent_runtime::LineSelection::Closing | dim_agent_runtime::LineSelection::Live => {
+                AgentError::Closed(error.to_string())
+            }
         }),
     }
 }

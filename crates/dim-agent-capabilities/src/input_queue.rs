@@ -565,10 +565,11 @@ pub struct SubmitChecksFace(Arc<SubmitChecks>);
 impl SubmitChecksFace {
     /// Runs every registered check for `request` and answers its decision.
     ///
-    /// The token the checks receive is cancelled when this call is dropped,
-    /// which a hook's own process sees only when the caller's cancellation
-    /// reaches it: an RPC that disconnects cancels the method, while dropping
-    /// an in-process call's future does not drop the method itself.
+    /// The token the checks receive is cancelled only when this future is
+    /// dropped, and a withdrawal's method is awaited to its end (a
+    /// disconnected caller is answered `interrupted` while the method
+    /// settles). A check this operation accepted therefore runs to
+    /// completion, and its hook is not terminated by the caller leaving.
     pub async fn check(
         &self,
         request: SubmitCheckRequest,

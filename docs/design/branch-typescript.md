@@ -1,6 +1,6 @@
 # Branch TypeScript binding
 
-The [target Session tree binding](contracts/runtime-owner-operations.md) replaces the retired `timelineTree` calls with `timelineTree` operations: a line's own input is `timelineContext.input`, the directory is `directory()`/`line()`, and history is `read()`/`pageEnd()`. The catalog entry and consumer injections change together. Operations named below are the ones the generated declarations carry.
+The [target Session tree binding](contracts/runtime-owner-operations.md) replaces the retired `treeCommands` calls with `timelineTree` operations: a line's own input is `timelineContext.input`, the directory is `directory()`/`line()`, and history is `read()`/`pageEnd()`. The catalog entry and consumer injections change together. Operations named below are the ones the generated declarations carry.
 
 Status: implemented for [C5 / #64](https://github.com/arcships/dim/issues/64), the branch portion of
 [#4](https://github.com/arcships/dim/issues/4), on rutis 0.16.0 `build::Exports`

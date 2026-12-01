@@ -320,8 +320,11 @@ pub struct SessionScope {
 /// the one classification every caller reads.
 pub fn line_selection(scope: &SessionScope, line_id: &str) -> LineSelection {
     let Some(session) = scope.session.upgrade() else {
-        return LineSelection::Absent;
+        return LineSelection::Closing;
     };
+    if session.loaded().is_err() {
+        return LineSelection::Closing;
+    }
     match session.line(line_id) {
         Some(_) => LineSelection::Live,
         None => match session.published_result(line_id) {
@@ -415,6 +418,9 @@ pub enum LineSelection {
     Live,
     Ended,
     Absent,
+    /// The Session itself is closing or no longer loaded: its lines close with
+    /// it, and a caller answers `Closed` rather than an unknown line.
+    Closing,
 }
 
 /// A Session with the router its owning instance provides: what Agents routes
