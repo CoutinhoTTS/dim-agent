@@ -623,6 +623,11 @@ async fn drive(
             .find(|run| run.run_id == id)
             .ok_or_else(WorkflowError::run_not_found)?;
         for stage in &mut run.stages {
+            if timed_out && stage.state != StageState::Completed {
+                stage.state = StageState::Failed;
+                stage.reason = Some("limit_exceeded: max_run_ms".into());
+                continue;
+            }
             if stage.state.is_terminal() {
                 continue;
             }
