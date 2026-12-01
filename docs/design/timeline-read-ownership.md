@@ -125,8 +125,8 @@ TimelineTree::batchEnd(id: String, sequence: u64) -> Result<()>                 
 // branches and metadata
 TimelineStore::branches(session_id) -> Result<Vec<StoredBranch>>
 TimelineStore::head(key) -> Result<u64>
-Session::branches() -> Vec<TimelineInfo>   // id, parent, branch_point, create_anchor, source
-Session::directory() -> Vec<BranchDirectoryEntry>   // open, ending and ended lines, live or fixed heads, end events
+timelineTree.directory() -> BranchDirectory              // the default line and every line's record
+timelineTree.line(id) -> BranchDirectoryEntry          // open, ending and ended lines, live or fixed heads, end events
 
 // database file
 storage::export_timeline(path, session, out) -> Result<()>

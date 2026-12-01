@@ -241,7 +241,7 @@ impl InputQueue {
     /// `submitChecksFace` by name: a part that reaches this operation directly
     /// gets the same checks a submission does, so no caller can skip them.
     pub async fn withdraw(&self, command: InputWithdrawData) -> Result<WithdrawalOutcome> {
-        self.withdraw_checked(command).await
+        self.withdraw_outcome(command).await
     }
 
     fn publish(&self, through: u64, queued: usize) {
@@ -304,7 +304,7 @@ impl InputQueue {
     /// A Steer candidate runs the Session's submit checks here, through
     /// `submitChecksFace` by name: a part that reaches this operation directly
     /// gets the same checks a submission does, so no caller can skip them.
-    async fn withdraw_checked(&self, mut request: InputWithdrawData) -> Result<WithdrawalOutcome> {
+    async fn withdraw_outcome(&self, mut request: InputWithdrawData) -> Result<WithdrawalOutcome> {
         let mut warnings = Vec::new();
         if let Some(steer) = request.steer.as_mut() {
             steer

@@ -4,6 +4,7 @@ mod catalog;
 mod plugin_docs;
 mod plugins;
 mod prompt_eval;
+mod retired;
 mod rule;
 mod scenario_eval;
 mod summary_eval;
@@ -65,6 +66,7 @@ async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
             xtask_check::check_all(&root())?;
             catalog::collect().await?;
             plugin_docs::check(&root(), &plugins::local_graph().await?)?;
+            retired::check(&root())?;
         }
         Some("types") => xtask_check::types::write(&root())?,
         _ => {
