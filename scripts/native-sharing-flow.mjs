@@ -470,6 +470,7 @@ test('a saved address can be paired with a replacement after forgetting the old 
   const args = (target, ...flags) => ['--home', a, 'share', 'connect', target, ...flags, '--', 'mcp', 'list'];
   const devices = async () => JSON.parse(await readFile(path.join(a, 'rust', 'sharing', 'devices.json'))).devices;
   await command(args(other.address), (await other.code()) + '\n');
+  await command(args('127.0.0.1'));
   const unrelated = await devices();
   await command(args(address, '--pair'), (await old.code()) + '\n');
   const before = await devices();
@@ -482,7 +483,12 @@ test('a saved address can be paired with a replacement after forgetting the old 
   assert.match(rePair.err, /share forget/);
   const ambiguous = await run(['--home', a, 'share', 'forget', 'Office']);
   assert.notEqual(ambiguous.code, 0);
-  assert.match(ambiguous.err, /multiple saved computers/);
+  assert.match(ambiguous.err, /multiple computers match/);
+  assert.match(ambiguous.err, /Office-1/);
+  assert.match(ambiguous.err, /Office-2/);
+  assert.doesNotMatch(ambiguous.err, /127\.0\.0\.1:\d/);
+  const ambiguousIP = await run(['--home', a, 'share', 'forget', '127.0.0.1']);
+  assert.notEqual(ambiguousIP.code, 0);
   assert.deepEqual(await devices(), before);
   await command(['--home', a, 'share', 'forget', address]);
   assert.deepEqual(await devices(), unrelated);
@@ -683,7 +689,7 @@ test('paired LAN and tailnet routes reconnect to the same native server', {
   const sessionId = await tunnel(lan, 'lan', async client =>
     (await client.call('session.create', {cwd: temp})).result.sessionId);
   const list = await run(['--home', path.join(a, 'rust'), 'known'], '', helper);
-  assert.deepEqual(JSON.parse(list.out), [{name, identity: pin, verified: true, routes: [
+  assert.deepEqual(JSON.parse(list.out), [{name, label: name, identity: pin, verified: true, routes: [
     {type: 'lan', endpoint: lan}, {type: 'tailscale', endpoint: entry},
   ]}]);
   await tunnel(remote, 'tailscale', client => client.call('session.attach', {sessionId}));

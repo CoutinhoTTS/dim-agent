@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/subtle"
@@ -70,23 +69,17 @@ var tailnetSessionRow = rutis.Define(rutis.Plugin[tailnetSessionConfig]{
 				if len(state.PeerCertificates) != 1 {
 					return errPinMismatch
 				}
-				key, ok := state.PeerCertificates[0].PublicKey.(ed25519.PublicKey)
-				if !ok {
-					return errPinMismatch
-				}
-				if cfg.Pair != nil && len(cfg.Pair.Expected) == 0 {
-					return nil
-				}
-				var expected []byte
+				public := state.PeerCertificates[0].PublicKey
 				if cfg.Pair != nil {
-					expected = cfg.Pair.Expected
-				} else {
-					expected = cfg.Token.Pin
+					if len(cfg.Pair.Expected) == 0 {
+						if _, ok := public.(ed25519.PublicKey); !ok {
+							return errPinMismatch
+						}
+						return nil
+					}
+					return verifyInstanceKey(public, cfg.Pair.Expected)
 				}
-				if subtle.ConstantTimeCompare(fingerprint(key), expected) != 1 {
-					return errPinMismatch
-				}
-				return nil
+				return verifyInstanceKey(public, cfg.Token.Pin)
 			}
 		}
 		row.Provide("tailnetSession", &tailnetSessionEnd{s.ended})
@@ -257,9 +250,8 @@ func (s *tailnetSessions) pairOverTLS(conn *tls.Conn) error {
 	if offer.Error != "" {
 		return pairRefusal(offer.Error)
 	}
-	key := conn.ConnectionState().PeerCertificates[0].PublicKey.(ed25519.PublicKey)
-	if !bytes.Equal(fingerprint(key), offer.Pin) {
-		return errPinMismatch
+	if err := verifyInstanceKey(conn.ConnectionState().PeerCertificates[0].PublicKey, offer.Pin); err != nil {
+		return err
 	}
 	proof, seal, err := s.pair.answer(offer)
 	if err != nil {

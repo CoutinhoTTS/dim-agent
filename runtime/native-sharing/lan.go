@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/arcships/rutis-network/link/tcp"
@@ -59,8 +60,6 @@ func (h *linkHost) close() {
 	<-h.done
 	os.RemoveAll(h.dir)
 }
-
-var errPinMismatch = errors.New("pin-mismatch")
 
 type rowStatus struct {
 	Phase        string `json:"phase"`
@@ -334,7 +333,17 @@ func listenLAN(ctx context.Context, parent, address string, terminalPort int, te
 	return &lanListener{entry, data, dir, addr.Port}, nil
 }
 
-func connectLAN(ctx, startup context.Context, dir, address string, cfg terminalSessionConfig, pair *lanPairing) (*linkHost, targetInfo, error) {
+func lanEndpoint(value string) (string, error) {
+	if strings.ContainsAny(value, "/?#") {
+		return "", errors.New("enter a LAN address")
+	}
+	if _, _, err := net.SplitHostPort(value); err == nil {
+		return value, nil
+	}
+	return net.JoinHostPort(strings.Trim(value, "[]"), "7443"), nil
+}
+
+func connectLAN(ctx, startup context.Context, dir, address string, cfg terminalSessionConfig, pair *devicePairing) (*linkHost, targetInfo, error) {
 	cert := pair.Certificate
 	host, portText, err := net.SplitHostPort(address)
 	if err != nil {
@@ -415,8 +424,7 @@ func connectLAN(ctx, startup context.Context, dir, address string, cfg terminalS
 	if err != nil {
 		return nil, targetInfo{}, err
 	}
-	key, ok := server.PublicKey.(ed25519.PublicKey)
-	if !ok || server.IsCA || !bytes.Equal(fingerprint(key), cred.Pin) {
+	if server.IsCA || verifyInstanceKey(server.PublicKey, cred.Pin) != nil {
 		return nil, targetInfo{}, errPinMismatch
 	}
 	if cert == nil {

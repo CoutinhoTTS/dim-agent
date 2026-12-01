@@ -1277,7 +1277,7 @@ const scenarios = [
         execFileSync(tui.binary, ['--home', tui.home, 'share', 'tailscale', 'backend', 'keyboard'], {env});
         const keyboard = execFileSync(path.join(path.dirname(tui.binary), 'dim-sharing'),
           ['--home', path.join(tui.home, 'rust'), 'known', '--picker'], {env, encoding: 'utf8'});
-        assert.equal(JSON.parse(keyboard).tailscale, true, 'the keyboard node must be signed in before opening the picker');
+        assert.equal(JSON.parse(keyboard).methods.includes('tailscale'), true, 'the keyboard node must be signed in before opening the picker');
       }
       const shared = JSON.parse(remote('share', 'enable'));
       try {
@@ -1479,13 +1479,16 @@ const scenarios = [
           await picker.waitFor('Remembered');
           picker.key('Home', 'Down', 'Enter');
           await picker.waitFor('OfficeFixture · Addresses');
-          await picker.waitFor(alternate);
-          await picker.waitFor(shared.addresses[0]);
+          await picker.waitFor('127.0.0.1');
+          assert(!picker.capture().includes(shared.addresses[0]));
+          assert(!picker.capture().includes(alternate));
           picker.resize(40, 28);
           picker.key('End');
-          await picker.waitFor('%en0]:7412');
+          await picker.waitFor('%en0');
+          assert(!picker.capture().includes(':7412'));
           picker.key('Up');
-          await picker.waitFor('%en0]:7411');
+          await picker.waitFor('%en0');
+          assert(!picker.capture().includes(':7411'));
           picker.resize(110, 28);
           picker.key('Home', 'Down', 'Enter');
           await picker.waitFor('OfficeFixture · Sessions');
@@ -1507,20 +1510,39 @@ const scenarios = [
         await disconnected.waitFor('Disconnected · draft kept');
         disconnected.key('C-d');
         assert.equal((await disconnected.waitForExit()).status, 0);
+        const secondHome = path.join(tui.root, 'second-sharing-computer');
+        const second = (...args) => execFileSync(tui.binary,
+          ['--home', secondHome, '--model-config', tui.modelFile, ...args], {env, encoding: 'utf8'});
+        try {
+          second('share', 'rename', 'OfficeFixture');
+          const {addresses: [address]} = JSON.parse(second('share', 'enable'));
+          const {code} = JSON.parse(second('share', 'pair-code'));
+          execFileSync(tui.binary, ['--home', tui.home, 'share', 'connect', address, '--pair', '--', 'mcp', 'list'],
+            {env, input: code + '\n', timeout: 20000});
+        } finally {
+          second('daemon', 'stop');
+        }
+        const beforeForget = JSON.parse(fs.readFileSync(store)).devices;
+        const known = JSON.parse(execFileSync(path.join(path.dirname(tui.binary), 'dim-sharing'),
+          ['--home', path.join(tui.home, 'rust'), 'known'], {env, encoding: 'utf8'}));
+        const chosen = known.find(d => d.label === 'OfficeFixture-2');
+        assert.equal(known.length, 2);
         const forget = await tui.launch([], {env, waitForComposer: true});
         forget.send('/devices');
         forget.key('Enter');
-        await forget.waitFor('Remembered');
-        forget.key('Home', 'Down', 'C-x');
-        await forget.waitFor('Forget the saved pairing for OfficeFixture?');
+        await forget.waitFor('OfficeFixture-1');
+        await forget.waitFor('OfficeFixture-2');
+        forget.key('Home', 'Down', 'Down', 'C-x');
+        await forget.waitFor('Forget the saved pairing for OfficeFixture-2?');
         forget.key('Escape');
-        await forget.waitFor('Remembered');
-        assert.equal(Object.keys(JSON.parse(fs.readFileSync(store)).devices).length, 1);
-        forget.key('Home', 'Down', 'C-x');
-        await forget.waitFor('Forget the saved pairing for OfficeFixture?');
+        await forget.waitFor('OfficeFixture-2');
+        assert.deepEqual(JSON.parse(fs.readFileSync(store)).devices, beforeForget);
+        forget.key('Home', 'Down', 'Down', 'C-x');
+        await forget.waitFor('Forget the saved pairing for OfficeFixture-2?');
         forget.key('y');
-        await forget.waitFor('Add by address');
-        assert.deepEqual(JSON.parse(fs.readFileSync(store)).devices, {});
+        await forget.waitFor('Remembered');
+        delete beforeForget[chosen.identity];
+        assert.deepEqual(JSON.parse(fs.readFileSync(store)).devices, beforeForget);
         forget.key('C-c');
         await forget.waitFor('Press Ctrl+C again to exit');
         forget.key('C-c');

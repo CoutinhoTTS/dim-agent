@@ -8,7 +8,8 @@ use super::{
     theme::Palette,
 };
 use crate::devices::{
-    Device, Devices, Directories, LinkKind, Overview, OverviewSession, Picker, Prepared, Target,
+    Device, Devices, Directories, Overview, OverviewSession, Picker, Prepared, Target, display_ip,
+    link_label,
 };
 use std::{future::Future, sync::Arc};
 use tokio::sync::oneshot;
@@ -22,7 +23,7 @@ enum Page {
     Directories,
 }
 enum Field {
-    Address(LinkKind),
+    Address(String),
     Code(String),
     Path,
 }
@@ -51,7 +52,7 @@ pub(super) struct DevicePanel {
     list: ListPanel,
     page: Page,
     field: Option<(Field, LineInput)>,
-    tailnet_available: bool,
+    methods: Vec<String>,
     disconnected: bool,
     remember: bool,
     resume_current: bool,
@@ -89,7 +90,7 @@ impl DevicePanel {
             .without_filter(),
             page: Page::Computers(Vec::new()),
             field: None,
-            tailnet_available: false,
+            methods: Vec::new(),
             disconnected,
             remember: true,
             resume_current: false,
@@ -125,14 +126,14 @@ impl DevicePanel {
         self.list.set_hint(t("Enter select · Esc back").into());
         self.found(Picker {
             devices: vec![],
-            tailscale: false,
+            methods: self.methods.clone(),
         });
         let devices = self.devices.clone();
         self.request(async move { Ok(Reply::Known(devices.list(false).await?)) });
     }
     fn found(&mut self, picker: Picker) {
         let found = picker.devices;
-        self.tailnet_available = picker.tailscale;
+        self.methods = picker.methods;
         let mut items = Vec::new();
         if self.disconnected && self.current.address.is_some() {
             items.push(Item::new(
@@ -152,36 +153,42 @@ impl DevicePanel {
         ));
         for device in &found {
             if let Some(first) = device.routes.first() {
-                let addr = first.kind.address(&first.endpoint);
-                let mut kinds = vec![first.kind.label()];
-                if let Some(other) = device.routes.iter().find(|r| r.kind != first.kind) {
-                    kinds.push(other.kind.label());
+                let addr = first.address();
+                let mut detail = Vec::new();
+                for route in &device.routes {
+                    let label = link_label(&route.kind);
+                    if !detail.contains(&label) {
+                        detail.push(label);
+                    }
                 }
+                let kinds = detail.join(" / ");
+                let mut detail = vec![kinds.as_str()];
+                if let Some(ip) = device.routes.iter().find_map(|r| display_ip(&r.endpoint)) {
+                    detail.push(ip);
+                }
+                detail.push(if device.verified {
+                    t("Remembered")
+                } else {
+                    t("Pairing required")
+                });
                 items.push(Item::new(
                     format!("device:{}", device.identity.as_ref().unwrap_or(&addr)),
-                    crate::sanitize::safe_line(&device.name),
-                    format!(
-                        "{}  {}  {}",
-                        kinds.join(" / "),
-                        crate::sanitize::safe_line(&first.endpoint),
-                        if device.verified {
-                            t("Remembered")
-                        } else {
-                            t("Pairing required")
-                        }
-                    ),
+                    crate::sanitize::safe_line(&device.label),
+                    crate::sanitize::safe_line(&detail.join("  ")),
                 ));
             }
         }
-        items.push(Item::new(
-            "address",
-            t("Add by address…"),
-            if self.tailnet_available {
-                t("LAN or Tailscale")
-            } else {
-                "LAN"
-            },
-        ));
+        if !self.methods.is_empty() {
+            items.push(Item::new(
+                "address",
+                t("Add by address…"),
+                self.methods
+                    .iter()
+                    .map(|kind| link_label(kind))
+                    .collect::<Vec<_>>()
+                    .join(" / "),
+            ));
+        }
         let selected = self.list.selected_id();
         self.list.set_items(Ok(items), selected.as_deref());
         self.page = Page::Computers(found);
@@ -192,7 +199,7 @@ impl DevicePanel {
             let devices = std::mem::take(devices);
             self.found(Picker {
                 devices,
-                tailscale: self.tailnet_available,
+                methods: self.methods.clone(),
             });
         } else if self
             .target
@@ -211,7 +218,7 @@ impl DevicePanel {
         let pin = selected.strip_prefix("device:")?;
         devices.iter().filter(|d| d.verified).find_map(|d| {
             let identity = d.identity.as_deref()?;
-            (identity == pin).then_some((identity, d.name.as_str()))
+            (identity == pin).then_some((identity, d.label.as_str()))
         })
     }
 
@@ -221,7 +228,7 @@ impl DevicePanel {
         };
         let Some((device, address)) = devices.iter().find_map(|device| {
             let first = device.routes.first()?;
-            let address = first.kind.address(&first.endpoint);
+            let address = first.address();
             (device.identity.as_ref().unwrap_or(&address) == key).then_some((device, address))
         }) else {
             return;
@@ -234,18 +241,18 @@ impl DevicePanel {
         self.pending = None;
         self.list.set_title(format!(
             "{} · {}",
-            crate::sanitize::safe_line(&device.name),
+            crate::sanitize::safe_line(&device.label),
             t("Addresses")
         ));
         let items = device
             .routes
             .iter()
             .map(|r| {
-                let addr = r.kind.address(&r.endpoint);
+                let addr = r.address();
                 Item::new(
                     format!("remote:{addr}"),
-                    crate::sanitize::safe_line(&r.endpoint),
-                    r.kind.label(),
+                    link_label(&r.kind),
+                    display_ip(&r.endpoint).unwrap_or(""),
                 )
             })
             .collect();
@@ -467,7 +474,7 @@ impl DevicePanel {
                     if !text.is_empty() {
                         match field {
                             Field::Address(kind) => {
-                                self.connect(Some(kind.address(&text)), String::new())
+                                self.connect(Some(format!("{kind}://{text}")), String::new())
                             }
                             Field::Code(a) => self.connect(Some(a), text),
                             Field::Path => self.directories(Some(text)),
@@ -538,21 +545,21 @@ impl DevicePanel {
                 "address" => {
                     self.selected_identity = None;
                     self.pending = None;
-                    let mut kinds = vec![Item::new("lan", "LAN", "")];
-                    if self.tailnet_available {
-                        kinds.push(Item::new("tailscale", "Tailscale", ""));
-                    }
+                    let kinds = self
+                        .methods
+                        .iter()
+                        .map(|kind| Item::new(format!("method:{kind}"), link_label(kind), ""))
+                        .collect();
                     self.list.set_title(t("Connection method"));
-                    self.list.set_items(Ok(kinds), Some("lan"));
+                    let first = self.methods.first().map(|kind| format!("method:{kind}"));
+                    self.list.set_items(Ok(kinds), first.as_deref());
                     self.page = Page::Add;
                 }
-                "lan" | "tailscale" => {
-                    let kind = if id == "lan" {
-                        LinkKind::Lan
-                    } else {
-                        LinkKind::Tailscale
-                    };
-                    self.field = Some((Field::Address(kind), LineInput::new("")));
+                _ if id.starts_with("method:") => {
+                    self.field = Some((
+                        Field::Address(id["method:".len()..].into()),
+                        LineInput::new(""),
+                    ));
                 }
                 "new" => self.directories(None),
                 "path" => self.field = Some((Field::Path, LineInput::new(""))),
@@ -610,27 +617,26 @@ impl DevicePanel {
                 );
             }
             if matches!(self.page, Page::Addresses)
-                && let Some(id) = self.list.selected_id()
-                && let Some(address) = id.strip_prefix("remote:")
+                && let Some(item) = self.list.selected_item()
             {
-                let safe = crate::sanitize::safe_line(address);
+                let safe = &item.detail;
                 let inner = width.saturating_sub(4).max(1);
-                if crate::ui::render::panel::visible_width(&safe) + 4 > inner {
+                if crate::ui::render::panel::visible_width(safe) + 4 > inner {
                     return self.list.render_with_footer(
                         width,
                         rows,
                         p,
-                        &crate::ui::text::wrap_cells(&safe, inner),
+                        &crate::ui::text::wrap_cells(safe, inner),
                     );
                 }
             }
             return self.list.render(width, rows, p);
         };
         let (title, shown) = match field {
-            Field::Address(LinkKind::Lan) => (t("Computer address"), input.text().into()),
-            Field::Address(LinkKind::Tailscale) => {
+            Field::Address(kind) if kind == "tailscale" => {
                 ("Tailscale · MagicDNS / IPv4", input.text().into())
             }
+            Field::Address(_) => (t("Computer address"), input.text().into()),
             Field::Path => (t("Directory path"), input.text().into()),
             Field::Code(_) => (t("Pairing code"), "*".repeat(input.text().chars().count())),
         };

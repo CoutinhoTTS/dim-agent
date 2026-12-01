@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"crypto"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
@@ -40,6 +42,16 @@ func newIdentity() (identity, error) {
 func fingerprint(key ed25519.PublicKey) []byte {
 	sum := sha256.Sum256(key)
 	return sum[:pinSize]
+}
+
+var errPinMismatch = errors.New("pin-mismatch")
+
+func verifyInstanceKey(public crypto.PublicKey, pin []byte) error {
+	key, ok := public.(ed25519.PublicKey)
+	if !ok || !bytes.Equal(fingerprint(key), pin) {
+		return errPinMismatch
+	}
+	return nil
 }
 
 type credential struct {

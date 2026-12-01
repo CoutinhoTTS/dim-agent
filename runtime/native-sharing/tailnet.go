@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -129,7 +130,17 @@ func leaseTailnetNode(ctx context.Context, dir, name string) (*embeddedNode, *fl
 	return nil, nil, ctx.Err()
 }
 
-func connectTailnet(ctx, startup context.Context, dir, address string, cfg terminalSessionConfig, pair *lanPairing) (*linkHost, targetInfo, error) {
+func tailnetEndpoint(value string) (string, error) {
+	if strings.ContainsAny(value, "/?#") {
+		return "", errors.New("enter a Tailscale node")
+	}
+	if ip, err := netip.ParseAddr(endpointHost(value)); err == nil && ip.Unmap().Is6() {
+		return "", errors.New("for an IPv6 Tailscale node, enter its MagicDNS name")
+	}
+	return value, nil
+}
+
+func connectTailnet(ctx, startup context.Context, dir, address string, cfg terminalSessionConfig, pair *devicePairing) (*linkHost, targetInfo, error) {
 	host, port, err := net.SplitHostPort(address)
 	if err != nil {
 		host, port = strings.Trim(address, "[]"), tailnetPort

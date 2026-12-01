@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -90,15 +91,35 @@ func connect(ctx context.Context, dir, address string, rememberDevice, fresh boo
 	if err != nil {
 		return err
 	}
-	confirmed, routes, err := known.destinations(address)
+	st, err := readSettings(dir)
 	if err != nil {
 		return err
 	}
-	if request != nil && request.Identity != "" {
-		if confirmed != "" && confirmed != request.Identity {
+	devices := savedDevices(known)
+	selectedPin := ""
+	if request != nil {
+		selectedPin = request.Identity
+	}
+	_, host, qualified := strings.Cut(address, "://")
+	if !qualified {
+		host = address
+	}
+	if _, ipErr := netip.ParseAddr(strings.Trim(host, "[]")); ipErr == nil && selectedPin == "" {
+		found, err := availableDevices(ctx, dir, st, devices, true)
+		if err != nil {
+			return err
+		}
+		devices = found.Devices
+	}
+	confirmed, routes, err := resolveTarget(address, devices, selectedPin)
+	if err != nil {
+		return err
+	}
+	if selectedPin != "" {
+		if confirmed != "" && confirmed != selectedPin {
 			return errors.New("the selected computer identity changed; reopen Computers")
 		}
-		confirmed = request.Identity
+		confirmed = selectedPin
 	}
 	tmp := filepath.Join(os.TempDir(), "dim-link-"+rand.Text()[:12])
 	if err := mkdirPrivate(tmp); err != nil {
@@ -113,18 +134,18 @@ func connect(ctx context.Context, dir, address string, rememberDevice, fresh boo
 		}
 		endpoint = `\\.\pipe\dim-link-` + encoding.EncodeToString(suffix)
 	}
-	st, err := readSettings(dir)
-	if err != nil {
-		return err
+	routes = slices.DeleteFunc(slices.Clone(routes), func(r route) bool { return !r.supported() })
+	if len(routes) == 0 {
+		return errors.New("no available connection method for this computer")
 	}
 	cfg := terminalSessionConfig{Endpoint: endpoint, ClientDir: dir, TailnetNode: st.Tailnet.Node}
-	var pair lanPairing
+	var pair devicePairing
 	var link *linkHost
 	var info targetInfo
 	var selected route
 	deadline := time.Now().Add(connectTimeout)
 	if !fresh && known.Devices[confirmed].Credential.Pin != nil {
-		pair = known.Devices[confirmed].lanPairing
+		pair = known.Devices[confirmed].devicePairing
 		link, info, selected, err = dialRoutes(ctx, deadline, tmp, routes, cfg, &pair)
 	} else if !fresh && confirmed == "" {
 		pins := slices.Sorted(maps.Keys(known.Devices))
@@ -133,7 +154,7 @@ func connect(ctx context.Context, dir, address string, rememberDevice, fresh boo
 			if !slices.ContainsFunc(computer.Routes, route.supported) {
 				continue
 			}
-			pair = computer.lanPairing
+			pair = computer.devicePairing
 			pinDeadline := time.Now().Add(time.Until(deadline) / time.Duration(len(pins)-index))
 			link, info, selected, err = dialRoutes(ctx, pinDeadline, tmp, routes, cfg, &pair)
 			if err == nil || !errors.Is(err, errPinMismatch) {
@@ -174,7 +195,7 @@ func connect(ctx context.Context, dir, address string, rememberDevice, fresh boo
 				return errors.New("invalid selected computer identity")
 			}
 		}
-		pair = lanPairing{Input: input}
+		pair = devicePairing{Input: input}
 		link, info, selected, err = dialRoutes(ctx, time.Now().Add(connectTimeout), tmp, routes, cfg, &pair)
 		if err != nil {
 			return err
@@ -210,7 +231,7 @@ func connect(ctx context.Context, dir, address string, rememberDevice, fresh boo
 	return cmd.Run()
 }
 
-func dialRoutes(ctx context.Context, deadline time.Time, dir string, routes []route, cfg terminalSessionConfig, pair *lanPairing) (*linkHost, targetInfo, route, error) {
+func dialRoutes(ctx context.Context, deadline time.Time, dir string, routes []route, cfg terminalSessionConfig, pair *devicePairing) (*linkHost, targetInfo, route, error) {
 	var failures []error
 	for index, address := range routes {
 		if ctx.Err() != nil {
@@ -223,7 +244,7 @@ func dialRoutes(ctx context.Context, deadline time.Time, dir string, routes []ro
 		} else {
 			candidate.Endpoint = filepath.Join(dir, strconv.Itoa(index)+".sock")
 		}
-		dial := routeDialers[address.Type]
+		dial := routeDialers[address.Type].dial
 		link, info, err := dial(ctx, attempt, dir, address.Endpoint, candidate, pair)
 		cancel()
 		if err == nil {
@@ -238,7 +259,13 @@ func dialRoutes(ctx context.Context, deadline time.Time, dir string, routes []ro
 	return nil, targetInfo{}, route{}, errors.Join(failures...)
 }
 
-var routeDialers = map[string]func(context.Context, context.Context, string, string, terminalSessionConfig, *lanPairing) (*linkHost, targetInfo, error){
-	"lan":       connectLAN,
-	"tailscale": connectTailnet,
+type routeDriver struct {
+	host     func(string) string
+	endpoint func(string) (string, error)
+	dial     func(context.Context, context.Context, string, string, terminalSessionConfig, *devicePairing) (*linkHost, targetInfo, error)
+}
+
+var routeDialers = map[string]routeDriver{
+	"lan":       {host: endpointHost, endpoint: lanEndpoint, dial: connectLAN},
+	"tailscale": {host: endpointHost, endpoint: tailnetEndpoint, dial: connectTailnet},
 }

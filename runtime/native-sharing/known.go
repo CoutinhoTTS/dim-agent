@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 	"os"
@@ -18,14 +19,14 @@ type route struct {
 	Endpoint string `json:"endpoint"`
 }
 
-type lanPairing struct {
+type devicePairing struct {
 	Credential  credential      `json:"credential"`
 	Input       *pairInput      `json:"-"`
 	Certificate *lanCertificate `json:"certificate,omitempty"`
 }
 
 type savedComputer struct {
-	lanPairing
+	devicePairing
 	Name      string  `json:"name"`
 	Routes    []route `json:"routes"`
 	Preferred string  `json:"preferred,omitempty"`
@@ -101,22 +102,22 @@ func (k known) owner(r route) string {
 const tailnetPort = "7445"
 
 func (r route) address() string {
-	if r.Type == "tailscale" {
-		return "tailscale://" + r.Endpoint
-	}
-	return r.Endpoint
+	return r.Type + "://" + r.Endpoint
 }
 
-func (r route) supported() bool { return r.Type == "lan" || r.Type == "tailscale" }
+func (r route) supported() bool {
+	_, ok := routeDialers[r.Type]
+	return ok
+}
 
-func (c savedComputer) startingWith(r route) []route {
+func startingWith(saved []route, r route) []route {
 	routes := []route{r}
-	for _, other := range c.Routes {
+	for _, other := range saved {
 		if other.Type == r.Type && other != r {
 			routes = append(routes, other)
 		}
 	}
-	for _, other := range c.Routes {
+	for _, other := range saved {
 		if other.Type != r.Type {
 			routes = append(routes, other)
 		}
@@ -124,57 +125,90 @@ func (c savedComputer) startingWith(r route) []route {
 	return routes
 }
 
-func (k known) destinations(target string) (string, []route, error) {
-	explicit := strings.Contains(target, "://")
-	kind, endpoint := "lan", target
-	if explicit {
-		kind, endpoint, _ = strings.Cut(target, "://")
+func endpointHost(endpoint string) string {
+	if host, _, err := net.SplitHostPort(endpoint); err == nil {
+		return host
 	}
-	r := route{kind, endpoint}
-	if !r.supported() || endpoint == "" || strings.ContainsAny(endpoint, "/?#") {
-		return "", nil, errors.New("enter a LAN address or tailscale://node")
+	return strings.TrimSuffix(strings.TrimPrefix(endpoint, "["), "]")
+}
+
+func (r route) host() string {
+	if host := routeDialers[r.Type].host; host != nil {
+		return host(r.Endpoint)
 	}
-	if kind == "tailscale" {
-		host, _, err := net.SplitHostPort(endpoint)
-		if err != nil {
-			host = strings.Trim(endpoint, "[]")
-		}
-		if ip, err := netip.ParseAddr(host); err == nil && ip.Unmap().Is6() {
-			return "", nil, errors.New("for an IPv6 Tailscale node, enter its MagicDNS name")
-		}
+	return ""
+}
+
+func resolveTarget(target string, devices []device, selected string) (string, []route, error) {
+	kind, value, qualified := strings.Cut(target, "://")
+	if !qualified {
+		kind, value = "lan", target
 	}
-	if kind == "lan" {
-		if _, _, err := net.SplitHostPort(endpoint); err != nil {
-			r.Endpoint = net.JoinHostPort(strings.Trim(endpoint, "[]"), "7443")
-		}
-	}
-	if pin := k.owner(r); pin != "" {
-		routes := k.Devices[pin].startingWith(r)
-		return pin, slices.DeleteFunc(routes, func(r route) bool { return !r.supported() }), nil
-	}
-	var pin string
+	ip, ipErr := netip.ParseAddr(strings.Trim(value, "[]"))
+	var matches []int
 	var routes []route
-	if !explicit {
-		for id, c := range k.Devices {
-			if c.Name != target {
+	for i, d := range devices {
+		if qualified && selected != "" && d.Identity == selected && slices.Contains(d.Routes, route{kind, value}) {
+			return selected, startingWith(d.Routes, route{kind, value}), nil
+		}
+		named := !qualified && d.Verified && strings.EqualFold(d.Name, target)
+		var matched []route
+		for _, r := range d.Routes {
+			if qualified && r.Type != kind {
 				continue
 			}
-			for _, other := range c.Routes {
-				if !other.supported() {
-					continue
-				}
-				if pin != "" && pin != id {
-					return "", nil, errors.New("multiple saved computers have this name; enter an address")
-				}
-				pin = id
-				routes = append(routes, other)
+			host := r.host()
+			equal := r.Endpoint == value || (host != "" && strings.EqualFold(host, value))
+			if ipErr == nil && host != "" {
+				addr, err := netip.ParseAddr(host)
+				equal = err == nil && addr.Unmap() == ip.Unmap()
+			}
+			if equal {
+				matched = append(matched, r)
+			}
+		}
+		if !named && len(matched) == 0 {
+			continue
+		}
+		matches = append(matches, i)
+		routes = d.Routes
+		if len(matched) > 0 {
+			if d.Verified {
+				routes = startingWith(d.Routes, matched[0])
+			} else {
+				routes = matched
 			}
 		}
 	}
-	if pin != "" {
-		return pin, routes, nil
+	switch len(matches) {
+	case 0:
+		driver, ok := routeDialers[kind]
+		if !ok || value == "" {
+			return "", nil, errors.New("unknown connection method or empty address")
+		}
+		endpoint, err := driver.endpoint(value)
+		if err != nil {
+			return "", nil, err
+		}
+		return "", []route{{kind, endpoint}}, nil
+	case 1:
+		return devices[matches[0]].Identity, routes, nil
+	default:
+		labelDevices(devices)
+		var labels []string
+		for _, i := range matches {
+			d := devices[i]
+			label := d.Label
+			for _, r := range d.Routes {
+				if addr, err := netip.ParseAddr(r.host()); err == nil {
+					label += " (" + addr.String() + ")"
+					break
+				}
+			}
+			labels = append(labels, label)
+		}
+		return "", nil, fmt.Errorf("multiple computers match: %s. Select a computer in /devices", strings.Join(labels, ", "))
 	}
-	return "", []route{r}, nil
 }
 
 func editKnown(dir string, edit func(*known) error) error {
@@ -198,7 +232,7 @@ func forget(dir, target string) error {
 		pin, byID := strings.CutPrefix(target, "id://")
 		if !byID {
 			var err error
-			pin, _, err = k.destinations(target)
+			pin, _, err = resolveTarget(target, savedDevices(*k), "")
 			if err != nil {
 				return err
 			}
@@ -211,7 +245,7 @@ func forget(dir, target string) error {
 	})
 }
 
-func (before known) remember(dir string, r route, name string, pair lanPairing) error {
+func (before known) remember(dir string, r route, name string, pair devicePairing) error {
 	return editKnown(dir, func(k *known) error {
 		pin := encoding.EncodeToString(pair.Credential.Pin)
 		c, exists := k.Devices[pin]
@@ -224,8 +258,8 @@ func (before known) remember(dir string, r route, name string, pair lanPairing) 
 		if pair.Certificate == nil && bytes.Equal(c.Credential.Secret, pair.Credential.Secret) {
 			pair.Certificate = c.Certificate
 		}
-		c.Name, c.Preferred, c.lanPairing = name, r.Type, pair
-		c.Routes = c.startingWith(r)
+		c.Name, c.Preferred, c.devicePairing = name, r.Type, pair
+		c.Routes = startingWith(c.Routes, r)
 		k.Devices[pin] = c
 		return nil
 	})

@@ -35,7 +35,7 @@ func TestPairingSurvivesRouteAndNameChangesButNotTokenReset(t *testing.T) {
 	}
 	proof := before.Identity.credential()
 	for _, endpoint := range []string{"office.local:7443", "office.test:7443"} {
-		if err = (known{}).remember(client, route{"lan", endpoint}, "Office", lanPairing{Credential: proof}); err != nil {
+		if err = (known{}).remember(client, route{"lan", endpoint}, "Office", devicePairing{Credential: proof}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -63,13 +63,13 @@ func TestPairingSurvivesRouteAndNameChangesButNotTokenReset(t *testing.T) {
 func TestReassignedAddressResolvesToItsCurrentComputer(t *testing.T) {
 	dir := t.TempDir()
 	r := route{"lan", "desk:7443"}
-	pair := func(k known) lanPairing {
+	pair := func(k known) devicePairing {
 		t.Helper()
 		id, err := newIdentity()
 		if err != nil {
 			t.Fatal(err)
 		}
-		p := lanPairing{Credential: id.credential()}
+		p := devicePairing{Credential: id.credential()}
 		if err := k.remember(dir, r, "Desk", p); err != nil {
 			t.Fatal(err)
 		}
@@ -94,9 +94,83 @@ func TestReassignedAddressResolvesToItsCurrentComputer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pin, _, err := k.destinations("Desk")
+	pin, _, err := resolveTarget("Desk", savedDevices(k), "")
 	if err != nil || pin != encoding.EncodeToString(replacement.Credential.Pin) || len(k.Devices) != 1 {
 		t.Fatalf("name must select the current address owner: %q, %v", pin, err)
+	}
+}
+
+func TestDiscoveredAddressesStaySeparateUntilPairing(t *testing.T) {
+	candidates := []device{
+		{Name: "office", Routes: []route{{"lan", "192.0.2.8:9100"}}},
+		{Name: "office", Routes: []route{{"tailscale", "100.64.1.1"}}},
+		{Name: "office-1", Routes: []route{{"lan", "192.0.2.9:9200"}}},
+	}
+	labelDevices(candidates)
+	if candidates[0].Label != "office-2" || candidates[1].Label != "office-3" || candidates[2].Label != "office-1" {
+		t.Fatal("numbered names must preserve the advertised name of the third computer")
+	}
+	pin, routes, err := resolveTarget("192.0.2.8", candidates, "")
+	if err != nil || pin != "" || len(routes) != 1 || routes[0] != candidates[0].Routes[0] {
+		t.Fatalf("manual IP must select only the discovered endpoint, without granting identity: %v %v", routes, err)
+	}
+	candidates = append(candidates, device{Name: "another", Routes: []route{{"lan", "192.0.2.8:9200"}}})
+	if _, _, err = resolveTarget("192.0.2.8", candidates, ""); err == nil {
+		t.Fatal("a shared IP selected one of two unpaired instances")
+	}
+}
+
+func TestForgetRequiresOneSavedIdentityAcrossNamesAndMethods(t *testing.T) {
+	home := t.TempDir()
+	dir := filepath.Join(home, "sharing")
+	if err := mkdirPrivate(dir); err != nil {
+		t.Fatal(err)
+	}
+	remember := func(name string, r route) string {
+		t.Helper()
+		id, err := newIdentity()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cred := id.credential()
+		if err := (known{}).remember(dir, r, name, devicePairing{Credential: cred}); err != nil {
+			t.Fatal(err)
+		}
+		return encoding.EncodeToString(cred.Pin)
+	}
+	first := remember("office", route{"lan", "192.0.2.1:9000"})
+	second := remember("workstation", route{"lan", "office:7443"})
+	saved, err := readKnown(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := saved.remember(dir, route{"example", "office"}, "workstation", saved.Devices[second].devicePairing); err != nil {
+		t.Fatal(err)
+	}
+	store := filepath.Join(dir, "devices.json")
+	before, err := os.ReadFile(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, cmd := range []string{"forget", "connect"} {
+		err := run(t.Context(), []string{"--home", home, cmd, "office"})
+		if err == nil || !strings.Contains(err.Error(), "multiple computers match") || !strings.Contains(err.Error(), "workstation") || strings.Contains(err.Error(), ":9000") {
+			t.Fatalf("%s: %v", cmd, err)
+		}
+	}
+	after, err := os.ReadFile(store)
+	if err != nil || !bytes.Equal(after, before) {
+		t.Fatal("ambiguous selection modified a pairing", err)
+	}
+	if err := run(t.Context(), []string{"--home", home, "forget", "192.0.2.1"}); err != nil {
+		t.Fatal(err)
+	}
+	k, err := readKnown(dir)
+	if err != nil || len(k.Devices) != 1 || k.Devices[second].Name != "workstation" {
+		t.Fatalf("forget by IP did not remove only %s: %v", first, err)
+	}
+	if err := run(t.Context(), []string{"--home", home, "forget", "example://office"}); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -128,7 +202,7 @@ func TestAmbiguousOrUnrecognizedRememberedDevicesCannotBeUsedOrOverwritten(t *te
 			if err := run(t.Context(), []string{"--home", home, "known"}); err == nil {
 				t.Fatal("invalid stored identities became available")
 			}
-			if err := (known{}).remember(dir, route{"lan", "desk:7443"}, "Desk", lanPairing{Credential: c}); err == nil {
+			if err := (known{}).remember(dir, route{"lan", "desk:7443"}, "Desk", devicePairing{Credential: c}); err == nil {
 				t.Fatal("a new pairing overwrote an unreadable store")
 			}
 			after, err := os.ReadFile(path)

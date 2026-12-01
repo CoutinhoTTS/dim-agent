@@ -51,9 +51,9 @@ The lower composer border shows the selected computer beside the project path, f
 
 For a remembered computer, `dima --target "Office PC"` opens its active sessions directly. Add `--resume SESSION_ID` or `--cwd /srv/project` to open a specific conversation or directory. Use the same target option for scripts, for example `dima --target "Office PC" --cwd /srv/project exec -p "Run the tests"`.
 
-On the computer at the keyboard, run `dima share discover` to see nearby LAN candidates and online tailnet nodes tagged `tag:dim-share`. You can also add a LAN address or Tailscale MagicDNS name directly in Computers.
+On the computer at the keyboard, run `dima share discover` to see nearby LAN candidates and online tailnet nodes tagged `tag:dim-share`. In an interactive terminal, discovery and status show names and available IPs. Use `share discover --json` or `share status --json` for full route data. Redirecting the output also produces JSON. You can also add a LAN address or Tailscale MagicDNS name directly in Computers.
 
-For LAN sharing, allow TCP ports 7443 and 7444 on the sharing computer by default. Enter the registration address (port 7443 by default) in Computers. Dim uses it to verify the computer, enroll a client certificate on first contact and locate the terminal port. Revoking all pairings disconnects clients and requires them to pair again.
+For LAN sharing, allow TCP ports 7443 and 7444 on the sharing computer by default. Select the discovered computer or enter its IP in Computers. Dim uses the advertised port for discovered entries and the default port for a new IP. Dim verifies the computer, enrolls a client certificate on first contact and locates the terminal port. Revoking all pairings disconnects clients and requires them to pair again.
 
 **Open the remote TUI from a shell.** Run the following in your terminal. At the first prompt, type the pairing code from the computer you want to control and press Enter. Input is hidden. Successful pairing opens an interactive TUI on that computer.
 
@@ -74,13 +74,13 @@ In **Computers**, selecting a computer with several remembered addresses opens i
 
 ```text
 Computers               Office · Addresses
-> Office    Remembered  > office.local:7443
-                          192.168.1.42:7443
+> Office    Remembered  > LAN         192.168.1.42
+                          Tailscale
 ```
 
 Use `--no-remember` for a one-time pairing. After **Revoke all pairings** or `dima share reset`, generate a fresh code for each client and enter it with `dima share connect <address> --pair`. Revoking all pairings or turning sharing off disconnects existing remote terminals. Remote access in Settings always controls the computer at the keyboard.
 
-If you replace or reinstall a computer at a saved address, select its remembered row in **Computers**, press **Ctrl+X**, then **y** to forget its local pairing. From the CLI, run `dima share forget <saved-address-or-name>`. Use the saved address when two computers have the same name. Add the address again and enter the replacement computer’s new pairing code.
+If you replace or reinstall a computer at a saved address, select its remembered row in **Computers**, press **Ctrl+X**, then **y** to forget its local pairing. From the CLI, run `dima share forget <saved-address-or-name>`. Computers numbers duplicate names (for example, Office-1 and Office-2). Select a row there, or use a unique saved IP. If a name or IP matches several computers, the CLI lists the candidates and keeps every pairing. Each remembered row identifies a verified instance public key across connection methods. Add the address again and enter the replacement computer’s new pairing code.
 
 ```text
 Computers                         Computers

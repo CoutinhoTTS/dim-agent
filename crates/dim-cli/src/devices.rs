@@ -26,42 +26,48 @@ use tokio::{
 #[derive(Deserialize)]
 pub(crate) struct Picker {
     pub devices: Vec<Device>,
-    pub tailscale: bool,
+    pub methods: Vec<String>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub(crate) enum LinkKind {
-    Lan,
-    Tailscale,
+pub(crate) fn link_label(kind: &str) -> &str {
+    match kind {
+        "lan" => "LAN",
+        "tailscale" => "Tailscale",
+        other => other,
+    }
 }
 
-impl LinkKind {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Lan => "LAN",
-            Self::Tailscale => "Tailscale",
-        }
+pub(crate) fn display_ip(endpoint: &str) -> Option<&str> {
+    if endpoint.chars().any(char::is_control) {
+        return None;
     }
-
-    pub fn address(self, endpoint: &str) -> String {
-        match self {
-            Self::Lan => endpoint.to_owned(),
-            Self::Tailscale => format!("tailscale://{endpoint}"),
-        }
-    }
+    let host = if let Some(bracketed) = endpoint.strip_prefix('[') {
+        bracketed.split_once(']')?.0
+    } else if endpoint.matches(':').count() == 1 {
+        endpoint.split_once(':')?.0
+    } else {
+        endpoint
+    };
+    let ip = host.split_once('%').map_or(host, |(ip, _)| ip);
+    ip.parse::<std::net::IpAddr>().ok().map(|_| host)
 }
 
 #[derive(Deserialize)]
 pub(crate) struct DeviceRoute {
     #[serde(rename = "type")]
-    pub kind: LinkKind,
+    pub kind: String,
     pub endpoint: String,
+}
+
+impl DeviceRoute {
+    pub fn address(&self) -> String {
+        format!("{}://{}", self.kind, self.endpoint)
+    }
 }
 
 #[derive(Deserialize)]
 pub(crate) struct Device {
-    pub name: String,
+    pub label: String,
     pub routes: Vec<DeviceRoute>,
     pub verified: bool,
     pub identity: Option<String>,

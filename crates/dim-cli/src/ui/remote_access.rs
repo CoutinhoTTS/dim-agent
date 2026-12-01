@@ -6,7 +6,10 @@ use super::{
     terminal::{KeyCode, KeyEvent},
     theme::Palette,
 };
-use crate::{devices::LinkKind, sharing::Status};
+use crate::{
+    devices::{display_ip, link_label},
+    sharing::Status,
+};
 use std::{
     path::PathBuf,
     sync::mpsc::{Receiver, channel},
@@ -18,7 +21,7 @@ enum Page {
     Reset,
     Code(PairingCode),
     Expired,
-    Addresses(LinkKind),
+    Addresses(String),
     Tailnet,
     Edit(&'static str, String),
 }
@@ -141,8 +144,8 @@ impl RemoteAccess {
                     other => other,
                 };
                 items.push(Item::new(
-                    link.id.label(),
-                    link.id.label(),
+                    format!("link:{}", link.id),
+                    link_label(&link.id),
                     crate::sanitize::safe_line(state),
                 ));
             }
@@ -162,7 +165,7 @@ impl RemoteAccess {
         let Some(link) = self
             .status
             .as_ref()
-            .and_then(|s| s.types.iter().find(|l| l.id == LinkKind::Tailscale))
+            .and_then(|s| s.types.iter().find(|l| l.id == "tailscale"))
         else {
             self.settings();
             return;
@@ -181,7 +184,7 @@ impl RemoteAccess {
                 link.config.allow.as_deref().unwrap_or("—"),
             ),
         ];
-        if !link.routes.is_empty() {
+        if link.routes.iter().any(|r| display_ip(r).is_some()) {
             items.push(Item::new(
                 "addresses",
                 t("Addresses"),
@@ -220,7 +223,7 @@ impl RemoteAccess {
                     if let Some(link) = self
                         .status
                         .as_ref()
-                        .and_then(|s| s.types.iter().find(|l| l.id == LinkKind::Tailscale))
+                        .and_then(|s| s.types.iter().find(|l| l.id == "tailscale"))
                     {
                         self.page = match id.as_str() {
                             "backend" => Page::Edit(
@@ -230,7 +233,7 @@ impl RemoteAccess {
                             "allow" => {
                                 Page::Edit("allow", link.config.allow.clone().unwrap_or_default())
                             }
-                            _ => Page::Addresses(LinkKind::Tailscale),
+                            _ => Page::Addresses("tailscale".into()),
                         }
                     }
                 }
@@ -260,7 +263,7 @@ impl RemoteAccess {
             }
             Page::Addresses(kind) => {
                 if matches!(key.code, KeyCode::Esc | KeyCode::Enter) {
-                    if *kind == LinkKind::Tailscale {
+                    if *kind == "tailscale" {
                         self.tailnet()
                     } else {
                         self.settings()
@@ -284,8 +287,10 @@ impl RemoteAccess {
                         }
                         "reset" => self.page = Page::Reset,
                         "code" => self.request(vec!["pair-code".into()]),
-                        "LAN" => self.page = Page::Addresses(LinkKind::Lan),
-                        "Tailscale" => self.tailnet(),
+                        "link:tailscale" => self.tailnet(),
+                        method if method.starts_with("link:") => {
+                            self.page = Page::Addresses(method["link:".len()..].into())
+                        }
                         "reload" => self.request(vec!["status".into()]),
                         _ => {}
                     }
@@ -350,20 +355,11 @@ impl RemoteAccess {
                     .as_ref()
                     .and_then(|s| s.types.iter().find(|l| l.id == *kind))
                 {
-                    for addr in &link.routes {
-                        body.extend(wrap(&crate::sanitize::safe_line(addr), wrap_width));
-                    }
-                    if let (Some(entry), Some(terminal)) =
-                        (link.config.port, link.config.terminal_port)
-                    {
-                        body.push(format!(
-                            "{} / {}: {entry} / {terminal}",
-                            t("Pairing"),
-                            t("Terminal")
-                        ));
+                    for ip in link.routes.iter().filter_map(|addr| display_ip(addr)) {
+                        body.extend(wrap(ip, wrap_width));
                     }
                 }
-                (kind.label(), body, t("Esc back"))
+                (link_label(kind), body, t("Esc back"))
             }
         };
         confirm_panel(title, &body, &[], 0, hint, width, p)
@@ -400,7 +396,7 @@ mod tests {
             name: "office-pc".into(),
             enabled: true,
             types: vec![crate::sharing::LinkStatus {
-                id: LinkKind::Lan,
+                id: "lan".into(),
                 state: "ready".into(),
                 routes: vec!["192.168.1.42:7443".into(), "192.168.2.42:7443".into()],
                 config: Default::default(),
@@ -460,13 +456,13 @@ mod tests {
     #[test]
     fn a_status_reply_keeps_the_open_tailscale_menu_and_its_keyboard_actions() {
         let mut initial = status();
-        initial.types[0].id = LinkKind::Tailscale;
+        initial.types[0].id = "tailscale".into();
         let mut panel = RemoteAccess::fixture(initial);
         let (tx, rx) = channel();
         panel.loading = Some((rx, false));
         panel.tailnet();
         let mut latest = status();
-        latest.types[0].id = LinkKind::Tailscale;
+        latest.types[0].id = "tailscale".into();
         assert!(tx.send(Ok(Reply::Status(latest))).is_ok());
         assert!(panel.tick());
         assert!(drawn(&panel, 80).contains("Allowed node or tag"));
@@ -499,26 +495,29 @@ mod tests {
     #[test]
     fn the_addresses_page_lists_every_address_on_its_own_row() {
         let mut panel = RemoteAccess::fixture(status());
-        panel.page = Page::Addresses(LinkKind::Lan);
+        panel.page = Page::Addresses("lan".into());
         let drawn = drawn(&panel, 80);
-        assert!(drawn.contains("192.168.1.42:7443"), "{drawn}");
-        assert!(drawn.contains("192.168.2.42:7443"), "{drawn}");
+        assert!(!drawn.contains(":7443"), "{drawn}");
+        assert!(drawn.contains("192.168.1.42"), "{drawn}");
+        assert!(drawn.contains("192.168.2.42"), "{drawn}");
     }
 
-    /// A bracketed IPv6 endpoint is wider than a narrow panel, so the page
-    /// wraps it instead of clipping the port away.
     #[test]
-    fn a_narrow_panel_keeps_the_whole_endpoint_readable() {
+    fn a_narrow_panel_keeps_the_ipv6_address_readable() {
         let endpoint = "[fd7a:115c:a1e0:ab12:4843:cd96:6260:1]:7443";
         let mut status = status();
         status.types[0].routes = vec![endpoint.into()];
         let mut panel = RemoteAccess::fixture(status);
-        panel.page = Page::Addresses(LinkKind::Lan);
+        panel.page = Page::Addresses("lan".into());
         let drawn = drawn(&panel, 40);
         let recoverable: String = drawn
             .chars()
             .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | ':' | '[' | ']'))
             .collect();
-        assert!(recoverable.contains(endpoint), "{drawn}");
+        assert!(!drawn.contains("7443"), "{drawn}");
+        assert!(
+            recoverable.contains("fd7a:115c:a1e0:ab12:4843:cd96:6260:1"),
+            "{drawn}"
+        );
     }
 }
