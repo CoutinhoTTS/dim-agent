@@ -760,19 +760,22 @@ export type Withdrawal =
   | /** Unknown, already applied or already deleted: nothing was written. */ { status: "notHeld" }
 
 /**
- * A withdrawal the caller marked as checked by the Session's submit checks.
- * Only `session.input.withdraw` sets the marker; a Steer candidate without it
- * is refused, because the checks belong to another scope.
+ * One piece of work a submit check did not do, attributed to the check that
+ * raised it (Hooks A.6.2). A caller shows it; the model never reads it.
  */
-export type CheckedWithdrawal = {
-  withdrawal: InputWithdrawData
-  checked?: boolean
+export type SubmitWarning = {
+  /** The name the raising check was registered under. */
+  check: string
+  /** What it did not do, as one sentence. */
+  message: string
 }
 
 /** A committed withdrawal, and the input its `steer` wrote in the same commit. */
 export type WithdrawalOutcome = {
   withdrawal: Withdrawal
   replacement?: import('./plugin.js').BranchEvent | null
+  /** What the submit checks raised for the replacement this call wrote. */
+  warnings?: SubmitWarning[]
 }
 
 /**
@@ -800,15 +803,13 @@ export interface InputQueue {
    * A Steer result is committed; callers confirm publication before exposing a receipt.
    * Plain withdrawals wait for publication here.
    *
-   * A Steer candidate must carry [`CheckedWithdrawal::checked`]: this
-   * operation cannot run the Session's submit checks, which live in the
-   * Session scope, so it refuses one that no checked caller marked. The
-   * marker states that `session.input.withdraw` ran the checks; it is a
-   * contract between the trusted in-process parts, not a guard against a
-   * part that forges it.
+   * A Steer candidate runs the Session's submit checks here, from the
+   * registry the instance tree hands this branch: a part that reaches this
+   * operation directly gets the same checks a submission does, so no caller
+   * can skip them.
    * @throws {AgentErrorThrown}
    */
-  withdrawChecked(request: CheckedWithdrawal): Promise<WithdrawalOutcome>
+  withdrawChecked(request: InputWithdrawData): Promise<WithdrawalOutcome>
 }
 
 /**
@@ -1756,6 +1757,7 @@ export type BranchRefusal =
 /** A failure reported to a Session. Framework failures carry their diagnostic text. */
 export type SessionFault =
   | { invalidInput: string }
+  | /** A submit check refused the input. */ { inputBlocked: string }
   | { closed: string }
   | { unknownBranch: string }
   | { branchEnded: string }
@@ -2405,7 +2407,7 @@ export interface UiResources {
 }
 
 /** What a method returning `Err(AgentError)` throws. */
-export type AgentErrorThrown = RustError<"AgentError", "InvalidInput" | "Closed" | "UnknownBranch" | "BranchEnded" | "BranchRefused" | "Storage" | "PublicationUnknown" | "Build" | "Cancelled" | "Reloading" | "AmbiguousSubmission" | "PartialSubmission" | "Fault" | "Framework" | "Multiple", undefined>
+export type AgentErrorThrown = RustError<"AgentError", "InvalidInput" | "Closed" | "UnknownBranch" | "InputBlocked" | "BranchEnded" | "BranchRefused" | "Storage" | "PublicationUnknown" | "Build" | "Cancelled" | "Reloading" | "AmbiguousSubmission" | "PartialSubmission" | "Fault" | "Framework" | "Multiple", undefined>
 
 /** What a method returning `Err(ApprovalRespondError)` throws. */
 export type ApprovalRespondErrorThrown = RustError<"ApprovalRespondError", "Unknown" | "Cancelled" | "Closed", undefined>

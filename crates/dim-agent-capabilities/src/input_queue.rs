@@ -43,7 +43,11 @@ type WithdrawalAnswer = (Withdrawal, Option<Arc<AgentEvent>>);
 #[serde(rename_all = "camelCase")]
 pub struct WithdrawalOutcome {
     pub withdrawal: Withdrawal,
+    #[serde(default)]
     pub replacement: Option<Arc<AgentEvent>>,
+    /// What the submit checks raised for the replacement this call wrote.
+    #[serde(default)]
+    pub warnings: Vec<SubmitWarning>,
 }
 
 /// One committed input until Loop consumes it.
@@ -214,6 +218,9 @@ pub struct InputQueue {
     answered: tokio::sync::Notify,
     /// Ends waits when this generation unloads.
     lifecycle: CancellationToken,
+    /// The Session's submit checks, inherited through the instance tree: a
+    /// Steer candidate runs them here, so no caller can skip them.
+    checks: Arc<SubmitChecks>,
 }
 
 struct WithdrawalWaiter<'a> {
@@ -298,22 +305,48 @@ impl InputQueue {
     /// A Steer result is committed; callers confirm publication before exposing a receipt.
     /// Plain withdrawals wait for publication here.
     ///
-    /// A Steer candidate must carry [`CheckedWithdrawal::checked`]: this
-    /// operation cannot run the Session's submit checks, which live in the
-    /// Session scope, so it refuses one that no checked caller marked. The
-    /// marker states that `session.input.withdraw` ran the checks; it is a
-    /// contract between the trusted in-process parts, not a guard against a
-    /// part that forges it.
-    pub async fn withdraw_checked(&self, request: CheckedWithdrawal) -> Result<WithdrawalOutcome> {
-        if request.withdrawal.steer.is_some() && !request.checked {
-            return Err(AgentError::InvalidInput(
-                "Steer must use session.input.withdraw".into(),
-            ));
+    /// A Steer candidate runs the Session's submit checks here, from the
+    /// registry the instance tree hands this branch: a part that reaches this
+    /// operation directly gets the same checks a submission does, so no caller
+    /// can skip them.
+    pub async fn withdraw_checked(
+        &self,
+        mut request: InputWithdrawData,
+    ) -> Result<WithdrawalOutcome> {
+        let mut warnings = Vec::new();
+        if let Some(steer) = request.steer.as_mut() {
+            steer
+                .validate()
+                .map_err(|reason| AgentError::InvalidInput(reason.into()))?;
+            let check = SubmitCheckRequest {
+                entry: SubmitEntry::Steer,
+                branch_id: self.timeline.branch_id(),
+                user: steer.user.clone(),
+                mode: InputMode::Steer,
+            };
+            match self
+                .checks
+                .check(&check, &self.lifecycle)
+                .await
+                .map_err(|_| AgentError::Cancelled("withdrawal checks".into()))?
+            {
+                SubmitDecision::Block { message } => {
+                    return Err(AgentError::InputBlocked(message));
+                }
+                SubmitDecision::Proceed {
+                    blocks,
+                    warnings: raised,
+                } => {
+                    append_blocks(&mut steer.user, blocks);
+                    warnings = raised;
+                }
+            }
         }
-        let (withdrawal, replacement) = self.withdraw_commit(request.withdrawal).await?;
+        let (withdrawal, replacement) = self.withdraw_commit(request).await?;
         Ok(WithdrawalOutcome {
             withdrawal,
             replacement,
+            warnings,
         })
     }
     async fn withdraw_commit(&self, command: InputWithdrawData) -> Result<WithdrawalAnswer> {
@@ -388,16 +421,22 @@ impl DynPlugin for InputQueuePlugin {
         "InputQueue"
     }
     fn injects(&self) -> Vec<TypeKey> {
-        vec![self.timeline.erase(), self.dispatcher.erase()]
+        vec![
+            self.timeline.erase(),
+            self.dispatcher.erase(),
+            Key::<SubmitChecks>::of().erase(),
+        ]
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let timeline = ctx.require_at(&self.timeline)?;
             let dispatcher = ctx.require_at(&self.dispatcher)?;
+            let checks = ctx.require_at(&Key::<SubmitChecks>::of())?;
             let queue = Arc::new(InputQueue {
                 state: Mutex::new(QueueState::default()),
                 observable: Arc::new(StateCell::new(InputSnapshot::default())),
                 pending_snapshot: Mutex::new(None),
+                checks,
                 timeline,
                 answers: Mutex::new(HashMap::new()),
                 answered: tokio::sync::Notify::new(),
@@ -511,17 +550,6 @@ pub enum SubmitDecision {
     },
     /// The input must not be written; the message is the caller's error.
     Block { message: String },
-}
-
-/// A withdrawal the caller marked as checked by the Session's submit checks.
-/// Only `session.input.withdraw` sets the marker; a Steer candidate without it
-/// is refused, because the checks belong to another scope.
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct CheckedWithdrawal {
-    pub withdrawal: InputWithdrawData,
-    #[serde(default)]
-    pub checked: bool,
 }
 
 /// A check of operator input, registered with [`SubmitChecks`] by the part
@@ -692,6 +720,12 @@ impl DynPlugin for InputMethodsPlugin {
             let methods = ctx.require_at(&self.methods)?;
             let checks = Arc::new(SubmitChecks::default());
             ctx.provide_at(self.checks.clone(), checks.clone())?;
+            // Same registry at the plain type key: a branch part reads it
+            // through its instance, and no name becomes routable. A reload
+            // keeps the registry the instance already holds.
+            if ctx.get_at(&Key::<SubmitChecks>::of()).is_none() {
+                ctx.provide_at(Key::<SubmitChecks>::of(), checks.clone())?;
+            }
             ctx.provide_at::<dyn rutis_bridge::session::HostDispatch>(
                 rutis_bridge::session::host_key_in("submitChecks", self.session),
                 checks.clone(),
@@ -707,7 +741,6 @@ impl DynPlugin for InputMethodsPlugin {
                     let MethodCall { method, params: value, .. } = call;
                     let tree = tree.clone();
                     let scope = scope.clone();
-                    let checks = checks.clone();
                     Box::pin(async move {
                         if method == "session.input.pending" {
                             return pending::read(&tree, value, &cancel).await;
@@ -719,51 +752,15 @@ impl DynPlugin for InputMethodsPlugin {
                             steer: None,
                         };
                         let _ = command;
-                        let mut steer = p.steer.map(|user| InputMessageData {
+                        let steer = p.steer.map(|user| InputMessageData {
                             user: Some(user),
                             mode: Some(InputMode::Steer),
                             ..Default::default()
                         });
-                        let mut checks_warnings = Vec::new();
-                        if let Some(input) = &steer {
-                            // The operator's own content is validated before
-                            // the checks run: a check's context must never be
-                            // what makes an input valid, and a refusal here
-                            // writes neither the withdrawal nor a replacement.
-                            input
-                                .validate()
-                                .map_err(|reason| {
-                                    RpcError::from(AgentError::InvalidInput(reason.into()))
-                                })?;
-                            // A blocked steer writes neither the withdrawal nor
-                            // the new input (Hooks A.6.2).
-                            match checks
-                                .check(
-                                    &SubmitCheckRequest {
-                                        entry: SubmitEntry::Steer,
-                                        branch_id: p.branch_id.clone(),
-                                        user: input.user.clone(),
-                                        mode: InputMode::Steer,
-                                    },
-                                    &cancel,
-                                )
-                                .await
-                            {
-                                Err(CheckInterrupted) => return Err(RpcError::interrupted()),
-                                Ok(SubmitDecision::Block { message }) => {
-                                    return Err(RpcError::app(-32000, "input_blocked", message));
-                                }
-                                Ok(SubmitDecision::Proceed {
-                                    blocks,
-                                    warnings,
-                                }) => {
-                                    if let Some(steer) = &mut steer {
-                                        append_blocks(&mut steer.user, blocks);
-                                    }
-                                    checks_warnings = warnings;
-                                }
-                            }
-                        }
+                        // The owner runs the submit checks for a Steer
+                        // candidate: it holds the same registry this Session
+                        // provides, so the RPC and a part that reaches the
+                        // operation directly get one answer.
                         let outcome: WithdrawalOutcome = serde_json::from_value(
                             scope
                                 .line_call(LineCall::new(
@@ -771,17 +768,12 @@ impl DynPlugin for InputMethodsPlugin {
                                     "inputQueue",
                                     "withdrawChecked",
                                     vec![
-                                        serde_json::to_value(CheckedWithdrawal {
-                                            withdrawal: InputWithdrawData {
-                                                input_id: p.input_id,
-                                                reason: p.reason,
-                                                steer,
-                                            },
-                                            // The submit checks above ran for
-                                            // this Steer candidate.
-                                            checked: true,
+                                        serde_json::to_value(InputWithdrawData {
+                                            input_id: p.input_id,
+                                            reason: p.reason,
+                                            steer,
                                         })
-                                        .expect("a checked withdrawal is data"),
+                                        .expect("a withdrawal is data"),
                                     ],
                                 ))
                                 .await?
@@ -851,8 +843,8 @@ impl DynPlugin for InputMethodsPlugin {
                             // A warning describes the replacement this call
                             // wrote; a withdrawal that wrote none carries
                             // neither.
-                            if !checks_warnings.is_empty() {
-                                result["warnings"] = serde_json::json!(checks_warnings);
+                            if !outcome.warnings.is_empty() {
+                                result["warnings"] = serde_json::json!(outcome.warnings);
                             }
                         }
                         reply(result)

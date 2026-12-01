@@ -2286,10 +2286,7 @@ async fn conditional_steer_recovers_checked_candidates_once_and_preserves_old_in
             let retry = session
                 .service::<InputQueue>("main")
                 .unwrap()
-                .withdraw_checked(dim_agent_capabilities::input_queue::CheckedWithdrawal {
-                    withdrawal: withdraw(id, Some(checked(text))),
-                    checked: true,
-                })
+                .withdraw_checked(withdraw(id, Some(checked(text))))
                 .await
                 .unwrap();
             assert_eq!(retry.withdrawal, Withdrawal::NotHeld);
