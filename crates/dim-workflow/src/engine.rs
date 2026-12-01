@@ -1050,6 +1050,8 @@ pub(crate) async fn execute(
                         fail_stage(shared, run_id, stage_id, "limit_exceeded: max_run_ms").await;
                     } else if std::time::Instant::now() >= deadline {
                         fail_stage(shared, run_id, stage_id, "limit_exceeded: max_stage_ms").await;
+                    } else {
+                        fail_stage(shared, run_id, stage_id, &error.code).await;
                     }
                     return;
                 }
@@ -1153,9 +1155,7 @@ pub(crate) async fn execute(
                     record_input_event(shared, run_id, stage_id, input_id).await;
                     return;
                 }
-                if !uncertain_delivery(&error.code) {
-                    fail_stage(shared, run_id, stage_id, &error.code).await;
-                }
+                fail_stage(shared, run_id, stage_id, &error.code).await;
                 return;
             }
         }
@@ -1425,7 +1425,16 @@ async fn settle_unfinished_stages(shared: &Shared, run_id: &str) {
         return;
     };
     for stage in &run.stages {
-        let recoverable = matches!(stage.state, StageState::Failed | StageState::Lost)
+        let reason = stage.reason.as_deref().unwrap_or_default();
+        let recoverable = stage.state == StageState::Failed
+            && matches!(
+                reason,
+                "limit_exceeded"
+                    | "publication_unknown"
+                    | "service_unavailable"
+                    | "reloading"
+                    | "session_reloading"
+            )
             && (stage.input_event_id.is_some() || stage.submission_id.is_some());
         if stage.state.is_terminal() && !recoverable {
             continue;
