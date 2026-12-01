@@ -235,6 +235,9 @@ func mountLink(ctx, startup context.Context, dir, mode string, rows []linkRow, l
 			return nil, errPinMismatch
 		}
 		name := "LAN link"
+		if mode == "rcp" {
+			name = "RCP link"
+		}
 		if mode == "tailnet" {
 			name = "Tailscale link"
 		}

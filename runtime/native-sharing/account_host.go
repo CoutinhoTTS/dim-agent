@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/arcships/rutis-network/link/rcp"
 	"github.com/coreos/go-oidc/v3/oidc"
 	"github.com/gofrs/flock"
 	"golang.org/x/oauth2"
@@ -47,7 +48,7 @@ func readHostLogin(ctx context.Context, dir string, request delegationRequest) (
 	cmd.Stdin = bytes.NewReader(data)
 	out, err := cmd.Output()
 	if err != nil {
-		return login, errors.New("Dim account is unavailable")
+		return login, errAccountUnavailable
 	}
 	if err = json.Unmarshal(out, &login); err != nil {
 		return login, errors.New("invalid local account response")
@@ -61,6 +62,7 @@ type sharingHost struct {
 	Enabled                                               bool
 	Scopes                                                []string
 	Token                                                 oauth2.Token
+	Pending                                               *oauth2.Token `json:"pending,omitempty"`
 }
 type authorizedDevice struct {
 	ID         string `json:"id"`
@@ -68,6 +70,8 @@ type authorizedDevice struct {
 	Generation string `json:"generation"`
 }
 type hostView struct {
+	control    *sharingHost
+	grants     []accountDevice
 	Changed    bool               `json:"changed,omitempty"`
 	Available  bool               `json:"available"`
 	Account    string             `json:"account,omitempty"`
@@ -80,20 +84,24 @@ type hostView struct {
 
 type accountOwner func(context.Context, string, delegationRequest) (hostLogin, error)
 
-func hostToken(ctx context.Context, dir string, login hostLogin, old *oauth2.Token, owner accountOwner) (*oauth2.Token, error) {
-	ctx = oidc.ClientContext(ctx, accountHTTPClient())
+func hostToken(ctx context.Context, dir string, login hostLogin, st *sharingHost, owner accountOwner, persist func() error) (*oauth2.Token, error) {
+	ctx = oidc.ClientContext(ctx, accountIdentityClient())
 	if !trustedEndpoint(login.Issuer) || !trustedEndpoint(login.Manager) || login.Host == nil || login.Host.ClientID == "" || len(login.Host.Scopes) == 0 {
 		return nil, errors.New("invalid Dim account registration")
 	}
 	provider, err := oidc.NewProvider(ctx, login.Issuer)
 	if err != nil {
-		return nil, errors.New("Dim account service is unavailable")
+		return nil, identityError(err, "invalid Dim account service")
 	}
 	endpoint := provider.Endpoint()
 	if !trustedEndpoint(endpoint.TokenURL) || !trustedEndpoint(provider.UserInfoEndpoint()) {
 		return nil, errors.New("invalid Dim account endpoints")
 	}
 	var token *oauth2.Token
+	old := st.Pending
+	if old == nil && st.Token.RefreshToken != "" {
+		old = &st.Token
+	}
 	if old != nil {
 		endpoint.AuthStyle = oauth2.AuthStyleInParams
 		cfg := oauth2.Config{ClientID: login.Host.ClientID, Endpoint: endpoint}
@@ -103,7 +111,7 @@ func hostToken(ctx context.Context, dir string, login hostLogin, old *oauth2.Tok
 			if errors.As(err, &rejected) && rejected.ErrorCode == "invalid_grant" {
 				return nil, errHostConsent
 			}
-			return nil, errors.New("could not refresh account access")
+			return nil, identityError(err, "could not refresh account access")
 		}
 	} else {
 		settings, err := readSettings(dir)
@@ -151,16 +159,28 @@ func hostToken(ctx context.Context, dir string, login hostLogin, old *oauth2.Tok
 	if !token.Valid() || token.Expiry.IsZero() || token.RefreshToken == "" || !strings.EqualFold(token.TokenType, "bearer") {
 		return nil, errors.New("invalid account grant")
 	}
+	if old != nil && token != st.Pending {
+		st.Pending = token
+		if err = persist(); err != nil {
+			return nil, err
+		}
+	}
 	who, err := provider.UserInfo(ctx, oauth2.StaticTokenSource(token))
-	if err != nil || who.Subject != login.Subject {
-		return nil, errors.New("remote authorization belongs to another login")
+	if err != nil {
+		if temporaryAccountError(err) {
+			return nil, errAccountUnavailable
+		}
+		return nil, errHostConsent
+	}
+	if who.Subject != login.Subject {
+		return nil, errHostConsent
 	}
 	return token, nil
 }
 
 var errHostConsent = errors.New("authorize remote access again")
 
-func hostSession(ctx context.Context, dir string, args []string, credential *accountOperation, output io.Writer, owner accountOwner) (hostView, error) {
+func hostSession(ctx context.Context, dir string, args []string, credential *accountOperation, deliver func(rcp.Credentials) error, owner accountOwner) (hostView, error) {
 	var view hostView
 	if len(args) == 0 {
 		return view, errors.New("missing account operation")
@@ -171,7 +191,7 @@ func hostSession(ctx context.Context, dir string, args []string, credential *acc
 		if credential == nil {
 			return view, errors.New("missing connection ticket")
 		}
-	case "status":
+	case "status", "control":
 		if len(args) != 1 {
 			return view, errors.New("invalid status request")
 		}
@@ -220,10 +240,10 @@ func hostSession(ctx context.Context, dir string, args []string, credential *acc
 		return view, err
 	}
 	view.Enabled, view.Authorized = st.Enabled, st.ComputerID != "" && st.Token.RefreshToken != ""
-	if action == "status" {
+	if action == "status" || action == "control" && !view.Enabled {
 		return view, nil
 	}
-	if login.Owner == "" || credential == nil && args[1] != login.Owner || login.Host == nil {
+	if login.Owner == "" || credential == nil && action != "control" && args[1] != login.Owner || login.Host == nil {
 		if credential == nil {
 			view.Changed = true
 			return view, nil
@@ -264,14 +284,10 @@ func hostSession(ctx context.Context, dir string, args []string, credential *acc
 		return nil
 	}
 	for attempt := 0; ; attempt++ {
-		if !st.Token.Valid() {
-			var old *oauth2.Token
-			if st.Token.RefreshToken != "" {
-				old = &st.Token
-			}
-			token, err := hostToken(ctx, dir, login, old, owner)
+		if st.Pending != nil || !st.Token.Valid() {
+			token, err := hostToken(ctx, dir, login, &st, owner, save)
 			if err != nil {
-				if errors.Is(err, errHostConsent) && old != nil {
+				if errors.Is(err, errHostConsent) && st.Token.RefreshToken != "" {
 					if removeErr := os.Remove(file); removeErr != nil {
 						return view, removeErr
 					}
@@ -286,7 +302,7 @@ func hostSession(ctx context.Context, dir string, args []string, credential *acc
 			}
 			st.Version, st.Owner, st.Issuer, st.Subject, st.Manager, st.ClientID = 1, login.Owner, login.Issuer, login.Subject, login.Manager, login.Host.ClientID
 			st.Scopes = login.Host.Scopes
-			st.Token = *token
+			st.Token, st.Pending = *token, nil
 			if err = save(); err != nil {
 				return view, err
 			}
@@ -296,14 +312,25 @@ func hostSession(ctx context.Context, dir string, args []string, credential *acc
 		}
 		op := accountOperation{Action: action, Manager: st.Manager, ComputerID: st.ComputerID, AccessToken: st.Token.AccessToken}
 		result := view
-		if credential != nil {
+		if action == "control" {
+			result.grants, err = op.authorizedClients(ctx)
+			if err == nil {
+				err = checkOwner()
+			}
+			if err == nil {
+				result.control = &st
+			}
+		} else if credential != nil {
 			op.AuthorizedClientID, op.Generation, op.Ticket = credential.AuthorizedClientID, credential.Generation, credential.Ticket
 			grant, issueErr := accountCredential(ctx, dir, op)
 			if issueErr == nil {
 				if err := checkOwner(); err != nil {
 					return hostView{}, err
 				}
-				return view, json.NewEncoder(output).Encode(grant)
+				if deliver != nil {
+					return view, deliver(grant)
+				}
+				return view, nil
 			}
 			err = issueErr
 		} else {
@@ -353,6 +380,9 @@ func (st *sharingHost) apply(ctx context.Context, dir string, args []string, vie
 			return view, err
 		}
 		clients = slices.Delete(clients, idx, idx+1)
+		if err = os.WriteFile(filepath.Join(dir, revokedNotice(st.Owner, st.ComputerID, args[2], args[3])), nil, 0600); err != nil {
+			return view, err
+		}
 	}
 	sort.Slice(clients, func(i, j int) bool { return clients[i].ID < clients[j].ID })
 	names := make([]device, len(clients))

@@ -22,11 +22,13 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/arcships/rutis-network/link/rcp"
 	"github.com/gofrs/flock"
 )
 
 // accountOperation is the local account owner's request over a private pipe.
 type accountOperation struct {
+	Identity           string         `json:"-"`
 	Action             string         `json:"action"`
 	Manager            string         `json:"manager"`
 	AccessToken        string         `json:"accessToken"`
@@ -96,9 +98,11 @@ func accountControl(ctx context.Context, dir string, input io.Reader, output io.
 	if op.Action != "host-credential" || op.Ticket == nil {
 		return errors.New("expected a host connection ticket")
 	}
-	_, err := hostSession(ctx, dir, []string{op.Action}, &op, output, readHostLogin)
+	_, err := hostSession(ctx, dir, []string{op.Action}, &op, func(grant rcp.Credentials) error { return json.NewEncoder(output).Encode(grant) }, readHostLogin)
 	return err
 }
+
+var errManagerUnavailable = errors.New("remote manager is unavailable")
 
 type managerRefusal struct {
 	action string
@@ -141,7 +145,7 @@ func (op accountOperation) call(ctx context.Context, method string, segments []s
 	}
 	res, err := httpClient.Do(req)
 	if err != nil {
-		return errors.New("remote manager is unavailable")
+		return errManagerUnavailable
 	}
 	defer res.Body.Close()
 	if res.StatusCode < 200 || res.StatusCode >= 300 {

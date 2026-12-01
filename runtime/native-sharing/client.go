@@ -87,6 +87,9 @@ func tunnel(ctx context.Context, dir, address string) error {
 	return err
 }
 func connect(ctx context.Context, dir, address string, rememberDevice, fresh bool, args []string, request *tunnelRequest) error {
+	if id, ok := strings.CutPrefix(address, "rcp://"); ok {
+		return connectAccount(ctx, dir, id, args, request)
+	}
 	known, err := readKnown(dir)
 	if err != nil {
 		return err
@@ -134,19 +137,11 @@ func connect(ctx context.Context, dir, address string, rememberDevice, fresh boo
 		}
 		confirmed = selectedPin
 	}
-	tmp := filepath.Join(os.TempDir(), "dim-link-"+rand.Text()[:12])
-	if err := mkdirPrivate(tmp); err != nil {
+	tmp, endpoint, err := tunnelEndpoint()
+	if err != nil {
 		return err
 	}
 	defer os.RemoveAll(tmp)
-	endpoint := filepath.Join(tmp, "rpc.sock")
-	if runtime.GOOS == "windows" {
-		suffix, err := randomBytes(24)
-		if err != nil {
-			return err
-		}
-		endpoint = `\\.\pipe\dim-link-` + encoding.EncodeToString(suffix)
-	}
 	routes = slices.DeleteFunc(slices.Clone(routes), func(r route) bool { return !r.supported() })
 	if len(routes) == 0 {
 		return errors.New("no available connection method for this computer")
@@ -232,8 +227,28 @@ func connect(ctx context.Context, dir, address string, rememberDevice, fresh boo
 	}
 	address = selected.address()
 	id := encoding.EncodeToString(pair.Credential.Pin)
+	return useTunnel(ctx, link, tunnelReady{info, endpoint, id, address}, args, request)
+}
+
+func tunnelEndpoint() (string, string, error) {
+	tmp := filepath.Join(os.TempDir(), "dim-link-"+rand.Text()[:12])
+	if err := mkdirPrivate(tmp); err != nil {
+		return "", "", err
+	}
+	endpoint := filepath.Join(tmp, "rpc.sock")
+	if runtime.GOOS == "windows" {
+		suffix, err := randomBytes(24)
+		if err != nil {
+			os.RemoveAll(tmp)
+			return "", "", err
+		}
+		endpoint = `\\.\pipe\dim-link-` + encoding.EncodeToString(suffix)
+	}
+	return tmp, endpoint, nil
+}
+func useTunnel(ctx context.Context, link *linkHost, ready tunnelReady, args []string, request *tunnelRequest) error {
 	if request != nil {
-		if err := json.NewEncoder(os.Stdout).Encode(tunnelReady{info, endpoint, id, address}); err != nil {
+		if err := json.NewEncoder(os.Stdout).Encode(ready); err != nil {
 			return err
 		}
 		select {
@@ -244,7 +259,7 @@ func connect(ctx context.Context, dir, address string, rememberDevice, fresh boo
 		}
 	}
 	cmd := exec.CommandContext(ctx, sibling("dimcode"), args...)
-	cmd.Env = append(os.Environ(), "DIMCODE_TERMINAL_PROXY="+endpoint, "DIMCODE_TERMINAL_WORKSPACE="+info.WorkingDirectory, "DIMCODE_TERMINAL_NAME="+info.Name, "DIMCODE_TERMINAL_ID="+id, "DIMCODE_TERMINAL_ADDRESS="+address)
+	cmd.Env = append(os.Environ(), "DIMCODE_TERMINAL_PROXY="+ready.Endpoint, "DIMCODE_TERMINAL_WORKSPACE="+ready.WorkingDirectory, "DIMCODE_TERMINAL_NAME="+ready.Name, "DIMCODE_TERMINAL_ID="+ready.Identity, "DIMCODE_TERMINAL_ADDRESS="+ready.Address)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	return cmd.Run()
 }

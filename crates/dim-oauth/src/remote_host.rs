@@ -127,6 +127,8 @@ async fn operation(
             .unwrap_or_else(|| identity.subject.clone()),
     );
     status.owner = Some(owner.clone());
+    status.issuer = Some(identity.issuer.clone());
+    status.subject = Some(identity.subject.clone());
     let registration = profiles.remove(&identity.issuer);
     status.available = registration.as_ref().is_some_and(|r| r.host.is_some());
     let Some(Registration {
@@ -210,7 +212,5 @@ async fn operation(
     }
     status.host = Some(host);
     status.manager = Some(manager);
-    status.issuer = Some(identity.issuer.clone());
-    status.subject = Some(identity.subject.clone());
     Ok(status)
 }
