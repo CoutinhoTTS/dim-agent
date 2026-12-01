@@ -253,6 +253,16 @@ func hostSession(ctx context.Context, dir string, args []string, credential *acc
 		view.Changed = true
 		return view, nil
 	}
+	checkOwner := func() error {
+		current, err := owner(ctx, dir, delegationRequest{})
+		if err != nil {
+			return err
+		}
+		if current.Owner != login.Owner {
+			return errors.New("the signed-in Dim account changed")
+		}
+		return nil
+	}
 	for attempt := 0; ; attempt++ {
 		if !st.Token.Valid() {
 			var old *oauth2.Token
@@ -281,9 +291,8 @@ func hostSession(ctx context.Context, dir string, args []string, credential *acc
 				return view, err
 			}
 		}
-		latest, err := owner(ctx, dir, delegationRequest{})
-		if err != nil || latest.Owner != login.Owner {
-			return view, errors.New("the signed-in Dim account changed")
+		if err := checkOwner(); err != nil {
+			return hostView{}, err
 		}
 		op := accountOperation{Action: action, Manager: st.Manager, ComputerID: st.ComputerID, AccessToken: st.Token.AccessToken}
 		result := view
@@ -291,15 +300,19 @@ func hostSession(ctx context.Context, dir string, args []string, credential *acc
 			op.AuthorizedClientID, op.Generation, op.Ticket = credential.AuthorizedClientID, credential.Generation, credential.Ticket
 			grant, issueErr := accountCredential(ctx, dir, op)
 			if issueErr == nil {
-				current, err := owner(ctx, dir, delegationRequest{})
-				if err != nil || current.Owner != login.Owner {
-					return view, errors.New("the signed-in Dim account changed")
+				if err := checkOwner(); err != nil {
+					return hostView{}, err
 				}
 				return view, json.NewEncoder(output).Encode(grant)
 			}
 			err = issueErr
 		} else {
-			result, err = st.apply(ctx, dir, args, view, op)
+			result, err = st.apply(ctx, dir, args, view, op, checkOwner)
+			if err == nil {
+				if err := checkOwner(); err != nil {
+					return hostView{}, err
+				}
+			}
 		}
 		var refused managerRefusal
 		if attempt > 0 || !errors.As(err, &refused) || refused.status != http.StatusUnauthorized {
@@ -309,7 +322,7 @@ func hostSession(ctx context.Context, dir string, args []string, credential *acc
 	}
 }
 
-func (st *sharingHost) apply(ctx context.Context, dir string, args []string, view hostView, op accountOperation) (hostView, error) {
+func (st *sharingHost) apply(ctx context.Context, dir string, args []string, view hostView, op accountOperation, checkOwner func() error) (hostView, error) {
 	action := op.Action
 	if action == "authorize" || action == "enable" {
 		if st.ComputerID == "" {
@@ -333,6 +346,9 @@ func (st *sharingHost) apply(ctx context.Context, dir string, args []string, vie
 		if idx < 0 {
 			return view, errors.New("this device authorization changed")
 		}
+		if err = checkOwner(); err != nil {
+			return hostView{}, err
+		}
 		if err = op.revoke(ctx, args[2]); err != nil {
 			return view, err
 		}
@@ -349,6 +365,9 @@ func (st *sharingHost) apply(ctx context.Context, dir string, args []string, vie
 	}
 	sort.Slice(view.Devices, func(i, j int) bool { return view.Devices[i].Label < view.Devices[j].Label })
 	if action == "invite" {
+		if err = checkOwner(); err != nil {
+			return hostView{}, err
+		}
 		invite, err := op.invite(ctx)
 		if err != nil {
 			return view, err
