@@ -307,8 +307,8 @@ func TestPairingCodesExpireAndCanBeRedeemedOnceAcrossConnections(t *testing.T) {
 		}
 	})
 	code = issue()
-	normalized, err := normalizeCode(strings.ToLower(strings.ReplaceAll(code, "-", "")))
-	if err != nil || normalized != code {
+	normalized, port, err := parsePairingCode(strings.ToLower(strings.ReplaceAll(code, "-", "")))
+	if err != nil || normalized != code || port != 0 {
 		t.Fatal("typed code must accept lowercase and optional separators")
 	}
 	wrong := "0000-0000-0000"
@@ -343,7 +343,7 @@ func TestUpgradingSharingRequiresFreshPairingAndKeepsTheComputerIdentity(t *test
 	}
 	before := old.credential()
 	token := "DIM1-" + encoding.EncodeToString(before.Pin) + "-" + encoding.EncodeToString(before.Secret)
-	if _, err = normalizeCode(token); !errors.Is(err, errCredential) {
+	if _, _, err = parsePairingCode(token); !errors.Is(err, errCredential) {
 		t.Fatal("legacy token must prompt for a new pairing code", err)
 	}
 	if err = os.WriteFile(filepath.Join(dir, "devices.json"), []byte(`{"version":2,"devices":{"old":{"token":"DIM1-legacy"}}}`), 0600); err != nil {

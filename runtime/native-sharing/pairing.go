@@ -8,6 +8,8 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base32"
+	"encoding/binary"
 	"errors"
 	"io"
 	"strings"
@@ -19,6 +21,8 @@ import (
 )
 
 const codeAlphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+
+var portEncoding = base32.NewEncoding(codeAlphabet).WithPadding(base32.NoPadding)
 
 var errPairingCode = errors.New("Pairing code is invalid or expired. Generate a new code on the other computer.")
 
@@ -43,18 +47,44 @@ func issuePairingCode(dir string) (*pairingCode, error) {
 		s.Grant = &pairingCode{Code: string(digits[:4]) + "-" + string(digits[4:8]) + "-" + string(digits[8:]), ExpiresAt: time.Now().UTC().Add(5 * time.Minute)}
 		return nil
 	})
-	return s.Grant, err
+	if err != nil {
+		return nil, err
+	}
+	st, err := localStatus(dir, s, false)
+	if err != nil {
+		return nil, err
+	}
+	issued := *s.Grant
+	for _, link := range st.Types {
+		if link.ID == "lan" && link.State == "ready" && link.Config.Port > 0 && link.Config.Port != defaultLANPort {
+			issued.Code += "-" + portEncoding.EncodeToString(binary.BigEndian.AppendUint16(nil, uint16(link.Config.Port)))
+		}
+	}
+	return &issued, nil
 }
 
-func normalizeCode(value string) (string, error) {
+func parsePairingCode(value string) (string, uint16, error) {
 	if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(value)), "DIM1-") {
-		return "", errCredential
+		return "", 0, errCredential
 	}
 	compact := strings.NewReplacer("-", "", " ", "", "O", "0", "I", "1", "L", "1").Replace(strings.ToUpper(strings.TrimSpace(value)))
-	if len(compact) != 12 || strings.Trim(compact, codeAlphabet) != "" {
-		return "", errPairingCode
+	var port uint16
+	if len(compact) == 16 {
+		suffix := compact[12:]
+		raw, err := portEncoding.DecodeString(suffix)
+		if err != nil || len(raw) != 2 || portEncoding.EncodeToString(raw) != suffix {
+			return "", 0, errPairingCode
+		}
+		port = binary.BigEndian.Uint16(raw)
+		if port == 0 {
+			return "", 0, errPairingCode
+		}
+		compact = compact[:12]
 	}
-	return compact[:4] + "-" + compact[4:8] + "-" + compact[8:], nil
+	if len(compact) != 12 || strings.Trim(compact, codeAlphabet) != "" {
+		return "", 0, errPairingCode
+	}
+	return compact[:4] + "-" + compact[4:8] + "-" + compact[8:], port, nil
 }
 
 type pairOffer struct {

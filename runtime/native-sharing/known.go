@@ -182,15 +182,7 @@ func resolveTarget(target string, devices []device, selected string) (string, []
 	}
 	switch len(matches) {
 	case 0:
-		driver, ok := routeDialers[kind]
-		if !ok || value == "" {
-			return "", nil, errors.New("unknown connection method or empty address")
-		}
-		endpoint, err := driver.endpoint(value)
-		if err != nil {
-			return "", nil, err
-		}
-		return "", []route{{kind, endpoint}}, nil
+		return "", nil, nil
 	case 1:
 		return devices[matches[0]].Identity, routes, nil
 	default:

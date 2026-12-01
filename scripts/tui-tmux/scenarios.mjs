@@ -1299,7 +1299,7 @@ const scenarios = [
           await terminal.waitFor('Connection method');
           terminal.key('Home', 'Enter');
           await terminal.waitFor('Computer address');
-          terminal.send(shared.addresses[0]);
+          terminal.send('127.0.0.1');
           terminal.key('Enter');
           if (!index) {
             await terminal.waitFor('Pairing code');
@@ -1728,14 +1728,19 @@ const scenarios = [
       await terminal.waitFor('-fixture');
       terminal.key('End', 'Up', 'Enter');
       await terminal.waitFor('Valid for five minutes');
-      const pattern = /[0-9A-HJKMNP-TV-Z]{4}(?:-[0-9A-HJKMNP-TV-Z]{4}){2}/;
+      const pattern = /\b[0-9A-HJKMNP-TV-Z]{4}(?:-[0-9A-HJKMNP-TV-Z]{4}){3}\b/;
       const code = pattern.exec(terminal.capture())?.[0];
       assert.ok(code, 'a person can read the complete code from the settings page');
       const clientHome = path.join(tui.home, 'pairing-client');
-      const connectArgs = ['--home', clientHome, 'share', 'connect', status().addresses[0], '--', 'mcp', 'list'];
+      terminal.key('Escape', 'Home', 'Down', 'Down', 'Enter');
+      await terminal.waitFor('127.0.0.1');
+      const address = /\b127\.0\.0\.1\b(?!:)/.exec(terminal.capture())?.[0];
+      assert.ok(address, 'the host shows a LAN IP that can be typed without a port');
+      assert.notEqual(status().addresses[0], address + ':7443');
+      const connectArgs = ['--home', clientHome, 'share', 'connect', address, '--', 'mcp', 'list'];
       execFileSync(tui.binary, connectArgs, {env: tui.environment({}), input: code.toLowerCase() + '\n', timeout: 20000, stdio: 'pipe'});
       execFileSync(tui.binary, connectArgs, {env: tui.environment({}), input: '', timeout: 20000, stdio: 'pipe'});
-      terminal.key('Escape', 'Down', 'Enter');
+      terminal.key('Escape', 'End', 'Enter');
       await terminal.waitFor('Disconnect all shared terminals');
       terminal.key('y');
       await terminal.waitFor('Allow connections to this computer');

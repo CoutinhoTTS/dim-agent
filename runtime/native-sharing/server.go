@@ -128,7 +128,7 @@ func sharing(ctx context.Context, dir, endpoint string) error {
 		st := status{Name: s.Name, Enabled: s.Enabled, Revision: s.Revision, Addresses: []string{}}
 		listen := os.Getenv("DIMCODE_SHARING_LISTEN")
 		if listen == "" {
-			listen = ":7443"
+			listen = ":" + strconv.Itoa(defaultLANPort)
 		}
 		terminalPort := 0
 		if listener != nil {

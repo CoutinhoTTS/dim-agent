@@ -100,11 +100,12 @@ func connect(ctx context.Context, dir, address string, rememberDevice, fresh boo
 	if request != nil {
 		selectedPin = request.Identity
 	}
-	_, host, qualified := strings.Cut(address, "://")
+	kind, host, qualified := strings.Cut(address, "://")
 	if !qualified {
-		host = address
+		kind, host = "lan", address
 	}
-	if _, ipErr := netip.ParseAddr(strings.Trim(host, "[]")); ipErr == nil && selectedPin == "" {
+	ip, ipErr := netip.ParseAddr(strings.Trim(host, "[]"))
+	if ipErr == nil && selectedPin == "" {
 		found, err := availableDevices(ctx, dir, st, devices, true)
 		if err != nil {
 			return err
@@ -114,6 +115,18 @@ func connect(ctx context.Context, dir, address string, rememberDevice, fresh boo
 	confirmed, routes, err := resolveTarget(address, devices, selectedPin)
 	if err != nil {
 		return err
+	}
+	manualLAN := len(routes) == 0 && kind == "lan" && ipErr == nil && selectedPin == ""
+	if len(routes) == 0 {
+		driver, ok := routeDialers[kind]
+		if !ok || host == "" {
+			return errors.New("unknown connection method or empty address")
+		}
+		endpoint, err := driver.endpoint(host)
+		if err != nil {
+			return err
+		}
+		routes = []route{{kind, endpoint}}
 	}
 	if selectedPin != "" {
 		if confirmed != "" && confirmed != selectedPin {
@@ -161,7 +174,9 @@ func connect(ctx context.Context, dir, address string, rememberDevice, fresh boo
 				break
 			}
 		}
-		if errors.Is(err, errPinMismatch) {
+		var unreachable unreachableLAN
+		defaultUnavailable := manualLAN && ctx.Err() == nil && (errors.As(err, &unreachable) || errors.Is(err, context.DeadlineExceeded))
+		if errors.Is(err, errPinMismatch) || defaultUnavailable {
 			err = nil
 		}
 	}
@@ -184,9 +199,12 @@ func connect(ctx context.Context, dir, address string, rememberDevice, fresh boo
 				return err
 			}
 		}
-		code, err := normalizeCode(entered)
+		code, port, err := parsePairingCode(entered)
 		if err != nil {
 			return err
+		}
+		if manualLAN && port != 0 {
+			routes[0].Endpoint = netip.AddrPortFrom(ip, port).String()
 		}
 		input := &pairInput{Code: code}
 		if confirmed != "" {

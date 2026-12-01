@@ -67,6 +67,12 @@ type rowStatus struct {
 	LastError    string `json:"lastError"`
 }
 
+const defaultLANPort = 7443
+
+type unreachableLAN string
+
+func (e unreachableLAN) Error() string { return "LAN link: " + string(e) }
+
 type admissionRefusal string
 
 func (r admissionRefusal) Error() string {
@@ -219,6 +225,12 @@ func mountLink(ctx, startup context.Context, dir, mode string, rows []linkRow, l
 		if state.LastError == "certificate-rejected" || state.LastError == "admission-denied" || state.LastError == "revoked" {
 			return nil, fmt.Errorf("%w: %s", errCredential, state.LastError)
 		}
+		if mode == "link" {
+			switch state.LastError {
+			case "ECONNREFUSED", "EHOSTUNREACH", "ENETUNREACH", "ETIMEDOUT":
+				return nil, unreachableLAN(state.LastError)
+			}
+		}
 		if state.LastError == "pin-mismatch" {
 			return nil, errPinMismatch
 		}
@@ -340,7 +352,7 @@ func lanEndpoint(value string) (string, error) {
 	if _, _, err := net.SplitHostPort(value); err == nil {
 		return value, nil
 	}
-	return net.JoinHostPort(strings.Trim(value, "[]"), "7443"), nil
+	return net.JoinHostPort(strings.Trim(value, "[]"), strconv.Itoa(defaultLANPort)), nil
 }
 
 func connectLAN(ctx, startup context.Context, dir, address string, cfg terminalSessionConfig, pair *devicePairing) (*linkHost, targetInfo, error) {

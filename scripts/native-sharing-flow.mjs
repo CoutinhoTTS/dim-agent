@@ -110,7 +110,7 @@ test('a remembered shared link carries independent native streams, large frames 
   assert.ok(!('token' in enabled) && !('code' in enabled));
   const issue = async () => (await share('pair-code')).code;
   const code = await issue();
-  assert.match(code, /^[0-9A-HJKMNP-TV-Z]{4}(-[0-9A-HJKMNP-TV-Z]{4}){2}$/);
+  assert.match(code, /^[0-9A-HJKMNP-TV-Z]{4}(-[0-9A-HJKMNP-TV-Z]{4}){3}$/);
   const {port, terminalPort} = types[0].config;
   assert.equal(port, Number(address.split(':').at(-1)));
   assert.ok(terminalPort > 0 && terminalPort !== port);
@@ -469,7 +469,17 @@ test('a saved address can be paired with a replacement after forgetting the old 
   const address = '127.0.0.1:' + proxy.address().port;
   const args = (target, ...flags) => ['--home', a, 'share', 'connect', target, ...flags, '--', 'mcp', 'list'];
   const devices = async () => JSON.parse(await readFile(path.join(a, 'rust', 'sharing', 'devices.json'))).devices;
-  await command(args(other.address), (await other.code()) + '\n');
+  assert.notEqual(other.address, '127.0.0.1:7443');
+  const initialCode = await other.code();
+  assert.equal(initialCode.split('-').length, 4);
+  const wrongCode = (initialCode[0] === '0' ? '1' : '0') + initialCode.slice(1);
+  const refused = await run(args('127.0.0.1'), wrongCode + '\n');
+  assert.notEqual(refused.code, 0);
+  assert.match(refused.err, /invalid or expired/);
+  await assert.rejects(devices(), {code: 'ENOENT'});
+  await command(args('127.0.0.1'), initialCode.toLowerCase().replaceAll('-', '') + '\n');
+  const [first] = Object.values(await devices());
+  assert.deepEqual(first.routes, [{type: 'lan', endpoint: other.address}]);
   await command(args('127.0.0.1'));
   const unrelated = await devices();
   await command(args(address, '--pair'), (await old.code()) + '\n');
