@@ -1073,10 +1073,33 @@ pub(crate) async fn execute(
                     let written = delivered_id.lock().expect("delivery id").take();
                     if let Some(input_id) = written {
                         record_input_event(shared, run_id, stage_id, input_id).await;
+                        if error.code == "cancelled" {
+                            defer_stage_to_settlement(
+                                shared,
+                                run_id,
+                                stage_id,
+                                &session_id,
+                                &submission_id,
+                                &delivered_id,
+                                "reloading",
+                            )
+                            .await;
+                            return;
+                        }
+                        fail_stage(shared, run_id, stage_id, &error.code).await;
                         return;
                     }
                     if error.code == "cancelled" {
-                        set_stopped(shared, run_id, stage_id).await;
+                        defer_stage_to_settlement(
+                            shared,
+                            run_id,
+                            stage_id,
+                            &session_id,
+                            &submission_id,
+                            &delivered_id,
+                            "reloading",
+                        )
+                        .await;
                         return;
                     }
                     if !uncertain_delivery(&error.code) {
@@ -1151,10 +1174,33 @@ pub(crate) async fn execute(
                         let written = delivered_id.lock().expect("delivery id").take();
                         if let Some(input_id) = written {
                             record_input_event(shared, run_id, stage_id, input_id).await;
+                            if error.code == "cancelled" {
+                                defer_stage_to_settlement(
+                                    shared,
+                                    run_id,
+                                    stage_id,
+                                    &session_id,
+                                    &submission_id,
+                                    &delivered_id,
+                                    "reloading",
+                                )
+                                .await;
+                                return;
+                            }
+                            fail_stage(shared, run_id, stage_id, &error.code).await;
                             return;
                         }
                         if error.code == "cancelled" {
-                            set_stopped(shared, run_id, stage_id).await;
+                            defer_stage_to_settlement(
+                                shared,
+                                run_id,
+                                stage_id,
+                                &session_id,
+                                &submission_id,
+                                &delivered_id,
+                                "reloading",
+                            )
+                            .await;
                             return;
                         }
                         if !uncertain_delivery(&error.code) {
@@ -1467,6 +1513,38 @@ fn floor_boundary(text: &str, mut end: usize) -> usize {
         end -= 1;
     }
     end
+}
+
+async fn defer_stage_to_settlement(
+    shared: &Shared,
+    run_id: &str,
+    stage_id: &str,
+    session_id: &str,
+    submission_id: &str,
+    delivered_id: &std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    code: &str,
+) {
+    let written = delivered_id.lock().expect("delivery id").take();
+    let input_id = match written {
+        Some(id) => Some(id),
+        None => tokio::time::timeout(
+            std::time::Duration::from_millis(250),
+            lookup(shared, session_id, DEFAULT_BRANCH_ID, submission_id),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .flatten(),
+    };
+    if let Some(input_id) = input_id {
+        record_input_event(shared, run_id, stage_id, input_id).await;
+    }
+    let reason = if uncertain_delivery(code) {
+        code
+    } else {
+        "reloading"
+    };
+    set_stage(shared, run_id, stage_id, StageState::Lost, Some(reason)).await;
 }
 
 async fn settle_unfinished_stages(shared: &Shared, run_id: &str) {

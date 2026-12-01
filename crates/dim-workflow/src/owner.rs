@@ -269,8 +269,6 @@ impl Shared {
 }
 
 /// The `workflowRuns` data face the Session tool calls.
-pub(crate) struct WorkflowCaller(pub String);
-
 pub struct WorkflowRuns {
     shared: Arc<Shared>,
 }
@@ -282,13 +280,13 @@ impl WorkflowRuns {
     /// Serves the declared cross-language union and replaces the request's
     /// Session with the calling row's trusted scope.
     pub async fn call(&self, ctx: &Ctx, mut request: RunRequest) -> Value {
-        let Some(caller) = ctx.get::<WorkflowCaller>() else {
+        let Some(scope) = dim_agent_runtime::SessionScope::from_ctx(ctx) else {
             return json!({
                 "code": "run_not_found",
                 "message": "the calling Session could not be established",
             });
         };
-        request.caller.session_id = caller.0.clone();
+        request.caller.session_id = scope.session_id();
         self.call_local(request).await
     }
 
