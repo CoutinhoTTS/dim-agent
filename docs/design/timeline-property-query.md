@@ -301,7 +301,7 @@ Rust 类型只在 runtime 定义一次，服务和存储端口共用查询表达
 Timeline::query(TimelineQuery) -> Result<TimelineQueryReply>
 Branch::query(TimelineQuery) -> Result<TimelineQueryReply>
 Session::query(branch_id, TimelineQuery) -> Result<TimelineQueryReply>
-TimelineTree::query(branch_id, TimelineQuery) -> Result<TimelineQueryReply>
+TimelineTree::read(branch_id, TimelineQuery) -> Result<TimelineQueryReply>
 TimelineStore::query(TimelineReadScope, QuerySpec, QueryPage) -> Result<QueryResult>
 ```
 

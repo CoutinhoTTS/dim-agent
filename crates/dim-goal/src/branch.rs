@@ -592,7 +592,7 @@ impl Owner {
     /// it held (R6.2): before that, the fold is partial and a record composed
     /// from it would state a state the branch does not have. The batch is
     /// written through the tree, which resolves a branch only once its build
-    /// returned (`TimelineTree::get`,
+    /// returned (`timelineTree.line`,
     /// crates/dim-agent-capabilities/src/timeline_tree.rs:118); the branch's
     /// own activation is that signal (R7.2). Bounded by `stop` like every
     /// wait; a generation that ends first fails the call.

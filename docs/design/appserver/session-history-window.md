@@ -343,7 +343,7 @@ line is open, the branch's Timeline, which `Connection::history` already has the
 loaded Session for — each anchor is a kind selection and the page is a range
 selection, both through `Session::query`, with `Session::batch_end` for the
 page's ends. An ended line's Timeline is gone, so its anchors and its page are
-the tree's read at the fixed head it owns: `TimelineTree::query` for both
+the tree's read at the fixed head it owns: `TimelineTree::read` for both
 directions and `TimelineTree::batch_end` for the page's ends
 ([ADR 021](../../adr/021-reads-follow-the-state-owner.md) D2,
 [timeline read ownership §2](../timeline-read-ownership.md#2-owners-and-their-reads)).
