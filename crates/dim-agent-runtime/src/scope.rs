@@ -167,7 +167,7 @@ impl SessionScopeId {
     }
 }
 
-static SCOPES: OnceLock<
+pub(crate) static SCOPES: OnceLock<
     Mutex<std::collections::HashMap<rutis::host::InstanceId, Weak<SessionScope>>>,
 > = OnceLock::new();
 
@@ -195,17 +195,6 @@ impl SessionScope {
             scopes.remove(&instance);
         }
         scope
-    }
-}
-
-impl Drop for SessionScope {
-    fn drop(&mut self) {
-        if let Some(scopes) = SCOPES.get() {
-            scopes
-                .lock()
-                .expect("session scopes")
-                .remove(&self.instance);
-        }
     }
 }
 

@@ -242,7 +242,7 @@ const REGISTRATION_POINTS: [&str; 5] = [
 pub struct SessionScope {
     session: Weak<crate::assembly::SessionAssembly>,
     session_id: String,
-    pub(crate) instance: rutis::host::InstanceId,
+    instance: rutis::host::InstanceId,
 }
 
 impl SessionScope {
