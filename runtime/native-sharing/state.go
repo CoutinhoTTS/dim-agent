@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -37,19 +36,14 @@ func (s settings) admissionError(generation string) string {
 }
 
 func load(path string, dst any) error {
-	file, err := openSnapshot(path)
-	if err != nil {
-		return err
-	}
-	defer file.Close()
-	info, err := file.Stat()
+	info, err := os.Lstat(path)
 	if err != nil {
 		return err
 	}
 	if !info.Mode().IsRegular() || (runtime.GOOS != "windows" && info.Mode().Perm()&0077 != 0) {
 		return errors.New("sharing data must be a private regular file")
 	}
-	data, err := io.ReadAll(file)
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return err
 	}
@@ -98,11 +92,7 @@ func storedSettings(dir string) (settings, error) {
 	return s, err
 }
 func readSettings(dir string) (settings, error) {
-	s, err := storedSettings(dir)
-	if err != nil || s.Version == 2 {
-		return s, err
-	}
-	return editSettings(dir, func(*settings) error { return nil })
+	return editSettings(dir, nil)
 }
 
 func editSettings(dir string, edit func(*settings) error) (settings, error) {
@@ -125,11 +115,16 @@ func editSettings(dir string, edit func(*settings) error) (settings, error) {
 		s.Version = 2
 		s.Revision++
 	case 2:
+		if edit == nil {
+			return s, nil
+		}
 	default:
 		return s, errors.New("unsupported sharing settings version")
 	}
-	if err = edit(&s); err != nil {
-		return s, err
+	if edit != nil {
+		if err = edit(&s); err != nil {
+			return s, err
+		}
 	}
 	return s, writeJSON(filepath.Join(dir, "sharing.json"), s, replaceDurably)
 }

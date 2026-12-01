@@ -11,10 +11,6 @@ import (
 
 func mkdirPrivate(path string) error { return os.Mkdir(path, 0700) }
 
-func openSnapshot(path string) (*os.File, error) {
-	return os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
-}
-
 func replaceDurably(from, to string) error {
 	if err := os.Rename(from, to); err != nil {
 		return err

@@ -247,11 +247,24 @@ func TestPairingCodesExpireAndCanBeRedeemedOnceAcrossConnections(t *testing.T) {
 	}
 	first, p1 := start(code)
 	second, p2 := start(code)
-	reader, err := openSnapshot(filepath.Join(dir, "sharing.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer reader.Close()
+	observed := make(chan error, 1)
+	started := make(chan struct{})
+	go func() {
+		close(started)
+		for range 32 {
+			settings, err := readSettings(dir)
+			if err != nil {
+				observed <- err
+				return
+			}
+			if settings.Grant != nil && settings.Grant.Code != code {
+				observed <- errors.New("observed a different grant during redemption")
+				return
+			}
+		}
+		observed <- nil
+	}()
+	<-started
 	results := make(chan pairReply, 2)
 	for pending, proof := range map[*pairOfferState]pairProof{first: p1, second: p2} {
 		go func() {
@@ -266,9 +279,8 @@ func TestPairingCodesExpireAndCanBeRedeemedOnceAcrossConnections(t *testing.T) {
 	if (len(a.Sealed) > 0) == (len(b.Sealed) > 0) {
 		t.Fatal("exactly one of two clients must claim the code")
 	}
-	var snapshot settings
-	if err := json.NewDecoder(reader).Decode(&snapshot); err != nil || snapshot.Grant == nil || snapshot.Grant.Code != code {
-		t.Fatal("an in-flight reader must finish with the complete previous settings", err)
+	if err := <-observed; err != nil {
+		t.Fatal("reading settings during redemption", err)
 	}
 	stored, err := readSettings(dir)
 	if err != nil || stored.Grant != nil {
