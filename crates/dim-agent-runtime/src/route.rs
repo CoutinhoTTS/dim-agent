@@ -325,6 +325,11 @@ pub fn line_selection(scope: &SessionScope, line_id: &str) -> LineSelection {
     if session.loaded().is_err() {
         return LineSelection::Closing;
     }
+    // A Session that started closing filters its lines out of `line` while the
+    // tree still publishes them, so its lines read as closing, not as ended.
+    if session.closing.is_cancelled() {
+        return LineSelection::Closing;
+    }
     match session.line(line_id) {
         Some(_) => LineSelection::Live,
         None => match session.published_result(line_id) {
@@ -411,15 +416,15 @@ fn unselectable(session_id: &str, line: &str, error: crate::AgentError) -> Route
 }
 
 /// How a line id a caller named resolves for one Session, as every caller that
-/// names a line reads it: a live line, one that ended or is closing, or none
-/// this Session holds.
+/// names a line reads it: a live line, one that ended, none this Session
+/// holds, or a line whose Session is closing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LineSelection {
     Live,
     Ended,
     Absent,
     /// The Session itself is closing or no longer loaded: its lines close with
-    /// it, and a caller answers `Closed` rather than an unknown line.
+    /// it, and a caller answers `Closed` rather than an ended or unknown line.
     Closing,
 }
 

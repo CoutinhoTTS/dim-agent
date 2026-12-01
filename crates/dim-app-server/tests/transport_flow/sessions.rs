@@ -2108,6 +2108,17 @@ async fn input_and_withdraw_reply_publication_unknown_when_the_store_fails_the_w
     };
 
     let session = launched(&sessions, &agent, json!({})).await;
+    // An absent line keeps its own code while its Session is live; a Session
+    // that started closing answers the closing error for every line id.
+    assert_eq!(
+        sessions
+            .error(
+                "withdraw",
+                json!({"sessionId":session.id(),"branchId":"no-such-line","inputId":"x"}),
+            )
+            .await,
+        "branch_missing"
+    );
     fail(&session, "input/message");
     let lost = input(
         &session,
@@ -2184,16 +2195,6 @@ async fn input_and_withdraw_reply_publication_unknown_when_the_store_fails_the_w
         "a publication the store cannot write closes the Session: {after}"
     );
 
-    // An absent line keeps its own code; a line that ended answers ended.
-    assert_eq!(
-        sessions
-            .error(
-                "withdraw",
-                json!({"sessionId":session.id(),"branchId":"no-such-line","inputId":"x"}),
-            )
-            .await,
-        "branch_missing"
-    );
     let session = awaiting_approval(&sessions, &agent).await;
     let held = sessions
         .write_published(input(

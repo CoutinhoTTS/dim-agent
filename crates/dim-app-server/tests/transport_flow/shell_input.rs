@@ -2037,6 +2037,46 @@ async fn an_output_read_tells_an_ended_line_from_an_unknown_one() {
     shell.shutdown().await;
 }
 
+/// A Session that started closing closes its lines, even while the tree still
+/// publishes them: an output read answers the Session-closing error, so a
+/// client retries after the reload instead of recording the line as ended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_output_read_in_a_closing_session_answers_session_closed() {
+    let mut shell = Shell::launch_with(
+        json!({"tools": ["branch"], "permissionPolicy": {"allowedTools": ["branch"]}}),
+    )
+    .await;
+    let sid = shell.sid.clone();
+    let mut held = dim_agent_runtime::testing::hold_close(&sid, "main");
+    let session = shell
+        .server
+        .agent()
+        .expect("the server's agent")
+        .get_session(&sid)
+        .expect("the Session");
+    let closing = tokio::spawn(async move { session.close().await });
+    settled("the Session's close reached main", held.arrived()).await;
+
+    let reply = shell
+        .client
+        .rpc(
+            "session.exec.output",
+            json!({"sessionId": sid, "branchId": "main", "taskId": "exec-1"}),
+        )
+        .await;
+    assert_eq!(
+        reply["error"]["data"]["appError"], "session_closed",
+        "a closing Session's line answers the closing error: {reply}"
+    );
+
+    held.release();
+    closing
+        .await
+        .expect("the close task")
+        .expect("the Session closed");
+    shell.shutdown().await;
+}
+
 /// A line that ended takes no new run: the owner refuses before the process
 /// starts, so an ended line never launches anything.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
