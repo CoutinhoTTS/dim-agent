@@ -280,9 +280,13 @@ impl WorkflowRuns {
     /// Serves the declared cross-language union and replaces the request's
     /// Session with the calling row's trusted scope.
     pub async fn call(&self, ctx: &Ctx, mut request: RunRequest) -> Value {
-        if let Some(scope) = ctx.get::<dim_agent_runtime::SessionScope>() {
-            request.caller.session_id = scope.session_id();
-        }
+        let Some(scope) = ctx.get::<dim_agent_runtime::SessionScope>() else {
+            return json!({
+                "code": "run_not_found",
+                "message": "the calling Session could not be established",
+            });
+        };
+        request.caller.session_id = scope.session_id();
         self.call_local(request).await
     }
 

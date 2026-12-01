@@ -1040,9 +1040,8 @@ pub(crate) async fn execute(
                     let written = delivered_id.lock().expect("delivery id").take();
                     if let Some(input_id) = written {
                         record_input_event(shared, run_id, stage_id, input_id).await;
-                        return;
                     }
-                    fail_stage(shared, run_id, stage_id, &error.code).await;
+                    let _ = error;
                     return;
                 }
             }
@@ -1095,9 +1094,8 @@ pub(crate) async fn execute(
                         let written = delivered_id.lock().expect("delivery id").take();
                         if let Some(input_id) = written {
                             record_input_event(shared, run_id, stage_id, input_id).await;
-                            return;
                         }
-                        fail_stage(shared, run_id, stage_id, &error.code).await;
+                        let _ = error;
                         return;
                     }
                 }
@@ -1129,10 +1127,26 @@ pub(crate) async fn execute(
                 };
                 sleep(POLL).await;
             }
-            Err(_error) => {
+            Err(error) => {
                 let written = delivered_id.lock().expect("delivery id").take();
                 if let Some(input_id) = written {
                     record_input_event(shared, run_id, stage_id, input_id).await;
+                    return;
+                }
+                if matches!(
+                    error.code.as_str(),
+                    "Closed"
+                        | "BranchEnded"
+                        | "UnknownBranch"
+                        | "no_session"
+                        | "no_line"
+                        | "session_closed"
+                        | "branch_missing"
+                        | "invalid_data"
+                        | "invalid_parameters"
+                        | "rejected"
+                ) {
+                    fail_stage(shared, run_id, stage_id, &error.code).await;
                 }
                 return;
             }
