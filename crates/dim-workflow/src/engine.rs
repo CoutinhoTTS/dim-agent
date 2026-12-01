@@ -1117,6 +1117,8 @@ pub(crate) async fn execute(
                         } else if std::time::Instant::now() >= deadline {
                             fail_stage(shared, run_id, stage_id, "limit_exceeded: max_stage_ms")
                                 .await;
+                        } else {
+                            fail_stage(shared, run_id, stage_id, &error.code).await;
                         }
                         return;
                     }
