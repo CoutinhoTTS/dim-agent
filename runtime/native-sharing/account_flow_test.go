@@ -24,6 +24,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/arcships/rutis-network/link/rcp"
 	"golang.org/x/oauth2"
 )
 
@@ -310,9 +311,19 @@ func TestHostSettingsOwnConsentAndDeviceGrantsAcrossSwitches(t *testing.T) {
 		t.Fatal(err)
 	}
 	var issuer string
-	var grants, requests atomic.Int32
+	var grants, requests, refreshes atomic.Int32
+	var rejectCached, logoutDuringList, loggedOut atomic.Bool
+	host, err := deviceExchangeKey(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := deviceExchangeKey(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientID := installationID(client.PublicKey().Bytes())
 	clients := []accountDevice{
-		{ID: "a", DeviceID: "fixture", ClientDeviceID: "first", ClientDeviceName: "Desk", Generation: "one"},
+		{ID: "a", DeviceID: "fixture", ClientDeviceID: clientID, ClientDeviceName: "Desk", Generation: "one"},
 		{ID: "b", DeviceID: "fixture", ClientDeviceID: "second", ClientDeviceName: "Desk", Generation: "two"},
 	}
 	mux := http.NewServeMux()
@@ -324,17 +335,32 @@ func TestHostSettingsOwnConsentAndDeviceGrantsAcrossSwitches(t *testing.T) {
 		respond(w, map[string]string{"issuer": issuer, "token_endpoint": issuer + "/token", "userinfo_endpoint": issuer + "/userinfo"})
 	})
 	mux.HandleFunc("POST /token", func(w http.ResponseWriter, r *http.Request) {
+		if r.FormValue("grant_type") == "refresh_token" {
+			n := refreshes.Add(1)
+			if r.FormValue("refresh_token") != fmt.Sprintf("renew-%d", n-1) {
+				t.Error("did not use the last rotated refresh token")
+			}
+			respond(w, map[string]any{"access_token": fmt.Sprintf("test-%d", n), "refresh_token": fmt.Sprintf("renew-%d", n), "token_type": "Bearer", "expires_in": 3600})
+			return
+		}
 		if r.FormValue("delegation_code") != "one-time" {
 			t.Error("missing consent")
 		}
-		respond(w, map[string]any{"access_token": "test", "refresh_token": "renew", "token_type": "Bearer", "expires_in": 3600})
+		respond(w, map[string]any{"access_token": "test-0", "refresh_token": "renew-0", "token_type": "Bearer", "expires_in": 3600})
 	})
 	mux.HandleFunc("GET /userinfo", func(w http.ResponseWriter, _ *http.Request) { respond(w, map[string]string{"sub": "account"}) })
 	mux.HandleFunc("POST /v1/remote/devices/register", func(w http.ResponseWriter, _ *http.Request) {
 		respond(w, map[string]any{"device": registeredDevice{"fixture"}})
 	})
-	mux.HandleFunc("GET /v1/remote/devices/fixture/authorized-clients", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc("GET /v1/remote/devices/fixture/authorized-clients", func(w http.ResponseWriter, r *http.Request) {
 		requests.Add(1)
+		if rejectCached.Swap(false) || r.Header.Get("Authorization") != fmt.Sprintf("Bearer test-%d", refreshes.Load()) {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if logoutDuringList.Load() {
+			loggedOut.Store(true)
+		}
 		respond(w, map[string]any{"authorizedClients": clients})
 	})
 	mux.HandleFunc("POST /v1/remote/devices/fixture/pair-intents", func(w http.ResponseWriter, _ *http.Request) {
@@ -349,6 +375,9 @@ func TestHostSettingsOwnConsentAndDeviceGrantsAcrossSwitches(t *testing.T) {
 	issuer = srv.URL
 	login := hostLogin{Available: true, Owner: "login-a", Display: "Local account", Subject: "account", Issuer: issuer, Manager: issuer, Host: &hostClient{ClientID: "host", Scopes: []string{"openid"}}}
 	owner := func(_ context.Context, _ string, r delegationRequest) (hostLogin, error) {
+		if loggedOut.Load() {
+			return hostLogin{Available: true}, nil
+		}
 		out := login
 		if r.Challenge != "" {
 			if r.Owner != out.Owner || r.DeviceName == "" {
@@ -388,7 +417,7 @@ func TestHostSettingsOwnConsentAndDeviceGrantsAcrossSwitches(t *testing.T) {
 	}
 	before := requests.Load()
 	var out bytes.Buffer
-	_, err := hostSession(t.Context(), dir, []string{"host-credential"}, &accountOperation{ComputerID: "fixture", Ticket: &accountTicket{}}, &out, owner)
+	_, err = hostSession(t.Context(), dir, []string{"host-credential"}, &accountOperation{ComputerID: "fixture", Ticket: &accountTicket{}}, &out, owner)
 	if err == nil || out.Len() != 0 || requests.Load() != before {
 		t.Fatal("issued or requested a credential while paused")
 	}
@@ -405,6 +434,43 @@ func TestHostSettingsOwnConsentAndDeviceGrantsAcrossSwitches(t *testing.T) {
 	if err != nil || !native.methodEnabled("lan") || native.methodEnabled("tailscale") {
 		t.Fatal("account settings changed local methods")
 	}
+	ticket := accountTicket{ID: "attempt", AccountID: "fixture", ComputerID: "fixture", AuthorizedClientID: "a", Generation: "one", ClientDeviceID: clientID, HostKey: host.PublicKey().Bytes(), ClientKey: client.PublicKey().Bytes(), Relay: "ws://127.0.0.1:12345", ExpiresAt: time.Now().Add(time.Minute)}
+	op := accountOperation{ComputerID: ticket.ComputerID, AuthorizedClientID: ticket.AuthorizedClientID, Generation: ticket.Generation, Ticket: &ticket}
+	issue := func(allowed bool) {
+		t.Helper()
+		var pipe bytes.Buffer
+		_, err := hostSession(t.Context(), dir, []string{"host-credential"}, &op, &pipe, owner)
+		if !allowed {
+			if err == nil || pipe.Len() != 0 {
+				t.Fatal("released a credential after logout")
+			}
+			return
+		}
+		var grant rcp.Credentials
+		if err != nil || json.NewDecoder(&pipe).Decode(&grant) != nil || grant.GrantID != ticket.Generation || !bytes.Equal(grant.PeerKey, ticket.ClientKey) || !bytes.Equal(grant.PrivateKey, host.Bytes()) {
+			t.Fatal("did not recover the authorized device credential")
+		}
+	}
+	file := filepath.Join(dir, "rcp-host.json")
+	var saved sharingHost
+	if err := load(file, &saved); err != nil {
+		t.Fatal(err)
+	}
+	saved.Token.Expiry = time.Now().Add(-time.Minute)
+	if err := writeJSON(file, saved, replaceDurably); err != nil {
+		t.Fatal(err)
+	}
+	issue(true)
+	rejectCached.Store(true)
+	issue(true)
+	issue(true)
+	if grants.Load() != 1 || refreshes.Load() != 2 {
+		t.Fatal("host access did not survive expiry and a manager rejection with one delegation")
+	}
+	logoutDuringList.Store(true)
+	issue(false)
+	issue(false)
+	loggedOut.Store(false)
 	previous := login.Owner
 	login.Owner = "login-b"
 	if v := action("invite", previous); v.Enabled || !v.Changed || v.Invitation != nil {

@@ -285,7 +285,22 @@ func hostSession(ctx context.Context, dir string, args []string, credential *acc
 		if err != nil || latest.Owner != login.Owner {
 			return view, errors.New("the signed-in Dim account changed")
 		}
-		result, err := st.apply(ctx, dir, args, view, credential, output)
+		op := accountOperation{Action: action, Manager: st.Manager, ComputerID: st.ComputerID, AccessToken: st.Token.AccessToken}
+		result := view
+		if credential != nil {
+			op.AuthorizedClientID, op.Generation, op.Ticket = credential.AuthorizedClientID, credential.Generation, credential.Ticket
+			grant, issueErr := accountCredential(ctx, dir, op)
+			if issueErr == nil {
+				current, err := owner(ctx, dir, delegationRequest{})
+				if err != nil || current.Owner != login.Owner {
+					return view, errors.New("the signed-in Dim account changed")
+				}
+				return view, json.NewEncoder(output).Encode(grant)
+			}
+			err = issueErr
+		} else {
+			result, err = st.apply(ctx, dir, args, view, op)
+		}
 		var refused managerRefusal
 		if attempt > 0 || !errors.As(err, &refused) || refused.status != http.StatusUnauthorized {
 			return result, err
@@ -294,17 +309,8 @@ func hostSession(ctx context.Context, dir string, args []string, credential *acc
 	}
 }
 
-func (st *sharingHost) apply(ctx context.Context, dir string, args []string, view hostView, credential *accountOperation, output io.Writer) (hostView, error) {
-	action := args[0]
-	op := accountOperation{Action: action, Manager: st.Manager, ComputerID: st.ComputerID, AccessToken: st.Token.AccessToken}
-	if credential != nil {
-		op.AuthorizedClientID, op.Generation, op.Ticket = credential.AuthorizedClientID, credential.Generation, credential.Ticket
-		grant, err := accountCredential(ctx, dir, op)
-		if err != nil {
-			return view, err
-		}
-		return view, json.NewEncoder(output).Encode(grant)
-	}
+func (st *sharingHost) apply(ctx context.Context, dir string, args []string, view hostView, op accountOperation) (hostView, error) {
+	action := op.Action
 	if action == "authorize" || action == "enable" {
 		if st.ComputerID == "" {
 			registered, err := op.register(ctx, dir)
