@@ -19,6 +19,21 @@ pub(crate) fn append_own(
     timeline.append(draft)
 }
 
+/// Appends `data` after `admit` accepted it under the commit lock: a producer
+/// that must refuse a write once the line ended checks it inside the commit
+/// that writes the input, so nothing lands after the end that committed first.
+pub(crate) fn append_checked(
+    timeline: &Timeline,
+    data: InputMessageData,
+    admit: impl FnOnce() -> Result<()>,
+) -> Result<Arc<AgentEvent>> {
+    let draft = EventDraft::from(EventKind::InputMessage(data));
+    let mut events = timeline.append_batch_registered(vec![draft], |_| admit())?;
+    events
+        .pop()
+        .ok_or_else(|| AgentError::Closed("branch input".into()))
+}
+
 /// [`append_own`] without tags, held until the branch dispatched the input:
 /// the input queue has written its `input/applied` by then, so a branch
 /// opening receipt that waits for this call seals after both.
