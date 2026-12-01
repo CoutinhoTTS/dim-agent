@@ -1722,6 +1722,10 @@ export interface Questions {
  * work in `apply` wait for [`Self::activated`] before doing it.
  */
 export interface BranchLifecycle {
+  /** The committed `branch/end` sequence, `None` before it. */
+  endedCommitted(): Promise<number | bigint | null>
+  /** Whether `branch/end` committed. */
+  isEnded(): Promise<boolean>
   /**
    * Waits until the branch leaves `Loading`: true when it became Active,
    * false when it closes without ever starting.
