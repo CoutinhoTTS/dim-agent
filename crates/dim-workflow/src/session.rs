@@ -170,7 +170,7 @@ impl ToolHandler for WorkflowTool {
             }
             let mut request = request;
             request.cancel = Some(cancel.clone());
-            let reply = self.runs.call(request).await;
+            let reply = self.runs.call_local(request).await;
             if let Some(code) = reply["code"].as_str() {
                 if self.closing.is_cancelled()
                     && matches!(code, "service_reloading" | "service_unavailable")

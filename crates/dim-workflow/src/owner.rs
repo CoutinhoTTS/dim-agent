@@ -277,9 +277,17 @@ impl PublicService for WorkflowRuns {}
 
 #[rutis::service]
 impl WorkflowRuns {
-    /// Serves the declared cross-language union:
-    /// `{content, structured?}` or `{code, message}`.
-    pub async fn call(&self, request: RunRequest) -> Value {
+    /// Serves the declared cross-language union and replaces the request's
+    /// Session with the calling row's trusted scope.
+    pub async fn call(&self, ctx: &Ctx, mut request: RunRequest) -> Value {
+        if let Some(scope) = ctx.get::<dim_agent_runtime::SessionScope>() {
+            request.caller.session_id = scope.session_id();
+        }
+        self.call_local(request).await
+    }
+
+    /// The in-process Session tool's entry, already carrying trusted metadata.
+    pub(crate) async fn call_local(&self, request: RunRequest) -> Value {
         match self.call_checked(request).await {
             Ok(reply) => {
                 let mut value = json!({ "content": reply.content });
