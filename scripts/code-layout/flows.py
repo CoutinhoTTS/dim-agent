@@ -223,8 +223,21 @@ def tui_pty(binary, home, stack, env, terminate, begin=None, sample=None):
                 if b"\x1b]11;?" in chunk:
                     os.write(master, b"\x1b]11;rgb:0000/0000/0000\x1b\\")
 
+    def screen():
+        return re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", bytes(capture))
+
+    def idle(seconds):
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            drain(.05)
+            text = screen()
+            if b"esc interrupt" in text and b"working" not in text:
+                return
+        raise TimeoutError(f"TUI did not reach an idle prompt: {screen()[-2000:]!r}")
+
     drain(2)
     for _ in range(3):
+        idle(20)
         start = len(capture)
         os.write(master, b"/models\r")
         deadline = time.monotonic() + 30
