@@ -1142,7 +1142,16 @@ pub(crate) async fn execute(
             }
         }
         if cancel.is_cancelled() {
-            set_stopped(shared, run_id, stage_id).await;
+            defer_stage_to_settlement(
+                shared,
+                run_id,
+                stage_id,
+                &session_id,
+                &submission_id,
+                &delivered_id,
+                "reloading",
+            )
+            .await;
             return;
         }
         if std::time::Instant::now() >= run_deadline {
@@ -1160,26 +1169,20 @@ pub(crate) async fn execute(
             }
             Err(error) if publication_unknown(&error.code) || reloading(&error.code) => {
                 if cancel.is_cancelled() || shared.paused() {
-                    if delivered_id.lock().expect("delivery id").is_some() {
-                        defer_stage_to_settlement(
-                            shared,
-                            run_id,
-                            stage_id,
-                            &session_id,
-                            &submission_id,
-                            &delivered_id,
-                            if cancel.is_cancelled() {
-                                "reloading"
-                            } else {
-                                "service_unavailable"
-                            },
-                        )
-                        .await;
-                    } else if cancel.is_cancelled() {
-                        set_stopped(shared, run_id, stage_id).await;
-                    } else {
-                        set_lost(shared, run_id, stage_id).await;
-                    }
+                    defer_stage_to_settlement(
+                        shared,
+                        run_id,
+                        stage_id,
+                        &session_id,
+                        &submission_id,
+                        &delivered_id,
+                        if cancel.is_cancelled() {
+                            "reloading"
+                        } else {
+                            "service_unavailable"
+                        },
+                    )
+                    .await;
                     return;
                 }
                 if std::time::Instant::now() >= run_deadline {

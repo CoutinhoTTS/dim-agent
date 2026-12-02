@@ -185,8 +185,22 @@ async fn two_sessions_each_keep_the_workflow_tool() {
     let script = script();
     let server = start_with(home.path(), script.clone()).await;
     let mut client = connect(&server).await;
-    let _first = create_session(&mut client, home.path()).await;
+    let first = create_session(&mut client, home.path()).await;
     let second = create_session(&mut client, home.path()).await;
+    client
+        .rpc(
+            "session.submit",
+            json!({"sessionId": first, "branchId": "main", "text": "hello"}),
+        )
+        .await
+        .unwrap();
+    let _: Value = client
+        .rpc(
+            "session.idle",
+            json!({"sessionId": first, "branchId": "main"}),
+        )
+        .await
+        .unwrap();
     let definition = json!({
         "schema": "dim.workflow/v1",
         "name": "second",
@@ -231,6 +245,7 @@ async fn two_sessions_each_keep_the_workflow_tool() {
     .await
     .expect("the second Session starts a run");
     assert_eq!(run["started_by"]["kind"], json!("tool"));
+    assert_eq!(run["started_by"]["session_id"], json!(second));
     server.shutdown();
 }
 

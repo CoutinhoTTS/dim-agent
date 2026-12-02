@@ -563,14 +563,14 @@ Rules not repeated here are unchanged from §8; each row below is the v2 answer.
 | §4.1 Command events for others' state | Stages still change only through `sessions`; the owner writes their results. |
 | §4.2 No take-back after hand-off | Stop uses §3.2's observed facts; a script interrupt does not retract an applied input. |
 | §4.3 Intervene only through before callbacks | No `before` callback; script execution and stage I/O stay outside the commit lock and run in the owner's tasks. |
-| §4.4 Core mechanisms carry no business meaning | No runtime, Timeline, Dispatcher or assembly special case; `workflow.stage` is Workflow's own host operation. |
+| §4.4 Core mechanisms carry no business meaning | No Timeline, Dispatcher or other assembly special case. The native caller binding is one runtime addition: a per-Session `SessionScope` weak entry, registered by assembly and removed when the scope drops; `workflow.stage` is Workflow's own host operation. |
 | §4.5 Read the whole batch before deciding | Stage completion keeps §3.2's fixed published cutoff; a script result is decided only from settled stage outcomes. |
 | §4.6 Model context holds only handed-over events | Stage prompts and reports enter context only as consumed inputs; script values and logs do not. |
 | §4.7 Only public events and services | Uses the declared data faces; no private Permission, AgentIndex or ToolExecutor internals. |
 | §4.8 Requirements to mechanism owners | None locally (§10.11); the member target is #2382 and is not a requirement on this design. |
 | §4.9 Only facts later decisions use enter the Timeline | Runs stay in process storage; Workflow writes no Timeline event, and only stage tasks and reports enter Timelines as inputs. |
 | ADR 002 D1 | Runs span Sessions and belong to the process; the tool belongs to the Session. |
-| ADR 002 D2 | No wiring plugin, extra registry or second execution owner; one Rust owner replaces the package when selected. |
+| ADR 002 D2 | No wiring plugin or second execution owner; one Rust owner replaces the package when selected. The `SessionScope` weak registry is the caller binding (§1.2), not another owner. |
 | ADR 002 D3 | Dependencies point from the optional feature to existing services; core does not depend on Workflow. |
 | ADR 002 D4 | Definitions, scripts and run quotas are business data read at use; only enablement and owner selection are structural. |
 | ADR 002 D5 | Contracts remain named operations and data; the Rust and JavaScript forms are bindings. |
