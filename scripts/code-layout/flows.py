@@ -231,7 +231,7 @@ def tui_pty(binary, home, stack, env, terminate, begin=None, sample=None):
         while time.monotonic() < deadline:
             drain(.05)
             text = screen()
-            if b"esc interrupt" in text and b"working" not in text:
+            if b"\xe2\x95\xaf" in text and b"working" not in text:
                 return
         raise TimeoutError(f"TUI did not reach an idle prompt: {screen()[-2000:]!r}")
 

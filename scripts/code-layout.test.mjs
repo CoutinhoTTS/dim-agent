@@ -109,6 +109,8 @@ int main(void) {
     if (tcsetattr(STDIN_FILENO, TCSANOW, &mode)) return 11;
     char command[32], byte;
     unsigned length = 0, cycles = 0;
+    puts("\xe2\x95\xaf");
+    fflush(stdout);
     while (read(STDIN_FILENO, &byte, 1) == 1) {
         if (byte == 27) continue;
         if (byte == '\\r') {
