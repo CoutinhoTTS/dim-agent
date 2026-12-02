@@ -250,6 +250,47 @@ async fn two_sessions_each_keep_the_workflow_tool() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_explicit_stop_of_a_steps_run_has_no_report() {
+    let home = home();
+    let server = start(home.path()).await;
+    let mut client = connect(&server).await;
+    let session = create_session(&mut client, home.path()).await;
+    let definition = json!({
+        "schema": "dim.workflow/v1",
+        "name": "stop-report",
+        "description": "Stop report",
+        "steps": [{"stage": {"id": "one", "prompt": "One"}}]
+    });
+    let _: Value = client
+        .typed(
+            "workflow.save",
+            json!({"source": "user", "document": definition}),
+        )
+        .await
+        .unwrap();
+    let started: Value = client
+        .typed(
+            "workflow.start",
+            json!({
+                "name": "stop-report",
+                "cwd": home.path(),
+                "params": {},
+                "report_to": {"session_id": session, "branch_id": "main"}
+            }),
+        )
+        .await
+        .unwrap();
+    let run_id = started["run_id"].as_str().unwrap();
+    let stopped: Value = client
+        .typed("workflow.stop", json!({"run_id": run_id}))
+        .await
+        .unwrap();
+    assert_eq!(stopped["state"], json!("stopped"));
+    assert_eq!(stopped["report"]["state"], json!("none"));
+    server.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_completed_run_reports_to_its_starter() {
     let home = home();
     let server = start(home.path()).await;

@@ -647,16 +647,8 @@ async fn drive(
                 _ => stage.state = StageState::Lost,
             }
         }
-        let unresolved = run
-            .stages
-            .iter()
-            .any(|stage| stage.state == StageState::Lost && stage.reason.is_some());
         let finishing = if run.state == RunState::Stopping {
-            if unresolved {
-                RunState::Interrupted
-            } else {
-                RunState::Stopped
-            }
+            RunState::Stopped
         } else if finishing == RunState::Completed && failed(run) {
             RunState::Failed
         } else {
