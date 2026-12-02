@@ -119,7 +119,7 @@ int main(void) {
                 ++cycles;
                 puts("Models  Enter select");
                 fflush(stdout);
-            } else if (!strcmp(command, "/exit")) {
+            } else if (!strcmp(command, "/exit") || !strcmp(command, "exit")) {
                 return cycles == 3 ? 0 : 12;
             } else return 13;
             length = 0;

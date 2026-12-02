@@ -257,7 +257,7 @@ def tui_pty(binary, home, stack, env, terminate, begin=None, sample=None):
             drain(.2)
     if sample:
         sample(client)
-    os.write(master, b"/exit\r")
+    os.write(master, b"exit\r")
     drain(.5)
     if client.wait(timeout=30) != 0:
         raise RuntimeError(f"TUI process failed: {client.returncode}")
