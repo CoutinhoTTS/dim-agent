@@ -442,6 +442,8 @@ Status: **Implemented; product selects the native owner by default.** The TypeSc
 
 Unchanged: ownership (process run engine, Session tool), definition sources and their trust rules, the `sessions` stage path, report-once, retention, the policy cap (A17), the markers and their guide entry.
 
+The native owner's caller binding is §1.2: a per-Session `SessionScope` weak entry, removed when the scope drops, because a process data face serving a Session plugin has no Session id in `Ctx`.
+
 The product selects exactly one owner before assembly from the same inputs PluginManager loads. An explicit `DIM_WORKFLOW_OWNER=package|native` wins; any other value fails startup. Otherwise a `workflow` row under the defaults file's `plugins` that loads, or an enabled installed `workflow` record, selects the TypeScript package and skips native installation. A `workflow` name only under `optional` selects the package only when the record holds an enabled install; otherwise it selects native. The product logs `workflow owner: package` or `workflow owner: native`. The two owners are never installed together, and the native owner owns the management namespace, Settings source and tool ([#1356](https://github.com/arcships/dim/issues/1356), [#1091](https://github.com/arcships/dim/issues/1091)).
 
 ### 10.2 Definition `dim.workflow/v2`
