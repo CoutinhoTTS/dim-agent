@@ -223,33 +223,38 @@ def tui_pty(binary, home, stack, env, terminate, begin=None, sample=None):
                 if b"\x1b]11;?" in chunk:
                     os.write(master, b"\x1b]11;rgb:0000/0000/0000\x1b\\")
 
-    def screen():
-        return re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", bytes(capture))
+    def screen(start=0):
+        return re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", bytes(capture[start:]))
 
-    def idle(seconds):
+    def wait(seconds, start, present, absent):
         deadline = time.monotonic() + seconds
         while time.monotonic() < deadline:
             drain(.05)
-            text = screen()
-            if b"\xe2\x95\xaf" in text and b"working" not in text:
+            text = screen(start)
+            if present in text and not any(marker in text for marker in absent):
                 return
-        raise TimeoutError(f"TUI did not reach an idle prompt: {screen()[-2000:]!r}")
+        raise TimeoutError(f"TUI did not reach the expected state: {screen(start)[-2000:]!r}")
 
     drain(2)
-    for _ in range(3):
-        idle(20)
+    wait(20, 0, b"\xe2\x95\xaf", [b"working"])
+    for cycle in range(3):
         start = len(capture)
-        os.write(master, b"/models\r")
+        os.write(master, b"/models\r" if cycle == 0 else b"\r")
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
             drain(.05)
-            plain = re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", bytes(capture[start:]))
+            plain = screen(start)
             if b"Models" in plain and b"Enter select" in plain:
                 break
         else:
             raise TimeoutError(f"TUI model picker did not render: {plain[-2000:]!r}")
         os.write(master, b"\x1b")
-        drain(.2)
+        if cycle < 2:
+            mark = len(capture)
+            wait(20, mark, b"\xe2\x95\xaf", [b"working", b"Enter select"])
+        else:
+            os.write(master, b"\x1b")
+            drain(.2)
     if sample:
         sample(client)
     os.write(master, b"/exit\r")

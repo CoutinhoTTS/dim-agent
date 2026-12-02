@@ -109,13 +109,13 @@ int main(void) {
     if (tcsetattr(STDIN_FILENO, TCSANOW, &mode)) return 11;
     char command[32], byte;
     unsigned length = 0, cycles = 0;
-    puts("\xe2\x95\xaf");
+    puts("╯");
     fflush(stdout);
     while (read(STDIN_FILENO, &byte, 1) == 1) {
-        if (byte == 27) continue;
+        if (byte == 27) { puts("╯"); fflush(stdout); continue; }
         if (byte == '\\r') {
             command[length] = 0;
-            if (!strcmp(command, "/models")) {
+            if (length == 0 || !strcmp(command, "/models")) {
                 ++cycles;
                 puts("Models  Enter select");
                 fflush(stdout);
