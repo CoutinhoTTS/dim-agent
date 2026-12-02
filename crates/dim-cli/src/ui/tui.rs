@@ -1462,7 +1462,7 @@ struct App {
     /// The `/models` picker a Provider's management area was opened from:
     /// closing the area goes back to the picker, as it was left.
     models_return: Option<ModelsPanel>,
-    /// Mouse input in both TUI modes (`tuiMouseMode`); off leaves selection and scrolling native.
+    /// Mouse input in fullscreen (`tuiMouseMode`); off leaves selection and scrolling native. Scrollback never takes the mouse.
     pub mouse: bool,
     /// Ask the terminal to notify when the run needs the user
     /// (`tuiNotifyOnComplete`).

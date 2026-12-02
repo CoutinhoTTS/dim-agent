@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {rpc} from './native-rpc.mjs';
 import {draftDelivery} from './draft-delivery.mjs';
+import {waitUntil} from './harness.mjs';
 
 const ANSWER = 'The fixture answer is deterministic.';
 
@@ -729,28 +730,58 @@ const scenarios = [
   {
     name: 'scrollback_keeps_native_mouse_with_a_draft',
     area: 'composer',
-    title: 'Scrollback never enables mouse reporting, so the wheel and selection stay with the terminal while a draft is open',
+    title: 'Scrollback leaves the wheel and drag selection to tmux with an empty composer and with an unsent draft',
     async run(tui) {
-      await tui.setup({respond: () => ({text: ANSWER})});
-      const terminal = await tui.launch(['--scrollback'], {waitForComposer: true, cols: 60});
-      const mouseEnabled = () => tui.tmuxRun(['display-message', '-p', '-t', terminal.session, '#{mouse_any_flag}']).trim() === '1';
-      assert(!mouseEnabled(), 'empty scrollback draft preserves native selection');
-      terminal.send('first line');
-      terminal.key('C-j');
-      terminal.send('last line');
-      await terminal.waitFor('last line');
-      assert(!mouseEnabled(), 'editing a draft keeps native selection');
-      const wheelUp = '\x1b[<64;5;5M';
-      terminal.bytes(Buffer.from(wheelUp));
-      terminal.send('!');
-      await terminal.waitFor('last line!');
-      assert(!mouseEnabled(), 'a nonempty draft keeps native selection');
+      const markers = Array.from({length: 60}, (_, i) => `history-marker-${String(i).padStart(2, '0')}`);
+      await tui.setup({respond: () => ({text: markers.join('\n\n')})});
+      const terminal = await tui.launch(['--scrollback'], {waitForComposer: true, cols: 70, rows: 24});
+      tui.tmuxRun(['set-option', '-g', 'mouse', 'on']);
+      terminal.send('fill history');
       terminal.key('Enter');
-      await terminal.waitFor(ANSWER);
-      assert.equal(lastTurnText(tui.model), 'first line\nlast line!');
-      assert(!mouseEnabled(), 'submitting keeps native selection');
+      await terminal.waitFor('history-marker-59');
+      const draft = 'keep this unsent draft';
+      const display = (format) => tui.tmuxRun(['display-message', '-p', '-t', terminal.session, format]).trim();
+      const client = terminal.attachClient();
+      try {
+        await waitUntil(() => display('#{client_width}') !== '', {describe: 'the tmux client attached'});
+        const requests = turnRequests(tui.model).length;
+        for (const withDraft of [false, true]) {
+          if (withDraft) {
+            terminal.send(draft);
+            await terminal.waitFor(draft);
+          }
+          const label = withDraft ? 'unsent draft' : 'empty composer';
+          assert.equal(display('#{mouse_any_flag}'), '0', `${label}: scrollback does not request mouse reporting`);
+          client.write('\x1b[<64;5;5M'.repeat(3));
+          await waitUntil(() => Number(display('#{scroll_position}') || 0) > 0, {describe: `${label}: the wheel moved tmux history`});
+          terminal.key('q');
+          await waitUntil(() => display('#{pane_in_mode}') === '0', {describe: `${label}: back to the live view`});
+          tui.tmuxRun(['delete-buffer'], {allowFailure: true});
+          const rows = terminal.capture({join: false}).split('\n');
+          const row = rows.findIndex((line) => line.includes('history-marker-'));
+          assert(row >= 0, `${label}: a marker is on screen\n${rows.join('\n')}`);
+          const column = rows[row].indexOf('history-marker-');
+          const marker = rows[row].slice(column, column + 'history-marker-00'.length);
+          const press = `\x1b[<0;${column + 1};${row + 1}M`;
+          const drag = `\x1b[<32;${column + marker.length + 1};${row + 1}M`;
+          const release = `\x1b[<0;${column + marker.length + 1};${row + 1}m`;
+          for (const report of [press, drag, release]) {
+            client.write(report);
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+          await waitUntil(
+            () => tui.tmuxRun(['show-buffer'], {allowFailure: true}).includes(marker),
+            {describe: `${label}: dragging copied ${marker}`},
+          );
+          assert.equal(turnRequests(tui.model).length, requests, `${label}: no model request during the gestures`);
+        }
+        await terminal.waitFor(draft);
+        terminal.key('Enter');
+        await waitForRequest(tui.model, (request) => userText(request) === draft);
+      } finally {
+        client.close();
+      }
       await exitWith(terminal);
-      assert(!terminal.raw().includes('\x1b[?1002h'), 'scrollback never requests mouse reporting');
     },
   },
   {
