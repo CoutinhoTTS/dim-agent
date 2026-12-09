@@ -4332,8 +4332,14 @@ mod tests {
             Some("member_closed")
         );
         let failed = cancel_rpc(AgentError::Storage("disk is full".into()));
-        assert_eq!(failed.code, -32603);
-        assert!(failed.data.is_none(), "{failed:?}");
+        // The runtime error keeps its own stable code (the Fun patches map a
+        // storage fault to `session_storage_failed` at -32000), so it reads as
+        // the Session's own failure rather than an anonymous internal error.
+        assert_eq!(failed.code, -32000);
+        assert_eq!(
+            failed.data.as_ref().map(|data| data.app_error.as_str()),
+            Some("session_storage_failed")
+        );
     }
 
     #[test]
