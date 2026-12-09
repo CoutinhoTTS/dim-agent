@@ -273,10 +273,7 @@ impl DynPlugin for FunModelPlugin {
     }
 
     fn injects(&self) -> Vec<TypeKey> {
-        vec![
-            self.catalog.erase(),
-            self.identity.erase(),
-        ]
+        vec![self.catalog.erase(), self.identity.erase()]
     }
 
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {

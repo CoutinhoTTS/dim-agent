@@ -89,10 +89,7 @@ impl From<Document> for Defaults {
 
 /// Reads the stored defaults. A missing document, or a Settings service this
 /// entry does not have, is `Defaults::default()`: the process defaults stay.
-pub(crate) async fn read(
-    settings: Option<&Arc<Settings>>,
-    cancel: &CancellationToken,
-) -> Defaults {
+pub(crate) async fn read(settings: Option<&Arc<Settings>>, cancel: &CancellationToken) -> Defaults {
     let Some(settings) = settings else {
         return Defaults::default();
     };
@@ -102,7 +99,10 @@ pub(crate) async fn read(
     };
     let stopped = cancel.clone();
     match settings
-        .read_user(request, dim_agent_capabilities::host::cancelled_on(&stopped))
+        .read_user(
+            request,
+            dim_agent_capabilities::host::cancelled_on(&stopped),
+        )
         .await
     {
         Ok(snapshot) => match serde_json::from_value::<Document>(snapshot.document) {

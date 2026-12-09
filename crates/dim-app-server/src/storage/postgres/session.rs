@@ -358,6 +358,41 @@ impl PostgresStorage {
         tx.commit().await.map_err(db_error)
     }
 
+    /// [`Self::set_config_field`] for a member whose value is itself JSON:
+    /// `json` is the member's serialized value, stored as that value rather
+    /// than as the quoted string `set_config_field` would keep.
+    pub(in crate::storage) async fn set_config_member(
+        &self,
+        id: &str,
+        field: &str,
+        json: &str,
+    ) -> Result<()> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.map_err(db_error)?;
+        let row = tx
+            .query_opt(
+                "SELECT config FROM agent_sessions WHERE session_id=$1 FOR UPDATE",
+                &[&id],
+            )
+            .await
+            .map_err(db_error)?
+            .ok_or_else(|| AgentError::Closed(id.into()))?;
+        let mut members: std::collections::BTreeMap<String, Box<serde_json::value::RawValue>> =
+            serde_json::from_str(row.get(0)).map_err(|err| AgentError::Storage(err.to_string()))?;
+        let member = serde_json::value::RawValue::from_string(json.to_owned())
+            .map_err(|err| AgentError::Storage(err.to_string()))?;
+        members.insert(field.to_owned(), member);
+        let wire =
+            serde_json::to_string(&members).map_err(|err| AgentError::Storage(err.to_string()))?;
+        tx.execute(
+            "UPDATE agent_sessions SET config=$2 WHERE session_id=$1",
+            &[&id, &wire],
+        )
+        .await
+        .map_err(db_error)?;
+        tx.commit().await.map_err(db_error)
+    }
+
     pub(in crate::storage) async fn creation_record(
         &self,
         id: &str,

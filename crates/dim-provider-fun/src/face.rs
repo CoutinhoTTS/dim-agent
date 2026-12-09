@@ -16,9 +16,8 @@ use dim_agent_capabilities::host::{
 use dim_agent_capabilities::model_provider::{RecoveryContext, invoke_with_recovery};
 use dim_agent_capabilities::provider_service::{
     AdoptStartupFn, AdoptStartupReply, AdoptStartupRequest, CredentialReply, CredentialRequest,
-    InvokeMode, InvokeReply, InvokeRequest, MediaRouteReply, MediaRouteRequest,
-    PreferencesRequest, ProviderOperations, ResolveRequest, RetainStartupRequest, SelectableReply,
-    SelectableRequest,
+    InvokeMode, InvokeReply, InvokeRequest, MediaRouteReply, MediaRouteRequest, PreferencesRequest,
+    ProviderOperations, ResolveRequest, RetainStartupRequest, SelectableReply, SelectableRequest,
 };
 use dim_agent_types::{ModelId, ModelSelection};
 use std::sync::Arc;
@@ -103,12 +102,14 @@ impl ProviderOperations for FunFace {
                 provider_id: request.current.provider_id.clone(),
                 model_id: request.current.model_id.clone(),
             };
-            let snapshot = catalog.snapshot(&id.provider_id, &id.model_id).ok_or_else(|| {
-                HostError::failed(format!(
-                    "Model is not configured: {}/{}",
-                    id.provider_id, id.model_id
-                ))
-            })?;
+            let snapshot = catalog
+                .snapshot(&id.provider_id, &id.model_id)
+                .ok_or_else(|| {
+                    HostError::failed(format!(
+                        "Model is not configured: {}/{}",
+                        id.provider_id, id.model_id
+                    ))
+                })?;
             let model = catalog.get(&id.provider_id, &id.model_id)?;
             let mut selection = ModelSelection {
                 provider_id: id.provider_id,
@@ -130,7 +131,10 @@ impl ProviderOperations for FunFace {
             apply_effort(
                 &connection,
                 &mut selection,
-                values.reasoning_effort.as_deref().unwrap_or("provider-default"),
+                values
+                    .reasoning_effort
+                    .as_deref()
+                    .unwrap_or("provider-default"),
             )?;
             Ok(selection)
         })
@@ -203,9 +207,12 @@ impl ProviderOperations for FunFace {
             }
             let request = Arc::new(request);
             let images = auxiliary_model::explicit_images(&request)?;
-            let mut resolved =
-                ResolveModelConnection::resolve(connection.as_ref(), request.clone(), cancel.clone())
-                    .await?;
+            let mut resolved = ResolveModelConnection::resolve(
+                connection.as_ref(),
+                request.clone(),
+                cancel.clone(),
+            )
+            .await?;
             let destination = resolved.connection.image_destination();
             for source in images {
                 auxiliary_model::require_sendable_image(

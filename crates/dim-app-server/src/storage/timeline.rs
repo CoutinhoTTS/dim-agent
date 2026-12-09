@@ -1478,6 +1478,45 @@ impl SessionStore {
             })
             .await
     }
+    /// Replaces the model member of the Session's config record with the
+    /// configuration the branch adopted. Everything else the record holds is
+    /// left alone, and `toolMode` and `language` are written the same way. The
+    /// catalog lists rows from this record, so a Session whose model was
+    /// switched afterwards must not keep naming the one it was created with.
+    /// A missing Session is `Closed`.
+    #[rutis::service(skip)]
+    pub async fn set_session_model(
+        &self,
+        session_id: &str,
+        model: &dim_agent_types::ModelSelection,
+    ) -> Result<()> {
+        let model =
+            serde_json::to_string(model).map_err(|error| AgentError::Storage(error.to_string()))?;
+        let session = session_id.to_owned();
+        let sqlite = match &self.backend {
+            SessionBackend::Postgres(t) => {
+                return t.db.set_config_member(&session, "model", &model).await;
+            }
+            SessionBackend::Sqlite(t) => &t.db,
+        };
+        sqlite
+            .run(move |connection| {
+                let changed = connection
+                    .execute(
+                        // `json(?2)` parses the text, so `$.model` holds the
+                        // object rather than a quoted string.
+                        "UPDATE agent_sessions SET config = json_set(config, '$.model', json(?2)) \
+                         WHERE session_id = ?1",
+                        params![&session, model],
+                    )
+                    .map_err(error)?;
+                if changed != 1 {
+                    return Err(AgentError::Closed(session));
+                }
+                Ok(())
+            })
+            .await
+    }
     #[rutis::service(skip)]
     pub async fn set_session_tool_mode(
         &self,

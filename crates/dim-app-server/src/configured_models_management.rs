@@ -10,8 +10,8 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use dim_agent_capabilities::provider_service::{ProviderService, SelectableRequest};
 use dim_agent_capabilities::methods::{Interruption, MethodCall, MethodDecl, RpcError, reply};
+use dim_agent_capabilities::provider_service::{ProviderService, SelectableRequest};
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use serde::Serialize;

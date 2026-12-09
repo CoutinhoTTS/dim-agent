@@ -694,8 +694,7 @@ impl AgentIndex {
                     // the policy and names the model the new Session adopts. A
                     // launch only reads: it never moves them.
                     let defaults =
-                        crate::session_defaults::read(self.settings.as_ref(), &self.stopping)
-                            .await;
+                        crate::session_defaults::read(self.settings.as_ref(), &self.stopping).await;
                     let bound = match &request.starter {
                         Some(starter) => {
                             let lease = self.acquire(&starter.session_id).await?;

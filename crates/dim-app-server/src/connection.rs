@@ -79,10 +79,26 @@ fn summary_record(
         SessionInfo {
             session_id: session.id().to_owned(),
             cwd: session.config().cwd.clone(),
-            model: dim_agent_types::ModelId {
-                provider_id: session.config().model.provider_id.clone(),
-                model_id: session.config().model.model_id.clone(),
-            },
+            // The adopted configuration is what the Session actually runs on;
+            // the stored creation row keeps the model it was created with, so a
+            // Session whose model was switched afterwards would otherwise be
+            // listed under the old one (and reopened that way by a client that
+            // trusts the row).
+            model: session
+                .line(ROOT_BRANCH_ID)
+                .ok()
+                .and_then(|owner| {
+                    owner.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>()
+                })
+                .and_then(|snapshot| snapshot.configuration)
+                .map(|configuration| dim_agent_types::ModelId {
+                    provider_id: configuration.provider_id,
+                    model_id: configuration.model_id,
+                })
+                .unwrap_or_else(|| dim_agent_types::ModelId {
+                    provider_id: session.config().model.provider_id.clone(),
+                    model_id: session.config().model.model_id.clone(),
+                }),
             created_at: session.created_at(),
             running: status.running,
             sequence: cutoff.preview_through,
@@ -1781,9 +1797,7 @@ impl Connection {
                 // The committed pick is this Session's, and the default of the
                 // Sessions created afterwards (`session-defaults`).
                 crate::session_defaults::remember_permission(
-                    rpc.ctx
-                        .get::<crate::settings::Settings>()
-                        .as_ref(),
+                    rpc.ctx.get::<crate::settings::Settings>().as_ref(),
                     p.policy.preset,
                     &self.closed,
                 )
@@ -2053,13 +2067,6 @@ impl Connection {
                         if p.model_preferences.is_empty() {
                             return Err(RpcError::invalid("Supply at least one model preference"));
                         }
-                        if rpc.config.product_home.is_none() {
-                            return Err(provider_error(
-                                dim_agent_capabilities::host::HostError::failed(
-                                    "Model preferences require a catalog with capability declarations; configure the API-key model's generation settings in --model-config",
-                                ),
-                            ));
-                        }
                         use dim_agent_capabilities::prompt_state::PromptSnapshot;
                         let state = session
                             .line(&branch)?
@@ -2070,17 +2077,37 @@ impl Connection {
                                 "No model configuration is adopted; supply providerId and modelId",
                             )
                         })?;
-                        let provider = rpc
-                            .ctx
-                            .get::<ProviderFace>()
-                            .ok_or_else(RpcError::reloading)?;
-                        provider
-                            .preferences(PreferencesRequest {
-                                current,
-                                update: p.model_preferences,
-                            })
-                            .await
-                            .map_err(port_error)?
+                        // A preference-only update patches the model the Session
+                        // adopted, so both branches first read which model that
+                        // is. The product catalog patches the adopted
+                        // configuration in place; every other catalog re-resolves
+                        // the same model with the update, and the catalog that
+                        // adopted it refuses a preference its declaration does
+                        // not cover.
+                        if rpc.config.product_home.is_some() {
+                            let provider = rpc
+                                .ctx
+                                .get::<ProviderFace>()
+                                .ok_or_else(RpcError::reloading)?;
+                            provider
+                                .preferences(PreferencesRequest {
+                                    current,
+                                    update: p.model_preferences,
+                                })
+                                .await
+                                .map_err(port_error)?
+                        } else {
+                            rpc.model_selection(
+                                Some(dim_agent_types::ModelId {
+                                    provider_id: current.provider_id,
+                                    model_id: current.model_id,
+                                }),
+                                Some(PathBuf::from(&session.config().cwd)),
+                                p.model_preferences,
+                                Some(&self.id),
+                            )
+                            .await?
+                        }
                     }
                     _ => {
                         return Err(RpcError::invalid(
@@ -2152,7 +2179,7 @@ impl Connection {
                                 .retain_startup(RetainStartupRequest {
                                     session_id: session.id().to_owned(),
                                     generation: session.instance().ok().map(|id| id.to_string()),
-                                    model,
+                                    model: model.clone(),
                                 })
                                 .await
                                 .map_err(port_error),
@@ -2166,12 +2193,23 @@ impl Connection {
                     rollback.disarm();
                 }
                 drop(scoped_admission);
+                // The record keeps the configuration creation stored, and the
+                // catalog lists rows from it: without this write a Session
+                // whose model was switched afterwards is listed — and reopened
+                // after a restart — under the model it was created with.
+                // `toolMode` and `language` persist the same way. The switch
+                // has committed already, so a failed mirror leaves the record
+                // stale instead of failing a request that took effect. The
+                // committed selection is `model`, not `session.config()`: the
+                // latter still carries the configuration the Session opened
+                // with.
+                if let Some(store) = rpc.ctx.get::<crate::storage::SessionStore>() {
+                    let _ = store.set_session_model(session.id(), &model).await;
+                }
                 // The committed model is this Session's, and the default of
                 // the Sessions created afterwards (`session-defaults`).
                 crate::session_defaults::remember_model(
-                    rpc.ctx
-                        .get::<crate::settings::Settings>()
-                        .as_ref(),
+                    rpc.ctx.get::<crate::settings::Settings>().as_ref(),
                     &id,
                     &self.closed,
                 )
@@ -2271,7 +2309,10 @@ impl Connection {
         let settings = rpc.ctx.get::<crate::settings::Settings>();
         let defaults = crate::session_defaults::read(settings.as_ref(), &self.closed).await;
         let explicit_model = params.model.is_some() || params.model_from_session.is_some();
-        let explicit_preset = params.permission_policy.as_ref().map(|policy| policy.preset);
+        let explicit_preset = params
+            .permission_policy
+            .as_ref()
+            .map(|policy| policy.preset);
         if let Some(preset) = explicit_preset.or(defaults.permission_preset) {
             config.permission_policy.preset = preset;
         }
@@ -2505,11 +2546,8 @@ impl Connection {
                         // every Session created afterwards: the process default takes
                         // over and the stale member is dropped from the document.
                         Err(_) if model_from_defaults => {
-                            crate::session_defaults::forget_model(
-                                settings.as_ref(),
-                                &self.closed,
-                            )
-                            .await;
+                            crate::session_defaults::forget_model(settings.as_ref(), &self.closed)
+                                .await;
                             rpc.session_model(
                                 &mut config,
                                 &host.profile,
@@ -2782,6 +2820,21 @@ pub(crate) fn port_error(error: ModelPortError) -> RpcError {
     RpcError::app(-32000, kind, error.to_string())
 }
 
+/// The model route an adopted configuration records, read from the metadata
+/// member every provider catalog writes beside it. The preference machinery
+/// maps an effort onto that route's own option, so an adoption without one
+/// cannot be patched.
+fn adopted_protocol(
+    metadata: Option<&dim_agent_types::RequestMetadata>,
+) -> Option<dim_agent_types::ModelProtocol> {
+    let value = metadata?.extensions.get("providerProtocol")?.as_str()?;
+    serde_json::from_value::<dim_agent_types::ModelProtocol>(serde_json::Value::String(
+        value.to_owned(),
+    ))
+    .ok()
+}
+
+/// Connection index, admission permits and connection tasks of the process.
 pub(crate) struct ConnectionHub {
     config: Arc<ServerConfig>,
     pub control: Arc<ProcessActivity>,
@@ -3339,39 +3392,38 @@ impl RpcService {
             })
             .await
             .map_err(port_error)?;
+        // A catalog that declares the model's capabilities answers the update
+        // with them: the same preference machinery the product catalog uses,
+        // started from this catalog's own declared defaults. A catalog without
+        // declarations can still adopt a model, but it cannot honour a
+        // preference, and must say so rather than guess a mapping.
         let preferences = preferences.values();
-        if preferences != Default::default() {
-            let snapshot = selection.capability_snapshot.as_ref().ok_or_else(|| {
-                RpcError::invalid(
-                    "Model preferences require a catalog with capability declarations; configure the API-key model's generation settings in --model-config",
-                )
-            })?;
-            let protocol = selection
-                .metadata
-                .as_ref()
-                .and_then(|metadata| metadata.extensions.get("providerProtocol"))
-                .and_then(serde_json::Value::as_str)
-                .and_then(|value| {
-                    serde_json::from_value::<dim_agent_types::ModelProtocol>(
-                        serde_json::Value::String(value.to_owned()),
-                    )
-                    .ok()
-                });
-            let protocol =
-                protocol.ok_or_else(|| RpcError::invalid("Model protocol is not configured"))?;
-            let base = selection.config.clone().unwrap_or_default();
-            selection.config = Some(
-                dim_agent_capabilities::host::reasoning_config(
-                    &base,
-                    snapshot,
+        match selection.capability_snapshot.clone() {
+            Some(snapshot) => {
+                let protocol = adopted_protocol(selection.metadata.as_ref())
+                    .ok_or_else(|| RpcError::invalid("Model protocol is not configured"))?;
+                let declared_base = selection.config.clone().unwrap_or_default();
+                let declared = crate::provider::preferences::catalog_defaults(
+                    &declared_base,
+                    &snapshot,
                     protocol,
-                    preferences
-                        .reasoning_effort
-                        .as_deref()
-                        .unwrap_or("provider-default"),
-                )
-                .map_err(|error| RpcError::invalid(error))?,
-            );
+                );
+                selection.config = Some(
+                    crate::provider::preferences::configure(
+                        &preferences,
+                        &snapshot,
+                        protocol,
+                        &declared,
+                    )
+                    .map_err(|error| RpcError::invalid(error))?,
+                );
+            }
+            None if preferences != Default::default() => {
+                return Err(RpcError::invalid(
+                    "Model preferences require a catalog with capability declarations; configure the API-key model's generation settings in --model-config",
+                ));
+            }
+            None => {}
         }
         Ok(selection)
     }

@@ -201,6 +201,8 @@ mod runtime_manager;
 mod agent_models;
 #[path = "transport_flow/foreign_rows.rs"]
 mod foreign_rows;
+#[path = "transport_flow/fun_preferences.rs"]
+mod fun_preferences;
 #[path = "transport_flow/guide_entries.rs"]
 mod guide_entries;
 #[path = "transport_flow/plugin_manager.rs"]
