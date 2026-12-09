@@ -43,7 +43,8 @@ impl DynPlugin for FunProviderMethodsPlugin {
         Box::pin(async move {
             let methods = ctx.require_at(&self.methods)?;
             let state = self.state.clone();
-            methods.register(
+            ManagementMethods::register_handler(
+                &methods,
                 ctx,
                 "fun.providers",
                 vec![
@@ -75,7 +76,8 @@ impl DynPlugin for FunProviderMethodsPlugin {
             // picker. This is a read-only projection of the same Fun-owned
             // catalog: no writes, no account providers, no OAuth.
             let state = self.state.clone();
-            methods.register(
+            ManagementMethods::register_handler(
+                &methods,
                 ctx,
                 "provider",
                 vec![MethodDecl::new(

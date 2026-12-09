@@ -1662,7 +1662,7 @@ dependencies = [
 
 [[package]]
 name = "dim-provider-fun"
-version = "0.1.0-alpha.30"
+version = "0.1.0-alpha.33"
 dependencies = [
  "dim-agent-capabilities",
  "dim-agent-runtime",

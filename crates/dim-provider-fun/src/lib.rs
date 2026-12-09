@@ -6,6 +6,7 @@
 //! uses the new provider/model without restarting the daemon.
 
 mod catalog;
+mod face;
 mod plugin;
 mod snapshot;
 

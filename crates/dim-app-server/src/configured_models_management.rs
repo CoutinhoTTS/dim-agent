@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use dim_agent_capabilities::host::SelectableModelsHost;
+use dim_agent_capabilities::provider_service::{ProviderService, SelectableRequest};
 use dim_agent_capabilities::methods::{Interruption, MethodCall, MethodDecl, RpcError, reply};
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
@@ -20,14 +20,14 @@ use crate::methods::ManagementMethods;
 
 pub struct ConfiguredModelsManagementPlugin {
     methods: Key<ManagementMethods>,
-    selectable: Key<SelectableModelsHost>,
+    service: Key<ProviderService>,
 }
 
 impl ConfiguredModelsManagementPlugin {
     pub fn new(names: &dim_agent_runtime::Names<'_>) -> rutis::Result<Self> {
         Ok(Self {
             methods: names.key()?,
-            selectable: names.key()?,
+            service: names.key()?,
         })
     }
 }
@@ -38,14 +38,15 @@ impl DynPlugin for ConfiguredModelsManagementPlugin {
     }
 
     fn injects(&self) -> Vec<TypeKey> {
-        vec![self.methods.erase(), self.selectable.erase()]
+        vec![self.methods.erase(), self.service.erase()]
     }
 
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let methods = ctx.require_at(&self.methods)?;
-            let selectable = ctx.require_at(&self.selectable)?;
-            methods.register(
+            let service = ctx.require_at(&self.service)?;
+            ManagementMethods::register_handler(
+                &methods,
                 ctx,
                 "provider",
                 vec![MethodDecl::new(
@@ -53,11 +54,11 @@ impl DynPlugin for ConfiguredModelsManagementPlugin {
                     false,
                     Interruption::Drain,
                 )],
-                Arc::new(move |_call: MethodCall, stopping, _| {
-                    let selectable = selectable.clone();
+                Arc::new(move |_call: MethodCall, _stopping, _| {
+                    let service = service.clone();
                     Box::pin(async move {
-                        let models = selectable
-                            .selectable_models(stopping)
+                        let models = service
+                            .selectable(SelectableRequest {})
                             .await
                             .map_err(|error| {
                                 RpcError::app(-32000, "provider_failed", error.to_string())

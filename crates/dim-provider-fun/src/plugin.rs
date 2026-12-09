@@ -1,31 +1,28 @@
 use crate::catalog::FunCatalogState;
-use dim_agent_capabilities::auxiliary_model::{self, AuxiliaryTarget};
 use dim_agent_capabilities::context_model::window_facts;
 use dim_agent_capabilities::host::{
-    AuxiliaryError, AuxiliaryErrorCode, AuxiliaryReply, AuxiliaryRequest, CompleteAuxiliary,
     ContextModel, HostError, HostErrorKind, HostFuture, HttpModelConnection, ModalityConnection,
-    ModalityConnectionHost, ModalityTarget, ModelConnection, ModelHost, ModelSelectionHost,
-    PrepareModel, PrepareModelHost, ProviderConnectionResolver, ResolveContextModel,
-    ResolveModalityConnection, ResolveModelConnection, ResolvedModelConnection,
-    SelectableModelsHost, undeclared_modality_operation,
+    ModalityConnectionHost, ModalityTarget, ModelConnection, ModelHost, PrepareModel,
+    PrepareModelHost, ProviderConnectionResolver, ResolveContextModel, ResolveModalityConnection,
+    ResolveModelConnection, ResolvedModelConnection, undeclared_modality_operation,
 };
-use dim_agent_runtime::{AgentBuilder, Feature, Names, SessionConfig, SessionIdentity};
+use dim_agent_runtime::{AgentBuilder, Feature, Names, SessionConfig, SessionScope};
 use dim_agent_types::{
     Message, ModelCapabilitySnapshot, ModelId, ModelRequest, ModelSelection, SystemPrompt,
     ToolDefinition,
 };
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, ErrorKind, Key, TypeKey};
-use std::{future::Future, pin::Pin, sync::Arc, time::Instant};
+use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 pub struct FunConnection {
-    state: Arc<FunCatalogState>,
-    generation: CancellationToken,
+    pub(crate) state: Arc<FunCatalogState>,
+    pub(crate) generation: CancellationToken,
 }
 
 impl FunConnection {
-    fn catalog(&self) -> Result<Arc<crate::catalog::FunCatalog>, HostError> {
+    pub(crate) fn catalog(&self) -> Result<Arc<crate::catalog::FunCatalog>, HostError> {
         if self.generation.is_cancelled() {
             return Err(HostError::classified(
                 HostErrorKind::OwnerClosed,
@@ -37,7 +34,7 @@ impl FunConnection {
 }
 
 impl FunConnection {
-    fn resolve_selection(
+    pub(crate) fn resolve_selection(
         self: &Arc<Self>,
         explicit: Option<ModelId>,
         _: Option<std::path::PathBuf>,
@@ -75,7 +72,7 @@ impl FunConnection {
         })
     }
 
-    fn selectable(
+    pub(crate) fn selectable(
         self: &Arc<Self>,
         cancel: CancellationToken,
     ) -> HostFuture<'static, Vec<ModelCapabilitySnapshot>> {
@@ -85,18 +82,6 @@ impl FunConnection {
                 return Err(HostError::Cancelled("selectable models cancelled".into()));
             }
             Ok(connection.catalog()?.selectable())
-        })
-    }
-
-    fn selectable_for_modality(
-        self: &Arc<Self>,
-        cancel: CancellationToken,
-    ) -> HostFuture<'static, Vec<dim_agent_types::ModalityModelSnapshot>> {
-        Box::pin(async move {
-            if cancel.is_cancelled() {
-                return Err(HostError::Cancelled("selectable models cancelled".into()));
-            }
-            Ok(Vec::new())
         })
     }
 }
@@ -220,53 +205,6 @@ impl ResolveContextModel for FunContextModel {
     }
 }
 
-struct FunAuxiliary {
-    state: Arc<FunCatalogState>,
-    connection: Arc<FunConnection>,
-    host: Arc<ModelHost>,
-}
-
-impl CompleteAuxiliary for FunAuxiliary {
-    fn complete(
-        &self,
-        model: ModelId,
-        request: AuxiliaryRequest,
-        cancel: CancellationToken,
-    ) -> Pin<Box<dyn Future<Output = Result<AuxiliaryReply, AuxiliaryError>> + Send + '_>> {
-        Box::pin(async move {
-            auxiliary_model::check(&request)?;
-            let started = Instant::now();
-            let result = match self
-                .state
-                .current()
-                .get(&model.provider_id, &model.model_id)
-            {
-                Ok(entry) => {
-                    let target = AuxiliaryTarget {
-                        model: model.clone(),
-                        config: entry.defaults.clone(),
-                        capability_snapshot: None,
-                    };
-                    auxiliary_model::complete(
-                        &self.host,
-                        self.connection.as_ref(),
-                        target,
-                        request,
-                        &cancel,
-                    )
-                    .await
-                }
-                Err(_) => Err(AuxiliaryError {
-                    code: AuxiliaryErrorCode::ModelUnavailable,
-                    message: "Model is unavailable".into(),
-                }),
-            };
-            auxiliary_model::record(&model, started, result.as_ref());
-            result
-        })
-    }
-}
-
 pub struct FunProviderPlugin {
     state: Arc<FunCatalogState>,
     host: Key<ModelHost>,
@@ -300,29 +238,13 @@ impl DynPlugin for FunProviderPlugin {
             });
             ctx.provide(ProviderConnectionResolver(connection.clone()))?;
             ctx.provide(ModalityConnectionHost(connection.clone()))?;
-            let selection = connection.clone();
-            dim_agent_capabilities::host::provide_model_selection(
-                ctx,
-                &ModelSelectionHost::new(Arc::new(move |explicit, cwd, cancel| {
-                    selection.resolve_selection(explicit, cwd, cancel)
-                })),
-            )?;
-            let selectable = connection.clone();
-            let modalities = connection.clone();
-            dim_agent_capabilities::host::provide_selectable_models(
-                ctx,
-                &SelectableModelsHost::new(
-                    Arc::new(move |cancel| selectable.selectable(cancel)),
-                    Arc::new(move |cancel| modalities.selectable_for_modality(cancel)),
-                ),
-            )?;
-            dim_agent_capabilities::auxiliary_model::provide(
-                ctx,
-                Arc::new(FunAuxiliary {
-                    state: self.state.clone(),
-                    connection,
-                    host,
-                }),
+            ctx.provide(
+                dim_agent_capabilities::provider_service::ProviderService::new(Arc::new(
+                    crate::face::FunFace {
+                        connection: connection.clone(),
+                        host: host.clone(),
+                    },
+                )),
             )?;
             Ok(Effect::Done)
         })
@@ -332,8 +254,7 @@ impl DynPlugin for FunProviderPlugin {
 pub struct FunModelPlugin {
     prepare: Key<PrepareModelHost>,
     catalog: Key<FunCatalogState>,
-    config: Key<SessionConfig>,
-    identity: Key<SessionIdentity>,
+    identity: Key<SessionScope>,
 }
 
 impl FunModelPlugin {
@@ -341,7 +262,6 @@ impl FunModelPlugin {
         Ok(Self {
             prepare: names.key()?,
             catalog: names.key()?,
-            config: names.key()?,
             identity: names.key()?,
         })
     }
@@ -355,7 +275,6 @@ impl DynPlugin for FunModelPlugin {
     fn injects(&self) -> Vec<TypeKey> {
         vec![
             self.catalog.erase(),
-            self.config.erase(),
             self.identity.erase(),
         ]
     }
@@ -363,8 +282,11 @@ impl DynPlugin for FunModelPlugin {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let catalog = ctx.require_at(&self.catalog)?;
-            let config = ctx.require_at(&self.config)?;
-            let identity = ctx.require_at(&self.identity)?;
+            let scope = ctx.require_at(&self.identity)?;
+            let description = scope.describe().map_err(|error| {
+                rutis::Error::msg(format!("Session description unavailable: {error}"))
+            })?;
+            let config = Arc::new(description.config);
             let defaults = catalog
                 .current()
                 .get(&config.model.provider_id, &config.model.model_id)
@@ -379,7 +301,7 @@ impl DynPlugin for FunModelPlugin {
                 self.prepare.clone(),
                 Arc::new(PrepareModelHost(Arc::new(Prepare {
                     config,
-                    identity,
+                    identity: scope.clone(),
                     defaults,
                 }))),
             )?;
@@ -390,7 +312,7 @@ impl DynPlugin for FunModelPlugin {
 
 struct Prepare {
     config: Arc<SessionConfig>,
-    identity: Arc<SessionIdentity>,
+    identity: Arc<SessionScope>,
     defaults: dim_agent_types::ModelConfig,
 }
 
@@ -415,7 +337,7 @@ impl PrepareModel for Prepare {
             .then(|| SystemPrompt::Text(self.config.system_prompt.clone()));
         settings.tools = Some(available_tools.to_vec());
         let mut metadata = self.config.model.metadata.clone().unwrap_or_default();
-        metadata.session_id = Some(self.identity.session_id.clone());
+        metadata.session_id = Some(self.identity.session_id().clone());
         metadata.turn_id = Some(turn_id.into());
         metadata
             .extensions

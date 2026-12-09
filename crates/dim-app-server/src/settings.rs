@@ -203,7 +203,7 @@ impl SettingsEngine {
     pub(crate) fn check_declaration(
         declaration: &SourceDeclaration,
     ) -> std::result::Result<(), String> {
-        Declared::compile(declaration.clone()).map(|_| ())
+        Declared::compile(declaration.clone(), None).map(|_| ())
     }
     pub(crate) fn register_declared_checked(
         &self,
