@@ -671,6 +671,7 @@ impl ToolBinding {
         prompt: &Prompt,
         timeline: &Timeline,
         cancel: &CancellationToken,
+        initial: bool,
     ) -> dim_agent_runtime::Result<()> {
         self.restore_origins(timeline).await?;
         let (adoption, pin) = self.current()?;
@@ -728,6 +729,13 @@ impl ToolBinding {
                 }
                 state.adopted = Some(adoption);
             }
+            Ok(())
+        } else if initial {
+            // Adopting publishes a new configuration and waits for it to be
+            // published, but during apply the dispatcher has not started yet,
+            // so that wait would deadlock branch assembly and this face would
+            // never be provided. The opening handler reconciles again after
+            // the initial prompt completes, when publishing can proceed.
             Ok(())
         } else {
             drop(pin);
@@ -928,7 +936,7 @@ impl DynPlugin for ToolBindingPlugin {
                         opening_tasks.spawn(async move {
                             let result = AssertUnwindSafe(async {
                                 crate::prompt::initial_completion(&prompt).await?;
-                                owner.reconcile(&prompt, &timeline, &cancel).await
+                                owner.reconcile(&prompt, &timeline, &cancel, false).await
                             })
                             .catch_unwind()
                             .await
@@ -944,7 +952,7 @@ impl DynPlugin for ToolBindingPlugin {
                     Box::pin(async move { registered.map_err(Into::into) })
                 }),
             )?;
-            binding.reconcile(&prompt, &timeline, &lifecycle).await?;
+            binding.reconcile(&prompt, &timeline, &lifecycle, true).await?;
             let (watcher, watcher_timeline, cancel) =
                 (binding.clone(), timeline.clone(), lifecycle.clone());
             tasks.spawn(async move {
