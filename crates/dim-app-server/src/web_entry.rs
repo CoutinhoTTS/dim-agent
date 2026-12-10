@@ -2,10 +2,9 @@ mod resources;
 mod uploads;
 
 use crate::{
-    connection::{ConnectionHub, Entry},
+    connection::{ConnectionHub, Entry, Reader, Writer},
     outbound::MAX_FRAME_BYTES,
     protocol::{SERVER_VERSION, WebOpened, WebStatus, WebToggled},
-    transport::run_ws,
 };
 use axum::{
     Router,
@@ -33,7 +32,11 @@ const PORT_ATTEMPTS: u16 = 100;
 const COOKIE: &str = "dim_web";
 const FREE_FAILURES: u32 = 5;
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
-const CSP: &str = "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'";
+macro_rules! web_csp {
+    ($script:literal) => {
+        concat!("default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'", $script)
+    };
+}
 
 pub(crate) struct WebEntry {
     assets: Option<PathBuf>,
@@ -183,6 +186,7 @@ impl WebEntry {
         let stop = hub.closing().child_token();
         let staging = hub.upload_staging().await?.clone();
         let site = Arc::new(Site {
+            ctx: hub.ctx.clone(),
             staging,
             hub: hub.clone(),
             stopping: stop.clone(),
@@ -210,6 +214,10 @@ impl WebEntry {
             .route(
                 "/api/sessions/{session_id}/files/{file_id}",
                 get(uploads::download),
+            )
+            .route(
+                "/api/sessions/{session_id}/workspace-image",
+                get(uploads::workspace_image),
             )
             .route("/api/auth/exchange", post(exchange))
             .route("/api/auth/session", get(session))
@@ -256,7 +264,7 @@ fn status(hub: &ConnectionHub, state: &Lifecycle) -> WebStatus {
         enabled: state.enabled,
         open: open.is_some(),
         address: open.map(|open| open.address),
-        connections: hub.entry_count(Entry::Web),
+        connections: hub.counts(Entry::Web),
     }
 }
 
@@ -383,6 +391,7 @@ impl Assets {
 }
 
 struct Site {
+    ctx: rutis::Ctx,
     staging: Arc<crate::connection::UploadStaging>,
     stopping: CancellationToken,
     hub: Arc<ConnectionHub>,
@@ -463,10 +472,9 @@ async fn guard_host(
 
 async fn secure_headers(mut response: Response) -> Response {
     let headers = response.headers_mut();
-    headers.insert(
-        header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(CSP),
-    );
+    headers
+        .entry(header::CONTENT_SECURITY_POLICY)
+        .or_insert(HeaderValue::from_static(web_csp!("")));
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
@@ -592,11 +600,10 @@ async fn upgrade(
     ws.max_message_size(MAX_FRAME_BYTES)
         .max_frame_size(MAX_FRAME_BYTES)
         .on_upgrade(move |socket| async move {
-            let tracker = hub.tasks.clone();
-            let task = tracker.spawn(async move {
-                run_ws(hub, socket, Entry::Web, closing).await;
-            });
-            let _ = task.await;
+            let (sink, stream) = futures_util::StreamExt::split(socket);
+            let _ = hub
+                .accept(Reader::Ws(stream), Writer::Ws(sink), Entry::Web, closing)
+                .await;
         })
 }
 
@@ -658,6 +665,12 @@ fn send(path: &str, asset: Asset, cache: &'static str, request: &HeaderMap) -> R
         body,
     )
         .into_response();
+    if path == "/index.html" {
+        response.headers_mut().insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(web_csp!("; script-src 'self' 'wasm-unsafe-eval'")),
+        );
+    }
     if let Some(encoding) = content_encoding {
         response
             .headers_mut()

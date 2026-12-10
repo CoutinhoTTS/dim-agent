@@ -438,7 +438,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Thought" => "생각함",
         "Thought for {duration}" => "{duration} 생각함",
         "Welcome to DIM {version}!" => "DIM {version}에 오신 것을 환영합니다!",
-        "Type / for commands · Ctrl+O for the palette" => "/ 명령 · Ctrl+O 팔레트",
+        "Type / for commands · Ctrl+P for the palette" => "/ 명령 · Ctrl+P 팔레트",
         "Workspace" => "작업 공간",
         "Git branch" => "Git 브랜치",
         "Bye!" => "안녕히 가세요!",
@@ -685,9 +685,14 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Empty draft: {keys} steer first queued" => {
             "초안이 비어 있으면 {keys}로 대기열 첫 메시지 steer"
         }
-        "Ctrl+O commands · Esc interrupt, queued messages return · Shift+← edit last queued" => {
-            "Ctrl+O 명령 · Esc 중단, 대기 메시지는 입력란으로 복귀 · Shift+← 마지막 대기 메시지 편집"
+        "Ctrl+P commands · Ctrl+O expand or collapse tools and thinking · Esc interrupt, queued messages return · Shift+← edit last queued" => {
+            "Ctrl+P 명령 · Ctrl+O 도구와 사고 펼치기/접기 · Esc 중단, 대기 메시지는 입력란으로 복귀 · Shift+← 마지막 대기 메시지 편집"
         }
+        "Reading file" => "파일 읽는 중",
+        "Searching" => "검색 중",
+        "Editing file" => "파일 편집 중",
+        "Running command" => "명령 실행 중",
+        "Running tool" => "도구 실행 중",
         "Ctrl+Enter interrupt and send now: the draft and every held message, as one message" => {
             "Ctrl+Enter로 중단 후 즉시 전송: 초안과 보류 중인 모든 메시지를 하나로 보냅니다"
         }
@@ -815,11 +820,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Esc back · ↑↓ PgUp PgDn scroll · Home/End jump" => {
             "Esc 뒤로 · ↑↓ PgUp PgDn 스크롤 · Home/End 이동"
         }
-        "Email text only · the purpose choice does not change the saved ZIP" => {
-            "메일 본문만 · 용도 선택은 저장된 ZIP를 변경하지 않습니다"
-        }
-        "[x] Sensitive values are redacted" => "[x] 민감한 값이 가려져 있습니다",
-        "[ ] Sensitive values are not redacted" => "[ ] 민감한 값이 가려져 있지 않습니다",
         "[x] Include chat context (redacted)" => "[x] 채팅 맥락 포함 (가려짐)",
         "[x] Include chat context (not redacted)" => "[x] 채팅 맥락 포함 (가려지지 않음)",
         "[ ] Include chat context" => "[ ] 채팅 맥락 포함",
@@ -829,8 +829,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "[ ] Omit error codes" => "[ ] 오류 코드 생략",
         "[x] Omit correlation IDs" => "[x] 상관 ID 생략",
         "[ ] Omit correlation IDs" => "[ ] 상관 ID 생략",
-        "Save the report ZIP locally" => "보고서 ZIP을 로컬에 저장",
-        "Open an email draft (saves the ZIP first)" => "메일 초안 열기 (먼저 ZIP 저장)",
+        "Save report ZIP locally" => "ZIP을 로컬에 저장",
         "Includes app version, system info, and session diagnostics; recent activity is included when available." => {
             "앱 버전, 시스템 정보, 세션 진단 정보를 포함합니다. 최근 활동은 캡처된 경우에 포함됩니다."
         }
@@ -894,6 +893,24 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Refresh report plan" => "보고서 계획 새로 고침",
         "Report ready" => "보고서 준비됨",
         "Create an error report" => "오류 보고서 생성",
+        "More options…" => "추가 옵션…",
+        "Collapse extra options" => "추가 옵션 접기",
+        "[x] Sensitive values are redacted (off = keep originals for evaluation)" => {
+            "[x] 민감한 값이 가려져 있습니다 (끄면 원본이 유지되어 평가에 사용됩니다)"
+        }
+        "[ ] Not redacted — originals kept for evaluation" => {
+            "[ ] 가리지 않음 — 원본을 유지하여 평가에 사용"
+        }
+        "Save ZIP + email draft" => "ZIP 저장 + 메일 초안",
+        "Sensitive values are automatically redacted; the report is built on your computer and nothing is sent until you choose to share it." => {
+            "민감한 값은 자동으로 가려집니다. 보고서는 이 컴퓨터에서 생성되며 공유를 선택하기 전까지는 아무것도 전송되지 않습니다."
+        }
+        "The email draft is for investigating this issue only." => {
+            "메일 초안은 이 문제 원인 파악에만 사용됩니다."
+        }
+        "Redaction is off — originals are kept for evaluation; nothing is sent until you choose to share it." => {
+            "가리기가 꺼져 있습니다 — 원본을 유지하여 평가에 사용합니다. 공유 전까지는 전송되지 않습니다."
+        }
         "Create a session report" => "세션 보고서 생성",
         "Resetting {field}; the old text is kept in {path}" => {
             "{field}을(를) 초기화하는 중입니다. 이전 텍스트는 {path}에 보관됩니다"
@@ -941,16 +958,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Email unavailable without matching plan and ZIP previews." => {
             "보고서 계획과 ZIP 미리보기가 일치해야 이메일을 사용할 수 있습니다."
         }
-        "(o) Investigation only" => "(o) 조사 전용",
-        "( ) Investigation only" => "( ) 조사 전용",
-        "(o) Allow team-internal regression testing" => "(o) 팀 내부 회귀 테스트 허용",
-        "( ) Allow team-internal regression testing" => "( ) 팀 내부 회귀 테스트 허용",
         "Preview report files" => "보고서 파일 미리보기",
         "Email is for investigating this report only, not regression testing." => {
             "이 이메일은 이 보고서 조사용이며 회귀 테스트용이 아닙니다."
-        }
-        "This ZIP may be used for team-internal regression testing. It will not be shared with external model providers, used for training, or published." => {
-            "이 ZIP은 팀 내부 회귀 테스트에 사용할 수 있습니다. 외부 제공자에게 제공하거나 학습에 사용하거나 공개하지 않습니다."
         }
         "Open email draft" => "이메일 초안 열기",
         "Email details" => "이메일 세부 정보",

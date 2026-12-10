@@ -3,9 +3,10 @@ use super::{
     compact::{EventColumns, decode_hex32, encode_event_id},
     identities, members, reclaim,
     sqlite::{
-        DERIVED_INDEXES, FORMAT, LEGACY_V61_FORMAT, SCHEMA, UpgradeStage, WAL_LIMIT_BYTES, error,
-        functions, grew, known_format, markers, schema, single_marker, startup_note_path,
-        store_bytes, try_lock_database, upgrade_legacy_to_v61, violations, wal_path,
+        DERIVED_INDEXES, FORMAT, FORMAT_BEFORE_CONTENT_COMPRESSION, LEGACY_V61_FORMAT, SCHEMA,
+        UpgradeStage, WAL_LIMIT_BYTES, error, functions, grew, known_format, markers, schema,
+        single_marker, startup_note_path, store_bytes, try_lock_database,
+        upgrade_additive_format_in_place, upgrade_legacy_to_v61, violations, wal_path,
         write_startup_progress,
     },
     text,
@@ -19,8 +20,60 @@ use std::{
     fs::File,
     io::{Read, Write},
     path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::JoinHandle,
     time::Duration,
 };
+
+const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(400);
+
+pub(super) struct MigrationHeartbeat {
+    stop: Arc<AtomicBool>,
+    stage: Arc<Mutex<UpgradeStage>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl MigrationHeartbeat {
+    fn start(path: &Path, from: u32) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stage = Arc::new(Mutex::new(UpgradeStage::Images));
+        let path = path.to_path_buf();
+        let thread = {
+            let stop = stop.clone();
+            let stage = stage.clone();
+            std::thread::spawn(move || {
+                let mut counter = 0u64;
+                while !stop.load(Ordering::Relaxed) {
+                    counter += 1;
+                    let current = *stage.lock().unwrap_or_else(|error| error.into_inner());
+                    write_startup_progress(&path, from, FORMAT, counter, current);
+                    std::thread::sleep(HEARTBEAT_INTERVAL);
+                }
+            })
+        };
+        Self {
+            stop,
+            stage,
+            thread: Some(thread),
+        }
+    }
+
+    fn enter(&self, stage: UpgradeStage) {
+        *self.stage.lock().unwrap_or_else(|error| error.into_inner()) = stage;
+    }
+}
+
+impl Drop for MigrationHeartbeat {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MigratedStore {
@@ -29,6 +82,14 @@ pub struct MigratedStore {
     pub before_bytes: u64,
     pub after_bytes: u64,
     pub backup: Option<PathBuf>,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub enum OfflineMigration {
+    #[default]
+    Allow,
+    RequireConfirmation,
+    ConfirmedFrom(u32),
 }
 
 const TRANSFORMED_TABLES: &[&str] = &[
@@ -551,18 +612,28 @@ fn table_count(connection: &Connection, table: &str) -> Result<u64> {
 }
 
 pub fn migrate_store(path: PathBuf) -> Result<MigratedStore> {
-    migrate_store_inner(path, None)
+    migrate_store_locked(path, None)
 }
 
 #[cfg(feature = "testing")]
-pub fn migrate_store_with_fault(
+pub fn migrate_store_prepare_with_fault(
     path: PathBuf,
     fault: Option<fn(&str) -> Result<()>>,
-) -> Result<MigratedStore> {
-    migrate_store_inner(path, fault)
+) -> Result<()> {
+    let path = resolve_database_path(path)?;
+    let _lease = match try_lock_database(&path)? {
+        Ok(lease) => lease,
+        Err(()) => {
+            return Err(error(format!(
+                "another process owns the SQLite database: {}",
+                path.display()
+            )));
+        }
+    };
+    prepare_store(&path, OfflineMigration::Allow, fault)
 }
 
-fn migrate_store_inner(
+fn migrate_store_locked(
     path: PathBuf,
     fault: Option<fn(&str) -> Result<()>>,
 ) -> Result<MigratedStore> {
@@ -576,7 +647,157 @@ fn migrate_store_inner(
             )));
         }
     };
-    super::binding::needs_binding(&path, None)?;
+    migrate_store_inner(&path, None, fault)
+}
+
+#[cfg(unix)]
+fn free_bytes_at(path: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let directory = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut encoded = directory.as_os_str().as_bytes().to_vec();
+    encoded.push(0);
+    let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    if unsafe { libc::statvfs(encoded.as_ptr().cast(), stats.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    let stats = unsafe { stats.assume_init() };
+    let fragment = if stats.f_frsize == 0 {
+        stats.f_bsize
+    } else {
+        stats.f_frsize
+    };
+    let block_bytes = u128::from(fragment);
+    Some(u64::try_from(u128::from(stats.f_bavail) * block_bytes).unwrap_or(u64::MAX))
+}
+
+#[cfg(not(unix))]
+fn free_bytes_at(_path: &Path) -> Option<u64> {
+    None
+}
+
+fn required_migration_bytes(from: u32, before_bytes: u64) -> u64 {
+    let staged_copies = if from < LEGACY_V61_FORMAT { 2 } else { 1 };
+    before_bytes.saturating_mul(staged_copies + 1)
+}
+
+fn require_migration_space(path: &Path, from: u32, before_bytes: u64) -> Result<()> {
+    let Some(free) = free_bytes_at(path) else {
+        return Ok(());
+    };
+    let needed = required_migration_bytes(from, before_bytes);
+    if free >= needed {
+        return Ok(());
+    }
+    Err(error(format!(
+        "migrating the store at {} needs about {} of free disk space for the staged copy and the backup, but only {} is available; free space and run `dimcode daemon migrate`, or move the store to a larger volume",
+        path.display(),
+        display_bytes(needed),
+        display_bytes(free)
+    )))
+}
+
+fn display_bytes(bytes: u64) -> String {
+    const GIB: u64 = 1 << 30;
+    const MIB: u64 = 1 << 20;
+    if bytes >= GIB {
+        format!("{:.1} GiB", bytes as f64 / GIB as f64)
+    } else {
+        format!("{} MiB", bytes.div_ceil(MIB))
+    }
+}
+
+fn format_needing_offline_migration(path: &Path) -> Result<Option<u32>> {
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let probe = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(error)?;
+    probe.busy_timeout(Duration::from_secs(5)).map_err(error)?;
+    functions(&probe)?;
+    probe.execute_batch("BEGIN").map_err(error)?;
+    let actual = schema(&probe)?;
+    if actual.is_empty() {
+        let _ = probe.execute_batch("COMMIT");
+        probe.close().map_err(|(_, failure)| error(failure))?;
+        return Ok(None);
+    }
+    let stored_markers = markers(&probe).unwrap_or_default();
+    let version = known_format(&actual, single_marker(&stored_markers));
+    let _ = probe.execute_batch("COMMIT");
+    probe.close().map_err(|(_, failure)| error(failure))?;
+    let Some(version) = version else {
+        return Ok(None);
+    };
+    if version == FORMAT
+        || version >= FORMAT_BEFORE_CONTENT_COMPRESSION
+        || stored_markers != [i64::from(version)]
+    {
+        return Ok(None);
+    }
+    Ok(Some(version))
+}
+
+pub(super) fn prepare_store(
+    path: &Path,
+    offline_migration: OfflineMigration,
+    fault: Option<fn(&str) -> Result<()>>,
+) -> Result<()> {
+    let pending = has_pending_cutover(path);
+    let from = if pending {
+        None
+    } else {
+        format_needing_offline_migration(path)?
+    };
+    if !pending && from.is_none() {
+        return Ok(());
+    }
+    if let Some(from) = from
+        && !matches!(offline_migration, OfflineMigration::Allow)
+        && !matches!(offline_migration, OfflineMigration::ConfirmedFrom(confirmed) if from == confirmed)
+    {
+        let bytes = store_bytes(path);
+        super::sqlite::write_startup_failure(
+            path,
+            super::sqlite::StartupFailure::MigrationRequired {
+                from,
+                bytes,
+                free_bytes_needed: required_migration_bytes(from, bytes),
+            },
+        );
+        return Err(error("offline migration requires confirmation"));
+    }
+    match migrate_store_inner(path, None, fault) {
+        Ok(_) => Ok(()),
+        Err(failure) => {
+            let backup = from
+                .map(|from| sibling_with_suffix(path, &format!(".v{from}.bak")))
+                .filter(|backup| backup.is_file());
+            super::sqlite::write_startup_failure(
+                path,
+                super::sqlite::StartupFailure::MigrationFailed {
+                    detail: failure.to_string(),
+                    from,
+                    backup,
+                },
+            );
+            Err(failure)
+        }
+    }
+}
+
+fn migrate_store_inner(
+    path: &Path,
+    session_store_id: Option<&str>,
+    fault: Option<fn(&str) -> Result<()>>,
+) -> Result<MigratedStore> {
+    let path = path.to_path_buf();
+    super::binding::needs_binding(&path, session_store_id)?;
 
     if let Some(pending) = read_pending_cutover(&path)? {
         return finish_cutover(&path, &pending, fault);
@@ -624,6 +845,31 @@ fn migrate_store_inner(
         (from, fk)
     };
 
+    if from >= FORMAT_BEFORE_CONTENT_COMPRESSION {
+        let upgraded = Connection::open(&path).map_err(error)?;
+        functions(&upgraded)?;
+        upgraded
+            .busy_timeout(Duration::from_secs(5))
+            .map_err(error)?;
+        upgraded.execute_batch("BEGIN IMMEDIATE").map_err(error)?;
+        upgrade_additive_format_in_place(&upgraded, from)?;
+        upgraded.execute_batch("COMMIT").map_err(error)?;
+        if known_format(&schema(&upgraded)?, Some(i64::from(FORMAT))) != Some(FORMAT) {
+            return Err(error(
+                "in-place migrated native store has an unexpected schema",
+            ));
+        }
+        let _ = upgraded.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)");
+        upgraded.close().map_err(|(_, failure)| error(failure))?;
+        return Ok(MigratedStore {
+            from,
+            to: FORMAT,
+            before_bytes,
+            after_bytes: store_bytes(&path),
+            backup: None,
+        });
+    }
+
     let staging_v61 = sibling_with_suffix(&path, ".migrate-v61");
     let staging_v62 = sibling_with_suffix(&path, ".migrate-staging");
     let commit_file = commit_path(&path);
@@ -637,7 +883,8 @@ fn migrate_store_inner(
         startup_note,
     };
 
-    write_startup_progress(&path, from, FORMAT, 1, UpgradeStage::Images);
+    require_migration_space(&path, from, before_bytes)?;
+    let heartbeat = MigrationHeartbeat::start(&path, from);
 
     let v61_source_path = if from < LEGACY_V61_FORMAT {
         copy_and_sync(&path, &staging_v61)?;
@@ -680,6 +927,7 @@ fn migrate_store_inner(
         .iter()
         .chain(text::SCHEMA)
         .chain(members::SCHEMA)
+        .chain(members::INDEXES)
         .chain(arrays::SCHEMA)
         .chain(identities::SCHEMA)
         .copied()
@@ -743,17 +991,17 @@ fn migrate_store_inner(
     }
     dest.execute_batch("COMMIT").map_err(error)?;
 
-    write_startup_progress(&path, from, FORMAT, 2, UpgradeStage::Index);
+    heartbeat.enter(UpgradeStage::Index);
     dest.execute_batch("BEGIN IMMEDIATE").map_err(error)?;
     text::backfill(&dest)?;
     dest.execute_batch("COMMIT").map_err(error)?;
 
-    write_startup_progress(&path, from, FORMAT, 3, UpgradeStage::Verify);
+    heartbeat.enter(UpgradeStage::Verify);
 
     if known_format(&schema(&dest)?, Some(i64::from(FORMAT))) != Some(FORMAT)
         || markers(&dest)? != [i64::from(FORMAT)]
     {
-        return Err(error("migrated native store has an unexpected v62 schema"));
+        return Err(error("migrated native store has an unexpected schema"));
     }
     if table_count(&dest, "timeline_events")? != events_copied
         || table_count(&dest, "timeline_content")? != content_copied
@@ -853,10 +1101,67 @@ fn migrate_store_inner(
         backup: backup_path,
         staging_sha256,
     };
+    drop(heartbeat);
     write_pending_cutover(&path, &pending)?;
     if let Some(fault) = fault {
         fault("after_commit_marker")?;
     }
 
     finish_cutover(&path, &pending, fault)
+}
+
+#[cfg(test)]
+#[test]
+fn the_migration_heartbeat_reports_progress_until_the_migration_finishes() {
+    use std::time::Instant;
+
+    let directory = std::env::temp_dir().join(format!("dim-heartbeat-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let path = directory.join("dimcode.sqlite");
+    let note = startup_note_path(&path);
+    let prefix = format!("store-upgrade from=61 to={FORMAT} progress=");
+    let counter = || {
+        std::fs::read_to_string(&note).ok().and_then(|text| {
+            text.lines()
+                .find_map(|line| line.strip_prefix(prefix.as_str()))
+                .and_then(|rest| rest.split_once(' '))
+                .and_then(|(counter, _)| counter.parse::<u64>().ok())
+        })
+    };
+
+    let heartbeat = MigrationHeartbeat::start(&path, 61);
+    std::thread::sleep(HEARTBEAT_INTERVAL);
+    heartbeat.enter(UpgradeStage::Index);
+
+    let mut first = None;
+    let mut advanced = false;
+    let deadline = Instant::now() + HEARTBEAT_INTERVAL * 4;
+    let mut stages = Vec::new();
+    while Instant::now() < deadline {
+        if let Ok(text) = std::fs::read_to_string(&note)
+            && let Some(line) = text.lines().find(|line| line.starts_with("store-upgrade "))
+        {
+            stages.push(line.to_owned());
+        }
+        if let Some(current) = counter() {
+            let start = *first.get_or_insert(current);
+            advanced |= current > start;
+        }
+        std::thread::sleep(HEARTBEAT_INTERVAL / 4);
+    }
+    assert!(advanced, "the heartbeat must keep advancing the counter");
+    assert!(
+        stages.iter().any(|line| line.ends_with("stage=index")),
+        "the heartbeat must report the stage the migration entered: {stages:?}"
+    );
+
+    drop(heartbeat);
+    let settled = counter().expect("the last heartbeat write stays readable");
+    std::thread::sleep(HEARTBEAT_INTERVAL * 2);
+    assert_eq!(
+        counter(),
+        Some(settled),
+        "a finished migration must stop writing progress"
+    );
+    std::fs::remove_dir_all(&directory).unwrap();
 }

@@ -4036,7 +4036,7 @@ fn web_prints_the_entry_and_holds_it_until_interrupted() {
         wire.reply(&hello,json!({"instanceId":"server","serverVersion":env!("CARGO_PKG_VERSION"),"protocolVersion":4,"daemonProfile":{"kind":"product"},"features":["session.create","session.history","session.history.latestTurn","session.methods","web.open"]}));
         let open = wire.read("web.open");
         assert_eq!(open["params"], json!({"port": 4567}));
-        wire.reply(&open, json!({"url":"http://127.0.0.1:4567/#token=fixture-token","address":"127.0.0.1:4567"}));
+        wire.reply(&open, json!({"url":"http://127.0.0.1:4567/#bootstrap=fixture-token","address":"127.0.0.1:4567"}));
         let mut line = String::new();
         while wire.0.read_line(&mut line).is_ok_and(|read| read > 0) {
             line.clear();
@@ -4055,7 +4055,7 @@ fn web_prints_the_entry_and_holds_it_until_interrupted() {
     }
     assert_eq!(
         panel,
-        "Web workspace  http://127.0.0.1:4567/\nOpen this link to sign in: http://127.0.0.1:4567/#token=fixture-token\nPress Ctrl+C to stop the Web workspace.\n"
+        "Web workspace  http://127.0.0.1:4567/chat/new\nOpen this link to sign in: http://127.0.0.1:4567/chat/new#bootstrap=fixture-token\nPress Ctrl+C to stop the Web workspace.\n"
     );
     assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGINT) }, 0);
     let mut rest = String::new();
@@ -7846,13 +7846,64 @@ fn member_tool_approval_requires_trusted_details_in_both_terminal_modes() {
         assert!(terminal.transcript.contains("Leader branch: review"));
         assert!(!terminal.transcript.contains("Full access"));
         assert!(!terminal.transcript.contains("Allow always"));
-        terminal.write(b"\x0f");
+        terminal.write(b"\x10");
         terminal.write(b"devices\r");
         terminal.until_visible("This computer");
         terminal.write(b"\x1b");
         terminal.until_visible("cargo test trusted action");
         terminal.write(b"y");
         terminal.until_visible("member approvals finished");
+        home.kill(&terminal);
+        terminal.wait();
+        daemon.join().unwrap();
+    }
+}
+
+#[test]
+fn an_exec_approval_leads_with_the_sanitized_title() {
+    for fullscreen in [false, true] {
+        let home = Home::new();
+        let daemon = home.daemon(|wire| {
+            wire.hello(&[]);
+            let attach = wire.read("session.attach");
+            wire.reply(&attach, attach_record(&attach));
+            let history = wire.read("session.history");
+            wire.reply(&history, json!({"events":[],"through":0,"nextAfter":0,"done":true}));
+            wire.no_context();
+            let providers = wire.read("account.providers");
+            wire.reply(&providers, json!([]));
+            wire.notice("approval.request", json!({"sessionId":"session","branchId":"main","requestId":"approval","call":{"name":"exec","input":{"command":"cargo test --locked","title":"\u{1b}]0;pwn\u{7}Run the tests\nSecond line"}},"reason":"Run command?"}));
+            let answer = wire.read("approval.respond");
+            assert_eq!(answer["params"]["decision"], "deny");
+            wire.reply(&answer, json!({}));
+            wire.notice("session.event", json!({"sessionId":"session","branchId":"main","event":{"id":"done","sequence":1,"create_at":1,"type":"step","name":"text","data":{"turn_id":"turn","request_id":"model","delta":"approval finished"}}}));
+            let mut line = String::new();
+            while wire.0.read_line(&mut line).is_ok_and(|read| read > 0) {
+                line.clear();
+            }
+        });
+        let mut command = home.command();
+        command.arg(if fullscreen {
+            "--fullscreen"
+        } else {
+            "--scrollback"
+        });
+        let mut terminal = Terminal::resume_tui(command);
+        terminal.until("Run the tests");
+        let screen = terminal.transcript.clone();
+        let title_at = screen
+            .find("# Run the tests Second line")
+            .expect("the title leads the box");
+        let command_at = screen
+            .find("$ cargo test --locked")
+            .expect("the command follows the title");
+        assert!(title_at < command_at, "{screen}");
+        assert!(
+            !screen.contains("pwn"),
+            "terminal escapes are stripped: {screen}"
+        );
+        terminal.write(b"n");
+        terminal.until_visible("approval finished");
         home.kill(&terminal);
         terminal.wait();
         daemon.join().unwrap();
@@ -8157,11 +8208,12 @@ fn daemon_vacuum_reclaims_an_offline_store() {
 }
 
 #[test]
-fn daemon_migrate_migrates_an_offline_store() {
+fn offline_store_rewrite_requires_confirmation_or_an_explicit_migrate_command() {
     use dim_app_server::storage::{STORE_FORMAT, SqliteStorage};
     let home = Home::new();
-    let database = home.0.join("rust/dimcode.sqlite");
+    let database = home.0.join("native.sqlite");
     let held = SqliteStorage::open(database.clone()).unwrap();
+    std::os::unix::fs::symlink(&database, home.0.join("rust/dimcode.sqlite")).unwrap();
     let busy = home.command().args(["daemon", "migrate"]).output().unwrap();
     assert!(
         !busy.status.success(),
@@ -8206,6 +8258,7 @@ fn daemon_migrate_migrates_an_offline_store() {
              CREATE VIRTUAL TABLE timeline_text_fts USING fts5(text, content='', contentless_delete=1, detail=none, tokenize='trigram case_sensitive 1');
              CREATE TRIGGER timeline_text_delete AFTER DELETE ON timeline_text BEGIN DELETE FROM timeline_text_fts WHERE rowid=old.id; END;
              CREATE TABLE timeline_text_tails (session_id TEXT NOT NULL, branch_id TEXT NOT NULL, request_id TEXT NOT NULL, tail TEXT NOT NULL, PRIMARY KEY(session_id, branch_id, request_id));
+             DROP INDEX IF EXISTS timeline_member_nodes_by_session;
              DROP TABLE agent_store_format;
              CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 61));
              INSERT INTO agent_store_format VALUES (61);
@@ -8218,6 +8271,58 @@ fn daemon_migrate_migrates_an_offline_store() {
         )
         .unwrap();
     drop(connection);
+
+    let before = fs::read(&database).unwrap();
+    let model = home.0.join("model.json");
+    fs::write(
+        &model,
+        include_str!("../../dim-agent-aimux/examples/offline.json"),
+    )
+    .unwrap();
+    let settings = |home: &Home| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_dimcode"));
+        command
+            .env_remove("TMUX")
+            .env("DIMCODE_HOME", &home.0)
+            .env("DIMCODE_UPDATE_CHECK", "0")
+            .arg("--model-config")
+            .arg(&model)
+            .args(["settings", "list"]);
+        command
+    };
+    let blocked = settings(&home).output().unwrap();
+    assert!(!blocked.status.success());
+    let reason = String::from_utf8_lossy(&blocked.stderr);
+    let migrate = format!("--home {} daemon migrate", home.0.display());
+    assert!(reason.contains(&migrate), "{reason}");
+    assert!(!reason.contains("[y/N]"), "{reason}");
+    assert!(fs::read(&database).unwrap() == before);
+
+    let mut cancelled = Terminal::launch_tui(settings(&home));
+    cancelled.until("Store size:");
+    cancelled.until("Free space needed:");
+    cancelled.until("Rewrite the store now? [y/N]");
+    let concurrent = settings(&home)
+        .env("DIM_TEST_START_LOCK_TIMEOUT_MS", "250")
+        .output()
+        .unwrap();
+    assert!(!concurrent.status.success());
+    let reason = String::from_utf8_lossy(&concurrent.stderr);
+    assert!(reason.contains(&migrate), "{reason}");
+    assert!(fs::read(&database).unwrap() == before);
+    cancelled.write(b"\x03");
+    assert!(!cancelled.wait().success());
+    assert!(fs::read(&database).unwrap() == before);
+    assert!(!database.with_extension("sqlite.v61.bak").exists());
+
+    let accepted_home = Home::new();
+    let accepted_db = accepted_home.0.join("rust/dimcode.sqlite");
+    fs::write(&accepted_db, &before).unwrap();
+    let mut accepted = Terminal::launch_tui(settings(&accepted_home));
+    accepted.until("Rewrite the store now? [y/N]");
+    accepted.write(b"y\n");
+    assert!(accepted.wait().success(), "{}", accepted.transcript);
+    assert!(accepted_db.with_extension("sqlite.v61.bak").is_file());
 
     let output = home.command().args(["daemon", "migrate"]).output().unwrap();
     assert!(
@@ -8232,7 +8337,7 @@ fn daemon_migrate_migrates_an_offline_store() {
     );
     assert!(stdout.contains("Backup saved at "), "{stdout}");
     assert!(
-        home.0.join("rust/dimcode.sqlite.v61.bak").is_file(),
+        database.with_extension("sqlite.v61.bak").is_file(),
         "backup file must be saved beside the database"
     );
 

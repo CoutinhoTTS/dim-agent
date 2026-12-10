@@ -14,6 +14,8 @@ mod member_queries;
 #[path = "storage_flow/property_queries.rs"]
 mod property_queries;
 
+#[path = "fixtures/content_encoding.rs"]
+mod content_encoding;
 #[path = "storage_flow/output_coalescing.rs"]
 mod output_coalescing;
 #[path = "fixtures/timeline_identity.rs"]
@@ -65,6 +67,12 @@ mod prompt_migration;
 #[path = "storage_flow/reclaim.rs"]
 mod reclaim;
 
+#[path = "storage_flow/content_compression.rs"]
+mod content_compression;
+
+#[path = "storage_flow/migrate_v63.rs"]
+mod migrate_v63;
+
 #[path = "storage_flow/admission.rs"]
 mod admission;
 
@@ -74,6 +82,9 @@ mod fork_references_upgrade;
 mod v60_content_addressing;
 #[path = "storage_flow/v62_format_evolution.rs"]
 mod v62_format_evolution;
+
+#[path = "storage_flow/member_nodes_index.rs"]
+mod member_nodes_index;
 
 const INTERPRETER: &str = "dim/context-projection/v4";
 fn snapshot(sequence: u64, checkpoint: &ProjectionCheckpoint) -> RecoverySnapshot {
@@ -498,6 +509,8 @@ const V56_ADDITIONS: &[&str] = &[
 const V57_ADDITIONS: &[&str] = &[
     "CREATE TABLE session_launch_keys (launch_id TEXT NOT NULL PRIMARY KEY, fingerprint TEXT NOT NULL, session_id TEXT, policy TEXT, worktree TEXT, published INTEGER NOT NULL DEFAULT 0 CHECK(published IN (0, 1)), created_at_ms INTEGER NOT NULL CHECK(created_at_ms >= 0))",
 ];
+const V64_ADDITIONS: &[&str] =
+    &["CREATE INDEX timeline_member_nodes_by_session ON timeline_member_nodes(session_id)"];
 
 fn drop_v55(connection: &Connection) {
     connection
@@ -630,15 +643,44 @@ fn downgrade_v62_to_v61(connection: &Connection) {
         .unwrap()
         .collect::<rusqlite::Result<_>>()
         .unwrap();
-    let content: Vec<(String, String, String, String)> = connection
-        .prepare("SELECT session_id, lower(hex(hash)), kind, body FROM timeline_content")
+    let has_encoding = connection
+        .query_row(
+            "SELECT 1 FROM pragma_table_info('timeline_content') WHERE name='encoding'",
+            [],
+            |_| Ok(()),
+        )
+        .optional()
         .unwrap()
-        .query_map([], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-        })
-        .unwrap()
-        .collect::<rusqlite::Result<_>>()
-        .unwrap();
+        .is_some();
+    let content: Vec<(String, String, String, rusqlite::types::Value, i64)> = if has_encoding {
+        connection
+            .prepare(
+                "SELECT session_id, lower(hex(hash)), kind, body, encoding FROM timeline_content",
+            )
+            .unwrap()
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    } else {
+        connection
+            .prepare("SELECT session_id, lower(hex(hash)), kind, body FROM timeline_content")
+            .unwrap()
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, 0))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    };
     let array_elements: Vec<(String, String, i64, String, Option<i64>)> = connection
         .prepare(
             "SELECT session_id, lower(hex(array_id)), element_index, lower(hex(content_ref)), array_length \
@@ -696,10 +738,11 @@ fn downgrade_v62_to_v61(connection: &Connection) {
     for sql in v61_stmts {
         connection.execute_batch(sql).unwrap();
     }
-    for (session, hash, kind, body) in content {
+    for (session, hash, kind, body, encoding) in content {
+        let body = content_encoding::stored_content_text(body, encoding);
         connection
             .execute(
-                "INSERT INTO timeline_content VALUES (?1, ?2, ?3, ?4)",
+                "INSERT INTO timeline_content(session_id, hash, kind, body) VALUES (?1, ?2, ?3, ?4)",
                 params![session, hash, kind, body],
             )
             .unwrap();
@@ -741,7 +784,8 @@ fn downgrade_v62_to_v61(connection: &Connection) {
     }
     connection
         .execute_batch(
-            "DROP TABLE agent_store_format;
+            "DROP INDEX IF EXISTS timeline_member_nodes_by_session;
+             DROP TABLE agent_store_format;
              CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 61));
              INSERT INTO agent_store_format VALUES (61);
              PRAGMA foreign_keys=ON;",
@@ -851,7 +895,7 @@ fn schema_of(version: u32) -> Vec<String> {
         .chain(V28_ADDITIONS.iter().filter(|_| version >= 28))
         .chain(V29_ADDITIONS.iter().filter(|_| version >= 29))
         .chain(V31_REPLACED.iter().filter(|_| version == 31))
-        .chain(V31_ADDITIONS.iter().filter(|_| (31..STORE_FORMAT).contains(&version)))
+        .chain(V31_ADDITIONS.iter().filter(|_| (31..61).contains(&version)))
         .chain(V32_ADDITIONS.iter().filter(|_| version >= 32))
         .chain(V33_ADDITIONS.iter().filter(|_| (33..45).contains(&version)))
         .chain(V33_ADDITIONS_V45.iter().filter(|_| version >= 45))
@@ -865,10 +909,11 @@ fn schema_of(version: u32) -> Vec<String> {
         .chain(["CREATE INDEX session_worktrees_origins ON session_worktrees(session_id, repository, root) WHERE source_cwd IS NOT NULL"].iter().filter(|_| version >= 55))
         .chain(V56_ADDITIONS.iter().filter(|_| version >= 56))
         .chain(V57_ADDITIONS.iter().filter(|_| version >= 57))
+        .chain(V64_ADDITIONS.iter().filter(|_| version >= STORE_FORMAT))
         .chain(["CREATE INDEX timeline_events_branch_interrupts ON timeline_events(session_id, branch_id, sequence) WHERE kind = 'stop/interrupt' AND json_extract(body, '$.record.event.data.scope') = 'branch'"].iter().filter(|_| version >= 47))
         .filter(|sql| version <= 24 || !sql.starts_with("CREATE INDEX timeline_events_by_end "))
         .filter(|sql| {
-            version < STORE_FORMAT || !sql.starts_with("CREATE INDEX timeline_tool_use_starts ")
+            version < 61 || !sql.starts_with("CREATE INDEX timeline_tool_use_starts ")
         })
         .map(|sql| sql.replace("(version = 13)", &format!("(version = {version})")))
         .map(|sql| {
@@ -925,7 +970,7 @@ fn schema_of(version: u32) -> Vec<String> {
             }
         })
         .collect();
-    if version == STORE_FORMAT {
+    if version >= 62 {
         statements.retain(|sql| !sql.starts_with("CREATE INDEX timeline_tool_use_starts "));
         for sql in &mut statements {
             let name = sql
@@ -940,7 +985,8 @@ fn schema_of(version: u32) -> Vec<String> {
                 .next()
                 .unwrap_or_default();
             *sql = match name {
-                "timeline_content" => "CREATE TABLE timeline_content (session_id TEXT NOT NULL, hash BLOB NOT NULL CHECK (length(hash) = 32), kind TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (session_id, hash), FOREIGN KEY (session_id) REFERENCES agent_sessions(session_id))".into(),
+                "timeline_content" if version == 62 => "CREATE TABLE timeline_content (session_id TEXT NOT NULL, hash BLOB NOT NULL CHECK (length(hash) = 32), kind TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (session_id, hash), FOREIGN KEY (session_id) REFERENCES agent_sessions(session_id))".into(),
+                "timeline_content" => "CREATE TABLE timeline_content (session_id TEXT NOT NULL, hash BLOB NOT NULL CHECK (length(hash) = 32), kind TEXT NOT NULL, body TEXT NOT NULL, refs TEXT, encoding INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (session_id, hash), FOREIGN KEY (session_id) REFERENCES agent_sessions(session_id))".into(),
                 "timeline_events" => "CREATE TABLE timeline_events (session_id TEXT NOT NULL, branch_id TEXT NOT NULL, sequence INTEGER NOT NULL CHECK (sequence > 0), last_sequence INTEGER NOT NULL CHECK (last_sequence >= sequence), batch_end INTEGER NOT NULL CHECK (batch_end >= last_sequence), kind TEXT NOT NULL, body TEXT NOT NULL, uuid_id INTEGER NOT NULL CHECK (uuid_id IN (0, 1)), event_id BLOB, context_render INTEGER NOT NULL DEFAULT 0, context_state INTEGER NOT NULL DEFAULT 0, request_id BLOB, turn_id BLOB, input_id BLOB, submission_id BLOB, scope_kind TEXT, scope_timeline TEXT, scope_id TEXT, scope_status TEXT, epoch TEXT, source_branch INTEGER, source_sequence INTEGER, branch_interrupt INTEGER NOT NULL DEFAULT 0 CHECK (branch_interrupt IN (0, 1)), has_user INTEGER NOT NULL DEFAULT 0 CHECK (has_user IN (0, 1)), CHECK (uuid_id = 0 OR (event_id IS NOT NULL AND length(event_id) = 16)), PRIMARY KEY (session_id, branch_id, sequence), FOREIGN KEY (session_id, branch_id) REFERENCES timeline_branches(session_id, branch_id))".into(),
                 "timeline_snapshots" => "CREATE TABLE timeline_snapshots (session_id TEXT NOT NULL, branch_id TEXT NOT NULL, sequence INTEGER NOT NULL CHECK (sequence > 0), interpreter TEXT NOT NULL, uuid_id INTEGER NOT NULL CHECK (uuid_id IN (0, 1)), event_id BLOB NOT NULL CHECK (uuid_id = 0 OR length(event_id) = 16), state TEXT NOT NULL, PRIMARY KEY (session_id, branch_id, interpreter, sequence), FOREIGN KEY (session_id, branch_id, sequence) REFERENCES timeline_events(session_id, branch_id, sequence))".into(),
                 "timeline_events_by_id" => "CREATE INDEX timeline_events_by_id ON timeline_events(session_id, uuid_id, event_id) WHERE event_id IS NOT NULL".into(),
@@ -1184,9 +1230,9 @@ fn as_v16_rows(connection: &Connection, session: &str) {
             let body = serde_json::to_string(&node.message).unwrap();
             let hash = format!("{:x}", Sha256::digest(format!("message\0{body}")));
             let insert_sql = if is_v62_store(connection) {
-                "INSERT OR IGNORE INTO timeline_content VALUES (?1, unhex(?2), 'message', ?3)"
+                "INSERT OR IGNORE INTO timeline_content(session_id, hash, kind, body) VALUES (?1, unhex(?2), 'message', ?3)"
             } else {
-                "INSERT OR IGNORE INTO timeline_content VALUES (?1, ?2, 'message', ?3)"
+                "INSERT OR IGNORE INTO timeline_content(session_id, hash, kind, body) VALUES (?1, ?2, 'message', ?3)"
             };
             connection
                 .execute(insert_sql, [session, &hash, &body])
@@ -2604,15 +2650,20 @@ async fn conditional_steer_recovers_checked_candidates_once_and_preserves_old_in
             Some(input("loser", InputMode::Steer)),
         )));
         if committed {
-            let rewrite = timeline
-                .before(&ctx, "rewrite", &["input/message"], |mut draft| {
+            let rewrite = dim_agent_runtime::testing::timeline_before(
+                &timeline,
+                &ctx,
+                "rewrite",
+                &["input/message"],
+                |mut draft| {
                     let EventKind::InputMessage(input) = &mut draft.kind else {
                         unreachable!()
                     };
                     input.user.as_mut().unwrap().content.remove(0);
                     Ok(draft.with_id("rewritten-input"))
-                })
-                .unwrap();
+                },
+            )
+            .unwrap();
             let mut candidate = candidate;
             candidate.user.as_mut().unwrap().content.insert(
                 0,
@@ -2621,17 +2672,13 @@ async fn conditional_steer_recovers_checked_candidates_once_and_preserves_old_in
                 },
             );
             timeline
-                .append_batch_registered(
-                    vec![
-                        EventDraft::new(EventKind::InputMessage(candidate))
-                            .with_id("original-input"),
-                        EventKind::InputDeleted(InputDeletedData {
-                            input_id: old.id.clone(),
-                        })
-                        .into(),
-                    ],
-                    |_| Ok(()),
-                )
+                .append_batch(vec![
+                    EventDraft::new(EventKind::InputMessage(candidate)).with_id("original-input"),
+                    EventKind::InputDeleted(InputDeletedData {
+                        input_id: old.id.clone(),
+                    })
+                    .into(),
+                ])
                 .unwrap();
             rewrite.dispose().await.unwrap();
         }
@@ -2659,13 +2706,10 @@ async fn conditional_steer_recovers_checked_candidates_once_and_preserves_old_in
         InputMode::Queue,
     )));
     timeline
-        .append_batch_registered(
-            vec![
-                EventKind::InputWithdraw(withdraw(&legacy.id, None)).into(),
-                EventKind::InputMessage(input("legacy replacement", InputMode::Steer)).into(),
-            ],
-            |_| Ok(()),
-        )
+        .append_batch(vec![
+            EventKind::InputWithdraw(withdraw(&legacy.id, None)).into(),
+            EventKind::InputMessage(input("legacy replacement", InputMode::Steer)).into(),
+        ])
         .unwrap();
     write(EventKind::InputDeleted(InputDeletedData {
         input_id: legacy.id.clone(),
@@ -4888,7 +4932,7 @@ async fn selected_reads_reject_corrupt_records_and_preserve_them() {
     );
     connection
         .execute(
-            "INSERT INTO timeline_content VALUES ('lists', unhex(?1), 'node', ?2)",
+            "INSERT INTO timeline_content(session_id, hash, kind, body) VALUES ('lists', unhex(?1), 'node', ?2)",
             [&unparseable_hash, unparseable],
         )
         .unwrap();
@@ -5861,15 +5905,16 @@ async fn upgrades_in_place_once(database: &Database, connection: Connection, fro
     }
     drop(connection);
 
+    let backup = std::path::PathBuf::from(format!("{}.v{from}.bak", database.0.display()));
     assert!(
-        SqliteStorage::open(database.0.clone()).is_err(),
-        "pre-v62 store is refused at startup until offline migration runs"
+        !backup.exists(),
+        "no backup exists before startup migration runs"
     );
-    let migrated = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
-    assert_eq!(migrated.from, from);
-    assert_eq!(migrated.to, STORE_FORMAT);
-    assert!(migrated.backup.is_some());
     let db = SqliteStorage::open(database.0.clone()).unwrap();
+    assert!(
+        backup.exists(),
+        "startup migration preserves a v{from} backup"
+    );
     let store = SqliteTimelineStore::new(db.clone());
     assert_eq!(store.branches("s1").await.unwrap().len(), 2);
     store.close().await.unwrap();
@@ -6323,43 +6368,13 @@ async fn the_daemon_names_an_ignored_host_isolation_file() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn the_daemon_reports_a_v13_upgrade_on_stderr_once() {
+async fn the_daemon_migrates_a_v13_store_at_startup_and_serves() {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
     let database = Database::new();
     drop(v13_store(&database.0));
     let socket = PathBuf::from("/tmp").join(format!("dim-upgrade-{}/s", uuid::Uuid::new_v4()));
-
-    let refused = tokio::process::Command::new(env!("CARGO_BIN_EXE_dim-app-server"))
-        .args(["--mock-model", "--no-ws", "--unix"])
-        .arg(&socket)
-        .arg("--database")
-        .arg(&database.0)
-        .output()
-        .await
-        .unwrap();
-    assert!(!refused.status.success());
-    let refused_stderr = String::from_utf8_lossy(&refused.stderr);
-    assert!(
-        refused_stderr.contains("dimcode daemon migrate"),
-        "{refused_stderr}"
-    );
-
-    let migrated = tokio::process::Command::new(env!("CARGO_BIN_EXE_dim-app-server"))
-        .args(["--migrate", "--database"])
-        .arg(&database.0)
-        .output()
-        .await
-        .unwrap();
-    assert!(
-        migrated.status.success(),
-        "{}",
-        String::from_utf8_lossy(&migrated.stderr)
-    );
-    let migrated_stdout = String::from_utf8_lossy(&migrated.stdout);
-    assert!(
-        migrated_stdout.contains(&format!("v13 to v{STORE_FORMAT}")),
-        "{migrated_stdout}"
-    );
+    let backup = PathBuf::from(format!("{}.v13.bak", database.0.display()));
+    assert!(!backup.exists());
 
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_dim-app-server"))
         .args(["--mock-model", "--no-ws", "--unix"])
@@ -6373,11 +6388,11 @@ async fn the_daemon_reports_a_v13_upgrade_on_stderr_once() {
         .unwrap();
     let mut ready = String::new();
     tokio::time::timeout(
-        Duration::from_secs(30),
+        Duration::from_secs(60),
         BufReader::new(child.stdout.take().unwrap()).read_line(&mut ready),
     )
     .await
-    .unwrap()
+    .expect("the daemon migrates the store and starts serving")
     .unwrap();
     assert!(ready.contains("unixPath"), "{ready}");
     child.kill().await.unwrap();
@@ -6389,7 +6404,34 @@ async fn the_daemon_reports_a_v13_upgrade_on_stderr_once() {
         .read_to_string(&mut stderr)
         .await
         .unwrap();
-    assert!(!stderr.contains("Upgraded native store"), "{stderr}");
+    assert!(
+        backup.exists(),
+        "startup migration preserves the original v13 store as a backup"
+    );
+    let connection = Connection::open(&database.0).unwrap();
+    assert_eq!(marker(&connection), vec![i64::from(STORE_FORMAT)]);
+    drop(connection);
+    assert!(
+        !startup_note(&database.0).exists(),
+        "a successful open removes the startup note: {stderr}"
+    );
+
+    let migrated = tokio::process::Command::new(env!("CARGO_BIN_EXE_dim-app-server"))
+        .args(["--migrate", "--database"])
+        .arg(&database.0)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        migrated.status.success(),
+        "{}",
+        String::from_utf8_lossy(&migrated.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&migrated.stdout);
+    assert!(
+        stdout.contains(&format!("already at format v{STORE_FORMAT}")),
+        "{stdout}"
+    );
     let _ = std::fs::remove_dir_all(socket.parent().unwrap());
 }
 
@@ -7680,31 +7722,33 @@ async fn failed_branch_cuts_remain_readable_as_original_durable_facts() {
         let ctx = rutis::Ctx::root().unwrap();
         let timeline = Timeline::new(ctx.clone(), key(&session, "main"), vec![], store.clone());
         timeline
-            .append_batch_registered(
-                vec![
-                    EventKind::StopInterrupt(StopInterruptData {
-                        reason: "filler".into(),
-                        scope: InterruptScope::Turn,
-                    })
-                    .into(),
-                    EventKind::StopInterrupt(StopInterruptData {
-                        reason: "filler".into(),
-                        scope: InterruptScope::Turn,
-                    })
-                    .into(),
-                ],
-                |_| Ok(()),
-            )
+            .append_batch(vec![
+                EventKind::StopInterrupt(StopInterruptData {
+                    reason: "filler".into(),
+                    scope: InterruptScope::Turn,
+                })
+                .into(),
+                EventKind::StopInterrupt(StopInterruptData {
+                    reason: "filler".into(),
+                    scope: InterruptScope::Turn,
+                })
+                .into(),
+            ])
             .unwrap();
-        let before = timeline
-            .before(&ctx, "invalid-cut", &["branch/create"], move |mut draft| {
+        let before = dim_agent_runtime::testing::timeline_before(
+            &timeline,
+            &ctx,
+            "invalid-cut",
+            &["branch/create"],
+            move |mut draft| {
                 let EventKind::BranchCreate(data) = &mut draft.kind else {
                     panic!()
                 };
                 data.at = BranchCreateAt::Sequence { sequence: bad_cut };
                 Ok(draft)
-            })
-            .unwrap();
+            },
+        )
+        .unwrap();
         let created = timeline
             .append(
                 EventKind::BranchCreate(BranchCreateData {
@@ -8885,7 +8929,6 @@ async fn a_v25_provider_record_keeps_supplied_limits_and_drops_assumed_ones() {
     }
     drop(connection);
 
-    assert!(SqliteStorage::open(database.0.clone()).is_err());
     let migrated = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
     assert_eq!(migrated.from, 25);
     assert_eq!(migrated.to, STORE_FORMAT);
@@ -9323,7 +9366,7 @@ async fn a_v41_store_upgrades_in_place_once_keeping_internal_launches() {
         let expected = if name == "session_worktrees" {
             SESSION_WORKTREES_V55
         } else if name == "timeline_content" {
-            "CREATE TABLE timeline_content (session_id TEXT NOT NULL, hash BLOB NOT NULL CHECK (length(hash) = 32), kind TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (session_id, hash), FOREIGN KEY (session_id) REFERENCES agent_sessions(session_id))"
+            "CREATE TABLE timeline_content (session_id TEXT NOT NULL, hash BLOB NOT NULL CHECK (length(hash) = 32), kind TEXT NOT NULL, body TEXT NOT NULL, refs TEXT, encoding INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (session_id, hash), FOREIGN KEY (session_id) REFERENCES agent_sessions(session_id))"
         } else {
             sql.as_str()
         };
@@ -9462,7 +9505,6 @@ async fn a_v41_store_interrupted_mid_delete_upgrades_and_keeps_its_orphans() {
     assert!(events > 0, "the interrupted delete left its events behind");
     drop(connection);
 
-    assert!(SqliteStorage::open(database.0.clone()).is_err());
     let migrated = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
     assert_eq!(migrated.from, 41);
     assert_eq!(migrated.to, STORE_FORMAT);
@@ -9524,7 +9566,6 @@ async fn a_v41_store_interrupted_mid_fork_upgrades_and_keeps_its_orphans() {
     assert_eq!(dangling, 1, "the fork's branch names no Session");
     drop(connection);
 
-    assert!(SqliteStorage::open(database.0.clone()).is_err());
     let migrated = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
     assert_eq!(migrated.from, 41);
     assert_eq!(migrated.to, STORE_FORMAT);
@@ -9552,50 +9593,13 @@ async fn a_v41_store_interrupted_mid_fork_upgrades_and_keeps_its_orphans() {
 }
 
 #[tokio::test]
-async fn a_pre_v62_store_is_refused_at_startup_with_migration_guidance_and_left_untouched() {
+async fn a_pre_v62_store_is_migrated_at_startup_and_then_opens_cleanly() {
     use tokio_util::sync::CancellationToken;
 
     let database = Database::new();
     drop(v13_store(&database.0));
-    let before = std::fs::read(&database.0).unwrap();
-    let note = startup_note(&database.0);
-
-    let root = rutis::Ctx::root().unwrap();
-    let view = root.plugin(dim_app_server::storage::SqliteStoragePlugin::new(
-        database.0.clone(),
-    ));
-    let result = dim_agent_runtime::wait_active(
-        &root,
-        std::slice::from_ref(&view),
-        Duration::from_secs(5),
-        &CancellationToken::new(),
-    )
-    .await;
-    assert!(result.is_err(), "pre-v62 store must fail startup");
-    root.shutdown().await.unwrap();
-
-    let body = read_startup_note(&database.0);
-    assert!(body.contains("Store format: v13"), "{body}");
-    assert!(
-        body.contains(&format!("Daemon format: v{STORE_FORMAT}")),
-        "{body}"
-    );
-    assert!(body.contains("dimcode daemon migrate"), "{body}");
-    assert_eq!(
-        std::fs::read(&database.0).unwrap(),
-        before,
-        "startup refusal must leave the pre-v62 store untouched"
-    );
-
-    let migrated = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
-    assert_eq!(migrated.from, 13);
-    assert_eq!(migrated.to, STORE_FORMAT);
-    let backup = migrated.backup.expect("migration writes a backup");
-    assert!(backup.exists());
-    assert!(
-        !note.exists(),
-        "successful offline migration removes the startup note"
-    );
+    let backup = PathBuf::from(format!("{}.v13.bak", database.0.display()));
+    assert!(!backup.exists());
 
     let root = rutis::Ctx::root().unwrap();
     let view = root.plugin(dim_app_server::storage::SqliteStoragePlugin::new(
@@ -9604,15 +9608,28 @@ async fn a_pre_v62_store_is_refused_at_startup_with_migration_guidance_and_left_
     dim_agent_runtime::wait_active(
         &root,
         std::slice::from_ref(&view),
-        Duration::from_secs(10),
+        Duration::from_secs(30),
         &CancellationToken::new(),
     )
     .await
-    .expect("the migrated store opens cleanly");
+    .expect("startup migrates the pre-v62 store instead of refusing it");
     root.shutdown().await.unwrap();
-    assert!(!note.exists(), "a successful open removes the startup note");
+
+    assert!(
+        backup.exists(),
+        "startup migration preserves the original v13 store as a backup"
+    );
+    assert!(
+        !startup_note(&database.0).exists(),
+        "a successful open removes the startup note"
+    );
     let connection = Connection::open(&database.0).unwrap();
     assert_eq!(marker(&connection), vec![i64::from(STORE_FORMAT)]);
+    drop(connection);
+
+    let migrated = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
+    assert_eq!(migrated.from, STORE_FORMAT);
+    assert_eq!(migrated.backup, None);
 }
 
 #[tokio::test]
@@ -10361,7 +10378,6 @@ async fn main_and_branch_formats_upgrade_without_reinterpreting_their_markers() 
             version
         );
         drop(connection);
-        assert!(SqliteStorage::open(database.0.clone()).is_err());
         let migrated = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
         assert_eq!(migrated.from, version);
         assert_eq!(migrated.to, STORE_FORMAT);
@@ -10503,7 +10519,6 @@ async fn v50_provider_projection_upgrade_preserves_records_and_tracks_atomic_wri
         .execute("INSERT INTO providers VALUES ('broken',1,'{broken')", [])
         .unwrap();
     drop(connection);
-    assert!(SqliteStorage::open(database.0.clone()).is_err());
     let migrated = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
     assert_eq!(migrated.from, 50);
     assert_eq!(migrated.to, STORE_FORMAT);
@@ -10991,7 +11006,7 @@ async fn the_catalog_preview_follows_the_root_after_the_default_branch_moves() {
 }
 
 #[tokio::test]
-async fn a_format_52_store_is_refused_by_this_daemon_and_migrated_in_place() {
+async fn a_format_52_store_migrates_in_place_while_a_newer_store_stays_refused() {
     let database = Database::new();
     let connection = Connection::open(&database.0).unwrap();
     let mut statements = schema_of(52);
@@ -11008,7 +11023,6 @@ async fn a_format_52_store_is_refused_by_this_daemon_and_migrated_in_place() {
     let catalog = rows(&connection, "session_catalog");
     let branches = rows(&connection, "timeline_branches");
     drop(connection);
-    assert!(SqliteStorage::open(database.0.clone()).is_err());
     let migrated = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
     assert_eq!(migrated.from, 52, "the marker step ran");
     assert_eq!(migrated.to, STORE_FORMAT);
@@ -11064,7 +11078,6 @@ async fn a_format_57_store_is_migrated_by_the_title_marker_alone() {
         .collect();
     assert_eq!(marker(&connection), [57]);
     drop(connection);
-    assert!(SqliteStorage::open(database.0.clone()).is_err());
     let migrated = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
     assert_eq!(migrated.from, 57, "the marker step ran");
     assert_eq!(migrated.to, STORE_FORMAT);
@@ -11202,7 +11215,6 @@ async fn a_format_58_store_written_before_the_title_step_upgrades_in_place() {
     assert_eq!(marker(&connection), [58]);
     drop(connection);
 
-    assert!(SqliteStorage::open(database.0.clone()).is_err());
     let migrated = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
     assert_eq!(migrated.from, 58, "the title marker step ran");
     assert_eq!(migrated.to, STORE_FORMAT);
@@ -11274,7 +11286,6 @@ async fn a_format_53_store_is_migrated_in_place_without_touching_business_rows()
     let catalog = rows(&connection, "session_catalog");
     let branches = rows(&connection, "timeline_branches");
     drop(connection);
-    assert!(SqliteStorage::open(database.0.clone()).is_err());
     let migrated = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
     assert_eq!(migrated.from, 53, "the marker step ran");
     assert_eq!(migrated.to, STORE_FORMAT);
@@ -11366,7 +11377,6 @@ async fn a_format_55_store_gains_the_workspace_index_in_place() {
     let settings = rows(&connection, "settings_documents");
     let worktrees = rows(&connection, "session_worktrees");
     drop(connection);
-    assert!(SqliteStorage::open(database.0.clone()).is_err());
     let migrated = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
     assert_eq!(migrated.from, 55, "the index step ran");
     assert_eq!(migrated.to, STORE_FORMAT);
@@ -11435,7 +11445,6 @@ async fn a_format_54_store_reaches_the_same_schema_as_v55() {
     let catalog = rows(&connection, "session_catalog");
     let worktrees = rows(&connection, "session_worktrees");
     drop(connection);
-    assert!(SqliteStorage::open(database.0.clone()).is_err());
     let migrated = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
     assert_eq!(migrated.from, 54, "both steps ran");
     assert_eq!(migrated.to, STORE_FORMAT);

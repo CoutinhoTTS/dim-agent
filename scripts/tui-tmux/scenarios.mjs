@@ -388,7 +388,7 @@ const scenarios = [
           terminal.key('PPage');
         } else {
           terminal.send('draft stays here');
-          terminal.key('C-o');
+          terminal.key('C-p');
           await terminal.waitFor('Suggestions');
           terminal.send('earlier');
           terminal.key('Enter');
@@ -406,7 +406,7 @@ const scenarios = [
               Array.from({length: 17 - first}, (_, i) => [`┃ history-turn-${String(first + i).padStart(2, '0')}`, ANSWER]).flat());
             assert.equal(page.includes(hint), first > 1);
             oldest = first;
-            terminal.key('C-o');
+            terminal.key('C-p');
             await terminal.waitFor('Suggestions');
             terminal.send('earlier');
             terminal.key('Enter');
@@ -449,6 +449,82 @@ const scenarios = [
       }
     },
   },
+  {
+    name: 'report_generate_save_email_and_survives_navigation',
+    area: 'report',
+    title: 'The /report panel saves locally, opens an email draft after saving, and survives post-generation navigation',
+    async run(tui) {
+      await tui.setup({respond: async () => ({text: ANSWER})});
+      // Everything the report flow touches stays inside this case's temp
+      // workspace: the ZIP lands there, and the email path runs in manual
+      // mode so no real mail client is involved.
+      const workspace = path.join(tui.root, 'workspace');
+      fs.mkdirSync(workspace, {recursive: true});
+      const zips = () =>
+        fs
+          .readdirSync(workspace, {withFileTypes: true})
+          .filter((e) => e.isFile() && e.name.startsWith('dim-report-'))
+          .map((e) => path.join(workspace, e.name));
+      // Closing the result panel via its own Close row (Down clamps at the
+      // last row) is deterministic; the composer may recall the /report
+      // text, so it is cleared afterwards.
+      const closeReport = async () => {
+        for (let i = 0; i < 6; i++) terminal.key('Down');
+        terminal.key('Enter');
+        await waitUntil(() => terminal.capture().includes('Ctrl+J newline'), {
+          describe: 'the composer after closing the report panel',
+        });
+        for (let i = 0; i < 12; i++) terminal.key('BSpace');
+      };
+      const terminal = await tui.launch([], {
+        cwd: workspace,
+        env: {DIMCODE_OAUTH_MANUAL: '1'},
+        waitForComposer: true,
+      });
+      const submit = (text) => { terminal.send(text); terminal.key('Enter'); };
+      submit('Check the report flow');
+      await terminal.waitFor(ANSWER);
+      // Pass 1: the email action saves the ZIP and opens the manual
+      // details view (no real mail client is launched).
+      submit('/report');
+      await terminal.waitFor('Create a session report');
+      // The plan preparation is asynchronous: wait for the prepared summary
+      // before the generate row carries its final label.
+      await terminal.waitFor('Includes app version');
+      await terminal.waitFor('Save report ZIP locally');
+      terminal.key('Down', 'Enter');
+      await terminal.waitFor('Sensitive values are redacted');
+      for (let i = 0; i < 6; i++) terminal.key('Down');
+      terminal.key('Enter');
+      await waitUntil(() => zips().length === 1, {describe: 'the email action saving the ZIP'});
+      await terminal.waitFor('Email details');
+      // The result panel stays operable after generation.
+      terminal.key('Escape');
+      await terminal.waitFor('Report ready');
+      terminal.key('Down', 'Tab', 'Up');
+      await terminal.waitFor('Save ZIP');
+      await closeReport(terminal);
+      // Pass 2: the local save.
+      submit('/report');
+      // The plan preparation is asynchronous: wait for the prepared summary
+      // before the generate row carries its final label.
+      await terminal.waitFor('Includes app version');
+      await terminal.waitFor('Save report ZIP locally');
+      terminal.key('Down', 'Enter');
+      await terminal.waitFor('Sensitive values are redacted');
+      for (let i = 0; i < 5; i++) terminal.key('Down');
+      terminal.key('Enter');
+      await waitUntil(() => zips().length === 2, {describe: 'the local-save ZIP'});
+      await terminal.waitFor('Report ready');
+      terminal.key('Down', 'Tab');
+      await terminal.waitFor('Preview ZIP files');
+      await closeReport(terminal);
+      assert.equal(zips().length, 2);
+      // The case teardown recycles the workspace with the report ZIPs.
+      await exitWith(terminal);
+    },
+  },
+
   {
     name: 'scrollback_streams_and_exits_cleanly',
     area: 'terminal-modes',
@@ -1315,7 +1391,7 @@ const scenarios = [
       // into a non-empty composer appends it, so every command here is picked
       // from the palette and the draft it restored is asserted after it.
       const runFromPalette = async (terminal, filter, expected) => {
-        terminal.key('C-o');
+        terminal.key('C-p');
         await terminal.waitFor(/Commands|Suggestions|Command Palette/, {describe: 'the command palette'});
         terminal.send(filter);
         await terminal.waitFor(`/${filter}`, {describe: `the ${filter} entry`});
@@ -1693,7 +1769,7 @@ const scenarios = [
           await owner.sendPrompt(topic);
           await owner.waitFor(ANSWER);
           const devicesOverDraft = async () => {
-            terminal.key('C-o');
+            terminal.key('C-p');
             await terminal.waitFor(/Commands|Suggestions|Command Palette/);
             terminal.send('devices');
             terminal.key('Enter');
@@ -1768,7 +1844,7 @@ const scenarios = [
         await switcher.sendPrompt('History before switching routes');
         await switcher.waitFor(ANSWER);
         switcher.send('Draft across routes');
-        switcher.key('C-o');
+        switcher.key('C-p');
         await switcher.waitFor(/Commands|Suggestions|Command Palette/);
         switcher.send('devices');
         switcher.key('Enter');
@@ -1789,7 +1865,7 @@ const scenarios = [
           type: tailnet ? 'tailscale' : 'lan', endpoint: alternative,
         });
         if (tailnet) {
-          switcher.key('C-o');
+          switcher.key('C-p');
           await switcher.waitFor(/Commands|Suggestions|Command Palette/);
           switcher.send('devices');
           switcher.key('Enter');
@@ -2228,7 +2304,7 @@ const scenarios = [
         terminal.paste('one\ntwo\nthree\nfour');
         await terminal.waitFor('[... 4 lines]');
 
-        terminal.key('C-o');
+        terminal.key('C-p');
         await terminal.waitFor(/Commands|Suggestions|Command Palette/, {describe: 'the command palette'});
         terminal.send('settings');
         terminal.key('Enter');
@@ -2575,6 +2651,56 @@ const scenarios = [
     },
   },
   ...['scrollback', 'fullscreen'].map((mode) => ({
+    name: `${mode}_ctrl_p_opens_commands_and_ctrl_o_toggles_details`,
+    area: 'keys',
+    title: 'Ctrl+P opens the palette and Ctrl+O expands and collapses tool and thinking details',
+    async run(tui) {
+      await tui.setup({
+        config: {permission: 'full-access'},
+        respond: (request) => {
+          if (lastMessage(request).role === 'tool') return {text: ANSWER};
+          if ((request.tools ?? []).length === 0) return {text: ANSWER};
+          return {
+            thinking: 'Check the fixture before running both commands.',
+            toolCalls: [
+              {name: 'exec', arguments: {command: 'echo first-command', title: 'First command'}},
+              {name: 'exec', arguments: {command: 'echo second-command', title: 'Second command'}},
+            ],
+          };
+        },
+      });
+      const terminal = await tui.launch(mode === 'fullscreen' ? ['--fullscreen'] : [], {
+        waitForComposer: true,
+      });
+
+      terminal.send('run both');
+      terminal.key('Enter');
+      await terminal.waitFor('Ran 2 commands', {history: true});
+      assert(
+        !terminal.capture({history: true}).includes('echo first-command'),
+        'the collapsed batch hides its commands',
+      );
+      await terminal.untilComposer();
+
+      terminal.key('C-o');
+      await terminal.waitFor('$ echo first-command', {history: true});
+      await terminal.waitFor('$ echo second-command', {history: true});
+      terminal.key('C-o');
+      await terminal.waitForAbsent('$ echo first-command');
+
+      terminal.key('C-p');
+      await terminal.waitFor(/Commands|Suggestions|Command Palette/);
+      terminal.key('C-o');
+      assert(
+        !terminal.capture().includes('$ echo first-command'),
+        'Ctrl+O does nothing while the palette is open',
+      );
+      terminal.key('Escape');
+      await terminal.untilComposer();
+      await exitWith(terminal);
+    },
+  })),
+  ...['scrollback', 'fullscreen'].map((mode) => ({
     name: `${mode}_dollar_opens_the_skill_picker`,
     area: 'skills',
     title: '$ opens a Skills-only picker without replacing the draft',
@@ -2645,7 +2771,7 @@ const scenarios = [
       terminal.send('literal$');
       await terminal.waitFor('literal$');
       assert(!terminal.capture().includes('Tab / Enter complete'), 'word-internal $ stays literal');
-      terminal.key('C-p');
+      terminal.key('C-a');
       terminal.send('_');
       await terminal.waitFor('_literal$');
       terminal.key('End');
@@ -2706,7 +2832,7 @@ const scenarios = [
         terminal.key('Home');
         terminal.send('check the draft ');
         await terminal.waitFor('check the draft /skill:review-demo');
-        terminal.key('C-o');
+        terminal.key('C-p');
         await terminal.waitFor('/new');
         terminal.key('Escape');
         await terminal.waitFor('check the draft /skill:review-demo');

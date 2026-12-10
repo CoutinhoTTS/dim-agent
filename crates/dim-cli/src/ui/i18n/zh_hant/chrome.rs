@@ -422,7 +422,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Thought" => "已思考",
         "Thought for {duration}" => "已思考 {duration}",
         "Welcome to DIM {version}!" => "歡迎使用 DIM {version}！",
-        "Type / for commands · Ctrl+O for the palette" => "輸入 / 查看指令 · Ctrl+O 開啟命令面板",
+        "Type / for commands · Ctrl+P for the palette" => "輸入 / 查看指令 · Ctrl+P 開啟命令面板",
         "Workspace" => "工作區",
         "Git branch" => "Git 分支",
         "Bye!" => "再見！",
@@ -661,9 +661,14 @@ pub fn lookup(english: &str) -> Option<&'static str> {
             "執行中有草稿：Enter {default} · Ctrl+S {alternate}"
         }
         "Empty draft: {keys} steer first queued" => "草稿為空時按 {keys} steer 第一則佇列訊息",
-        "Ctrl+O commands · Esc interrupt, queued messages return · Shift+← edit last queued" => {
-            "Ctrl+O 指令 · Esc 中斷，佇列訊息回到輸入框 · Shift+← 編輯最後一則佇列訊息"
+        "Ctrl+P commands · Ctrl+O expand or collapse tools and thinking · Esc interrupt, queued messages return · Shift+← edit last queued" => {
+            "Ctrl+P 指令 · Ctrl+O 展開或收合工具與思考 · Esc 中斷，佇列訊息回到輸入框 · Shift+← 編輯最後一則佇列訊息"
         }
+        "Reading file" => "正在讀取檔案",
+        "Searching" => "正在搜尋",
+        "Editing file" => "正在編輯檔案",
+        "Running command" => "正在執行指令",
+        "Running tool" => "正在執行工具",
         "Ctrl+Enter interrupt and send now: the draft and every held message, as one message" => {
             "Ctrl+Enter 中斷並立即傳送：草稿與所有暫存訊息合成一則送出"
         }
@@ -775,11 +780,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "This report contains error diagnostics only; session text is unavailable." => {
             "報告只含錯誤診斷資訊；無法讀取工作階段內容。"
         }
-        "Email text only · the purpose choice does not change the saved ZIP" => {
-            "只影響郵件正文 · 用途選擇不改變儲存的 ZIP"
-        }
-        "[x] Sensitive values are redacted" => "[x] 資訊已遮蔽",
-        "[ ] Sensitive values are not redacted" => "[ ] 資訊未遮蔽，可能包含敏感內容",
         "[x] Include chat context (redacted)" => "[x] 包含近期對話（已遮蔽）",
         "[x] Include chat context (not redacted)" => "[x] 包含近期對話（未遮蔽）",
         "[ ] Include chat context" => "[ ] 包含近期對話",
@@ -789,8 +789,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "[ ] Omit error codes" => "[ ] 不包含錯誤碼",
         "[x] Omit correlation IDs" => "[x] 不包含關聯 ID",
         "[ ] Omit correlation IDs" => "[ ] 不包含關聯 ID",
-        "Save the report ZIP locally" => "儲存報告 ZIP 到本機",
-        "Open an email draft (saves the ZIP first)" => "儲存 ZIP 並開啟郵件草稿",
+        "Save report ZIP locally" => "產生報告並儲存到本機",
         "Includes app version, system info, and session diagnostics; recent activity is included when available." => {
             "包含應用程式版本、系統資訊和工作階段診斷資訊，以及可用的最近活動記錄。"
         }
@@ -850,6 +849,20 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Refresh report plan" => "更新報告預覽",
         "Report ready" => "報告已產生",
         "Create an error report" => "產生錯誤報告",
+        "More options…" => "更多選項…",
+        "Collapse extra options" => "收起更多選項",
+        "[x] Sensitive values are redacted (off = keep originals for evaluation)" => {
+            "[x] 資訊已遮蔽（關閉可保留原文，用於評測）"
+        }
+        "[ ] Not redacted — originals kept for evaluation" => "[ ] 未遮蔽 — 保留原文，用於評測",
+        "Save ZIP + email draft" => "儲存 ZIP 並開啟郵件草稿",
+        "Sensitive values are automatically redacted; the report is built on your computer and nothing is sent until you choose to share it." => {
+            "敏感資訊會自動遮蔽；報告在你電腦上產生，分享之前不會傳送給任何人。"
+        }
+        "The email draft is for investigating this issue only." => "郵件草稿僅用於排查這個問題。",
+        "Redaction is off — originals are kept for evaluation; nothing is sent until you choose to share it." => {
+            "未開啟遮蔽 — 保留原文用於評測；分享之前不會傳送給任何人。"
+        }
         "Create a session report" => "產生本工作階段報告",
         "Resetting {field}; the old text is kept in {path}" => {
             "正在重設 {field}；舊文字保留在 {path}"
@@ -895,16 +908,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Email unavailable without matching plan and ZIP previews." => {
             "預覽與產生的 ZIP 一致後才能起草郵件。"
         }
-        "(o) Investigation only" => "(o) 僅排查問題",
-        "( ) Investigation only" => "( ) 僅排查問題",
-        "(o) Allow team-internal regression testing" => "(o) 允許團隊內部進行迴歸測試",
-        "( ) Allow team-internal regression testing" => "( ) 允許團隊內部進行迴歸測試",
         "Preview report files" => "預覽報告檔案",
         "Email is for investigating this report only, not regression testing." => {
             "這封郵件只用於排查本報告的問題，不用於迴歸測試。"
-        }
-        "This ZIP may be used for team-internal regression testing. It will not be shared with external model providers, used for training, or published." => {
-            "本 ZIP 可用於團隊內部迴歸測試；不會交給外部模型供應商，也不會用於訓練或公開。"
         }
         "Open email draft" => "開啟郵件草稿",
         "Email details" => "郵件資訊",

@@ -1,35 +1,8 @@
 import type { AgentEvent, JsonValue, JsonObject } from "./client-protocol.js";
 export type { AgentEvent, JsonValue, JsonObject } from "./client-protocol.js";
 /** Named services implemented by Dim's App Server. No runtime code is exported. */
-export type FileKind = 'file' | 'directory' | 'other';
-/** One entry of `PluginFiles.list`: a path relative to the authorized root,
- * ready for another operation, and what it is without following links. */
-export interface FileEntry { name: string; kind: FileKind }
-
-/** Process data face `pluginFiles`; errors reject with PluginFileError {code,message}. */
-export interface PluginFiles {
-  /** Runs `work` on the file's current inner text (`null` when absent) under its
-   * key. `text` writes the next inner text; a missing `text` leaves the file as
-   * it is. Answers the callback's `value`. */
-  withLock(request: { name: string }, work: (text: string | null) =>
-    { text?: string | null; value: BridgeJsonValue } | null |
-    Promise<{ text?: string | null; value: BridgeJsonValue } | null>): Promise<BridgeJsonValue>;
-  /** One page of at most 64 KiB from `offset`, with the file's size and whether
-   * the page reaches its end. An absent file answers `data: null`. */
-  read(request: { name: string; offset: number | bigint; length: number | bigint }):
-    Promise<{ data?: string | null; size: number | bigint; eof: boolean }>;
-  /** The whole file as base64, or null when absent; refuses over 8 MiB. */
-  readBytes(request: { name: string }): Promise<string | null>;
-  /** Replaces the file with base64 bytes, at most 8 MiB, atomically. */
-  replaceBytes(request: { name: string; bytes: string }): Promise<void>;
-  /** Pulls base64 chunks from `source` until it answers null. */
-  write(request: { name: string }, source: () => string | null | Promise<string | null>): Promise<void>;
-  /** Creates `name` and its missing parents and answers the absolute path. */
-  createDirectory(request: { name: string }): Promise<string>;
-  /** One level under `prefix`, sorted by name and named relative to the root. */
-  list(request: { prefix: string }): Promise<FileEntry[]>;
-  remove(request: { name: string }): Promise<void>;
-}
+export type FileKind = import('./branch-services.js').EntryKind;
+export type FileEntry = import('./branch-services.js').PluginFileEntry;
 
 /** JSON data carried by the native bridge. Integers outside JavaScript's safe range
  * arrive as bigint; sending back bigint requires a signed or unsigned 64-bit value.
@@ -92,124 +65,19 @@ export interface ProviderUsage {
   reasoningTokens?: number;
   cost?: number; currency?: string;
 }
-export interface ProviderInvokeRequest {
-  request: {
-    providerId: string;
-    modelId: string;
-    system?: string | JsonObject | null;
-    messages: JsonObject[];
-    config?: JsonObject | null;
-    [key: string]: unknown;
-  };
-  mode: 'once' | 'dialogue';
-}
-export interface ProviderInvokeReply {
-  text: string;
-  stopReason: 'end_turn' | 'tool_use' | 'stop_sequence' | 'max_tokens';
-  usage?: ProviderUsage | null;
-}
-/** The model owner's process service; credentials and request lifetime stay with it. */
-export interface ProviderService {
-  /** The model a request resolves to, with the model's declared defaults. */
-  resolve(request: { explicit?: ModelId | null; cwd?: string | null; reasoningEffort?: string | null }): Promise<JsonObject>;
-  /** Applies a per-field preference patch to an adopted configuration. */
-  preferences(request: { current: JsonObject; update: JsonObject }): Promise<JsonObject>;
-  /** One snapshot of the candidates, the default target and the modality candidates. */
-  selectable(request: Record<string, never>): Promise<JsonObject>;
-  /** Resolving or rejecting `cancelled` cancels and joins the original call. */
-  invoke(request: ProviderInvokeRequest, cancelled: () => void | Promise<void>): Promise<ProviderInvokeReply>;
-  /** Prepares a startup model, invokes `adopt` outside the owner's lock and retains any startup connection in one operation. */
-  adoptStartup(
-    request: JsonObject,
-    adopt: (model: JsonObject) => { sessionId: string; generation?: string | null } | Promise<{ sessionId: string; generation?: string | null }>,
-  ): Promise<{ model: JsonObject; autoCompactWindowElevation?: JsonObject | null; adopted: { sessionId: string; generation?: string | null } }>;
-  /** Keeps a startup connection for a Session generation that inherited `model`. */
-  retainStartup(request: { sessionId: string; generation?: string | null; model: JsonObject }): Promise<void>;
-  mediaRoute(request: JsonObject): Promise<JsonObject>;
-  credential(request: JsonObject): Promise<JsonObject>;
-}
+export type ProviderInvokeRequest = import('./branch-services.js').InvokeRequest;
+export type ProviderInvokeReply = import('./branch-services.js').InvokeReply;
 
-export type ModalityTargetReply =
-  { status: 'resolved'; target: ModelId } |
-  { status: 'unavailable'; reasons: { dimension: string; detail: string }[] };
-export interface ModalityTargetError extends Error {
-  code: 'invalid_params' | 'modality_unknown_operation' | 'modality_failed' |
-    'operation_interrupted' | 'service_reloading' | 'bad-argument' | 'bad-value';
-}
-/** Process service `modalityTargets`; current operation selection, without credentials or execution. */
-export interface ModalityTargets {
-  resolve(
-    request: { category: string; operation: string; model?: ModelId | null },
-    cancelled: () => void | Promise<void>,
-  ): Promise<ModalityTargetReply>;
-}
-
-/** Why an operation is unavailable, by dimension: `build`, `configuration` or `adapter`. */
-export interface ModalityReason { dimension: string; detail: string }
-/** The persisted choice, or `null` when none was saved. */
-export interface ModalityOption {
-  providerId: string; modelId: string; available: boolean; reason?: ModalityReason | null;
-}
-export interface ModalityOperation {
-  operation: string; key?: string | null; available: boolean; reasons: ModalityReason[];
-  default: ModalityOption | null;
-  effective: { providerId: string; modelId: string; source: 'default' | 'automatic' } | null;
-  options: ModalityOption[];
-}
-export interface ModalityCategory {
-  category: string; available: boolean; reasons: ModalityReason[]; operations: ModalityOperation[];
-}
-/** The one shape `capabilities` and `modality.capabilities` answer. */
-export interface ModalitySnapshot { revision: string; categories: ModalityCategory[] }
-export type ModalityTaskState = 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled' | 'interrupted';
-/**
- * A task record (format 1 or 2): Modality's own, with every write's `revision`.
- * A Session submission writes format 2 and names that Session; a management
- * submission writes format 1 and omits `session_id`.
- */
-export interface ModalityTaskRecord {
-  version: number; task_id: string; client_task_id?: string | null; session_id?: string | null; revision: number;
-  category: string; operation: string;
-  executor: { kind: 'provider'; provider: ModelId; adapter: string } |
-    { kind: 'host'; node?: string | null; target: { providerId: string; modelId: string }; confined?: boolean | null };
-  params: JsonObject; state: ModalityTaskState; remote_handle?: string | null;
-  progress?: { fraction?: number; message?: string } | null;
-  result?: { files: { name: string; media_type: string; bytes: number; sha256: string }[]; data?: JsonValue } | null;
-  error?: { code: string; message: string } | null; remote_cancel?: string | null;
-  created_at: string; updated_at: string; finished_at?: string | null;
-}
-/** A result file's real path under the Modality root; the file is not copied. */
-export interface ModalityTaskFileSource { path: string; image: boolean }
-export interface ModalityTasksError extends Error {
-  code: 'invalid_input' | 'invalid_params' | 'not_found' | 'unavailable' |
-    'modality_unavailable' | 'modality_unknown_operation' | 'modality_invalid_selection' |
-    'modality_conflict' | 'model_unavailable' | 'default_unavailable' | 'no_default_model' |
-    'provider_error' | 'realtime_limit' | 'storage_error' | 'operation_interrupted' |
-    'service_reloading' | 'modality_failed';
-}
-/** Process service `modalityTasks`: the task operations, owned by Modality, and the
- * availability snapshot. A submission takes each input as inline `data_base64` or an
- * absolute `node_path`, recommends `node_path` for large files, and never copies a
- * result; `wait` reaches a terminal record or its timeout. A task belongs to the
- * Session that submitted it; `list` may omit its request, and a method that can wait
- * takes the caller's cancellation function. */
-export interface ModalityTasks {
-  capabilities(cancelled: () => Promise<void>): Promise<ModalitySnapshot>;
-  submit(request: {
-    category: string; operation: string; params?: JsonObject;
-    files?: { name: string; media_type: string; data_base64?: string | null; node_path?: string | null }[];
-    model?: ModelId | null; node?: string | null; client_task_id?: string | null;
-  }, cancelled: () => Promise<void>): Promise<{ task: ModalityTaskRecord }>;
-  status(request: { task_id: string }): Promise<{ task: ModalityTaskRecord }>;
-  list(request?: { state?: string | null; category?: string | null; limit?: number | null; after?: string | null }):
-    Promise<{ tasks: ModalityTaskRecord[]; next?: string | null }>;
-  wait(request: { task_id: string; timeout_ms?: number | null }, cancelled: () => Promise<void>):
-    Promise<{ task: ModalityTaskRecord }>;
-  cancel(request: { task_id: string }, cancelled: () => Promise<void>): Promise<{ task: ModalityTaskRecord }>;
-  export(request: { task_id: string; name: string }): Promise<ModalityTaskFileSource>;
-  result(request: { task_id: string; name: string; offset?: number; length: number }, cancelled: () => Promise<void>):
-    Promise<{ data_base64: string; eof: boolean }>;
-}
+export type ModalityTargetReply = import('./branch-services.js').TargetReply;
+export type ModalityTargetError = import('./branch-services.js').TargetErrorThrown;
+export type ModalityReason = import('./branch-services.js').Reason;
+export type ModalityOption = import('./branch-services.js').OptionSnapshot;
+export type ModalityOperation = import('./branch-services.js').OperationSnapshot;
+export type ModalityCategory = import('./branch-services.js').CategorySnapshot;
+export type ModalitySnapshot = Awaited<ReturnType<import('./branch-services.js').ModalityTasks['capabilities']>>;
+export type ModalityTaskState = import('./branch-services.js').TaskState;
+export type ModalityTaskRecord = import('./branch-services.js').TaskRecord;
+export type ModalityTaskFileSource = import('./branch-services.js').TaskFileSource;
 
 export type PermissionPreset = 'read-only' | 'workspace-write' | 'full-access';
 
@@ -255,57 +123,24 @@ export interface ImageSource {
 }
 export type ContentBlock = { type: 'text'; text: string } | { type: 'image'; source: ImageSource };
 export interface SessionRef { sessionId: string; branchId: string }
-/** A managed worktree to create with the Session (worktree management §3).
- * Advertised as `sessions.launch.worktree`; absent: an ordinary Session. */
-export interface WorktreeRequest {
-  base?: string;
-  branch?: string;
+export type WorktreeRequest = import('./branch-services.js').CreateWorktree;
+export type WorktreeReply = import('./branch-services.js').CreatedWorktreeReply;
+
+export type GoalViewStatus =
+  | { kind: 'active' }
+  | { kind: 'paused'; reason: string }
+  | { kind: 'completed' }
+  | { kind: 'blocked' }
+  | { kind: 'none' };
+export interface GoalView {
+  objective: string;
+  status: GoalViewStatus;
+  evaluator: boolean;
 }
-/** The created worktree (worktree management §3): the task id, the management
- * root, the directory the Session starts in and the canonical source workspace
- * it was created from. */
-export interface WorktreeReply {
-  taskId: string;
-  root: string;
-  cwd: string;
-  repository: string;
-  /** The canonical source workspace the creation started from; absent only in a
-   * reply from a daemon that predates the field. */
-  sourceCwd?: string;
-  base: string;
-  branch: string;
-}
-export interface LaunchModelRequest {
-  cwd: string;
-  agent?: string | null;
-  model?: ModelId | null;
-  /** Requested effort for the selected model. Omission uses the catalog default. */
-  reasoningEffort?: string;
-}
-export interface LaunchRequest extends LaunchModelRequest {
-  /** Stable retry key; absent: create every time. */
-  launchId?: string | null;
-  policy?: Partial<PermissionPolicy> | null;
-  starter?: SessionRef | null;
-  /** The class of work the launch runs; absent: the caller's own, `internal`. */
-  origin?: 'automation' | null;
-  /** The label a picker shows before the first input; SessionTitle writes it. */
-  title?: string | null;
-  /** Create the Session in a new managed worktree instead of `cwd`; requires
-   * `sessions.launch.worktree`. */
-  worktree?: WorktreeRequest;
-}
-export interface LaunchReply {
-  sessionId: string;
-  policy: PermissionPolicy;
-  /** The created worktree; omitted when the request did not ask for one. */
-  worktree?: WorktreeReply;
-}
-export interface HistoryRequest extends SessionRef {
-  after?: number | null;
-  through?: number | null;
-  atLeast?: number | null;
-  limit?: number | null;
+export interface GoalRead {
+  branchId: string;
+  through: number | bigint;
+  goal: GoalView | null;
 }
 
 /** Native C5 bridge events retain number | bigint sequences. */
@@ -326,15 +161,26 @@ export type {
   ManagementMethods, SessionMethods, Interruption, MethodDecl, MethodCallOrigin,
   ForeignMethodCall, DirectReply, ForeignMethodReply, MethodListed,
   MethodRegistrationError, MethodRegistrationErrorThrown,
-  Services, SessionDescription, SessionFault, SessionLifecycle,
-  TimelineTree, PermissionState, SessionPermissions, SessionsErrorThrown,
+  CallChannel, NotifyRequest, ClosedRequest, CallChannelError, CallChannelErrorThrown,
+  Connection, SessionPresenceRequest, SessionPresencesReply, ClientPresence, ClientChannel,
+  ListenAddresses, BoundAddresses, ListenAddressesError, ListenAddressesErrorThrown,
+  Services, SessionDescription, SessionFault, SessionLifecycle, SessionScope, SessionLoader,
+  TimelineTree, Timeline, TimelineContext, TimelineStoreFace, BranchLine,
+  PermissionState, SessionPermissions, Sessions, SessionsReply, SessionsFailure, SessionsErrorThrown,
+  LaunchRequest, LaunchModelRequest, LaunchReply, HistoryRequest, HistoryPage,
+  Approval, InputQueue, Wait, BackgroundExec, Questions, ShellSession,
+  WorktreeAssociations, FileStorage, CredentialVariablesHost, ToolHost, ExecShellSettingsHost, ToolchainSourceHost,
   HostPlatform, HostInfo, ShellStatus, SandboxBackend, ExecShellRuntime, Os, ShellEdition,
   ShellSource, OutputEncoding, OutputPage, OutputTail, OutputPathReply,
   SpawnRequest, SpawnReply, WaitRequest, WaitReply, TaskRequest, OutputRequest, HostPlatformError,
   ShellRequest, ShellWrite, ShellCommandStart, ShellJobStart, ShellResize, OutputLimits,
   SpawnWithStdinRequest, SpawnWithStdinReply, ConfinedRequest, ConfinedReply, ChildPathRequest,
   RemoveOutputDirectoryRequest,
-  UiResources, PublishFile, ResourceRef, ResourceErrorThrown,
+  UiExtensions, PluginRequest, RegisterRequest, ExtensionResourceRequest, ExtensionPageRequest,
+  Package, Panel, PanelTitle, Method, MethodScope, Extension, Unavailable, Directory,
+  UiExtensionsError, UiExtensionsErrorThrown,
+  UiResources, PublishFile, ResourceRef, ResourceRequest, ResourceStat, ResourcePageRequest,
+  ResourcePage, ResourceError, ResourceErrorThrown,
   Settings, SourceDeclaration, SourceId, SettingsScope, SettingsSnapshot, ReadSettings, Change,
   ReadUser, ReplaceUser, AgentDocument, AgentSet, DeclaredSources, DeclaredSource,
   AuthorizeProject, ProjectAuthorized, SettingsFaceError, SettingsFaceErrorThrown,
@@ -344,12 +190,34 @@ export type {
   PromptSuggestionSettingsError, PromptSuggestionSettingsErrorThrown,
   PermissionRules, PermissionRulesReply, PermissionRulesError, PermissionRulesErrorThrown,
   CommandRule, CommandMatch, CommandRuleDecision,
+  Permission,
   SkillsCatalog, SkillRoot, PluginRoot, SkillsBranch, SkillSummary,
   SkillsFaceError, SkillsFaceErrorThrown,
   HooksService, RegisterHooksPlugin, HooksPluginRequest, HookRefusal, HookSourcesRequest,
   HookSourcesSnapshot, HooksFaceError, HooksFaceErrorThrown,
-  McpService, RegisterMcpPlugin, McpPluginRequest, McpFaceError, McpFaceErrorThrown,
+  McpService, McpSession, RegisterMcpPlugin, McpPluginRequest, McpFaceError, McpFaceErrorThrown,
   McpErrorThrown,
+  CodeModeLine, RunProgram, CodeModeError, CodeModeErrorThrown,
+  CodeModeSlots, CodeModeSlotsError, CodeModeSlotsErrorThrown,
+  SubmitChecks, SubmitCheckRequest, SubmitCheckAnswer, SubmitCheckReply, SubmitCheckError, SubmitCheckErrorThrown,
+  SubmitCheckRegistrationError, SubmitCheckRegistrationErrorThrown,
+  GuideEntries, GuideEntry, GuideScope, GuideComposeRequest, GuideEntryError, GuideEntryErrorThrown,
+  GuideObserveError, GuideObserveErrorThrown, SystemPrompt,
+  ToolSourcesView, ToolSourceRejection, ToolSourceStatus, ToolSourcesState,
+  ToolSourcesObserveError, ToolSourcesObserveErrorThrown,
+  ToolRegistry, ToolRegistrationOptions, Declarations, Adoption, Released, Claimed, RunCall, ResolveWrite, ClaimCalls, ReleaseClaims,
+  ToolConcurrency, ToolMode, ToolError, ToolErrorThrown,
+  PluginFiles, PluginFileError, PluginFileErrorThrown,
+  SessionFiles, StoredSessionFile, SessionFileFailure, SessionFileFailureThrown,
+  SessionStore,
+  DimAccount, AccountError, AccountErrorThrown,
+  ProviderService, ModelPortError, ModelPortErrorThrown,
+  EventHub, EventHubError, EventHubErrorThrown,
+  ScheduleJobs, SchedulerError, SchedulerErrorThrown,
+  ModalityTasks, ModalityTasksError, ModalityTasksErrorThrown,
+  ModalityTargets, TargetError, TargetErrorThrown,
+  GoalLine, GoalLineFailure, GoalLineFailureThrown,
+  WorkflowRuns,
 } from './branch-services.js';
 export type {
   Prompt, PromptConfigure, PromptSourceAdoption, ConfigureOutcome, ConfigureUpdate,
@@ -367,126 +235,53 @@ export type {
 export type {
   SessionLanguage, SessionLanguageReply, SessionLanguageChange, ReplyLanguage,
 } from './branch-services.js';
-export interface HistoryPage { through: number; events: AgentEvent[] }
 export type SessionsErrorCode = import('./branch-services.js').SessionsErrorThrown['code'];
-/** The failure a `sessions` call reports: the generated union, so each code carries
- * the details the server sends (`reason`, `line`, `service`, `name`, `data`), plus
- * the envelope's own `retryable`, which every code answers. */
-export type SessionsError = import('./branch-services.js').SessionsError & { retryable: boolean };
-export type SessionsResult<T> = { ok: true; value: T } | { ok: false; error: SessionsError };
+export type SessionsError = import('./branch-services.js').SessionsFailure;
+export type SessionsResult<T> = import('./branch-services.js').SessionsReply<T>;
 
-/** Process service `sessions`; these methods are not terminal RPC methods. */
-export interface Sessions {
-  launch(request: LaunchRequest): Promise<SessionsResult<LaunchReply>>;
-  /** Validates the selection against the live model catalog without creating a Session. */
-  validateLaunchModel(request: LaunchModelRequest): Promise<SessionsResult<null>>;
-  /** Whether the id still exists: absent means deleted, and a closed,
-   * restorable Session exists. Reads only; never acquires or restores a
-   * Session. */
-  exists(request: { sessionId: string }): Promise<SessionsResult<{ exists: boolean }>>;
-  permissionDefaults(request: Record<string, never>): Promise<SessionsResult<PermissionPolicy>>;
-  /** The line the Session's conversation is on; reads the tree's current
-   * default and no history page. */
-  defaultBranchId(request: { sessionId: string }): Promise<SessionsResult<{ defaultBranchId: string }>>;
-  history(request: HistoryRequest): Promise<SessionsResult<HistoryPage>>;
-  delete(request: { sessionId: string }): Promise<SessionsResult<Record<string, never>>>;
-  /** Calls a data face of a live Session, or of one of its lines, by id
-   * (#2127). Agents loads and holds the Session for the call. A target that
-   * cannot be selected answers `no_session`, `session_closing`,
-   * `session_reloading` (retry later), `session_unavailable` (report the
-   * reason), `no_line` or `no_service` (the target does not provide the
-   * service); the target owner's own failure is `routed` with its name and
-   * message. */
-  call<C extends import('./branch-services.js').SessionsCall>(
-    request: C,
-  ): Promise<SessionsResult<import('./branch-services.js').ReplyOf<C>>>;
-}
+export type EventHubType = import('./branch-services.js').TypeDeclaration;
+export type EventHubDeclaration = import('./branch-services.js').DeclareRequest;
+export type EventHubSource = import('./branch-services.js').SourceReport;
+export type EventHubSourcesReply = import('./branch-services.js').SourcesReply;
+export type EventHubOrigin = EventHubSubscription['origin'];
+export type EventHubSubscribeTarget = import('./branch-services.js').SubscribeTarget;
+export type EventHubSubscribeRequest = import('./branch-services.js').SubscribeRequest;
+export type EventHubSubscribeReply = import('./branch-services.js').SubscribeReply;
+export type EventHubUnsubscribeRequest = import('./branch-services.js').UnsubscribeRequest;
+export type EventHubListRequest = import('./branch-services.js').ListSubscriptionsRequest;
+export type EventHubLastFailure = import('./branch-services.js').LastFailure;
+export type EventHubSubscription = import('./branch-services.js').Subscription;
+export type EventHubSubscriptionsReply = import('./branch-services.js').SubscriptionsReply;
+export type EventHubTarget = import('./branch-services.js').ToTarget;
+export type EventHubPublishRequest = import('./branch-services.js').PublishRequest;
+export type EventHubGoneCode = import('./branch-services.js').GoneCode;
+export type EventHubFailedCode = import('./branch-services.js').FailedCode;
+export type EventHubDelivery = EventHubPublishReply['deliveries'][number];
+export type EventHubPublishReply = import('./branch-services.js').Receipt;
+export type EventHubErrorCode = import('./branch-services.js').EventHubErrorThrown['code'];
 
-/** One type an `eventHub` source declares (design A.1). */
-export interface EventHubType {
-  type: string;
-  description: string;
-  mode: 'queue' | 'steer' | 'append';
-}
-/** `eventHub.declare`: a source whose declaration lasts while the calling row
- * is loaded (design A.1). */
-export interface EventHubDeclaration {
-  source: string;
-  guide: string;
-  types: EventHubType[];
-}
-/** One explicit target of a publish (design A.2). */
-export interface EventHubTarget {
-  sessionId: string;
-  /** Defaults to the Session's current default branch. */
-  branchId?: string;
-  mode?: 'queue' | 'steer' | 'append';
-}
-/** `eventHub.publish` (design A.2). */
-export interface EventHubPublishRequest {
-  source: string;
-  type: string;
-  /** At most 128 bytes; absent: a UUID. Retrying with the same id is idempotent per branch. */
-  id?: string;
-  title?: string;
-  body: string;
-  attributes?: Record<string, string>;
-  to?: EventHubTarget[];
-}
-/** One target branch's outcome of a publish (design 2.3). */
-export type EventHubDelivery =
-  | { status: 'delivered'; sessionId: string; branchId: string; subscriptionIds: string[];
-      inputId: string; sequence: number; truncated?: boolean; repeated?: boolean }
-  | { status: 'gone'; sessionId: string; branchId: string; subscriptionIds: string[];
-      code: 'branch_missing' | 'branch_ended' }
-  | { status: 'failed'; sessionId: string;
-      /** Absent when an omitted branch could not be resolved: the target names no line. */
-      branchId?: string; subscriptionIds: string[];
-      code: 'session_closed' | 'reloading' | 'rejected' | 'ambiguous' |
-        'publication_unknown' | 'transport' | 'failed'; message: string };
-/** `publish`'s reply, after every target has an outcome (design A.2). */
-export interface EventHubPublishReply { eventId: string; deliveries: EventHubDelivery[] }
-/** The codes the `eventHub` service throws (design Appendix C): its own and
- * the `sessions` codes it answers unchanged. */
-export type EventHubErrorThrown = import('./branch-services.js').RustError<'EventHubError',
-  'invalid_params' | 'invalid_event' | 'invalid_declaration' | 'duplicate_source' |
-  'no_caller_row' | 'unknown_source' | 'unknown_type' | 'too_large' | 'storage' |
-  'transport' | 'failed' | 'session_closed' | 'branch_missing' | 'branch_ended' |
-  'reloading' | 'rejected' | 'ambiguous' | 'publication_unknown', undefined>;
-/** Process service `eventHub`, provided by EventHub to producer rows. A
- * `definePlugin` row injects `eventHub` and reads it with
- * `ctx.use<EventHub>('eventHub')`: the row loads only while EventHub runs,
- * and declares at `apply`. */
-export interface EventHub {
-  declare(declaration: EventHubDeclaration): Promise<void>;
-  publish(request: EventHubPublishRequest): Promise<EventHubPublishReply>;
-}
-
-/** `eventSubscriptions.subscribe`: the subscription the calling row creates
- * for one Session (design A.3, §3.3). */
-export interface EventSubscriptionCall {
-  sessionId: string;
-  types: string[];
-  match?: Record<string, string>;
-  mode?: 'queue' | 'steer' | 'append';
-  /** Defaults to the Session's current default branch. */
-  branchId?: string;
-}
-/** `eventSubscriptions.unsubscribe` (design A.3). */
-export interface EventUnsubscribeCall {
-  sessionId: string;
-  subscriptionId: string;
-}
-/** Process service `eventSubscriptions`, EventHub's subscription core: a row
- * of any language manages the subscriptions of the Session it names, as
- * `eventhub.subscribe`, `eventhub.unsubscribe` and `eventhub.subscriptions`
- * do (design Appendix F). */
-export interface EventSubscriptions {
-  sources(): Promise<unknown>;
-  subscribe(call: EventSubscriptionCall): Promise<unknown>;
-  unsubscribe(call: EventUnsubscribeCall): Promise<unknown>;
-  list(call: { sessionId: string }): Promise<unknown>;
-}
+export type ScheduleJobCaller = NonNullable<Parameters<import('./branch-services.js').ScheduleJobs['create']>[0]['caller']>;
+export type ScheduleJobSchedule = import('./branch-services.js').Schedule;
+export type ScheduleJobTargetInput = import('./branch-services.js').TargetInput;
+export type ScheduleJobListRequest = import('./branch-services.js').JobListRequest;
+export type ScheduleJobRequest = import('./branch-services.js').JobRequest;
+export type ScheduleJobSetEnabledRequest = import('./branch-services.js').SetEnabledRequest;
+export type ScheduleJobHistoryRequest = import('./branch-services.js').JobHistoryRequest;
+export type ScheduleJobWriteRequest = import('./branch-services.js').JobWriteRequest;
+export type SchedulerErrorCode = import('./branch-services.js').SchedulerErrorThrown['code'];
+export type ScheduleJobOrigin = ScheduleJobView['created_by'];
+export type ScheduleJobTarget = NonNullable<ScheduleJobView['target']>;
+export type ScheduleJobDisabledReason = import('./branch-services.js').DisabledReason;
+export type ScheduleJobView = import('./branch-services.js').JobView;
+export type ScheduleDeliveryState = import('./branch-services.js').DeliveryState;
+export type ScheduleSessionOrigin = 'launch' | 'reuse';
+export type ScheduleReportTo = import('./branch-services.js').ReportTo;
+export type ScheduleDelivery = ScheduleJobHistoryReply['runs'][number];
+export type ScheduleJobListItem = import('./branch-services.js').JobListItem;
+export type ScheduleJobListReply = import('./branch-services.js').JobListReply;
+export type ScheduleJobReply = import('./branch-services.js').JobReply;
+export type ScheduleJobDeleteReply = import('./branch-services.js').DeleteJobReply;
+export type ScheduleJobHistoryReply = import('./branch-services.js').JobHistoryReply;
 
 /** The host's creation-time snapshot (`sessionConfig.get()`, `ToolCall.config`);
  * provider-owned nested objects remain JSON. */
@@ -550,12 +345,7 @@ export interface ToolDefinition {
     postExecutePaths?: 'path' | 'affectedPaths';
   };
 }
-export interface ToolCall extends SessionRef {
-  turnId: string;
-  callId: string;
-  arguments: JsonObject;
-  config: SessionConfig;
-}
+export type ToolCall = import('./branch-services.js').ForeignToolCall;
 export type ToolContent = string | ContentBlock[];
 export interface BlobRef {
   blobId: string;
@@ -605,43 +395,7 @@ export interface ToolResult {
   effects?: ToolEffect[];
 }
 /** How a registered tool runs a call; `cancelled` settles when the call is cancelled. */
-export type ToolExecute = (call: ToolCall, cancelled: Promise<void>) => Promise<ToolResult>;
-/** What a registration says besides its declaration and its function. It is an
- * execution property of the bound handler, not part of the persisted
- * `ToolDefinition`. */
-export interface ToolRegistrationOptions {
-  /** `'concurrent'` lets this tool's calls share a step with the calls around
-   * them. Absent means the tool's calls run alone, in the order the model wrote
-   * them, which is what a tool whose effects are not declared needs. */
-  concurrency?: 'concurrent';
-}
-/** Session service `toolRegistry`: a Session row registers each of its tools,
- * which stays registered until the row unloads. The declaration must name its risk. */
-export interface ToolRegistry {
-  register(declaration: ToolDefinition, execute: ToolExecute, options?: ToolRegistrationOptions): Promise<void>;
-}
-
-/** One entry of the input guide: the markers it explains, its position among
- * the entries (ties break by the first marker's name) and its text, verbatim. */
-export interface GuideEntry {
-  markers: string[];
-  order: number;
-  text: string;
-}
-/** Where an entry applies: every branch of the Session, or one branch by id. */
-export type GuideScope = 'session' | { branch: string };
-/** What a refused registration throws; the codes are the ones the registry
- * carries, `closed` when the effect cannot outlive its caller, and
- * `no_caller_row` for a call made outside a row. */
-export interface GuideEntryError extends Error {
-  code: 'invalid_entry' | 'duplicate_marker' | 'too_large' | 'closed' | 'no_caller_row';
-}
-/** Session service `guideEntries`: a Session row registers the entry for a
- * marker it writes, which stays registered until the row unloads. The call
- * resolves with no value; a refusal throws a `GuideEntryError`. */
-export interface GuideEntries {
-  register(scope: GuideScope, entry: GuideEntry): Promise<void>;
-}
+export type ToolExecute = (call: ToolCall, cancelled: Promise<void>) => ToolResult | Promise<ToolResult>;
 
 export type MethodCall = import('./branch-services.js').ForeignMethodCall;
 export interface SessionMethodCall extends Omit<MethodCall, 'params'> {
@@ -662,77 +416,13 @@ export type SessionMethodReply<T = BridgeJsonValue> = MethodReply<T>;
 export type MethodHandler<T = BridgeJsonValue> = (call: MethodCall) => Promise<MethodReply<T>>;
 /** How a registered Session namespace serves one call; observe cancellation via `sessionMethods.cancelled(call.callId)` and stream progress via `sessionMethods.progress(call.callId, data)`. */
 export type SessionMethodHandler<T = BridgeJsonValue> = (call: SessionMethodCall) => Promise<SessionMethodReply<T>>;
-export type SubmitCheckRequest = {
-  entry: 'submit' | 'branch' | 'steer'; branchId: string;
-  user?: import('./branch-services.js').UserInput | null; mode: import('./branch-services.js').InputMode;
-};
 export type SubmitCheckResult<W> = { kind: 'proceed'; blocks: string[]; warnings: W[] }
   | { kind: 'block'; message: string };
-export interface SubmitChecks {
-  register(name: string, check: (request: SubmitCheckRequest, cancelled: () => Promise<void>) => Promise<SubmitCheckResult<string>>): Promise<void>;
-  check(request: SubmitCheckRequest, cancelled: () => Promise<void>): Promise<SubmitCheckResult<{check: string; message: string}>>;
-}
 
-export type CallChannelErrorCode = 'undeclared' | 'gone' | 'too_large';
-/** The error `notify` rejects with: `undeclared` names a notification no
- * namespace that served the connection declared, `gone` a connection that
- * has closed, a load that has unloaded, or one the row received no call
- * from, and `too_large` one over the frame limit. */
-export interface CallChannelError extends Error { code: CallChannelErrorCode }
-/** Process service `callChannel`, provided by App Server (session boundary A.2): the
- * notifications a row sends to a connection that called one of its
- * namespaces, and the wait for that connection to close. `connectionId` is
- * the `origin.connectionId` of a call, and stays valid until the connection
- * closes. */
-export interface CallChannel {
-  /** The notification is written to that connection only, after the reply of
-   * the call named by `callId`, the `MethodCall.callId` of the work it
-   * reports. Once that reply is written, a notification with its id is
-   * written directly. */
-  notify(request: { connectionId: string; callId: string; method: string; params: JsonObject }): Promise<Record<string, never>>;
-  /** Resolves when the connection closes or the Rpc load that admitted the
-   * call unloads. An id the row never received a call from rejects `gone`. */
-  closed(request: { connectionId: string }): Promise<void>;
-}
+export type CallChannelErrorCode = import('./branch-services.js').CallChannelError['code'];
 
-/** Process data face `sessionFiles`; errors reject with SessionFileFailure {code,message}. */
-export interface SessionFiles {
-  put(request: { sessionId: string; name: string; content: string }): Promise<StoredSessionFile>;
-  import(request: { sessionId: string; name: string; source: string }): Promise<StoredSessionFile>;
-  read(request: { sessionId: string; fileId: string; offset: number }): Promise<{ data: string; eof: boolean }>;
-  size(request: { sessionId: string; fileId: string }): Promise<number | bigint>;
-  register(request: { sessionId: string; path: string }): Promise<{}>;
-  owns(request: { sessionId: string; path: string }): Promise<{ owned: boolean }>;
-  ownedPaths(request: { sessionId: string }): Promise<{ paths: string[] }>;
-}
-export interface StoredSessionFile { fileId: string; path: string; bytes: number }
-
-export type AccountTitleReply =
-  { kind: 'generated'; title: string } |
-  { kind: 'unavailable'; reason: 'unsupported_provider' | 'account_unavailable' | 'disabled' | 'not_entitled' | 'quota_exhausted' | 'service_reloading' } |
-  { kind: 'failed' } |
-  { kind: 'cancelled' };
-/** A route's credential value and generation; rejection names `generation`. */
-export interface AccountCredential {
-  generation: string;
-  protocol: string; baseUrl: string; headers: Record<string, string>; bearer: string;
-  account: JsonObject;
-}
-/** The Dim account owner's process data face; credentials remain with the owner. */
-export interface DimAccount {
-  availability(): Promise<{ available: boolean }>;
-  /** Resolves on the owner's next availability change. */
-  subscribe(cancelled: () => void | Promise<void>): Promise<{ available: boolean }>;
-  catalog(cancelled: () => void | Promise<void>): Promise<{ account: JsonObject; models: JsonObject[] }>;
-  credential(request: { providerId: string; modelId: string }, cancelled: () => void | Promise<void>): Promise<AccountCredential>;
-  /** A stale generation is a no-op, so it never signs out its successor. */
-  rejected(request: { generation: string }, cancelled: () => void | Promise<void>): Promise<void>;
-  /** Rejects with unavailable, search_failed, cancelled or reloading; abandoning the call cancels the request. */
-  search(request: { query: string; count: number }, cancelled: () => void | Promise<void>): Promise<{
-    results: { title: string; url: string; snippet: string; publishedAt?: string }[]
-  }>;
-  title(request: { providerId: string; text: string }, cancelled: () => void | Promise<void>): Promise<AccountTitleReply>;
-}
+export type AccountTitleReply = import('./branch-services.js').TitleReply;
+export type AccountCredential = Awaited<ReturnType<import('./branch-services.js').DimAccount['credential']>>;
 
 export interface WorktreeDirectory { repository: string; root: string }
 /** One Session's recorded managed-worktree creation: the Session, the directory's Git common directory and root, and the canonical source workspace the worktree was created from. */
@@ -842,12 +532,3 @@ export type HookSourceSnapshot = {
   state: 'ok' | 'missing' | { invalid: string };
   document: BridgeJsonValue | null;
 };
-
-/** The ToolRegistry owner's read-only source status view. */
-export interface ToolSourceRejection { version: string; reason: string }
-export interface ToolSourceStatus { adopted: string | null; rejected: ToolSourceRejection | null }
-export type ToolSourcesState = Record<string, ToolSourceStatus>
-export interface ToolSourcesView {
-  get(request: Record<string, never>): ToolSourcesState
-  observe(request: Record<string, never>, onState: (state: ToolSourcesState) => void | Promise<void>): Promise<void>
-}

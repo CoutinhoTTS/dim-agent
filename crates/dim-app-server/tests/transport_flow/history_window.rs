@@ -34,6 +34,25 @@ async fn display_windows_and_live_compaction_use_one_typed_detail_with_a_frame_b
     assert_eq!(unavailable["error"]["code"], -32601);
     drop(v2);
     turn(&mut reader, &model, id, "seed", Plan::Chunks(1)).await;
+    let transcript = reader
+        .rpc(
+            "session.history.display",
+            json!({"sessionId":id,"branchId":"main","tail":true,"transcript":true}),
+        )
+        .await;
+    assert_ok(&transcript);
+    let items = transcript["result"]["items"].as_array().unwrap();
+    let start = items
+        .iter()
+        .find(|event| event["type"] == "turn" && event["name"] == "start")
+        .expect("indexed transcript keeps the turn start");
+    let end = items
+        .iter()
+        .find(|event| event["type"] == "turn" && event["name"] == "end")
+        .expect("indexed transcript keeps the turn end");
+    assert!(start["data"]["turn_id"].is_string());
+    assert_eq!(start["data"]["turn_id"], end["data"]["turn_id"]);
+    assert!(start["sequence"].as_u64().unwrap() < end["sequence"].as_u64().unwrap());
     let timeline = probe.timeline.lock().unwrap().clone().unwrap();
     let input = timeline
         .append(
@@ -217,7 +236,7 @@ async fn display_tail_pages_inside_a_batch() {
     let id = created["result"]["sessionId"].as_str().unwrap();
     let timeline = probe.timeline.lock().unwrap().clone().unwrap();
     let batch = timeline
-        .append_batch_registered(
+        .append_batch(
             (0..12)
                 .map(|i| {
                     EventKind::InputMessage(dim_agent_types::InputMessageData::text(
@@ -227,7 +246,6 @@ async fn display_tail_pages_inside_a_batch() {
                     .into()
                 })
                 .collect(),
-            |_| Ok(()),
         )
         .unwrap();
     assert_ok(
@@ -298,7 +316,7 @@ async fn display_tail_pages_inside_a_batch() {
         .await;
     assert_ok(&expected);
     let hidden = timeline
-        .append_batch_registered(
+        .append_batch(
             (0..100)
                 .map(|_| {
                     EventKind::Extension(
@@ -312,7 +330,6 @@ async fn display_tail_pages_inside_a_batch() {
                     .into()
                 })
                 .collect(),
-            |_| Ok(()),
         )
         .unwrap();
     assert_ok(
@@ -1240,7 +1257,7 @@ async fn the_latest_turn_window_rejects_a_through_inside_a_batch() {
     let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
     let timeline = batch.timeline.lock().unwrap().clone().unwrap();
     let inside = timeline
-        .append_batch_registered(
+        .append_batch(
             ["first in batch", "second in batch"]
                 .into_iter()
                 .map(|text| {
@@ -1251,7 +1268,6 @@ async fn the_latest_turn_window_rejects_a_through_inside_a_batch() {
                     .into()
                 })
                 .collect(),
-            |_| Ok(()),
         )
         .unwrap()[0]
         .sequence;
@@ -1501,6 +1517,11 @@ async fn display_entries_validates_parameters_and_preserves_complete_entry_bound
         .as_str()
         .unwrap()
         .to_owned();
+    assert_ok(
+        &client
+            .rpc("session.idle", json!({"sessionId":id,"branchId":child}))
+            .await,
+    );
     let ended = client
         .rpc(
             "session.branch_end",
@@ -1635,13 +1656,51 @@ async fn display_entries_validates_parameters_and_preserves_complete_entry_bound
         .rpc(
             "session.history.display",
             json!({
-                "sessionId":id,"branchId":child,"tail":true,"transcript":true,"entries":4,"limit":64
+                "sessionId":id,"branchId":child,"tail":true,"transcript":true,"entries":5,"limit":64
             }),
         )
         .await;
     assert_ok(&ended_page);
     assert_eq!(ended_page["result"]["done"], true);
     let ended_items = ended_page["result"]["items"].as_array().unwrap();
+    let ended_anchors: Vec<_> = ended_items
+        .iter()
+        .filter(|item| {
+            matches!(
+                (
+                    item["type"].as_str().unwrap(),
+                    item["name"].as_str().unwrap()
+                ),
+                ("input", "message")
+                    | ("step", "model-output-end")
+                    | ("turn", "end")
+                    | ("branch", "end")
+            )
+        })
+        .collect();
+    assert_eq!(ended_anchors.len(), 5, "{ended_page}");
+    assert_eq!(
+        ended_anchors
+            .iter()
+            .filter(|item| item["type"] == "input" && item["name"] == "message")
+            .count(),
+        2,
+        "{ended_page}"
+    );
+    assert!(
+        ended_anchors.iter().any(|item| {
+            item["type"] == "step"
+                && item["name"] == "model-output-end"
+                && item["data"]["status"] == "completed"
+        }),
+        "ended branch carries its completed model-output-end anchor: {ended_page}"
+    );
+    assert!(
+        ended_anchors.iter().any(|item| {
+            item["type"] == "turn" && item["name"] == "end" && item["data"]["status"] == "completed"
+        }),
+        "ended branch carries its completed turn/end anchor: {ended_page}"
+    );
     assert!(
         ended_items
             .iter()

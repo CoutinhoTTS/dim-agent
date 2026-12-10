@@ -1292,10 +1292,14 @@ struct ThoughtFrame {
     committed_end: Option<usize>,
 }
 
+const THINKING_REVEAL_DELAY: Duration = Duration::from_millis(250);
+
 struct DisplayedExcerpt {
     text: String,
     next: String,
     at: Instant,
+    first_seen: Instant,
+    revealed: bool,
 }
 
 #[derive(Debug, Default)]
@@ -1357,6 +1361,7 @@ struct App {
     home: PathBuf,
     tool_detail: Detail,
     thinking_detail: Detail,
+    expand_all: Option<Detail>,
     thinking_choices: HashMap<(String, String), HashMap<String, bool>>,
     thinking_gesture: u64,
     default_send_mode: SubmitMode,
@@ -1379,6 +1384,7 @@ struct App {
     planner: StreamPlanner,
     thoughts: HashMap<String, ThoughtStream>,
     excerpts: HashMap<(String, String, String), DisplayedExcerpt>,
+    thinking_reveal_delay: Duration,
     commits: CommitState,
     stream_seed: u64,
     markdown: MarkdownRenderer,
@@ -1703,7 +1709,9 @@ impl App {
         home: PathBuf,
         cwd_key: String,
     ) -> Self {
-        Self::at_target(None, host, markdown, palette, home, cwd_key)
+        let mut app = Self::at_target(None, host, markdown, palette, home, cwd_key);
+        app.thinking_reveal_delay = Duration::ZERO;
+        app
     }
 
     fn at_target(
@@ -1744,6 +1752,7 @@ impl App {
             cwd_key,
             tool_detail: saved_tool_detail(&home),
             thinking_detail: saved_detail(&home, THINKING_DETAILS_KEY),
+            expand_all: None,
             thinking_choices: HashMap::new(),
             thinking_gesture: 0,
             default_send_mode: if crate::ui::config::read(&home, DEFAULT_SEND_MODE_KEY)
@@ -1773,6 +1782,7 @@ impl App {
             planner: StreamPlanner::new(),
             thoughts: HashMap::new(),
             excerpts: HashMap::new(),
+            thinking_reveal_delay: THINKING_REVEAL_DELAY,
             commits: CommitState::default(),
             stream_seed: 0,
             markdown,
@@ -1927,6 +1937,43 @@ impl App {
 
     fn request_reflow(&mut self) {
         self.reflow_requested = true;
+    }
+
+    fn shown_tool_detail(&self) -> Detail {
+        self.expand_all.unwrap_or(self.tool_detail)
+    }
+
+    fn shown_thinking_detail(&self) -> Detail {
+        self.expand_all.unwrap_or(self.thinking_detail)
+    }
+
+    fn toggle_all_details(&mut self) {
+        let expanded = self.shown_tool_detail() == Detail::Expanded
+            && self.shown_thinking_detail() == Detail::Expanded;
+        let next = if expanded {
+            Detail::Collapsed
+        } else {
+            Detail::Expanded
+        };
+        self.expand_all = Some(next);
+        self.tool_gesture += 1;
+        self.thinking_gesture += 1;
+        self.tool_choices
+            .retain(|(session, _), _| session != &self.session_id);
+        self.thinking_choices
+            .retain(|(session, _), _| session != &self.session_id);
+        self.member_choices.clear();
+        self.member_expansions.clear();
+        self.refresh_tool_choices();
+        for block in &mut self.history {
+            match block {
+                Block::ToolGroup(group) => group.detail = next,
+                Block::Thinking { expanded, .. } => *expanded = next == Detail::Expanded,
+                _ => {}
+            }
+        }
+        self.sync_tool_origins();
+        self.request_reflow();
     }
 
     fn take_reflow_request(&mut self) -> bool {
@@ -2437,7 +2484,15 @@ impl App {
             changed = panel.tick();
         }
         for excerpt in self.excerpts.values_mut() {
-            if excerpt.next != excerpt.text
+            if !excerpt.revealed
+                && now.duration_since(excerpt.first_seen) >= self.thinking_reveal_delay
+            {
+                excerpt.revealed = true;
+                excerpt.text.clone_from(&excerpt.next);
+                excerpt.at = now;
+                changed = true;
+            } else if excerpt.revealed
+                && excerpt.next != excerpt.text
                 && now.duration_since(excerpt.at) >= Duration::from_millis(500)
             {
                 excerpt.text.clone_from(&excerpt.next);
@@ -3942,6 +3997,9 @@ impl App {
         }
         if self.decision_allows_commands() {
             if self.command_entry_open() {
+                if ctrl && key.code == KeyCode::Char('o') {
+                    return Outcome::Continue;
+                }
                 if key.code == KeyCode::Esc
                     && !self.composer.palette_open()
                     && !self.composer.mention_open()
@@ -3952,11 +4010,21 @@ impl App {
                 return self.composer_key(key);
             }
             if (key.code == KeyCode::Char('/') && key.mods.0 & !Modifiers::SHIFT.0 == 0)
-                || (ctrl && key.code == KeyCode::Char('o'))
+                || (ctrl && key.code == KeyCode::Char('p'))
             {
                 self.open_palette();
                 return Outcome::Continue;
             }
+        }
+        if ctrl
+            && key.code == KeyCode::Char('o')
+            && !self.composer.palette_open()
+            && !self.composer.mention_open()
+            && !self.composer.command_entry()
+            && (self.prompt.is_none() || self.decision_allows_commands())
+        {
+            self.toggle_all_details();
+            return Outcome::Continue;
         }
         if let Some(prompt) = &mut self.prompt {
             let effect = match prompt {
@@ -4082,7 +4150,15 @@ impl App {
                     .send(self.permission_change(crate::permission::PresetSelection::Next));
                 return Outcome::Continue;
             }
-            KeyCode::Char('o') if ctrl && !self.composer.palette_open() => {
+            KeyCode::Char('o')
+                if ctrl
+                    && (self.composer.palette_open()
+                        || self.composer.mention_open()
+                        || self.composer.command_entry()) =>
+            {
+                return Outcome::Continue;
+            }
+            KeyCode::Char('p') if ctrl && !self.composer.palette_open() => {
                 self.open_palette();
                 return Outcome::Continue;
             }
@@ -5447,11 +5523,11 @@ impl App {
             let group = self.fullscreen.then(|| {
                 project_fullscreen_group(
                     &rows,
-                    self.tool_detail,
+                    self.shown_tool_detail(),
                     self.tool_choices.get(&self.tool_scope()),
                 )
             });
-            if group.is_none() && self.tool_detail != Detail::Expanded {
+            if group.is_none() && self.shown_tool_detail() != Detail::Expanded {
                 continue;
             }
             let single_root = rows
@@ -5494,6 +5570,7 @@ impl App {
 
     fn refresh_tool_origins(&mut self) {
         let choices = self.tool_choices.get(&self.tool_scope());
+        let tool_detail = self.shown_tool_detail();
         let Some(snapshot) = &self.snapshot else {
             return;
         };
@@ -5522,7 +5599,7 @@ impl App {
                 != group.known_origins
             {
                 *group = if self.fullscreen {
-                    project_fullscreen_group(&rows, self.tool_detail, choices)
+                    project_fullscreen_group(&rows, tool_detail, choices)
                 } else {
                     project_group(&rows, group.detail)
                 };
@@ -5863,6 +5940,7 @@ impl App {
                 self.open_settings(setting);
             }
             Setting::ThinkingDetails => {
+                self.expand_all = None;
                 self.thinking_detail = self.thinking_detail.flipped();
                 let expanded = self.thinking_detail == Detail::Expanded;
                 self.thinking_gesture += 1;
@@ -5878,6 +5956,11 @@ impl App {
                             .and_then(|choices| choices.get(source_id))
                             .copied()
                             .unwrap_or(expanded);
+                    }
+                }
+                for block in &mut self.history {
+                    if let Block::ToolGroup(group) = block {
+                        group.detail = self.tool_detail;
                     }
                 }
                 self.request_reflow();
@@ -5918,6 +6001,7 @@ impl App {
     }
 
     fn toggle_tool_details(&mut self) {
+        self.expand_all = None;
         let detail = self.tool_detail.next();
         self.tool_detail = detail;
         self.tool_gesture += 1;
@@ -5938,6 +6022,21 @@ impl App {
                 Block::Hook { expanded, .. } => *expanded = detail == Detail::Expanded,
                 Block::Error { expanded, .. } => *expanded = detail != Detail::Collapsed,
                 _ => {}
+            }
+        }
+        let thinking_choices = self.thinking_choices.get(&self.tool_scope());
+        let thinking_expanded = self.thinking_detail == Detail::Expanded;
+        for block in &mut self.history {
+            if let Block::Thinking {
+                source_id,
+                expanded,
+                ..
+            } = block
+            {
+                *expanded = thinking_choices
+                    .and_then(|choices| choices.get(source_id))
+                    .copied()
+                    .unwrap_or(thinking_expanded);
             }
         }
         self.refresh_tool_choices();
@@ -6936,17 +7035,20 @@ impl App {
                 let reply = side_reply(
                     side,
                     (cols, most),
-                    self.tool_detail,
+                    self.shown_tool_detail(),
                     self.account_issuer.as_deref(),
                     &|row| {
                         let session = &self.snapshot.as_ref().expect("side snapshot").session_id;
+                        if self.thinking_deferred(session, &side.id, row) {
+                            return None;
+                        }
                         let expanded = self
                             .thinking_choices
                             .get(&(session.clone(), side.id.clone()))
                             .and_then(|choices| choices.get(&row.row_id))
                             .copied()
-                            .unwrap_or(self.thinking_detail == Detail::Expanded);
-                        (
+                            .unwrap_or(self.shown_thinking_detail() == Detail::Expanded);
+                        Some((
                             if expanded {
                                 Detail::Expanded
                             } else {
@@ -6954,7 +7056,7 @@ impl App {
                             },
                             self.excerpt(session, &side.id, row).to_owned(),
                             self.panel_thought_key(row),
-                        )
+                        ))
                     },
                     &self.palette,
                     &self.markdown,
@@ -7059,20 +7161,36 @@ impl App {
                 );
                 return (full, essential);
             }
+            let running_tool = self.snapshot.as_ref().and_then(|snapshot| {
+                snapshot
+                    .rows
+                    .iter()
+                    .rev()
+                    .find(|row| row.kind == RowKind::ToolCall && row.pending)
+                    .and_then(|row| crate::ui::transcript::tool_group::activity_label(row))
+            });
             let thinking = self.snapshot.as_ref().is_some_and(|snapshot| {
                 snapshot.rows.iter().any(|row| {
-                    row.kind == RowKind::Thinking && row.streaming && !row.text.trim().is_empty()
+                    row.kind == RowKind::Thinking
+                        && row.streaming
+                        && !row.text.trim().is_empty()
+                        && !self.thinking_deferred(&snapshot.session_id, &snapshot.focus, row)
                 })
             });
-            let label = if thinking {
-                "thinking…  {elapsed}"
-            } else {
-                "working…  {elapsed}"
+            let text = match running_tool {
+                Some(tool) => format!("{pulse} {tool}  {}", format_elapsed(elapsed)),
+                None => {
+                    let label = if thinking {
+                        "thinking…  {elapsed}"
+                    } else {
+                        "working…  {elapsed}"
+                    };
+                    format!(
+                        "{pulse} {}",
+                        tf(label, &[("elapsed", &format_elapsed(elapsed))])
+                    )
+                }
             };
-            let text = format!(
-                "{pulse} {}",
-                tf(label, &[("elapsed", &format_elapsed(elapsed))])
-            );
             (text.clone(), text)
         });
         let inner = cols.saturating_sub(MARGIN + 6).max(1);
@@ -7457,6 +7575,7 @@ impl App {
 
     fn refresh_excerpts(&mut self, now: Instant) {
         let mut present = HashSet::new();
+        let delay = self.thinking_reveal_delay;
         let mut update = |session: &str, branch: &str, rows: &[std::sync::Arc<ViewRow>]| {
             for row in rows.iter().filter(|row| row.kind == RowKind::Thinking) {
                 let key = (session.to_owned(), branch.to_owned(), row.row_id.clone());
@@ -7489,9 +7608,16 @@ impl App {
                             text: next.to_owned(),
                             next: next.to_owned(),
                             at: now,
+                            first_seen: now,
+                            revealed: delay.is_zero(),
                         });
-                if (excerpt.text.is_empty()
-                    || now.duration_since(excerpt.at) >= Duration::from_millis(500))
+                if !excerpt.revealed && now.duration_since(excerpt.first_seen) >= delay {
+                    excerpt.revealed = true;
+                    excerpt.text = next.to_owned();
+                    excerpt.at = now;
+                } else if excerpt.revealed
+                    && (excerpt.text.is_empty()
+                        || now.duration_since(excerpt.at) >= Duration::from_millis(500))
                     && excerpt.text != next
                 {
                     excerpt.text = next.to_owned();
@@ -7515,6 +7641,20 @@ impl App {
             update(&snapshot.session_id, &snapshot.focus, &snapshot.rows);
         }
         self.excerpts.retain(|key, _| present.contains(key));
+    }
+
+    fn thinking_deferred(&self, session: &str, branch: &str, row: &ViewRow) -> bool {
+        row.kind == RowKind::Thinking
+            && row.streaming
+            && !self.thinking_reveal_delay.is_zero()
+            && self
+                .thoughts
+                .get(&row.row_id)
+                .is_none_or(|stream| stream.written == 0)
+            && self
+                .excerpts
+                .get(&(session.to_owned(), branch.to_owned(), row.row_id.clone()))
+                .is_some_and(|excerpt| !excerpt.revealed)
     }
 
     fn excerpt<'a>(&'a self, session: &str, branch: &str, row: &'a ViewRow) -> &'a str {
@@ -7548,6 +7688,7 @@ impl App {
             .iter()
             .find(|row| self.panel_thought_key(row) == key)
             .expect("validated thought");
+        let shown_thinking = self.shown_thinking_detail();
         let choices = self
             .thinking_choices
             .entry((snapshot.session_id.clone(), side.id.clone()))
@@ -7555,7 +7696,7 @@ impl App {
         let expanded = choices
             .get(&row.row_id)
             .copied()
-            .unwrap_or(self.thinking_detail == Detail::Expanded);
+            .unwrap_or(shown_thinking == Detail::Expanded);
         choices.insert(row.row_id.clone(), !body && !expanded);
         self.thinking_gesture += 1;
         true
@@ -7579,19 +7720,22 @@ impl App {
             if row.kind == RowKind::ToolCall && !opens_group(&snapshot.rows, index) {
                 continue;
             }
+            if self.thinking_deferred(&snapshot.session_id, &snapshot.focus, row) {
+                continue;
+            }
             let detail = if row.kind == RowKind::Thinking {
                 match self.member_expansions.get(&row.row_id) {
                     Some(true) => Detail::Expanded,
                     Some(false) => Detail::Collapsed,
-                    None => self.thinking_detail,
+                    None => self.shown_thinking_detail(),
                 }
             } else {
-                self.tool_detail
+                self.shown_tool_detail()
             };
             let mut block = match row.kind {
                 RowKind::ToolCall => Block::ToolGroup(project_fullscreen_group(
                     &group_rows(&snapshot.rows, index),
-                    self.tool_detail,
+                    self.shown_tool_detail(),
                     Some(&self.member_choices),
                 )),
                 RowKind::StreamingAssistant => Block::Assistant(row.text.clone()),
@@ -7696,7 +7840,7 @@ impl App {
         if self.fullscreen {
             return frames;
         }
-        let expanded = self.thinking_detail == Detail::Expanded;
+        let expanded = self.shown_thinking_detail() == Detail::Expanded;
         let markdown = &self.markdown;
         let p = &self.palette;
         let render = |source: &str, width: usize| thinking_body_rows(source, width, p, markdown);
@@ -7705,6 +7849,7 @@ impl App {
                 break;
             }
             if row.kind != RowKind::Thinking
+                || self.thinking_deferred(&snapshot.session_id, &snapshot.focus, row)
                 || (row.text.trim().is_empty()
                     && self
                         .thoughts
@@ -8063,11 +8208,12 @@ impl App {
                     live_items.push(LiveItem::Text(row.row_id.clone()));
                 }
                 RowKind::Thinking
-                    if row.text.trim().is_empty()
-                        && self
-                            .thoughts
-                            .get(&row.row_id)
-                            .is_none_or(|stream| stream.written == 0) => {}
+                    if self.thinking_deferred(&session_id, &focus, row)
+                        || (row.text.trim().is_empty()
+                            && self
+                                .thoughts
+                                .get(&row.row_id)
+                                .is_none_or(|stream| stream.written == 0)) => {}
                 RowKind::Thinking if row.streaming => {
                     live_items.push(LiveItem::Thinking(index));
                 }
@@ -8166,13 +8312,14 @@ impl App {
         let mut commits: Vec<String> = Vec::new();
         let mut sources: Vec<(Block, Placement)> = Vec::new();
         let global = self.tool_detail;
+        let tool_detail = self.shown_tool_detail();
+        let thinking_detail = self.shown_thinking_detail();
         let choices = self.tool_choices.get(&self.tool_scope());
         let thinking_choices = self.thinking_choices.get(&self.tool_scope());
-        let detail_of = |index: usize| {
-            if rows_view[index].kind == RowKind::Thinking {
-                return self.thinking_detail;
-            }
-            global
+        let detail_of = |index: usize| match rows_view[index].kind {
+            RowKind::Thinking => thinking_detail,
+            RowKind::ToolCall => tool_detail,
+            _ => global,
         };
         let streamed = |batch: crate::ui::transcript::stream::Batch| {
             let placement = if batch.continues {
@@ -8231,7 +8378,7 @@ impl App {
                     if self.fullscreen && rows_view[index].kind == RowKind::ToolCall {
                         block = Block::ToolGroup(project_fullscreen_group(
                             &group_rows(&rows_view, index),
-                            global,
+                            tool_detail,
                             choices,
                         ));
                     }
@@ -8354,7 +8501,7 @@ impl App {
                             .filter(|_| self.fullscreen)
                             .and_then(|choices| choices.get(&row.row_id))
                             .copied()
-                            .unwrap_or(self.thinking_detail == Detail::Expanded);
+                            .unwrap_or(self.shown_thinking_detail() == Detail::Expanded);
                         live_thinking(
                             if expanded {
                                 &row.text
@@ -8371,9 +8518,9 @@ impl App {
                 LiveItem::Tool(index) => {
                     let rows = group_rows(&rows_view, *index);
                     let group = if self.fullscreen {
-                        project_fullscreen_group(&rows, global, choices)
+                        project_fullscreen_group(&rows, tool_detail, choices)
                     } else {
-                        project_group(&rows, global)
+                        project_group(&rows, tool_detail)
                     };
                     let activity = if self.fullscreen {
                         PULSE_FRAMES[self.last_pulse as usize % PULSE_FRAMES.len()]
@@ -8504,6 +8651,9 @@ impl App {
             self.awaiting_window = true;
             return;
         }
+        self.expand_all = None;
+        self.member_choices.clear();
+        self.member_expansions.clear();
         if session_id.is_empty()
             && let Some(label) = &mut self.label
         {
@@ -8827,11 +8977,12 @@ impl App {
             let header = row == start;
             let source_id = source_id.to_owned();
             let scope = self.tool_scope();
+            let shown_thinking = self.shown_thinking_detail();
             let choices = self.thinking_choices.entry(scope).or_default();
             let expanded = choices
                 .get(&source_id)
                 .copied()
-                .unwrap_or(self.thinking_detail == Detail::Expanded);
+                .unwrap_or(shown_thinking == Detail::Expanded);
             if !header && !expanded {
                 return false;
             }
@@ -9019,7 +9170,7 @@ impl App {
                         .get(&self.tool_scope())
                         .and_then(|choices| choices.get(source_id))
                         .copied()
-                        .unwrap_or(self.thinking_detail == Detail::Expanded)
+                        .unwrap_or(self.shown_thinking_detail() == Detail::Expanded)
                 {
                     return None;
                 }
@@ -9059,9 +9210,9 @@ impl App {
             };
             let rows = group_rows(&snapshot.rows, index);
             let fresh = if self.fullscreen {
-                project_fullscreen_group(&rows, self.tool_detail, choices)
+                project_fullscreen_group(&rows, self.shown_tool_detail(), choices)
             } else {
-                project_group(&rows, self.tool_detail)
+                project_group(&rows, self.shown_tool_detail())
             };
             if fresh != *group {
                 changed.push((at, fresh))
@@ -9240,7 +9391,7 @@ impl App {
             }
             let fresh = project_fullscreen_group(
                 &rows,
-                self.tool_detail,
+                self.shown_tool_detail(),
                 self.tool_choices.get(&self.tool_scope()),
             );
             if fresh != *group {
@@ -9911,7 +10062,7 @@ impl Document for App {
                         .get(&(snapshot.session_id.clone(), side.id.clone()))
                         .and_then(|choices| choices.get(&row.row_id))
                         .copied()
-                        .unwrap_or(self.thinking_detail == Detail::Expanded))
+                        .unwrap_or(self.shown_thinking_detail() == Detail::Expanded))
         })
     }
 
@@ -10139,12 +10290,14 @@ fn queue_strip(
         .collect()
 }
 
+type SideThinking = (Detail, String, String);
+
 fn side_reply(
     side: &SideLine,
     (cols, height): (usize, usize),
     detail: Detail,
     issuer: Option<&str>,
-    thinking: &dyn Fn(&ViewRow) -> (Detail, String, String),
+    thinking: &dyn Fn(&ViewRow) -> Option<SideThinking>,
     p: &Palette,
     markdown: &MarkdownRenderer,
 ) -> Frame {
@@ -10168,7 +10321,9 @@ fn side_reply(
         let block = match row.kind {
             RowKind::StreamingAssistant => Block::Assistant(row.text.clone()),
             RowKind::Thinking => {
-                let (detail, excerpt, identity) = thinking(row);
+                let Some((detail, excerpt, identity)) = thinking(row) else {
+                    continue;
+                };
                 key = Some(identity);
                 Block::Thinking {
                     source_id: row.row_id.clone(),
@@ -10305,7 +10460,7 @@ fn fullscreen_home(cols: usize, p: &Palette) -> Vec<String> {
     ];
     rows.extend(
         [
-            (t("Commands"), "Ctrl+O"),
+            (t("Commands"), "Ctrl+P"),
             (t("Sessions"), "/resume"),
             (t("Models"), "/models"),
             (t("scrollback"), "/tui"),
@@ -10349,7 +10504,7 @@ fn banner(cols: usize, p: &Palette, cwd: &str, branch: &str) -> String {
             "Welcome to DIM {version}!",
             &[("version", version.as_str())],
         ),
-        t("Type / for commands · Ctrl+O for the palette").to_owned(),
+        t("Type / for commands · Ctrl+P for the palette").to_owned(),
     ];
     let header = startup_header(&greeting, body_width);
     let mut info = vec![String::new()];
@@ -16467,7 +16622,7 @@ mod tests {
             (80, 10),
             Detail::Collapsed,
             None,
-            &|_| (Detail::Expanded, String::new(), String::new()),
+            &|_| Some((Detail::Expanded, String::new(), String::new())),
             &app.palette,
             &app.markdown,
         );
@@ -17955,6 +18110,456 @@ mod tests {
             .app
             .switch_session("s1".into(), crate::model::session::SwitchKind::Resumed);
         drawn
+    }
+
+    #[test]
+    fn ctrl_o_expands_and_collapses_tools_and_thinking_without_changing_settings() {
+        use crate::ui::render::panel::strip_escapes;
+
+        let tool = |title: Option<&str>| {
+            let mut row = (*message(false)).clone();
+            row.row_id = "tool-1".into();
+            row.kind = RowKind::ToolCall;
+            row.text.clear();
+            row.call_id = Some("call-1".into());
+            row.batch = Some("request-1".into());
+            row.tool_name = Some("exec".into());
+            row.tool_input = Some(match title {
+                Some(title) => serde_json::json!({"command": "echo run", "title": title}),
+                None => serde_json::json!({"command": "echo run"}),
+            });
+            row.result_text = Some("command output".into());
+            std::sync::Arc::new(row)
+        };
+        let thought = || {
+            let mut row = (*message(false)).clone();
+            row.row_id = "thought-1".into();
+            row.kind = RowKind::Thinking;
+            row.text = "Full private reasoning body".into();
+            row.display = Some("Short excerpt".into());
+            row.elapsed_ms = Some(2000);
+            std::sync::Arc::new(row)
+        };
+        let text = |app: &mut App, cols: usize| {
+            let frame = app.frame((cols as u16, 40));
+            let rows = (0..app.len()).flat_map(|index| app.rows(index, cols));
+            strip_escapes(&rows.chain(frame.live).collect::<Vec<_>>().join("\n"))
+        };
+        let ctrl_o = |app: &mut App| {
+            let _ = app.handle(InputEvent::Key(crate::ui::terminal::KeyEvent::new(
+                KeyCode::Char('o'),
+                Modifiers::CTRL,
+            )));
+        };
+
+        for fullscreen in [false, true] {
+            let mut drawn = attached();
+            drawn.app.fullscreen = fullscreen;
+            show(&mut drawn, vec![thought(), tool(Some("Run the tests"))]);
+            let collapsed = text(&mut drawn.app, 100);
+            assert!(collapsed.contains("Run the tests"), "{collapsed}");
+            assert!(collapsed.contains("Short excerpt"), "{collapsed}");
+            assert!(!collapsed.contains("echo run"), "{collapsed}");
+            assert!(
+                !collapsed.contains("Full private reasoning body"),
+                "{collapsed}"
+            );
+            let tool_setting = drawn.app.tool_detail;
+            let thinking_setting = drawn.app.thinking_detail;
+            let scope = drawn.app.tool_scope();
+            drawn.app.tool_choices.insert(
+                scope.clone(),
+                std::collections::HashMap::from([(String::new(), false)]),
+            );
+            drawn.app.thinking_choices.insert(
+                scope,
+                std::collections::HashMap::from([(String::new(), false)]),
+            );
+            drawn.app.member_choices.insert(String::new(), false);
+            drawn.app.member_expansions.insert(String::new(), false);
+
+            ctrl_o(&mut drawn.app);
+            drawn.draw();
+            let expanded = text(&mut drawn.app, 100);
+            assert!(expanded.contains("echo run"), "{expanded}");
+            assert!(
+                expanded.contains("Full private reasoning body"),
+                "{expanded}"
+            );
+            assert_eq!(
+                drawn.app.tool_detail, tool_setting,
+                "Ctrl+O writes no setting"
+            );
+            assert_eq!(drawn.app.thinking_detail, thinking_setting);
+            assert_eq!(drawn.app.expand_all, Some(Detail::Expanded));
+            assert!(
+                drawn.app.tool_choices.is_empty(),
+                "one-key expand forgets lone nodes"
+            );
+            assert!(drawn.app.thinking_choices.is_empty());
+            assert!(drawn.app.member_choices.is_empty());
+            assert!(drawn.app.member_expansions.is_empty());
+
+            ctrl_o(&mut drawn.app);
+            drawn.draw();
+            let collapsed_again = text(&mut drawn.app, 100);
+            assert!(!collapsed_again.contains("echo run"), "{collapsed_again}");
+            assert!(!collapsed_again.contains("Full private reasoning body"));
+            assert_eq!(drawn.app.expand_all, Some(Detail::Collapsed));
+        }
+    }
+
+    #[test]
+    fn ctrl_o_does_nothing_while_the_palette_is_open_or_a_draft_is_being_edited() {
+        let mut drawn = attached();
+        show(
+            &mut drawn,
+            vec![{
+                let mut row = (*message(false)).clone();
+                row.row_id = "tool-1".into();
+                row.kind = RowKind::ToolCall;
+                row.text.clear();
+                row.call_id = Some("call-1".into());
+                row.batch = Some("request-1".into());
+                row.tool_name = Some("exec".into());
+                row.tool_input = Some(serde_json::json!({"command": "echo run"}));
+                row.result_text = Some("command output".into());
+                std::sync::Arc::new(row)
+            }],
+        );
+        press(&mut drawn.app, KeyCode::Char('/'));
+        assert!(drawn.app.composer.palette_open());
+        let _ = drawn
+            .app
+            .handle(InputEvent::Key(crate::ui::terminal::KeyEvent::new(
+                KeyCode::Char('o'),
+                Modifiers::CTRL,
+            )));
+        assert!(drawn.app.composer.palette_open(), "the palette stays open");
+        assert_eq!(
+            drawn.app.expand_all, None,
+            "Ctrl+O does nothing in the palette"
+        );
+
+        let mut drafted = attached();
+        typed(&mut drafted.app, "keep the draft");
+        let before = drafted.app.composer.text().to_owned();
+        let _ = drafted
+            .app
+            .handle(InputEvent::Key(crate::ui::terminal::KeyEvent::new(
+                KeyCode::Char('o'),
+                Modifiers::CTRL,
+            )));
+        assert_eq!(
+            drafted.app.composer.text(),
+            before,
+            "the draft is untouched"
+        );
+        assert_eq!(drafted.app.expand_all, Some(Detail::Expanded));
+    }
+
+    #[test]
+    fn ctrl_o_reaches_running_and_settled_tool_groups() {
+        use crate::ui::render::panel::strip_escapes;
+
+        let tool = |pending: bool| {
+            let mut row = (*message(false)).clone();
+            row.row_id = "tool-1".into();
+            row.kind = RowKind::ToolCall;
+            row.text.clear();
+            row.batch = Some("request-1".into());
+            row.call_id = Some("call-1".into());
+            row.tool_name = Some("exec".into());
+            row.tool_input = Some(serde_json::json!({
+                "command": "echo run",
+                "title": "Run the tests",
+            }));
+            row.pending = pending;
+            row.result_text = (!pending).then(|| "command output".into());
+            std::sync::Arc::new(row)
+        };
+        let screen = |app: &mut App, cols: usize| {
+            let frame = app.frame((cols as u16, 40));
+            let rows = (0..app.len()).flat_map(|index| app.rows(index, cols));
+            strip_escapes(&rows.chain(frame.live).collect::<Vec<_>>().join("\n"))
+        };
+        let ctrl_o = |app: &mut App| {
+            let _ = app.handle(InputEvent::Key(crate::ui::terminal::KeyEvent::new(
+                KeyCode::Char('o'),
+                Modifiers::CTRL,
+            )));
+        };
+        let live = |drawn: &mut Drawn, rows: Vec<std::sync::Arc<ViewRow>>| {
+            drawn.app.apply(Update::Snapshot(Box::new(ViewSnapshot {
+                session_id: "s1".into(),
+                running: true,
+                rows,
+                focus: "main".into(),
+                history_complete: true,
+                ..ViewSnapshot::default()
+            })));
+            drawn.draw();
+        };
+
+        for fullscreen in [false, true] {
+            let mut drawn = attached();
+            drawn.app.fullscreen = fullscreen;
+            drawn.app.tool_detail = Detail::Collapsed;
+            drawn.app.thinking_detail = Detail::Collapsed;
+            drawn.app.expand_all = None;
+
+            live(&mut drawn, vec![tool(true)]);
+            let running = screen(&mut drawn.app, 100);
+            assert!(running.contains("Run the tests"), "{running}");
+            assert!(!running.contains("echo run"), "{running}");
+
+            ctrl_o(&mut drawn.app);
+            drawn.draw();
+            let expanded = screen(&mut drawn.app, 100);
+            assert!(expanded.contains("echo run"), "{expanded}");
+
+            show(&mut drawn, vec![tool(false)]);
+            let settled = screen(&mut drawn.app, 100);
+            assert!(settled.contains("echo run"), "{settled}");
+
+            ctrl_o(&mut drawn.app);
+            drawn.draw();
+            let collapsed = screen(&mut drawn.app, 100);
+            assert!(!collapsed.contains("echo run"), "{collapsed}");
+        }
+    }
+
+    #[test]
+    fn ctrl_o_fetches_missing_tool_origins_for_restored_groups() {
+        let mut drawn = attached();
+        drawn.app.tool_detail = Detail::Collapsed;
+        drawn.app.thinking_detail = Detail::Collapsed;
+        let sent = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        drawn.app.host = Box::new(Recorder(sent.clone()));
+        let mut row = (*message(false)).clone();
+        row.row_id = "tool-1".into();
+        row.kind = RowKind::ToolCall;
+        row.text.clear();
+        row.call_id = Some("call-1".into());
+        row.batch = Some("request-1".into());
+        row.tool_name = None;
+        row.tool_input = None;
+        row.result_text = Some("command output".into());
+        show(&mut drawn, vec![std::sync::Arc::new(row)]);
+        assert!(
+            sent.borrow().is_empty(),
+            "collapsed restored groups do not fetch origins: {} commands",
+            sent.borrow().len()
+        );
+        let _ = drawn
+            .app
+            .handle(InputEvent::Key(crate::ui::terminal::KeyEvent::new(
+                KeyCode::Char('o'),
+                Modifiers::CTRL,
+            )));
+        assert!(
+            matches!(sent.borrow().as_slice(), [Command::ToolOrigin {
+                request_id, call_id, ..
+            }] if request_id == "request-1" && call_id == "call-1"),
+            "Ctrl+O fetches origins for restored groups: {} commands",
+            sent.borrow().len()
+        );
+    }
+
+    #[test]
+    fn ctrl_o_reaches_side_panel_thoughts() {
+        use crate::ui::render::panel::strip_escapes;
+
+        let mut thought = (*message(false)).clone();
+        thought.row_id = "side-thought".into();
+        thought.kind = RowKind::Thinking;
+        thought.text = "side private reasoning".into();
+        thought.display = Some("side excerpt".into());
+        thought.elapsed_ms = Some(1200);
+        let mut drawn = attached();
+        drawn.app.tool_detail = Detail::Collapsed;
+        drawn.app.thinking_detail = Detail::Collapsed;
+        drawn.app.expand_all = None;
+        drawn.app.apply(Update::Snapshot(Box::new(ViewSnapshot {
+            session_id: "s1".into(),
+            focus: "main".into(),
+            side: Some(SideLine {
+                id: "side".into(),
+                purpose: "inspect".into(),
+                state: LineState::Working,
+                rows: vec![std::sync::Arc::new(thought)],
+            }),
+            ..ViewSnapshot::default()
+        })));
+        drawn.draw();
+        let screen = |drawn: &mut Drawn| {
+            let frame = drawn.app.frame(drawn.size);
+            strip_escapes(&frame.live.join("\n"))
+        };
+        let ctrl_o = |app: &mut App| {
+            let _ = app.handle(InputEvent::Key(crate::ui::terminal::KeyEvent::new(
+                KeyCode::Char('o'),
+                Modifiers::CTRL,
+            )));
+        };
+
+        let collapsed = screen(&mut drawn);
+        assert!(collapsed.contains("side excerpt"), "{collapsed}");
+        assert!(!collapsed.contains("side private reasoning"), "{collapsed}");
+
+        ctrl_o(&mut drawn.app);
+        drawn.draw();
+        let expanded = screen(&mut drawn);
+        assert!(expanded.contains("side private reasoning"), "{expanded}");
+
+        ctrl_o(&mut drawn.app);
+        drawn.draw();
+        let collapsed = screen(&mut drawn);
+        assert!(!collapsed.contains("side private reasoning"), "{collapsed}");
+    }
+
+    #[test]
+    fn changing_a_detail_setting_after_ctrl_o_redraws_both_kinds_per_saved_settings() {
+        use crate::ui::render::panel::strip_escapes;
+
+        let tool = || {
+            let mut row = (*message(false)).clone();
+            row.row_id = "tool-1".into();
+            row.kind = RowKind::ToolCall;
+            row.text.clear();
+            row.call_id = Some("call-1".into());
+            row.batch = Some("request-1".into());
+            row.tool_name = Some("exec".into());
+            row.tool_input = Some(serde_json::json!({"command": "echo run"}));
+            row.result_text = Some("command output".into());
+            std::sync::Arc::new(row)
+        };
+        let thought = || {
+            let mut row = (*message(false)).clone();
+            row.row_id = "thought-1".into();
+            row.kind = RowKind::Thinking;
+            row.text = "Full private reasoning body".into();
+            row.display = Some("Short excerpt".into());
+            row.elapsed_ms = Some(2000);
+            std::sync::Arc::new(row)
+        };
+        let text = |app: &mut App, cols: usize| {
+            let frame = app.frame((cols as u16, 40));
+            let rows = (0..app.len()).flat_map(|index| app.rows(index, cols));
+            strip_escapes(&rows.chain(frame.live).collect::<Vec<_>>().join("\n"))
+        };
+        let ctrl_o = |app: &mut App| {
+            let _ = app.handle(InputEvent::Key(crate::ui::terminal::KeyEvent::new(
+                KeyCode::Char('o'),
+                Modifiers::CTRL,
+            )));
+        };
+        let flip_thinking = |app: &mut App| {
+            app.open_settings(Setting::ThinkingDetails);
+            press(app, KeyCode::Char(' '));
+            press(app, KeyCode::Esc);
+        };
+        let flip_tool = |app: &mut App| {
+            app.open_settings(Setting::ToolDetails);
+            press(app, KeyCode::Char(' '));
+            press(app, KeyCode::Char(' '));
+            press(app, KeyCode::Esc);
+        };
+
+        let mut drawn = attached();
+        drawn.app.tool_detail = Detail::Collapsed;
+        drawn.app.thinking_detail = Detail::Collapsed;
+        show(&mut drawn, vec![thought(), tool()]);
+        ctrl_o(&mut drawn.app);
+        drawn.draw();
+        assert_eq!(drawn.app.expand_all, Some(Detail::Expanded));
+
+        flip_thinking(&mut drawn.app);
+        drawn.draw();
+        assert_eq!(drawn.app.expand_all, None);
+        assert_eq!(drawn.app.thinking_detail, Detail::Expanded);
+        let after_thinking = text(&mut drawn.app, 100);
+        assert!(
+            after_thinking.contains("Full private reasoning body"),
+            "{after_thinking}"
+        );
+        assert!(
+            !after_thinking.contains("echo run"),
+            "tool groups follow the saved tool setting: {after_thinking}"
+        );
+
+        let mut drawn = attached();
+        drawn.app.tool_detail = Detail::Collapsed;
+        drawn.app.thinking_detail = Detail::Collapsed;
+        show(&mut drawn, vec![thought(), tool()]);
+        ctrl_o(&mut drawn.app);
+        drawn.draw();
+
+        flip_tool(&mut drawn.app);
+        drawn.draw();
+        assert_eq!(drawn.app.expand_all, None);
+        assert_eq!(drawn.app.tool_detail, Detail::Expanded);
+        let after_tool = text(&mut drawn.app, 100);
+        assert!(after_tool.contains("echo run"), "{after_tool}");
+        assert!(
+            !after_tool.contains("Full private reasoning body"),
+            "thinking blocks follow the saved thinking setting: {after_tool}"
+        );
+    }
+
+    #[test]
+    fn switching_sessions_resets_expand_all_and_member_choices_but_keeps_other_sessions() {
+        let ctrl_o = |app: &mut App| {
+            let _ = app.handle(InputEvent::Key(crate::ui::terminal::KeyEvent::new(
+                KeyCode::Char('o'),
+                Modifiers::CTRL,
+            )));
+        };
+
+        let mut drawn = attached();
+        drawn.app.tool_detail = Detail::Collapsed;
+        drawn.app.thinking_detail = Detail::Collapsed;
+        let own = drawn.app.tool_scope();
+        let other = ("s2".to_owned(), "main".to_owned());
+        drawn.app.tool_choices.insert(
+            own.clone(),
+            std::collections::HashMap::from([("group:own".to_owned(), true)]),
+        );
+        drawn.app.tool_choices.insert(
+            other.clone(),
+            std::collections::HashMap::from([("group:other".to_owned(), true)]),
+        );
+        show(
+            &mut drawn,
+            vec![std::sync::Arc::new((*message(false)).clone())],
+        );
+        ctrl_o(&mut drawn.app);
+        drawn.draw();
+        assert_eq!(drawn.app.expand_all, Some(Detail::Expanded));
+        assert!(
+            !drawn.app.tool_choices.contains_key(&own),
+            "Ctrl+O clears the choices of the current session"
+        );
+        assert!(
+            drawn.app.tool_choices.contains_key(&other),
+            "Ctrl+O keeps another session's choices"
+        );
+        drawn.app.member_choices.insert("member-1".into(), true);
+        drawn.app.member_expansions.insert("member-2".into(), false);
+
+        drawn.app.switch_session("s2".into(), SwitchKind::Resumed);
+        assert_eq!(
+            drawn.app.expand_all, None,
+            "expand-all does not survive a session switch"
+        );
+        assert!(
+            drawn.app.member_choices.is_empty(),
+            "member choices do not survive a session switch"
+        );
+        assert!(
+            drawn.app.member_expansions.is_empty(),
+            "member expansions do not survive a session switch"
+        );
     }
 
     #[test]
@@ -19656,6 +20261,88 @@ mod tests {
     }
 
     #[test]
+    fn streaming_thinking_is_deferred_in_ui_and_cancelled_on_early_interrupt() {
+        let mut drawn = Drawn::new((80, 24), Some(0), true);
+        drawn.app.thinking_reveal_delay = THINKING_REVEAL_DELAY;
+        drawn.app.thinking_detail = Detail::Expanded;
+        let streaming = thinking_row("fast transient thought", true);
+        drawn.app.apply(Update::Snapshot(Box::new(ViewSnapshot {
+            session_id: "s1".into(),
+            focus: "main".into(),
+            running: true,
+            rows: vec![streaming.clone()],
+            ..ViewSnapshot::default()
+        })));
+        drawn.draw();
+        let initial = drawn.transcript();
+        assert!(
+            !initial.contains("fast transient thought") && !initial.contains("Thinking…"),
+            "streaming thinking stays hidden during the UI reveal delay: {initial}"
+        );
+
+        let cancelled = thinking_row("", false);
+        drawn.app.apply(Update::Snapshot(Box::new(ViewSnapshot {
+            session_id: "s1".into(),
+            focus: "main".into(),
+            running: false,
+            rows: vec![cancelled],
+            ..ViewSnapshot::default()
+        })));
+        drawn.draw();
+        let after_cancel = drawn.transcript();
+        assert!(
+            !after_cancel.contains("fast transient thought") && !after_cancel.contains("Thought"),
+            "an interrupt before the UI reveal delay elapses cancels display cleanly: {after_cancel}"
+        );
+
+        let resumed = thinking_row("sustained thought", true);
+        drawn.app.apply(Update::Snapshot(Box::new(ViewSnapshot {
+            session_id: "s1".into(),
+            focus: "main".into(),
+            running: true,
+            rows: vec![resumed],
+            ..ViewSnapshot::default()
+        })));
+        drawn.draw();
+        assert!(
+            !drawn.transcript().contains("sustained thought"),
+            "still deferred before the UI delay elapses"
+        );
+        let revealed_at = Instant::now() + THINKING_REVEAL_DELAY + Duration::from_millis(1);
+        assert!(
+            drawn.app.tick_at(revealed_at),
+            "ticking past the UI reveal delay schedules a redraw"
+        );
+        drawn.draw();
+        assert!(
+            drawn.transcript().contains("sustained thought"),
+            "streaming thinking reveals once the UI delay elapses: {}",
+            drawn.transcript()
+        );
+    }
+
+    #[test]
+    fn committed_thinking_displays_immediately_without_waiting_for_reveal_delay() {
+        let mut drawn = Drawn::new((80, 24), Some(0), true);
+        drawn.app.thinking_reveal_delay = THINKING_REVEAL_DELAY;
+        drawn.app.thinking_detail = Detail::Expanded;
+        let committed = thinking_row("committed thought", false);
+        drawn.app.apply(Update::Snapshot(Box::new(ViewSnapshot {
+            session_id: "s1".into(),
+            focus: "main".into(),
+            running: false,
+            rows: vec![committed],
+            ..ViewSnapshot::default()
+        })));
+        drawn.draw();
+        assert!(
+            drawn.transcript().contains("committed thought"),
+            "committed thinking renders immediately: {}",
+            drawn.transcript()
+        );
+    }
+
+    #[test]
     fn an_open_fence_streams_without_feeding_committed_lines_to_the_renderer() {
         let mut drawn = Drawn::new((60, 24), Some(0), true);
         drawn.app.thinking_detail = Detail::Expanded;
@@ -20164,19 +20851,19 @@ mod tests {
         ),
         (
             9,
-            "cbf29ce484222325,c6702771e5a60729,211ab586916432e5,58392f9e9e7ebf69,278d2453ce5a2df7,09d80ab96e310fae,1f7aa1b700358ab9,163e9e0bb2ad520d,0016be587cf0b95d,42d253eb4a40e16d,ea02dbe078c897bd,138fce58fabc1748,db28d32ba0dc2bf8,236d15536a850810,1df29227f628a7c2,cbf29ce484222325",
+            "cbf29ce484222325,c6702771e5a60729,211ab586916432e5,58392f9e9e7ebf69,278d2453ce5a2df7,09d80ab96e310fae,5d78270a945e1a05,163e9e0bb2ad520d,0016be587cf0b95d,42d253eb4a40e16d,ea02dbe078c897bd,138fce58fabc1748,db28d32ba0dc2bf8,236d15536a850810,1df29227f628a7c2,cbf29ce484222325",
         ),
         (
             10,
-            "cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,54f6f9f0774a265e,cbf29ce484222325,fa0ef4ce0a4d568c,cbf29ce484222325,031c27f6bd4ca755,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,ad75666d5a4cfbb5,cbf29ce484222325,cbf29ce484222325",
+            "cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,54f6f9f0774a265e,cbf29ce484222325,c20e60c75f7c6a7e,cbf29ce484222325,031c27f6bd4ca755,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,ad75666d5a4cfbb5,cbf29ce484222325,cbf29ce484222325",
         ),
         (
             11,
-            "cbf29ce484222325,0a47c9461d512d50,55b7977a62fcd6d3,181cba3417da0515,6033172cbe7f02aa,25a0b5163572d70e,cbf29ce484222325",
+            "cbf29ce484222325,0a47c9461d512d50,55b7977a62fcd6d3,ba7cbfb31aaa37f7,6033172cbe7f02aa,25a0b5163572d70e,cbf29ce484222325",
         ),
         (
             12,
-            "cbf29ce484222325,a16d476d3e9ebe23,12402b24d29aa21a,a4372f212b343d1b,299e94a2fc22f9c1,6ff56ce2c049247d,0d6dc56a2e517969,cbf29ce484222325,b044bed25200f1fd,cbf29ce484222325",
+            "cbf29ce484222325,a16d476d3e9ebe23,12402b24d29aa21a,a4372f212b343d1b,299e94a2fc22f9c1,6ff56ce2c049247d,0d6dc56a2e517969,cbf29ce484222325,24e8e0cf560542f1,cbf29ce484222325",
         ),
         (
             13,
@@ -22860,7 +23547,7 @@ mod tests {
         for (row, mark) in home.iter().skip(1).zip(STARTUP_LOGO) {
             assert!(row.contains(&fg(mark, &palette.accent)), "{row:?}");
         }
-        assert!(home[3].contains(&fg("Ctrl+O", &palette.keybind)));
+        assert!(home[3].contains(&fg("Ctrl+P", &palette.keybind)));
         let render_frame = |app: &mut App, size: (u16, u16)| {
             let frame = app.frame(size);
             let mut screen = FullScreen::new(size, true);
@@ -22870,7 +23557,7 @@ mod tests {
         };
         let wide = render_frame(&mut drawn.app, drawn.size).join("\n");
         assert!(
-            wide.contains("Welcome to DIM") && wide.contains("Ctrl+O"),
+            wide.contains("Welcome to DIM") && wide.contains("Ctrl+P"),
             "{wide}"
         );
         assert!(wide.contains("fixture notice"), "{wide}");
@@ -25273,9 +25960,9 @@ mod tests {
     fn closing_the_palette_gives_the_keys_back_to_the_question() {
         let (mut app, sent, _home) = asked();
         press(&mut app, KeyCode::Char(' '));
-        let ctrl_o = crate::ui::terminal::KeyEvent::new(KeyCode::Char('o'), Modifiers::CTRL);
-        let _ = app.handle(InputEvent::Key(ctrl_o));
-        assert!(app.composer.palette_open(), "Ctrl+O opened the palette");
+        let ctrl_p = crate::ui::terminal::KeyEvent::new(KeyCode::Char('p'), Modifiers::CTRL);
+        let _ = app.handle(InputEvent::Key(ctrl_p));
+        assert!(app.composer.palette_open(), "Ctrl+P opened the palette");
         typed(&mut app, "mc");
         press(&mut app, KeyCode::Esc);
         assert!(app.composer.palette_open(), "Esc resets the query first");
@@ -25477,8 +26164,8 @@ mod tests {
             let draft = app.composer.text().to_owned();
             assert_eq!(draft, "/skill:review remote draft");
 
-            let ctrl_o = crate::ui::terminal::KeyEvent::new(KeyCode::Char('o'), Modifiers::CTRL);
-            app.handle(InputEvent::Key(ctrl_o));
+            let ctrl_p = crate::ui::terminal::KeyEvent::new(KeyCode::Char('p'), Modifiers::CTRL);
+            app.handle(InputEvent::Key(ctrl_p));
             typed(&mut app, "models");
             press(&mut app, KeyCode::Enter);
             assert!(matches!(app.prompt, Some(Prompt::Models(_))));
@@ -25508,8 +26195,8 @@ mod tests {
             let draft = app.composer.text().to_owned();
             assert_eq!(draft, "/skill:review remote draft");
 
-            let ctrl_o = crate::ui::terminal::KeyEvent::new(KeyCode::Char('o'), Modifiers::CTRL);
-            app.handle(InputEvent::Key(ctrl_o));
+            let ctrl_p = crate::ui::terminal::KeyEvent::new(KeyCode::Char('p'), Modifiers::CTRL);
+            app.handle(InputEvent::Key(ctrl_p));
             assert!(app.palette_stash.is_some());
             assert_eq!(app.composer.text(), "/");
 
@@ -25534,8 +26221,8 @@ mod tests {
             let (mut app, sent, _home) = session_with_queue(false, &[]);
             app.fullscreen = fullscreen;
             typed(&mut app, "keep");
-            let ctrl_o = crate::ui::terminal::KeyEvent::new(KeyCode::Char('o'), Modifiers::CTRL);
-            app.handle(InputEvent::Key(ctrl_o));
+            let ctrl_p = crate::ui::terminal::KeyEvent::new(KeyCode::Char('p'), Modifiers::CTRL);
+            app.handle(InputEvent::Key(ctrl_p));
             typed(&mut app, "upd");
             press(&mut app, KeyCode::Enter);
             assert!(matches!(sent.borrow().last(), Some(Command::CheckUpdate)));
@@ -25558,7 +26245,7 @@ mod tests {
                 "the replaced draft comes back last"
             );
 
-            app.handle(InputEvent::Key(ctrl_o));
+            app.handle(InputEvent::Key(ctrl_p));
             typed(&mut app, "upd");
             press(&mut app, KeyCode::Enter);
             app.apply(Update::UpgradeChecked(Ok(None)));
@@ -25576,8 +26263,8 @@ mod tests {
             let (mut app, sent, _home) = session_with_queue(false, &[]);
             app.fullscreen = fullscreen;
             typed(&mut app, "old");
-            let ctrl_o = crate::ui::terminal::KeyEvent::new(KeyCode::Char('o'), Modifiers::CTRL);
-            app.handle(InputEvent::Key(ctrl_o));
+            let ctrl_p = crate::ui::terminal::KeyEvent::new(KeyCode::Char('p'), Modifiers::CTRL);
+            app.handle(InputEvent::Key(ctrl_p));
             typed(&mut app, "upd");
             press(&mut app, KeyCode::Enter);
             assert!(matches!(sent.borrow().last(), Some(Command::CheckUpdate)));
@@ -25610,9 +26297,9 @@ mod tests {
                     let (mut app, sent, _home) = session_with_queue(false, &[]);
                     app.fullscreen = fullscreen;
                     typed(&mut app, "old");
-                    let ctrl_o =
-                        crate::ui::terminal::KeyEvent::new(KeyCode::Char('o'), Modifiers::CTRL);
-                    app.handle(InputEvent::Key(ctrl_o));
+                    let ctrl_p =
+                        crate::ui::terminal::KeyEvent::new(KeyCode::Char('p'), Modifiers::CTRL);
+                    app.handle(InputEvent::Key(ctrl_p));
                     typed(&mut app, "upd");
                     press(&mut app, KeyCode::Enter);
                     assert!(matches!(sent.borrow().last(), Some(Command::CheckUpdate)));
@@ -25657,8 +26344,8 @@ mod tests {
             let (mut app, sent, _home) = session_with_queue(false, &[]);
             app.fullscreen = fullscreen;
             typed(&mut app, "old");
-            let ctrl_o = crate::ui::terminal::KeyEvent::new(KeyCode::Char('o'), Modifiers::CTRL);
-            app.handle(InputEvent::Key(ctrl_o));
+            let ctrl_p = crate::ui::terminal::KeyEvent::new(KeyCode::Char('p'), Modifiers::CTRL);
+            app.handle(InputEvent::Key(ctrl_p));
             typed(&mut app, "upd");
             press(&mut app, KeyCode::Enter);
             assert!(matches!(sent.borrow().last(), Some(Command::CheckUpdate)));
@@ -25687,9 +26374,9 @@ mod tests {
                 let (mut app, sent, _home) = session_with_queue(false, &[]);
                 app.fullscreen = fullscreen;
                 typed(&mut app, "old");
-                let ctrl_o =
-                    crate::ui::terminal::KeyEvent::new(KeyCode::Char('o'), Modifiers::CTRL);
-                app.handle(InputEvent::Key(ctrl_o));
+                let ctrl_p =
+                    crate::ui::terminal::KeyEvent::new(KeyCode::Char('p'), Modifiers::CTRL);
+                app.handle(InputEvent::Key(ctrl_p));
                 typed(&mut app, "upd");
                 press(&mut app, KeyCode::Enter);
                 assert!(matches!(sent.borrow().last(), Some(Command::CheckUpdate)));
@@ -25724,14 +26411,14 @@ mod tests {
             let (mut app, sent, _home) = session_with_queue(false, &[]);
             app.fullscreen = fullscreen;
             typed(&mut app, "old");
-            let ctrl_o = crate::ui::terminal::KeyEvent::new(KeyCode::Char('o'), Modifiers::CTRL);
-            app.handle(InputEvent::Key(ctrl_o));
+            let ctrl_p = crate::ui::terminal::KeyEvent::new(KeyCode::Char('p'), Modifiers::CTRL);
+            app.handle(InputEvent::Key(ctrl_p));
             typed(&mut app, "upd");
             press(&mut app, KeyCode::Enter);
             assert!(matches!(sent.borrow().last(), Some(Command::CheckUpdate)));
 
             typed(&mut app, "new");
-            app.handle(InputEvent::Key(ctrl_o));
+            app.handle(InputEvent::Key(ctrl_p));
             assert!(app.composer.palette_open());
             app.apply(Update::UpgradeChecked(Ok(None)));
             assert!(app.composer.palette_open(), "the new menu stays open");
@@ -25749,22 +26436,22 @@ mod tests {
     #[test]
     fn an_empty_command_bar_during_an_update_check_keeps_the_old_draft() {
         for fullscreen in [false, true] {
-            for gesture in ["ctrl_o", "slash"] {
+            for gesture in ["ctrl_p", "slash"] {
                 for offer in [false, true] {
                     let (mut app, sent, _home) = session_with_queue(false, &[]);
                     app.fullscreen = fullscreen;
                     app.composer.prepend_skill("/skill:review");
                     typed(&mut app, "keep");
                     let draft = app.composer.text().to_owned();
-                    let ctrl_o =
-                        crate::ui::terminal::KeyEvent::new(KeyCode::Char('o'), Modifiers::CTRL);
-                    app.handle(InputEvent::Key(ctrl_o));
+                    let ctrl_p =
+                        crate::ui::terminal::KeyEvent::new(KeyCode::Char('p'), Modifiers::CTRL);
+                    app.handle(InputEvent::Key(ctrl_p));
                     typed(&mut app, "upd");
                     press(&mut app, KeyCode::Enter);
                     assert!(matches!(sent.borrow().last(), Some(Command::CheckUpdate)));
 
-                    if gesture == "ctrl_o" {
-                        app.handle(InputEvent::Key(ctrl_o));
+                    if gesture == "ctrl_p" {
+                        app.handle(InputEvent::Key(ctrl_p));
                     } else {
                         typed(&mut app, "/");
                     }
@@ -25796,8 +26483,8 @@ mod tests {
             let (mut app, sent, _home) = session_with_queue(false, &[]);
             app.fullscreen = fullscreen;
             typed(&mut app, "keep");
-            let ctrl_o = crate::ui::terminal::KeyEvent::new(KeyCode::Char('o'), Modifiers::CTRL);
-            app.handle(InputEvent::Key(ctrl_o));
+            let ctrl_p = crate::ui::terminal::KeyEvent::new(KeyCode::Char('p'), Modifiers::CTRL);
+            app.handle(InputEvent::Key(ctrl_p));
             typed(&mut app, "mod");
             assert_eq!(app.composer.text(), "/mod");
 
@@ -25954,9 +26641,8 @@ mod tests {
             assert!(!screen.contains(t(
                 "Review the ZIP before sharing; it may contain sensitive text."
             )));
-            for _ in 0..7 {
-                press(&mut app, KeyCode::Down);
-            }
+            press(&mut app, KeyCode::Down);
+            press(&mut app, KeyCode::Down);
             press(&mut app, KeyCode::Enter);
             assert!(matches!(
                 sent.borrow().last(),
@@ -25998,7 +26684,25 @@ mod tests {
             let screen = report.render(90, 20, &app.palette).join("\n");
             assert!(screen.contains(t("Create a session report")));
             assert!(screen.contains(t("Recent activity · no records to include")));
-            assert!(screen.contains(t("[x] Sensitive values are redacted"),));
+            // Redaction is always on in the collapsed view and is stated in
+            // the summary instead of exposing a toggle.
+            let flat: String = screen
+                .split('\n')
+                .flat_map(|line| {
+                    crate::ui::render::panel::strip_escapes(line)
+                        .chars()
+                        .filter(|c| *c != '│')
+                        .collect::<Vec<_>>()
+                })
+                .filter(|c| !c.is_whitespace())
+                .collect();
+            let redacted: String = t(
+                "Sensitive values are automatically redacted; the report is built on your computer and nothing is sent until you choose to share it.",
+            )
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+            assert!(flat.contains(&redacted), "{screen}");
             for (width, budget) in [(110, 20), (36, 22)] {
                 let screen = report.render(width, budget, &app.palette);
                 assert!(screen.len() <= budget);
@@ -26020,7 +26724,7 @@ mod tests {
                     "Includes app version, system info, and session diagnostics; recent activity is included when available.",
                     "No chat text is included; without it the team may be unable to debug the bug.",
                     "[ ] Include chat context",
-                    "Built on your computer. Nothing is sent until you choose to share it.",
+                    "Sensitive values are automatically redacted; the report is built on your computer and nothing is sent until you choose to share it.",
                 ] {
                     let notice: String = t(notice).chars().filter(|c| !c.is_whitespace()).collect();
                     assert!(
@@ -26028,9 +26732,6 @@ mod tests {
                         "missing notice at {width}x{budget}: {text}"
                     );
                 }
-            }
-            for _ in 0..8 {
-                press(&mut app, KeyCode::Down);
             }
             let Some(Prompt::Report(report)) = &app.prompt else {
                 panic!("expected report panel")
@@ -26042,7 +26743,9 @@ mod tests {
                     .iter()
                     .all(|line| { crate::ui::render::panel::visible_width(line) <= 36 })
             );
-            assert!(compact.join("\n").contains(t("Save the report ZIP")));
+            assert!(compact.join("\n").contains(t("Save report ZIP locally")));
+            press(&mut app, KeyCode::Down);
+            press(&mut app, KeyCode::Down);
             press(&mut app, KeyCode::Enter);
             assert!(matches!(
                 sent.borrow().last(),
@@ -26119,6 +26822,8 @@ mod tests {
         });
         press(&mut app, KeyCode::Down);
         press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Enter);
         assert!(matches!(
             sent.borrow().last(),
             Some(Command::Report(Request {
@@ -26134,7 +26839,10 @@ mod tests {
             panic!("expected report panel")
         };
         let notice = report.render(110, 20, &app.palette).join("\n");
-        assert!(notice.contains(t("[ ] Sensitive values are not redacted"),));
+        assert!(notice.contains(t("[ ] Not redacted — originals kept for evaluation")));
+        assert!(notice.contains(t(
+            "Redaction is off — originals are kept for evaluation; nothing is sent until you choose to share it."
+        )));
         assert!(notice.contains(t(
             "Includes app version, system info, and session diagnostics; recent activity is included when available."
         )));
@@ -26146,9 +26854,8 @@ mod tests {
             panel,
             reply: Reply::Plan(prepared_report("r1", "p2").plan),
         });
-        for _ in 0..4 {
-            press(&mut app, KeyCode::Down);
-        }
+        press(&mut app, KeyCode::Up);
+        press(&mut app, KeyCode::Up);
         press(&mut app, KeyCode::Enter);
         assert!(matches!(
             sent.borrow().last(),
@@ -26165,7 +26872,7 @@ mod tests {
             panel,
             reply: Reply::Plan(prepared_report("r1", "p2b").plan),
         });
-        for _ in 0..4 {
+        for _ in 0..6 {
             press(&mut app, KeyCode::Down);
         }
         app.apply(Update::ReportReply {
@@ -26186,7 +26893,6 @@ mod tests {
                 draft_expired: false,
             },
         });
-        press(&mut app, KeyCode::Up);
         press(&mut app, KeyCode::Enter);
         assert!(matches!(
             sent.borrow().last(),
@@ -26267,6 +26973,10 @@ mod tests {
                 })) if instructions == expected
             ));
         };
+        // Expand extra options, then toggle OmitTimeline: focus walks
+        // Conversation -> MoreOptions -> (expanded) -> OmitTimeline.
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Enter);
         press(&mut app, KeyCode::Down);
         press(&mut app, KeyCode::Down);
         press(&mut app, KeyCode::Enter);
@@ -26376,7 +27086,6 @@ mod tests {
             panel,
             reply: Reply::Prepared(Some("s1".into()), prepared_report("r1", "p1")),
         });
-        press(&mut app, KeyCode::Down);
         let Some(Prompt::Report(report)) = &app.prompt else {
             panic!("expected report panel")
         };
@@ -26384,51 +27093,7 @@ mod tests {
         assert!(screen.contains(t(
             "PgUp/PgDn details · ↑↓ move · Enter/Space select · Esc close"
         )));
-        assert!(
-            screen.contains(t(
-                "Email text only · the purpose choice does not change the saved ZIP"
-            )),
-            "{screen}"
-        );
-        press(&mut app, KeyCode::Char(' '));
-        assert!(matches!(
-            sent.borrow().last(),
-            Some(Command::Report(Request {
-                action: Action::Plan { redact: false, .. },
-                ..
-            }))
-        ));
-        app.apply(Update::ReportReply {
-            panel,
-            reply: Reply::Plan(prepared_report("r1", "p2").plan),
-        });
-        {
-            let Some(Prompt::Report(report)) = &app.prompt else {
-                panic!("expected report panel")
-            };
-            let narrow = report.render(32, 34, &app.palette).join("\n");
-            assert!(narrow.contains(t("Open an email draft")), "{narrow}");
-            assert!(narrow.contains(t("Email text only")), "{narrow}");
-            crate::ui::i18n::set(crate::locale::Locale::ZhCn);
-            let narrow_zh = report.render(32, 34, &app.palette).join("\n");
-            crate::ui::i18n::set(crate::locale::Locale::En);
-            assert!(narrow_zh.contains("只影响邮件正文"), "{narrow_zh}");
-        }
-        press(&mut app, KeyCode::Char(' '));
-        assert!(matches!(
-            sent.borrow().last(),
-            Some(Command::Report(Request {
-                action: Action::Plan { redact: true, .. },
-                ..
-            }))
-        ));
-        app.apply(Update::ReportReply {
-            panel,
-            reply: Reply::Plan(prepared_report("r1", "p3").plan),
-        });
-        for _ in 0..4 {
-            press(&mut app, KeyCode::Down);
-        }
+        // Conversation is the first row: Space toggles it on.
         press(&mut app, KeyCode::Char(' '));
         assert!(matches!(
             sent.borrow().last(),
@@ -26440,42 +27105,96 @@ mod tests {
                 ..
             }))
         ));
+        app.apply(Update::ReportReply {
+            panel,
+            reply: Reply::Plan(prepared_report("r1", "p2").plan),
+        });
+        // At 32 columns both actions stay visible, in English and Chinese.
+        {
+            let Some(Prompt::Report(report)) = &app.prompt else {
+                panic!("expected report panel")
+            };
+            // Both action rows must be complete at 32 columns (not just a
+            // recognizable prefix), in English and Chinese.
+            let narrow = report.render(32, 34, &app.palette).join("\n");
+            assert!(narrow.contains(t("Save report ZIP locally")), "{narrow}");
+            assert!(narrow.contains(t("Save ZIP + email draft")), "{narrow}");
+            crate::ui::i18n::set(crate::locale::Locale::ZhCn);
+            let narrow_zh = report.render(32, 34, &app.palette).join("\n");
+            crate::ui::i18n::set(crate::locale::Locale::En);
+            assert!(narrow_zh.contains("生成报告并保存到本地"), "{narrow_zh}");
+            assert!(narrow_zh.contains("保存 ZIP 并打开邮件草稿"), "{narrow_zh}");
+            // One longer translation must also stay complete (de).
+            crate::ui::i18n::set(crate::locale::Locale::De);
+            let narrow_de = report.render(32, 34, &app.palette).join("\n");
+            crate::ui::i18n::set(crate::locale::Locale::En);
+            assert!(narrow_de.contains("ZIP lokal speichern"), "{narrow_de}");
+            assert!(narrow_de.contains("ZIP speichern + Entwurf"), "{narrow_de}");
+        }
+        press(&mut app, KeyCode::Char(' '));
+        assert!(matches!(
+            sent.borrow().last(),
+            Some(Command::Report(Request {
+                action: Action::Plan {
+                    include_conversation: false,
+                    ..
+                },
+                ..
+            }))
+        ));
     }
 
     #[test]
-    fn report_previews_both_complete_files_and_replaces_stale_redaction_preview() {
-        use crate::report::{Reply, ReportFiles};
+    fn report_result_preview_scrubs_escapes_and_pages_both_files() {
+        use crate::report::{GeneratedReport, Reply, ReportFiles};
+        use base64::{Engine, engine::general_purpose::STANDARD};
 
         for fullscreen in [false, true] {
             let (mut app, _sent, _home) = asked();
             app.fullscreen = fullscreen;
             app.session_id = "s1".into();
             let panel = open_test_report(&mut app);
-            let make_plan = |id, report| {
-                let mut prepared = prepared_report("r1", id);
-                prepared.plan.files = Some(ReportFiles {
-                    report,
-                    diagnostics: "diagnostic line\n".repeat(60) + "last-diagnostic",
-                });
-                prepared
-            };
-            let prepared = make_plan(
-                "p1",
-                "report line\n".repeat(60) + "last-report\x1b]52;terminal\x07",
-            );
+            let mut prepared = prepared_report("r1", "p1");
+            prepared.plan.files = Some(ReportFiles {
+                report: "report line\n".repeat(60) + "last-report\x1b]52;terminal\x07",
+                diagnostics: "diagnostic line\n".repeat(60) + "last-diagnostic",
+            });
             app.apply(Update::ReportReply {
                 panel,
                 reply: Reply::Prepared(Some("s1".into()), prepared),
             });
+            // Generate and save: the result panel carries the preview.
+            press(&mut app, KeyCode::Down);
+            press(&mut app, KeyCode::Down);
             press(&mut app, KeyCode::Enter);
+            let generated: GeneratedReport = serde_json::from_value(serde_json::json!({
+                "title": "Test report",
+                "files": {
+                    "report.md": "report line\n".repeat(60) + "last-report\x1b]52;terminal\x07",
+                    "diagnostics.json": "diagnostic line\n".repeat(60) + "last-diagnostic"
+                },
+                "archive": {"base64": STANDARD.encode(b"PK\x03\x04fixture")},
+                "sharing": {
+                    "githubIssueUrl": "https://github.com/arcships/dim/issues/new",
+                    "discordUrl": "https://discord.gg/example",
+                    "description": "Test report"
+                }
+            }))
+            .unwrap();
+            app.apply(Update::ReportReply {
+                panel,
+                reply: Reply::Generated(generated),
+            });
             let screen = |app: &App| {
                 let Some(Prompt::Report(report)) = &app.prompt else {
-                    panic!("expected report")
+                    panic!("expected result")
                 };
                 crate::ui::render::panel::strip_escapes(
                     &report.render(100, 8, &app.palette).join("\n"),
                 )
             };
+            press(&mut app, KeyCode::Down);
+            press(&mut app, KeyCode::Enter);
             assert!(screen(&app).contains("--- report.md ---"));
             assert!(!screen(&app).contains("last-diagnostic"));
             let mut both = String::new();
@@ -26487,33 +27206,6 @@ mod tests {
             assert!(both.contains("--- diagnostics.json ---"));
             assert!(both.contains("last-diagnostic"));
             press(&mut app, KeyCode::Esc);
-            press(&mut app, KeyCode::Down);
-            press(&mut app, KeyCode::Enter);
-            app.apply(Update::ReportReply {
-                panel,
-                reply: Reply::Plan(make_plan("p2", "unredacted-marker".into()).plan),
-            });
-            press(&mut app, KeyCode::Up);
-            press(&mut app, KeyCode::Enter);
-            assert!(screen(&app).contains("unredacted-marker"));
-            press(&mut app, KeyCode::Esc);
-            press(&mut app, KeyCode::Down);
-            press(&mut app, KeyCode::Enter);
-            press(&mut app, KeyCode::Up);
-            press(&mut app, KeyCode::Enter);
-            assert!(screen(&app).contains(t("Preview pending")));
-            assert!(!screen(&app).contains("unredacted-marker"));
-            app.apply(Update::ReportReply {
-                panel,
-                reply: Reply::Failed {
-                    message: "offline".into(),
-                    draft_missing: false,
-                    draft_expired: false,
-                },
-            });
-            press(&mut app, KeyCode::Enter);
-            assert!(screen(&app).contains(t("Preview unavailable")));
-            assert!(!screen(&app).contains("unredacted-marker"));
         }
     }
 
@@ -26547,13 +27239,7 @@ mod tests {
                 );
                 rows.join("\n")
             };
-            press(&mut app, KeyCode::Enter);
-            assert!(render(&app, 60, 8).contains("diagnostics-only-marker"));
-            press(&mut app, KeyCode::Esc);
-            for _ in 0..5 {
-                press(&mut app, KeyCode::Down);
-            }
-            assert!(render(&app, 32, 6).contains(t("[ ] Include chat context"),));
+            // Conversation is the first row: Enter toggles it on directly.
             press(&mut app, KeyCode::Enter);
             assert!(matches!(
                 sent.borrow().last(),
@@ -26582,6 +27268,7 @@ mod tests {
             assert!(screen.contains(t(
                 "Includes recent chat messages. Obvious secrets are removed; review before sharing."
             )), "SCREEN:\n{screen}");
+            assert!(screen.contains("redacted-excerpt-marker"));
             press(&mut app, KeyCode::Enter);
             assert!(matches!(
                 sent.borrow().last(),
@@ -26594,7 +27281,23 @@ mod tests {
                     ..
                 }))
             ));
+            app.apply(Update::ReportReply {
+                panel,
+                reply: Reply::Plan(prepared_report("r1", "p1").plan),
+            });
+            app.apply(Update::ReportReply {
+                panel,
+                reply: Reply::Plan({
+                    let mut plan = prepared_report("r1", "p1").plan;
+                    plan.files = Some(ReportFiles {
+                        report: "diagnostics-only-marker".into(),
+                        diagnostics: "{}".into(),
+                    });
+                    plan
+                }),
+            });
             let screen = render(&app, 90, 20);
+            assert!(screen.contains(t("[ ] Include chat context"),));
             let flat: String = screen
                 .split('\n')
                 .flat_map(|line| {
@@ -26650,15 +27353,8 @@ mod tests {
         let bytes = STANDARD.decode(archive).unwrap();
         let digest = format!("{:x}", Sha256::digest(&bytes));
         for fullscreen in [false, true] {
-            for (regression, outcome) in [
-                (false, "match"),
-                (true, "match"),
-                (true, "mismatch"),
-                (true, "stale"),
-                (true, "close"),
-                (true, "cancel"),
-                (true, "failure"),
-                (true, "old"),
+            for outcome in [
+                "match", "mismatch", "stale", "close", "cancel", "failure", "old",
             ] {
                 let (mut app, sent, home) = asked();
                 app.fullscreen = fullscreen;
@@ -26682,11 +27378,7 @@ mod tests {
                     panic!("expected panel")
                 };
                 let screen = report.render(100, 26, &app.palette).join("\n");
-                assert!(
-                    screen.contains(t("(o) Investigation only"))
-                        && screen.contains(t("( ) Allow team-internal regression testing"))
-                        && screen.contains(t("Open an email draft (saves the ZIP first)"))
-                );
+                assert!(screen.contains(t("Save ZIP + email draft")));
                 if outcome == "match" {
                     assert!(
                         screen.contains("report.md: secret-session-marker")
@@ -26694,14 +27386,9 @@ mod tests {
                     );
                 }
                 let before = sent.borrow().len();
-                for _ in 0..7 {
+                for _ in 0..3 {
                     press(&mut app, KeyCode::Down);
                 }
-                if regression {
-                    press(&mut app, KeyCode::Enter);
-                }
-                press(&mut app, KeyCode::Down);
-                press(&mut app, KeyCode::Down);
                 press(&mut app, KeyCode::Enter);
                 assert_eq!(sent.borrow().len(), before + 1);
                 assert!(
@@ -26717,6 +27404,18 @@ mod tests {
                 })).unwrap();
                 if outcome == "cancel" {
                     press(&mut app, KeyCode::Esc);
+                    // Cancelling drops both intents: the late matching
+                    // reply writes nothing and opens no draft.
+                    assert!(matches!(
+                        sent.borrow().last(),
+                        Some(Command::Report(crate::report::Request {
+                            action: crate::report::Action::Cancel {
+                                generation: true,
+                                ..
+                            },
+                            ..
+                        }))
+                    ));
                 }
                 if outcome == "close" {
                     for _ in 0..4 {
@@ -26810,20 +27509,7 @@ mod tests {
                 assert_eq!(std::fs::read(path).unwrap(), bytes);
                 assert!(mail.starts_with("mailto:feedback@arcships.ai?subject=Dim%20report&body="));
                 assert!(mail.contains(&format!("%0D%0ASHA-256%3A%20{digest}")));
-                assert_eq!(
-                    mail.contains("team-internal%20regression%20testing%20of%20this%20ZIP%20only"),
-                    regression
-                );
-                assert_eq!(
-                    mail.contains(
-                        "No%20external%20model%20providers%2C%20training%2C%20or%20publication."
-                    ),
-                    regression
-                );
-                assert_eq!(
-                    mail.contains("no%20regression-testing%20authorization"),
-                    !regression
-                );
+                assert!(mail.contains("no%20regression-testing%20authorization"));
                 for forbidden in [
                     "secret-session-marker",
                     "private-subject-marker",
@@ -26862,6 +27548,113 @@ mod tests {
     }
 
     #[test]
+    fn report_cancel_drops_pending_intents_and_allows_the_control_write() {
+        use crate::report::{Action, GeneratedReport, Reply, ReportFiles};
+        use base64::{Engine, engine::general_purpose::STANDARD};
+
+        let archive = STANDARD.encode(b"PK\x03\x04fixture");
+        for fullscreen in [false, true] {
+            for (intent, cancelled) in [
+                ("save", true),
+                ("save", false),
+                ("email", true),
+                ("email", false),
+            ] {
+                let (mut app, sent, home) = asked();
+                app.fullscreen = fullscreen;
+                app.session_id = "s1".into();
+                app.cwd_key = home.path().display().to_string();
+                let panel = open_test_report(&mut app);
+                let mut prepared = prepared_report("r1", "p1");
+                prepared.plan.files = Some(ReportFiles {
+                    report: "reviewed".into(),
+                    diagnostics: "{}".into(),
+                });
+                app.apply(Update::ReportReply {
+                    panel,
+                    reply: Reply::Prepared(Some("s1".into()), prepared),
+                });
+                // Expand the advanced area, then walk to the action row:
+                // Conversation -> More options -> (expanded) -> the action.
+                press(&mut app, KeyCode::Down);
+                press(&mut app, KeyCode::Enter);
+                let downs = if intent == "save" { 5 } else { 6 };
+                for _ in 0..downs {
+                    press(&mut app, KeyCode::Down);
+                }
+                press(&mut app, KeyCode::Enter);
+                assert!(matches!(
+                    sent.borrow().last(),
+                    Some(Command::Report(crate::report::Request {
+                        action: Action::Generate(..),
+                        ..
+                    }))
+                ));
+                if cancelled {
+                    press(&mut app, KeyCode::Esc);
+                    assert!(matches!(
+                        sent.borrow().last(),
+                        Some(Command::Report(crate::report::Request {
+                            action: Action::Cancel {
+                                generation: true,
+                                ..
+                            },
+                            ..
+                        }))
+                    ));
+                    // The crash path: navigate while the focus sits past the
+                    // folded, shorter control list, before any reply arrives.
+                    for _ in 0..3 {
+                        press(&mut app, KeyCode::Down);
+                    }
+                    press(&mut app, KeyCode::Tab);
+                }
+                // A late matching reply: only the uncancelled control path
+                // writes the ZIP (and the email path opens the draft).
+                let generated: GeneratedReport = serde_json::from_value(serde_json::json!({
+                    "title": "Test report",
+                    "files": {"report.md": "reviewed", "diagnostics.json": "{}"},
+                    "archive": {"base64": archive},
+                    "sharing": {
+                        "githubIssueUrl": "https://github.com/arcships/dim/issues/new",
+                        "discordUrl": "https://discord.gg/example",
+                        "description": "Test report"
+                    }
+                }))
+                .unwrap();
+                let mut mail = String::new();
+                app.report_reply(panel, Reply::Generated(generated), |uri| {
+                    mail = uri.to_owned();
+                    false
+                });
+                let written = std::fs::read_dir(home.path()).unwrap().count();
+                if cancelled {
+                    assert_eq!(
+                        written, 0,
+                        "{intent}: a cancelled intent must not write the ZIP"
+                    );
+                    assert!(
+                        mail.is_empty(),
+                        "{intent}: a cancelled intent must not open mail"
+                    );
+                } else if intent == "save" {
+                    assert_eq!(written, 1, "{intent}: the control path saves the ZIP once");
+                    assert!(mail.is_empty(), "{intent}");
+                } else {
+                    assert_eq!(
+                        written, 1,
+                        "{intent}: the control path saves before the draft"
+                    );
+                    assert!(
+                        mail.starts_with("mailto:feedback@arcships.ai"),
+                        "{intent}: {mail}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn report_result_email_reuses_zip_after_preview_save_or_save_retry() {
         use crate::report::{Archive, GeneratedReport, Reply, ReportFiles, Sharing};
         use base64::{Engine, engine::general_purpose::STANDARD};
@@ -26890,7 +27683,7 @@ mod tests {
                     panel,
                     reply: Reply::Prepared(Some("s1".into()), prepared),
                 });
-                for _ in 0..if retry { 9 } else { 8 } {
+                for _ in 0..if retry { 3 } else { 2 } {
                     press(&mut app, KeyCode::Down);
                 }
                 press(&mut app, KeyCode::Enter);
@@ -28143,6 +28936,60 @@ mod tests {
         drawn.draw();
         let shown = drawn_text(&mut drawn);
         assert!(!shown.contains("Retrying"), "{shown}");
+        assert!(shown.contains("working…"), "{shown}");
+    }
+
+    #[test]
+    fn the_working_line_names_the_running_tool_or_its_category() {
+        let pending = |name: &str, input: serde_json::Value| {
+            let mut row = (*message(false)).clone();
+            row.row_id = format!("tool-{name}");
+            row.kind = RowKind::ToolCall;
+            row.text.clear();
+            row.batch = Some("request-1".into());
+            row.call_id = Some(format!("call-{name}"));
+            row.tool_name = Some(name.into());
+            row.tool_input = Some(input);
+            row.pending = true;
+            std::sync::Arc::new(row)
+        };
+        let mut drawn = Drawn::new((160, 40), None, true);
+        drawn
+            .app
+            .switch_session("s1".into(), crate::model::session::SwitchKind::Resumed);
+        let show_rows = |drawn: &mut Drawn, rows: Vec<std::sync::Arc<ViewRow>>| {
+            drawn.app.apply(Update::Snapshot(Box::new(ViewSnapshot {
+                session_id: "s1".into(),
+                running: true,
+                rows,
+                focus: "main".into(),
+                history_complete: true,
+                ..ViewSnapshot::default()
+            })));
+            drawn.draw();
+        };
+
+        show_rows(
+            &mut drawn,
+            vec![pending(
+                "exec",
+                serde_json::json!({"command": "cargo test", "title": "Run the CLI tests"}),
+            )],
+        );
+        let shown = drawn_text(&mut drawn);
+        assert!(shown.contains("Run the CLI tests"), "{shown}");
+        assert!(!shown.contains("working…"), "{shown}");
+
+        show_rows(
+            &mut drawn,
+            vec![pending("read", serde_json::json!({"path": "src/lib.rs"}))],
+        );
+        let shown = drawn_text(&mut drawn);
+        assert!(shown.contains("Reading file"), "{shown}");
+        assert!(!shown.contains("Run the CLI tests"), "{shown}");
+
+        show_rows(&mut drawn, Vec::new());
+        let shown = drawn_text(&mut drawn);
         assert!(shown.contains("working…"), "{shown}");
     }
 
