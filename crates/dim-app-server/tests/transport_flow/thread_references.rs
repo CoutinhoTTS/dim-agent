@@ -4332,7 +4332,7 @@ async fn runtime_marker_boundaries_and_empty_operator_inputs_stay_consistent() {
         "BOM-delimited literal block must not authorize read_thread"
     );
 
-    let hold = Arc::new(HoldGate::new());
+    let hold = HoldGate::new();
     model.push(ModelAction::Hold {
         gate: hold.clone(),
         reply: "held".into(),
