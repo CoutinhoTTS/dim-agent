@@ -31203,4 +31203,434 @@ mod tests {
                 if prompt == "from cut" && title.as_deref() == Some("Title B")
         ));
     }
+
+    #[test]
+    fn line_draft_from_palette_isolates_stashed_shell_branch_and_text_drafts() {
+        let key = |code, mods| InputEvent::Key(crate::ui::terminal::KeyEvent::new(code, mods));
+        let plain = |code| key(code, Modifiers::NONE);
+        let type_text = |app: &mut App, text: &str| {
+            for c in text.chars() {
+                app.handle(plain(KeyCode::Char(c)));
+            }
+        };
+        let open_timeline_b = |app: &mut App| {
+            app.handle(key(KeyCode::Char('p'), Modifiers::CTRL));
+            type_text(app, "timeline");
+            app.handle(plain(KeyCode::Enter));
+            assert!(matches!(app.prompt, Some(Prompt::Timeline(_))));
+            app.handle(plain(KeyCode::Char('b')));
+            assert!(app.line_draft.is_some());
+        };
+        let clear_task = |app: &mut App| {
+            let count = app.composer.text().chars().count();
+            for _ in 0..count {
+                app.handle(plain(KeyCode::Backspace));
+            }
+        };
+
+        for fullscreen in [false, true] {
+            let (mut app, sent, _home) = isolated_line_app(fullscreen);
+            app.apply(Update::Snapshot(Box::new(line_title_snapshot(true, false))));
+            app.composer.push_history("!echo from-history");
+
+            type_text(&mut app, "!echo saved");
+            assert_eq!(app.composer.shell(), Some(Shell::Public));
+            open_timeline_b(&mut app);
+            clear_task(&mut app);
+            assert!(
+                app.composer.is_empty() && app.composer.shell().is_none(),
+                "fullscreen={fullscreen}: clearing temporary b task must not restore stashed shell"
+            );
+            assert!(app.line_draft.is_some() && app.palette_stash.is_some());
+
+            app.handle(plain(KeyCode::Tab));
+            type_text(&mut app, "Check");
+            let before = sent.borrow().len();
+            app.handle(plain(KeyCode::Enter));
+            assert_eq!(sent.borrow().len(), before);
+            assert!(!app.line_title_focused() && app.line_draft.is_some());
+
+            app.handle(plain(KeyCode::Up));
+            assert_eq!(app.composer.shell(), None);
+            assert_eq!(app.composer.text(), "!echo from-history");
+            clear_task(&mut app);
+            type_text(&mut app, "!echo ok");
+            app.handle(plain(KeyCode::Tab));
+            app.handle(plain(KeyCode::Enter));
+            assert!(matches!(
+                sent.borrow().last(),
+                Some(Command::OpenLine {
+                    at: 4,
+                    prompt,
+                    title,
+                    ..
+                }) if prompt == "!echo ok" && title.as_deref() == Some("Check")
+            ));
+            assert_eq!(app.composer.shell(), Some(Shell::Public));
+            assert_eq!(app.composer.text(), "echo saved");
+            assert!(app.line_draft.is_none() && app.line_title.is_empty());
+            app.handle(plain(KeyCode::Enter));
+            assert!(matches!(
+                sent.borrow().last(),
+                Some(Command::ShellRun {
+                    command,
+                    private: false,
+                    ..
+                }) if command == "echo saved"
+            ));
+
+            for saved_title in [None, Some("Saved title")] {
+                type_text(&mut app, "/branch saved");
+                if let Some(title) = saved_title {
+                    app.handle(plain(KeyCode::Tab));
+                    type_text(&mut app, title);
+                    app.handle(plain(KeyCode::Tab));
+                }
+                open_timeline_b(&mut app);
+                app.handle(plain(KeyCode::Tab));
+                type_text(&mut app, "Temporary");
+                app.handle(plain(KeyCode::Tab));
+                clear_task(&mut app);
+                assert!(
+                    app.composer.is_empty(),
+                    "fullscreen={fullscreen}: clearing b task must not pull stashed /branch draft"
+                );
+                assert_eq!(app.line_draft.as_ref().map(|d| d.at), Some(4));
+                assert_eq!(app.line_title.text(), "Temporary");
+
+                let before = sent.borrow().len();
+                app.handle(plain(KeyCode::Tab));
+                app.handle(plain(KeyCode::Enter));
+                assert_eq!(
+                    sent.borrow().len(),
+                    before,
+                    "empty temporary b draft must not submit stashed /branch"
+                );
+                type_text(&mut app, "Replacement task");
+                app.handle(plain(KeyCode::Tab));
+                app.handle(plain(KeyCode::Enter));
+                assert!(matches!(
+                    sent.borrow().last(),
+                    Some(Command::OpenLine {
+                        at: 4,
+                        prompt,
+                        title,
+                        ..
+                    }) if prompt == "Replacement task" && title.as_deref() == Some("Temporary")
+                ));
+                assert_eq!(app.composer.text(), "/branch saved");
+                assert_eq!(app.line_title.text(), saved_title.unwrap_or(""));
+                app.handle(plain(KeyCode::Enter));
+                assert!(matches!(
+                    sent.borrow().last(),
+                    Some(Command::OpenLine {
+                        at: 9,
+                        prompt,
+                        title,
+                        ..
+                    }) if prompt == "saved" && title.as_deref() == saved_title
+                ));
+            }
+
+            type_text(&mut app, "private-draft");
+            open_timeline_b(&mut app);
+            app.handle(plain(KeyCode::Tab));
+            type_text(&mut app, "Temporary");
+            app.handle(plain(KeyCode::Tab));
+            clear_task(&mut app);
+            assert!(
+                app.composer.is_empty(),
+                "fullscreen={fullscreen}: clearing b task must not pull stashed plain text"
+            );
+            assert_eq!(app.line_title.text(), "Temporary");
+            app.handle(plain(KeyCode::Esc));
+            assert!(app.line_draft.is_none() && app.line_title.is_empty());
+            assert_eq!(app.composer.text(), "private-draft");
+            clear_task(&mut app);
+        }
+    }
+
+    #[test]
+    fn cancelled_idless_clipboard_and_image_reads_cannot_corrupt_subsequent_drafts() {
+        use crate::clipboard::terminal::{Reply, Status};
+
+        let key = |code, mods| InputEvent::Key(crate::ui::terminal::KeyEvent::new(code, mods));
+        let plain = |code| key(code, Modifiers::NONE);
+        let type_text = |app: &mut App, text: &str| {
+            for c in text.chars() {
+                app.handle(plain(KeyCode::Char(c)));
+            }
+        };
+        let send_reply = |app: &mut App, id: Option<&str>, mime: &str, text: &str| {
+            app.handle(InputEvent::Clipboard(Reply {
+                id: id.map(str::to_owned),
+                status: Status::Data {
+                    mime: mime.into(),
+                    data: text.as_bytes().to_vec(),
+                },
+            }));
+            app.handle(InputEvent::Clipboard(Reply {
+                id: id.map(str::to_owned),
+                status: Status::Done,
+            }));
+        };
+
+        let (mut app, _sent, home) = isolated_line_app(false);
+        app.terminal_clipboard = true;
+        app.apply(Update::Snapshot(Box::new(line_title_snapshot(true, false))));
+
+        type_text(&mut app, "/branch old");
+        app.handle(plain(KeyCode::Tab));
+        app.handle(key(KeyCode::Char('v'), Modifiers::CTRL));
+        assert_eq!(app.terminal_requests.len(), 1);
+        app.terminal_requests.clear();
+        send_reply(&mut app, None, ".", "text/plain");
+        assert_eq!(app.terminal_requests.len(), 1);
+        app.terminal_requests.clear();
+        app.handle(plain(KeyCode::Esc));
+
+        type_text(&mut app, "/branch new");
+        app.handle(key(KeyCode::Char('v'), Modifiers::CTRL));
+        assert_eq!(app.terminal_requests.len(), 1);
+        app.terminal_requests.clear();
+        send_reply(&mut app, None, "text/plain", "Stale paste");
+        assert!(
+            app.clipboard.is_some(),
+            "stale id-less body and DONE must not terminate the new read"
+        );
+        assert_eq!(app.composer.text(), "/branch new");
+        send_reply(&mut app, None, ".", "text/plain");
+        assert_eq!(
+            app.terminal_requests.len(),
+            1,
+            "new read still advances to requesting body after stale reply"
+        );
+        app.terminal_requests.clear();
+        send_reply(&mut app, None, "text/plain", " fresh");
+        assert_eq!(app.composer.text(), "/branch new fresh");
+        app.handle(plain(KeyCode::Esc));
+
+        type_text(&mut app, "/branch old");
+        app.handle(plain(KeyCode::Tab));
+        app.handle(key(KeyCode::Char('v'), Modifiers::CTRL));
+        app.terminal_requests.clear();
+        send_reply(&mut app, None, ".", "text/plain");
+        app.terminal_requests.clear();
+        app.handle(plain(KeyCode::Esc));
+
+        type_text(&mut app, "/branch new");
+        app.handle(key(KeyCode::Char('v'), Modifiers::CTRL));
+        app.terminal_requests.clear();
+        send_reply(&mut app, None, ".", "text/plain");
+        assert_eq!(app.terminal_requests.len(), 1);
+        app.terminal_requests.clear();
+        send_reply(&mut app, None, "text/plain", "Stale paste");
+        assert_eq!(
+            app.composer.text(),
+            "/branch new",
+            "stale id-less body must not land in the new draft"
+        );
+        assert!(
+            app.clipboard.is_some(),
+            "new read remains open for its own body after discarding stale body"
+        );
+        send_reply(&mut app, None, "text/plain", " clean");
+        assert_eq!(app.composer.text(), "/branch new clean");
+        app.handle(plain(KeyCode::Esc));
+
+        type_text(&mut app, "/branch id-old");
+        app.handle(plain(KeyCode::Tab));
+        app.handle(key(KeyCode::Char('v'), Modifiers::CTRL));
+        let old_id = format!("dim-{}", app.clipboard_reads);
+        app.terminal_requests.clear();
+        send_reply(&mut app, Some(&old_id), ".", "text/plain");
+        app.terminal_requests.clear();
+        app.handle(plain(KeyCode::Esc));
+        type_text(&mut app, "/branch id-new");
+        app.handle(key(KeyCode::Char('v'), Modifiers::CTRL));
+        let new_id = format!("dim-{}", app.clipboard_reads);
+        app.terminal_requests.clear();
+        send_reply(&mut app, Some(&new_id), ".", "text/plain");
+        assert_eq!(app.terminal_requests.len(), 1);
+        app.terminal_requests.clear();
+        send_reply(&mut app, Some(&old_id), "text/plain", "Stale id paste");
+        assert_eq!(app.composer.text(), "/branch id-new");
+        send_reply(&mut app, Some(&new_id), "text/plain", " ok");
+        assert_eq!(app.composer.text(), "/branch id-new ok");
+        app.handle(plain(KeyCode::Esc));
+
+        let image = home.0.path().join("work").join("shot.png");
+        wide_png(&image, 32);
+        type_text(&mut app, "/branch img ");
+        let plan = app.composer.plan_files(&[image]).unwrap();
+        let images = crate::ui::composer::read_planned(&plan).unwrap();
+        let (send, receive) = std::sync::mpsc::channel();
+        app.image_read = Some(ImageRead { plan, receive });
+        app.set_notice(t("Reading image…"));
+        app.handle(plain(KeyCode::Esc));
+        assert!(
+            app.image_read.is_none(),
+            "cancelling a line draft cancels its pending image read"
+        );
+        type_text(&mut app, "/branch next");
+        let _ = send.send(Ok(images));
+        app.tick();
+        assert_eq!(
+            app.composer.expanded_text(),
+            "/branch next",
+            "cancelled image read must not insert into a subsequent draft"
+        );
+    }
+
+    #[test]
+    fn line_title_validation_preserves_attachments_and_defers_to_remote_mention_search() {
+        let key = |code, mods| InputEvent::Key(crate::ui::terminal::KeyEvent::new(code, mods));
+        let plain = |code| key(code, Modifiers::NONE);
+        let type_text = |app: &mut App, text: &str| {
+            for c in text.chars() {
+                app.handle(plain(KeyCode::Char(c)));
+            }
+        };
+
+        let (mut app, sent, home) = isolated_line_app(false);
+        let work = home.0.path().join("work");
+        std::fs::write(work.join("readme.md"), "hello").unwrap();
+        app.apply(Update::Snapshot(Box::new(line_title_snapshot(true, true))));
+
+        app.draft_line(4, "Review ");
+        app.handle(InputEvent::Paste("line1\nline2\nline3\nline4".into()));
+        let expected_body = app.composer.expanded_text();
+        assert!(expected_body.contains("line1\nline2\nline3\nline4"));
+        app.handle(plain(KeyCode::Tab));
+        app.handle(InputEvent::Paste("Bad\nTitle".into()));
+        app.handle(plain(KeyCode::Tab));
+
+        let before = sent.borrow().len();
+        app.handle(key(KeyCode::Char('s'), Modifiers::CTRL));
+        assert_eq!(sent.borrow().len(), before);
+        assert_eq!(app.composer.expanded_text(), expected_body);
+        assert_eq!(app.line_title.text(), "Bad\nTitle");
+        assert_eq!(app.line_draft.as_ref().map(|d| d.at), Some(4));
+
+        app.handle(plain(KeyCode::Enter));
+        assert_eq!(sent.borrow().len(), before);
+        assert_eq!(app.composer.expanded_text(), expected_body);
+        assert_eq!(app.line_title.text(), "Bad\nTitle");
+
+        app.line_title.clear();
+        app.line_title.toggle();
+        type_text(&mut app, "Fixed draft title");
+        app.handle(plain(KeyCode::Enter));
+        assert_eq!(sent.borrow().len(), before + 1);
+        assert!(matches!(
+            sent.borrow().last(),
+            Some(Command::OpenLine {
+                at: 4,
+                prompt,
+                title,
+                ..
+            }) if prompt == &expected_body && title.as_deref() == Some("Fixed draft title")
+        ));
+
+        app.apply(Update::Snapshot(Box::new(line_title_snapshot(true, false))));
+        app.draft_line(4, "See ");
+        app.handle(plain(KeyCode::Tab));
+        app.handle(InputEvent::Paste("Bad\nTitle".into()));
+        app.handle(plain(KeyCode::Tab));
+        type_text(&mut app, "@read");
+        assert!(app.composer.mention_open());
+        app.notice = None;
+        let before = sent.borrow().len();
+        app.handle(plain(KeyCode::Enter));
+        assert_eq!(sent.borrow().len(), before);
+        assert!(
+            app.composer.text().contains("@readme.md"),
+            "matching @ completion accepts candidate instead of submitting: {}",
+            app.composer.text()
+        );
+        assert_eq!(app.line_title.text(), "Bad\nTitle");
+        app.handle(plain(KeyCode::Esc));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            let socket_dir = home.0.path().join("r");
+            std::fs::create_dir(&socket_dir).unwrap();
+            std::fs::set_permissions(&socket_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let endpoint = socket_dir.join("d.sock");
+            let target = runtime.block_on(async {
+                let listener = tokio::net::UnixListener::bind(&endpoint).unwrap();
+                std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600))
+                    .unwrap();
+                let server = tokio::spawn(async move {
+                    let Ok((stream, _)) = listener.accept().await else {
+                        return;
+                    };
+                    let (read, mut write) = stream.into_split();
+                    let mut lines = BufReader::new(read).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                        if req["method"] == "hello" {
+                            let reply = serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": req["id"],
+                                "result": {
+                                    "protocolVersion": 4,
+                                    "server": {"name": "dim", "version": "0.1.0"},
+                                    "instanceId": "remote-1",
+                                    "features": ["session.branch_create.title"]
+                                }
+                            });
+                            write
+                                .write_all(format!("{reply}\n").as_bytes())
+                                .await
+                                .unwrap();
+                        }
+                    }
+                });
+                let options = crate::args::Options::parse(
+                    [
+                        "--home".into(),
+                        home.0.path().to_str().unwrap().to_owned(),
+                        "--endpoint".into(),
+                        endpoint.to_str().unwrap().to_owned(),
+                    ]
+                    .into_iter(),
+                )
+                .unwrap();
+                let link = crate::client::connect(&options, "en").await.unwrap();
+                let devices = Devices::new(options);
+                let target = devices.initial(&link.client);
+                server.abort();
+                target
+            });
+            app.composer
+                .set_remote(target, work.to_string_lossy().into_owned());
+            app.draft_line(4, "Inspect ");
+            app.handle(plain(KeyCode::Tab));
+            app.handle(InputEvent::Paste("Bad\nTitle".into()));
+            app.handle(plain(KeyCode::Tab));
+            type_text(&mut app, "@remote");
+            let theme = test_theme();
+            let _ = app.composer.mention_panel(80, theme.palette());
+            assert!(app.composer.mention_searching());
+            app.notice = None;
+            let before = sent.borrow().len();
+            app.handle(plain(KeyCode::Enter));
+            assert_eq!(sent.borrow().len(), before);
+            assert!(
+                app.notice.is_none(),
+                "Enter during active remote mention search must not trigger title validation"
+            );
+            assert_eq!(app.composer.text(), "Inspect @remote");
+            assert_eq!(app.line_title.text(), "Bad\nTitle");
+        }
+    }
 }
