@@ -1087,8 +1087,6 @@ async fn held_input_update_preserves_order_recovers_after_restart_and_honors_sub
                 Ok(SubmitCheckReply::Proceed {
                     blocks: vec!["<dim-hooks kind=\"prompt-submit\">checked</dim-hooks>".into()],
                     warnings: vec!["policy warning".into()],
-                    coded_warnings: Vec::new(),
-                    references: None,
                 })
             }
         }

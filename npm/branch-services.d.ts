@@ -769,13 +769,8 @@ export type SubmitCheckRequest = {
   references?: InputReference[]
 }
 
-export type CodedSubmitWarning = {
-  message: string
-  code?: ThreadRefWarningCode | null
-}
-
 export type SubmitCheckReply =
-  | { kind: "proceed"; blocks: string[]; warnings: string[]; codedWarnings?: CodedSubmitWarning[]; references?: InputReference[] | null }
+  | { kind: "proceed"; blocks: string[]; warnings: string[] }
   | { kind: "block"; message: string }
 
 export type SubmitCheckRegistrationError =

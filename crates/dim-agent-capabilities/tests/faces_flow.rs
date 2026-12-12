@@ -2337,8 +2337,6 @@ async fn registration_faces_match_binding_and_wire_contracts() {
                         Ok(SubmitCheckReply::Proceed {
                             blocks: Vec::new(),
                             warnings: Vec::new(),
-                            coded_warnings: Vec::new(),
-                            references: None,
                         })
                     }
                     SubmitEntry::Branch => Ok(SubmitCheckReply::Block {
@@ -2347,8 +2345,6 @@ async fn registration_faces_match_binding_and_wire_contracts() {
                     SubmitEntry::Submit => Ok(SubmitCheckReply::Proceed {
                         blocks: vec!["<dim-hooks kind=\"prompt-submit\">after</dim-hooks>".into()],
                         warnings: vec!["note".into()],
-                        coded_warnings: Vec::new(),
-                        references: None,
                     }),
                 }
             })

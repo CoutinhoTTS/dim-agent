@@ -97,6 +97,15 @@ impl Connection {
             references: params.references,
             ..InputMessageData::default()
         };
+        if data
+            .user
+            .as_ref()
+            .is_some_and(UserInput::contains_runtime_thread_block)
+        {
+            return Err(RpcError::invalid(
+                "client input must not supply runtime <dim-thread> blocks",
+            ));
+        }
         data.validate()
             .map_err(|reason| RpcError::from(AgentError::InvalidInput(reason.into())))?;
         if let Some(user) = &data.user {

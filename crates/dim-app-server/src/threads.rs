@@ -5,8 +5,7 @@ use dim_agent_capabilities::{
     context_block,
     host::{HostError, HostFuture, ToolExecutionContext},
     input_queue::{
-        CheckCancelled, CodedSubmitWarning, SubmitCheckReply, SubmitCheckRequest, SubmitChecks,
-        SubmitEntry,
+        CheckCancelled, ResolvedReferences, SubmitCheckRequest, SubmitChecks, SubmitEntry,
     },
     narrative::{self, Person, Query, StoredNarrativeSource},
     prompt_guide::{GuideEntries, GuideEntry, GuideScope},
@@ -19,8 +18,8 @@ use dim_agent_runtime::{
     TimelineQueryScope, TimelineStore,
 };
 use dim_agent_types::{
-    ContentBlock, InputReference, JsonObject, ROOT_BRANCH_ID, ThreadRefWarningCode, ToolCall,
-    ToolDefinition, ToolResult, ToolSource, UserInput, markup,
+    InputReference, JsonObject, ROOT_BRANCH_ID, SubmitWarning, ThreadRefWarningCode, ToolCall,
+    ToolDefinition, ToolResult, ToolSource, markup,
 };
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
@@ -169,10 +168,14 @@ impl DynPlugin for ThreadsSessionPlugin {
             });
 
             let checker = session.clone();
-            checks.register(ctx, CHECK_NAME.into(), move |request, cancel| {
-                let checker = checker.clone();
-                Box::pin(async move { checker.check_submit(request, cancel).await })
-            })?;
+            checks.register_reference_resolver(
+                ctx,
+                CHECK_NAME.into(),
+                move |request, cancel| {
+                    let checker = checker.clone();
+                    Box::pin(async move { checker.resolve_references(request, cancel).await })
+                },
+            )?;
 
             ToolRegistry::register_contribution(
                 &tools,
@@ -197,25 +200,21 @@ struct ThreadsSession {
 }
 
 impl ThreadsSession {
-    fn warning(code: ThreadRefWarningCode, message: impl Into<String>) -> CodedSubmitWarning {
-        CodedSubmitWarning {
+    fn warning(code: ThreadRefWarningCode, message: impl Into<String>) -> SubmitWarning {
+        SubmitWarning {
+            check: CHECK_NAME.into(),
             message: message.into(),
             code: Some(code),
         }
     }
 
-    async fn check_submit(
+    async fn resolve_references(
         &self,
         request: SubmitCheckRequest,
         cancel: CheckCancelled,
-    ) -> Result<SubmitCheckReply, HostError> {
+    ) -> Result<ResolvedReferences, HostError> {
         if request.entry == SubmitEntry::Branch || request.references.is_empty() {
-            return Ok(SubmitCheckReply::Proceed {
-                blocks: Vec::new(),
-                warnings: Vec::new(),
-                coded_warnings: Vec::new(),
-                references: Some(Vec::new()),
-            });
+            return Ok(ResolvedReferences::default());
         }
         let linked = LinkedCancel::new(&cancel.token(), &self.stopped);
         let token = linked.token.clone();
@@ -223,11 +222,6 @@ impl ThreadsSession {
             return Err(HostError::Cancelled(CHECK_NAME.into()));
         }
 
-        let existing = if request.entry == SubmitEntry::Steer {
-            existing_thread_blocks(request.user.as_ref())
-        } else {
-            HashMap::new()
-        };
         let mut unique_ids = Vec::new();
         let mut seen = HashSet::new();
         for reference in request.references {
@@ -237,11 +231,11 @@ impl ThreadsSession {
             }
         }
 
-        let mut coded_warnings = Vec::new();
+        let mut warnings = Vec::new();
         if unique_ids.len() > MAX_THREAD_REFERENCES {
             let skipped = unique_ids.len() - MAX_THREAD_REFERENCES;
             unique_ids.truncate(MAX_THREAD_REFERENCES);
-            coded_warnings.push(Self::warning(
+            warnings.push(Self::warning(
                 ThreadRefWarningCode::OverLimit,
                 format!(
                     "At most {MAX_THREAD_REFERENCES} thread references are allowed per input; skipped {skipped} extra reference(s)."
@@ -251,7 +245,7 @@ impl ThreadsSession {
 
         let candidates: Vec<String> = unique_ids
             .iter()
-            .filter(|id| *id != &self.session_id && !existing.contains_key(*id))
+            .filter(|id| *id != &self.session_id)
             .cloned()
             .collect();
 
@@ -286,34 +280,28 @@ impl ThreadsSession {
 
         let mut blocks = Vec::new();
         let mut admitted = Vec::new();
-        let mut total_bytes: usize = existing.values().copied().sum();
+        let mut total_bytes: usize = 0;
 
         for target_id in unique_ids {
             if token.is_cancelled() {
                 return Err(HostError::Cancelled(CHECK_NAME.into()));
             }
-            if existing.contains_key(&target_id) {
-                admitted.push(InputReference::Session {
-                    session_id: target_id,
-                });
-                continue;
-            }
             if target_id == self.session_id {
-                coded_warnings.push(Self::warning(
+                warnings.push(Self::warning(
                     ThreadRefWarningCode::SelfReference,
                     "Cannot reference the current session; use recall instead.",
                 ));
                 continue;
             }
             let Some(summary) = summaries.get(&target_id) else {
-                coded_warnings.push(Self::warning(
+                warnings.push(Self::warning(
                     ThreadRefWarningCode::Deleted,
                     format!("Referenced thread {target_id} was not found or has been deleted."),
                 ));
                 continue;
             };
             if summary.closed {
-                coded_warnings.push(Self::warning(
+                warnings.push(Self::warning(
                     ThreadRefWarningCode::Closed,
                     format!("Referenced thread {target_id} is closed."),
                 ));
@@ -321,21 +309,21 @@ impl ThreadsSession {
             }
             match summary.session.origin {
                 Some(SessionOrigin::Internal) => {
-                    coded_warnings.push(Self::warning(
+                    warnings.push(Self::warning(
                         ThreadRefWarningCode::Internal,
                         format!("Referenced thread {target_id} is an internal session."),
                     ));
                     continue;
                 }
                 Some(SessionOrigin::Automation) => {
-                    coded_warnings.push(Self::warning(
+                    warnings.push(Self::warning(
                         ThreadRefWarningCode::Automation,
                         format!("Referenced thread {target_id} is an automation session."),
                     ));
                     continue;
                 }
                 Some(SessionOrigin::Acp) => {
-                    coded_warnings.push(Self::warning(
+                    warnings.push(Self::warning(
                         ThreadRefWarningCode::Acp,
                         format!("Referenced thread {target_id} is an ACP session."),
                     ));
@@ -346,7 +334,7 @@ impl ThreadsSession {
 
             let cross_workspace = !same_workspace(&self.cwd, &summary.session.cwd);
             if cross_workspace {
-                coded_warnings.push(Self::warning(
+                warnings.push(Self::warning(
                     ThreadRefWarningCode::CrossWorkspace,
                     format!(
                         "Referenced thread {target_id} belongs to workspace {}; its metadata and any read_thread output are shared with the current model provider.",
@@ -355,7 +343,7 @@ impl ThreadsSession {
                 ));
             }
             if summary.session.running {
-                coded_warnings.push(Self::warning(
+                warnings.push(Self::warning(
                     ThreadRefWarningCode::Running,
                     format!(
                         "Referenced thread {target_id} is still running; snapshot reflects its current state."
@@ -393,7 +381,7 @@ impl ThreadsSession {
             ) {
                 BlockFit::Fitted { block, truncated } => {
                     if truncated {
-                        coded_warnings.push(Self::warning(
+                        warnings.push(Self::warning(
                             ThreadRefWarningCode::Truncated,
                             format!(
                                 "Referenced thread {target_id} metadata was truncated to fit the context budget."
@@ -407,7 +395,7 @@ impl ThreadsSession {
                     });
                 }
                 BlockFit::BudgetExhausted => {
-                    coded_warnings.push(Self::warning(
+                    warnings.push(Self::warning(
                         ThreadRefWarningCode::Truncated,
                         format!(
                             "Referenced thread {target_id} was skipped because the input reference budget ({MAX_TOTAL_BYTES} bytes) was reached."
@@ -417,11 +405,10 @@ impl ThreadsSession {
             }
         }
 
-        Ok(SubmitCheckReply::Proceed {
+        Ok(ResolvedReferences {
             blocks,
-            warnings: Vec::new(),
-            coded_warnings,
-            references: Some(admitted),
+            warnings,
+            references: admitted,
         })
     }
 
@@ -752,43 +739,6 @@ fn same_workspace(a: &str, b: &str) -> bool {
         (Ok(left), Ok(right)) => left == right,
         _ => Path::new(a) == Path::new(b),
     }
-}
-
-fn existing_thread_blocks(user: Option<&UserInput>) -> HashMap<String, usize> {
-    let mut found = HashMap::new();
-    let Some(user) = user else {
-        return found;
-    };
-    for (index, block) in user.content.iter().enumerate() {
-        let ContentBlock::Text { text } = block else {
-            continue;
-        };
-        if markup::runtime_element(index, text) != Some("dim-thread") {
-            continue;
-        }
-        if let Some(id) = extract_attr(text, "session") {
-            found.insert(id, text.len());
-        }
-    }
-    found
-}
-
-fn extract_attr(block: &str, name: &str) -> Option<String> {
-    let open_end = block.find('>')?;
-    let header = &block[..open_end];
-    let needle = format!(" {name}=\"");
-    let start = header.find(&needle)? + needle.len();
-    let end = header[start..].find('"')?;
-    Some(unescape_xml(&header[start..start + end]))
-}
-
-fn unescape_xml(value: &str) -> String {
-    value
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&gt;", ">")
-        .replace("&lt;", "<")
-        .replace("&amp;", "&")
 }
 
 enum BlockFit {

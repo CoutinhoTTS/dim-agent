@@ -84,7 +84,23 @@ impl UserInput {
     pub fn has_operator_content(&self) -> bool {
         self.content
             .iter()
-            .any(|block| !matches!(block, ContentBlock::Text { text } if text.is_empty()))
+            .enumerate()
+            .any(|(index, block)| match block {
+                ContentBlock::Text { text } => {
+                    !text.is_empty() && !crate::markup::runtime_context(index, text)
+                }
+                _ => true,
+            })
+    }
+
+    pub fn contains_runtime_thread_block(&self) -> bool {
+        self.content.iter().enumerate().any(|(index, block)| {
+            matches!(
+                block,
+                ContentBlock::Text { text }
+                    if crate::markup::runtime_element(index, text) == Some("dim-thread")
+            )
+        })
     }
 }
 

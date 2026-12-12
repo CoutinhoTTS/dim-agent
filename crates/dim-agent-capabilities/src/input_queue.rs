@@ -17,7 +17,7 @@ use rutis::{Ctx, Error};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -341,7 +341,7 @@ impl Drop for WithdrawalWaiter<'_> {
 #[rutis::service]
 impl InputQueue {
     pub async fn withdraw(&self, command: InputWithdrawData) -> Result<WithdrawalOutcome> {
-        self.withdraw_outcome(command).await
+        self.withdraw_outcome(command, false).await
     }
 
     pub async fn update(&self, request: InputUpdateRequest) -> Result<InputUpdateOutcome> {
@@ -448,6 +448,7 @@ impl InputQueue {
         mode: InputMode,
         user: &mut Option<UserInput>,
         references: &mut Vec<InputReference>,
+        resolve_references: bool,
     ) -> Result<Vec<SubmitWarning>> {
         let check = SubmitCheckRequest {
             entry,
@@ -458,7 +459,7 @@ impl InputQueue {
         };
         let answer = self
             .checks
-            .check(check, cancelled_on(&self.lifecycle))
+            .check_with_references(check, resolve_references, cancelled_on(&self.lifecycle))
             .await
             .map_err(|error| match error {
                 SubmitCheckError::Blocked { message } => AgentError::InputBlocked(message),
@@ -473,6 +474,11 @@ impl InputQueue {
     async fn update_outcome(&self, request: InputUpdateRequest) -> Result<InputUpdateOutcome> {
         if request.input_id.is_empty() {
             return Err(AgentError::InvalidInput("inputId must not be empty".into()));
+        }
+        if request.user.contains_runtime_thread_block() {
+            return Err(AgentError::InvalidInput(
+                "client input must not supply runtime <dim-thread> blocks".into(),
+            ));
         }
         if !request.user.has_operator_content() {
             return Err(AgentError::InvalidInput(
@@ -528,6 +534,7 @@ impl InputQueue {
                 InputMode::Queue,
                 &mut updated_user,
                 &mut updated_references,
+                true,
             )
             .await?;
 
@@ -647,9 +654,23 @@ impl InputQueue {
         })
     }
 
-    async fn withdraw_outcome(&self, mut request: InputWithdrawData) -> Result<WithdrawalOutcome> {
+    async fn withdraw_outcome(
+        &self,
+        mut request: InputWithdrawData,
+        trusted_promotion: bool,
+    ) -> Result<WithdrawalOutcome> {
         let mut warnings = Vec::new();
         if let Some(steer) = request.steer.as_mut() {
+            if !trusted_promotion
+                && steer
+                    .user
+                    .as_ref()
+                    .is_some_and(UserInput::contains_runtime_thread_block)
+            {
+                return Err(AgentError::InvalidInput(
+                    "client input must not supply runtime <dim-thread> blocks".into(),
+                ));
+            }
             steer
                 .validate()
                 .map_err(|reason| AgentError::InvalidInput(reason.into()))?;
@@ -659,6 +680,7 @@ impl InputQueue {
                     InputMode::Steer,
                     &mut steer.user,
                     &mut steer.references,
+                    !trusted_promotion,
                 )
                 .await?;
         }
@@ -778,14 +800,15 @@ impl DynPlugin for InputQueuePlugin {
                 state: Mutex::new(QueueState::default()),
                 observable: Arc::new(StateCell::new(InputSnapshot::default())),
                 pending_snapshot: Mutex::new(None),
-                checks,
-                timeline,
+                checks: checks.clone(),
+                timeline: timeline.clone(),
                 dispatcher: dispatcher.clone(),
                 answers: Mutex::new(HashMap::new()),
                 answered: tokio::sync::Notify::new(),
                 update_gate: tokio::sync::Mutex::new(()),
                 lifecycle: ctx.cancellation_token(),
             });
+            checks.register_branch_queue(ctx, timeline.branch_id(), &queue)?;
             let owner = queue.clone();
             let read = queue.clone();
             let context = ctx.clone();
@@ -858,12 +881,11 @@ pub struct SubmitCheckRequest {
     pub references: Vec<InputReference>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct CodedSubmitWarning {
-    pub message: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub code: Option<ThreadRefWarningCode>,
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ResolvedReferences {
+    pub blocks: Vec<String>,
+    pub warnings: Vec<SubmitWarning>,
+    pub references: Vec<InputReference>,
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -873,10 +895,6 @@ pub enum SubmitCheckReply {
     Proceed {
         blocks: Vec<String>,
         warnings: Vec<String>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        coded_warnings: Vec<CodedSubmitWarning>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        references: Option<Vec<InputReference>>,
     },
     Block {
         message: String,
@@ -960,9 +978,32 @@ type CheckCallback = Arc<
         + Sync,
 >;
 
+type ReferenceResolver = Arc<
+    dyn Fn(
+            SubmitCheckRequest,
+            CheckCancelled,
+        ) -> BoxFuture<'static, std::result::Result<ResolvedReferences, HostError>>
+        + Send
+        + Sync,
+>;
+
+#[derive(Default)]
+struct ReferenceResolverSlot {
+    next_id: u64,
+    active: Option<(u64, String, ReferenceResolver)>,
+}
+
+#[derive(Default)]
+struct BranchQueues {
+    next_id: u64,
+    entries: HashMap<String, (u64, Weak<InputQueue>)>,
+}
+
 #[derive(Clone, Default)]
 pub struct SubmitChecks {
     checks: Arc<Registrations<CheckCallback>>,
+    reference_resolver: Arc<Mutex<ReferenceResolverSlot>>,
+    branch_queues: Arc<Mutex<BranchQueues>>,
     closed: CancellationToken,
 }
 
@@ -970,8 +1011,59 @@ impl SubmitChecks {
     fn with_closing(closed: CancellationToken) -> Self {
         Self {
             checks: Arc::default(),
+            reference_resolver: Arc::default(),
+            branch_queues: Arc::default(),
             closed,
         }
+    }
+
+    fn register_branch_queue(
+        &self,
+        ctx: &Ctx,
+        branch_id: String,
+        queue: &Arc<InputQueue>,
+    ) -> rutis::Result<()> {
+        let id = {
+            let mut queues = self.branch_queues.lock().unwrap();
+            queues.next_id += 1;
+            let id = queues.next_id;
+            queues
+                .entries
+                .insert(branch_id.clone(), (id, Arc::downgrade(queue)));
+            id
+        };
+        let table = Arc::downgrade(&self.branch_queues);
+        let key = branch_id.clone();
+        let registered = ctx.effect(move || async move {
+            if let Some(table) = table.upgrade() {
+                let mut queues = table.lock().unwrap();
+                if queues.entries.get(&key).is_some_and(|(at, _)| *at == id) {
+                    queues.entries.remove(&key);
+                }
+            }
+            Ok(())
+        });
+        if let Err(error) = registered {
+            let mut queues = self.branch_queues.lock().unwrap();
+            if queues
+                .entries
+                .get(&branch_id)
+                .is_some_and(|(at, _)| *at == id)
+            {
+                queues.entries.remove(&branch_id);
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn branch_queue(&self, branch_id: &str) -> Option<Arc<InputQueue>> {
+        self.branch_queues
+            .lock()
+            .unwrap()
+            .entries
+            .get(branch_id)
+            .and_then(|(_, queue)| queue.upgrade())
     }
 }
 
@@ -1012,9 +1104,79 @@ impl SubmitChecks {
             })
     }
 
+    #[rutis::service(skip)]
+    pub fn register_reference_resolver(
+        &self,
+        ctx: &Ctx,
+        name: String,
+        resolver: impl Fn(
+            SubmitCheckRequest,
+            CheckCancelled,
+        )
+            -> BoxFuture<'static, std::result::Result<ResolvedReferences, HostError>>
+        + Send
+        + Sync
+        + 'static,
+    ) -> std::result::Result<(), SubmitCheckRegistrationError> {
+        if self.closed.is_cancelled() {
+            return Err(SubmitCheckRegistrationError::Closed {
+                message: "submit checks are closed".into(),
+            });
+        }
+        if name.is_empty() {
+            return Err(SubmitCheckRegistrationError::Invalid {
+                message: "reference resolver name must not be empty".into(),
+            });
+        }
+        let id = {
+            let mut slot = self.reference_resolver.lock().unwrap();
+            if let Some((_, existing, _)) = &slot.active {
+                return Err(SubmitCheckRegistrationError::Duplicate {
+                    name: existing.clone(),
+                });
+            }
+            slot.next_id += 1;
+            let id = slot.next_id;
+            slot.active = Some((id, name, Arc::new(resolver)));
+            id
+        };
+        let slot = Arc::downgrade(&self.reference_resolver);
+        let registered = ctx.effect(move || async move {
+            if let Some(slot) = slot.upgrade() {
+                let mut guard = slot.lock().unwrap();
+                if guard.active.as_ref().is_some_and(|(at, _, _)| *at == id) {
+                    guard.active = None;
+                }
+            }
+            Ok(())
+        });
+        match registered {
+            Ok(_) => Ok(()),
+            Err(error) => {
+                let mut guard = self.reference_resolver.lock().unwrap();
+                if guard.active.as_ref().is_some_and(|(at, _, _)| *at == id) {
+                    guard.active = None;
+                }
+                Err(SubmitCheckRegistrationError::Closed {
+                    message: error.to_string(),
+                })
+            }
+        }
+    }
+
     pub async fn check(
         &self,
         request: SubmitCheckRequest,
+        cancelled: CancelledFn,
+    ) -> std::result::Result<SubmitCheckAnswer, SubmitCheckError> {
+        self.check_with_references(request, true, cancelled).await
+    }
+
+    #[rutis::service(skip)]
+    pub async fn check_with_references(
+        &self,
+        request: SubmitCheckRequest,
+        resolve_references: bool,
         cancelled: CancelledFn,
     ) -> std::result::Result<SubmitCheckAnswer, SubmitCheckError> {
         if self.closed.is_cancelled() {
@@ -1036,8 +1198,6 @@ impl SubmitChecks {
         let run = async {
             let mut blocks = Vec::new();
             let mut warnings = Vec::new();
-            let mut references = request.references.clone();
-            let mut references_resolved = false;
             for registration in self.checks.all() {
                 if self.closed.is_cancelled() {
                     return Err(SubmitCheckError::Closed {
@@ -1058,14 +1218,14 @@ impl SubmitChecks {
                     Ok(SubmitCheckReply::Proceed {
                         blocks: added,
                         warnings: raised,
-                        coded_warnings,
-                        references: resolved,
                     }) => {
                         for block in added {
-                            if !markup::runtime_context(1, &block) {
+                            if !markup::runtime_context(1, &block)
+                                || markup::runtime_element(1, &block) == Some("dim-thread")
+                            {
                                 tracing::warn!(
                                     check = %registration.name,
-                                    "submit check context dropped: it is not a runtime marker element"
+                                    "submit check context dropped: it is not an allowed runtime marker element"
                                 );
                                 continue;
                             }
@@ -1076,15 +1236,6 @@ impl SubmitChecks {
                             message,
                             code: None,
                         }));
-                        warnings.extend(coded_warnings.into_iter().map(|warning| SubmitWarning {
-                            check: registration.name.clone(),
-                            message: warning.message,
-                            code: warning.code,
-                        }));
-                        if let Some(resolved) = resolved {
-                            references = resolved;
-                            references_resolved = true;
-                        }
                     }
                     Ok(SubmitCheckReply::Block { message }) => {
                         if self.closed.is_cancelled() {
@@ -1122,18 +1273,70 @@ impl SubmitChecks {
                     message: "submit checks were interrupted".into(),
                 });
             }
-            if !request.references.is_empty()
-                && request.entry != SubmitEntry::Branch
-                && !references_resolved
-            {
-                return Err(SubmitCheckError::Blocked {
-                    message: "Thread references are unavailable on this server".into(),
+            let references = if request.entry == SubmitEntry::Branch {
+                Vec::new()
+            } else if resolve_references && !request.references.is_empty() {
+                let resolver = self
+                    .reference_resolver
+                    .lock()
+                    .unwrap()
+                    .active
+                    .as_ref()
+                    .map(|(_, name, resolver)| (name.clone(), resolver.clone()));
+                let Some((resolver_name, resolver)) = resolver else {
+                    return Err(SubmitCheckError::Blocked {
+                        message: "Thread references are unavailable on this server".into(),
+                    });
+                };
+                match resolver(request.clone(), CheckCancelled::new(cancel.child_token())).await {
+                    Ok(resolved) => {
+                        for block in resolved.blocks {
+                            if !markup::runtime_context(1, &block) {
+                                tracing::warn!(
+                                    check = %resolver_name,
+                                    "reference resolver context dropped: it is not a runtime marker element"
+                                );
+                                continue;
+                            }
+                            blocks.push(block);
+                        }
+                        warnings.extend(resolved.warnings);
+                        resolved.references
+                    }
+                    Err(_) if self.closed.is_cancelled() => {
+                        return Err(SubmitCheckError::Closed {
+                            message: "submit checks are closed".into(),
+                        });
+                    }
+                    Err(_) if cancel.is_cancelled() => {
+                        return Err(SubmitCheckError::Interrupted {
+                            message: "submit checks were interrupted".into(),
+                        });
+                    }
+                    Err(error) => {
+                        return Err(SubmitCheckError::Blocked {
+                            message: error.to_string(),
+                        });
+                    }
+                }
+            } else if resolve_references {
+                Vec::new()
+            } else {
+                request.references.clone()
+            };
+            if self.closed.is_cancelled() {
+                return Err(SubmitCheckError::Closed {
+                    message: "submit checks are closed".into(),
+                });
+            }
+            if cancel.is_cancelled() {
+                return Err(SubmitCheckError::Interrupted {
+                    message: "submit checks were interrupted".into(),
                 });
             }
             let mut user = request.user;
             match request.entry {
                 SubmitEntry::Branch => {
-                    references.clear();
                     if !blocks.is_empty() {
                         tracing::warn!(
                             contexts = blocks.len(),
@@ -1241,7 +1444,7 @@ impl DynPlugin for InputMethodsPlugin {
             let methods = ctx.require_at(&self.methods)?;
             let files = self.files.as_ref().and_then(|key| ctx.get_at(key));
             let checks = Arc::new(SubmitChecks::with_closing(ctx.cancellation_token()));
-            ctx.provide_at(self.checks.clone(), checks)?;
+            ctx.provide_at(self.checks.clone(), checks.clone())?;
             SessionMethods::register_handler(
                 &methods,
                 ctx,
@@ -1264,12 +1467,18 @@ impl DynPlugin for InputMethodsPlugin {
                     let tree = tree.clone();
                     let scope = scope.clone();
                     let files = files.clone();
+                    let checks = checks.clone();
                     Box::pin(async move {
                         if method == "session.input.pending" {
                             return pending::read(&tree, value, thread_ref, &cancel).await;
                         }
                         if method == "session.input.update" {
                             let p: UpdateParams = params(value)?;
+                            if p.user.contains_runtime_thread_block() {
+                                return Err(RpcError::invalid(
+                                    "client input must not supply runtime <dim-thread> blocks",
+                                ));
+                            }
                             SessionFiles::validate_uploads(
                                 files.as_deref(),
                                 &scope.session_id(),
@@ -1319,7 +1528,10 @@ impl DynPlugin for InputMethodsPlugin {
                         if !p.references.is_empty() && p.steer.is_none() {
                             return Err(RpcError::invalid("references require explicit steer"));
                         }
-                        let (user, web_search, references) = match (p.steer, p.steer_sequence) {
+                        let (user, web_search, references, trusted_promotion) = match (
+                            p.steer,
+                            p.steer_sequence,
+                        ) {
                             (Some(_), Some(_)) => {
                                 return Err(RpcError::invalid(
                                     "steer and steerSequence are mutually exclusive",
@@ -1333,24 +1545,23 @@ impl DynPlugin for InputMethodsPlugin {
                                         &tree, &p.branch_id, &p.input_id, sequence,
                                     ) => result?,
                                 };
-                                (original.user, original.web_search, original.references)
+                                (
+                                    original.user,
+                                    original.web_search,
+                                    original.references,
+                                    true,
+                                )
                             }
                             (user, None) => {
-                                if let Some(user) = &user
-                                    && user.content.iter().enumerate().any(|(index, block)| {
-                                        matches!(
-                                            block,
-                                            ContentBlock::Text { text }
-                                                if markup::runtime_element(index, text)
-                                                    == Some("dim-thread")
-                                        )
-                                    })
+                                if user
+                                    .as_ref()
+                                    .is_some_and(UserInput::contains_runtime_thread_block)
                                 {
                                     return Err(RpcError::invalid(
-                                        "client steer input must not supply runtime <dim-thread> blocks",
+                                        "client input must not supply runtime <dim-thread> blocks",
                                     ));
                                 }
-                                (user, None, p.references)
+                                (user, None, p.references, false)
                             }
                         };
                         if let Some(user) = &user {
@@ -1369,28 +1580,44 @@ impl DynPlugin for InputMethodsPlugin {
                             references,
                             ..Default::default()
                         });
-                        let withdrawal = scope.line_call(LineCall::new(
-                            p.branch_id.clone(),
-                            "inputQueue",
-                            "withdraw",
-                            vec![
-                                serde_json::to_value(InputWithdrawData {
-                                    input_id: p.input_id,
-                                    reason: p.reason,
-                                    steer,
-                                })
-                                .expect("a withdrawal is data"),
-                            ],
-                        ));
-                        let outcome: WithdrawalOutcome = serde_json::from_value(
+                        let withdraw_data = InputWithdrawData {
+                            input_id: p.input_id,
+                            reason: p.reason,
+                            steer,
+                        };
+                        let outcome: WithdrawalOutcome = if trusted_promotion {
+                            let queue = checks.branch_queue(&p.branch_id).ok_or_else(|| {
+                                RpcError::from(AgentError::UnknownBranch(p.branch_id.clone()))
+                            })?;
                             tokio::select! {
                                 biased;
                                 _ = cancel.cancelled() => return Err(RpcError::interrupted()),
-                                reply = withdrawal => reply?,
+                                reply = queue.withdraw_outcome(withdraw_data, true) => {
+                                    reply.map_err(RpcError::from)?
+                                }
                             }
-                            .unwrap_or_default(),
-                        )
-                        .map_err(|error| RpcError::app(-32603, "withdrawal", error.to_string()))?;
+                        } else {
+                            let withdrawal = scope.line_call(LineCall::new(
+                                p.branch_id.clone(),
+                                "inputQueue",
+                                "withdraw",
+                                vec![
+                                    serde_json::to_value(withdraw_data)
+                                        .expect("a withdrawal is data"),
+                                ],
+                            ));
+                            serde_json::from_value(
+                                tokio::select! {
+                                    biased;
+                                    _ = cancel.cancelled() => return Err(RpcError::interrupted()),
+                                    reply = withdrawal => reply?,
+                                }
+                                .unwrap_or_default(),
+                            )
+                            .map_err(|error| {
+                                RpcError::app(-32603, "withdrawal", error.to_string())
+                            })?
+                        };
                         let replacement = outcome.replacement;
                         let mut result = match outcome.withdrawal {
                             Withdrawal::Deleted { sequence } => {
@@ -1532,15 +1759,10 @@ mod tests {
                     Answer::Proceed(blocks) => Ok(SubmitCheckReply::Proceed {
                         blocks,
                         warnings: Vec::new(),
-                        coded_warnings: Vec::new(),
-                        references: None,
                     }),
-                    Answer::ProceedWith { blocks, warnings } => Ok(SubmitCheckReply::Proceed {
-                        blocks,
-                        warnings,
-                        coded_warnings: Vec::new(),
-                        references: None,
-                    }),
+                    Answer::ProceedWith { blocks, warnings } => {
+                        Ok(SubmitCheckReply::Proceed { blocks, warnings })
+                    }
                     Answer::Block(message) => Ok(SubmitCheckReply::Block { message }),
                     Answer::Fail => Err(HostError::failed("the check failed")),
                     Answer::Gate { entered, cancelled } => {
@@ -1977,6 +2199,87 @@ mod tests {
             ["alpha"],
             "the withdrawn check still ran"
         );
+        root.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reference_resolver_has_a_single_owner_and_fails_closed() {
+        struct ResolverPart {
+            checks: Arc<SubmitChecks>,
+            name: &'static str,
+            fail: bool,
+            err: Arc<Mutex<Option<SubmitCheckRegistrationError>>>,
+        }
+        impl Plugin for ResolverPart {
+            type Deps = ();
+            fn name(&self) -> &str {
+                self.name
+            }
+            async fn apply(&self, ctx: &Ctx, (): Self::Deps) -> rutis::Result {
+                let fail = self.fail;
+                let res =
+                    self.checks
+                        .register_reference_resolver(ctx, self.name.into(), move |_, _| {
+                            Box::pin(async move {
+                                if fail {
+                                    Err(HostError::failed("resolver unavailable"))
+                                } else {
+                                    Ok(ResolvedReferences::default())
+                                }
+                            })
+                        });
+                *self.err.lock().unwrap() = res.err();
+                Ok(())
+            }
+        }
+        let root = Ctx::root().unwrap();
+        let checks = Arc::new(SubmitChecks::default());
+        let first_err = Arc::new(Mutex::new(None));
+        let second_err = Arc::new(Mutex::new(None));
+        let first = root.plugin(ResolverPart {
+            checks: checks.clone(),
+            name: "threads",
+            fail: true,
+            err: first_err.clone(),
+        });
+        (&first).await.unwrap();
+        assert_eq!(*first_err.lock().unwrap(), None);
+
+        let second = root.plugin(ResolverPart {
+            checks: checks.clone(),
+            name: "other",
+            fail: false,
+            err: second_err.clone(),
+        });
+        (&second).await.unwrap();
+        assert_eq!(
+            *second_err.lock().unwrap(),
+            Some(SubmitCheckRegistrationError::Duplicate {
+                name: "threads".into()
+            })
+        );
+        second.shutdown().await.unwrap();
+
+        let mut req = request(operator("hi"));
+        req.references = vec![InputReference::Session {
+            session_id: "t1".into(),
+        }];
+        assert_eq!(
+            checks
+                .check(req.clone(), cancelled_on(&CancellationToken::new()))
+                .await,
+            Err(SubmitCheckError::Blocked {
+                message: "resolver unavailable".into()
+            })
+        );
+
+        first.shutdown().await.unwrap();
+        assert!(matches!(
+            checks
+                .check(req, cancelled_on(&CancellationToken::new()))
+                .await,
+            Err(SubmitCheckError::Blocked { .. })
+        ));
         root.shutdown().await.unwrap();
     }
 }
