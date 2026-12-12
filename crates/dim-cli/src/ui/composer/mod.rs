@@ -209,6 +209,45 @@ impl Composer {
         self.renumber();
     }
 
+    pub(super) fn with_saved_draft<R>(
+        &mut self,
+        draft: &mut Option<SavedDraft>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let area = std::mem::replace(&mut self.area, TextArea::new());
+        let state = std::mem::take(&mut self.state);
+        let tokens = std::mem::take(&mut self.tokens);
+        let shell = self.shell.take();
+        let skill_draft = std::mem::take(&mut self.skill_draft);
+        let history_index = self.history_index.take();
+        let saved_draft = std::mem::take(&mut self.saved_draft);
+        let saved_shell = self.saved_shell.take();
+        let palette = std::mem::take(&mut self.palette);
+        let skill_query_start = self.skill_query_start.take();
+        let palette_return = self.palette_return.take();
+        let picker = std::mem::take(&mut self.picker);
+
+        if let Some(target) = draft.take() {
+            self.put_draft(target);
+        }
+        let result = f(self);
+        *draft = self.take_draft();
+
+        self.area = area;
+        self.state = state;
+        self.tokens = tokens;
+        self.shell = shell;
+        self.skill_draft = skill_draft;
+        self.history_index = history_index;
+        self.saved_draft = saved_draft;
+        self.saved_shell = saved_shell;
+        self.palette = palette;
+        self.skill_query_start = skill_query_start;
+        self.palette_return = palette_return;
+        self.picker = picker;
+        result
+    }
+
     pub fn set_draft(&mut self, text: &str) {
         self.clear();
         self.area.set_text(text);

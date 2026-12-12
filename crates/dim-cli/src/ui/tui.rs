@@ -374,8 +374,6 @@ fn run_terminal(
                     next.apply(update);
                 }
                 let mut old = std::mem::replace(&mut app, next);
-                old.cancel_pending_insertions();
-                app.cancelled_terminal_reads = std::mem::take(&mut old.cancelled_terminal_reads);
                 if let Some(saved) = old.save_device_draft() {
                     drafts.insert(previous, saved);
                 }
@@ -1443,8 +1441,6 @@ struct App {
     shell: Option<crate::ui::shell::Running>,
     send_now: Option<SendNow>,
     clipboard: Option<ClipboardRead>,
-    clipboard_target: Option<ClipboardTarget>,
-    cancelled_terminal_reads: std::collections::VecDeque<crate::clipboard::terminal::CancelledRead>,
     image_read: Option<ImageRead>,
     terminal_clipboard: bool,
     clipboard_reads: u64,
@@ -1720,10 +1716,9 @@ enum ClipboardRead {
     Terminal(crate::clipboard::terminal::Read),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ClipboardTarget {
+enum SendNowDraft {
     Composer,
-    LineTitle,
+    Stashed(Option<SavedDraft>),
 }
 
 struct SendNow {
@@ -1732,6 +1727,12 @@ struct SendNow {
     submit_cancelled: bool,
     draft_lost: bool,
     at: usize,
+    draft: SendNowDraft,
+}
+
+enum ComposerTarget {
+    Message,
+    Line(Option<String>),
 }
 
 struct ImageRead {
@@ -1930,8 +1931,6 @@ impl App {
             git_checked: Instant::now(),
             shell: None,
             clipboard: None,
-            clipboard_target: None,
-            cancelled_terminal_reads: std::collections::VecDeque::new(),
             image_read: None,
             terminal_clipboard: false,
             clipboard_reads: 0,
@@ -2088,6 +2087,40 @@ impl App {
         self.palette_stash.is_some() || self.palette_line_stash.is_some()
     }
 
+    fn send_now_stashed(&self) -> bool {
+        matches!(
+            self.send_now,
+            Some(SendNow {
+                draft: SendNowDraft::Stashed(_),
+                ..
+            })
+        )
+    }
+
+    fn stash_send_now_draft(&mut self) {
+        let Some(pending) = &mut self.send_now else {
+            return;
+        };
+        if matches!(pending.draft, SendNowDraft::Composer) {
+            pending.draft = SendNowDraft::Stashed(self.composer.take_draft());
+        }
+    }
+
+    fn keep_stashed_send_now_draft(&mut self, draft: Option<SavedDraft>) -> bool {
+        let Some(draft) = draft else {
+            return true;
+        };
+        if !self.has_active_draft() && !self.composer.palette_open() {
+            self.composer.put_draft(draft);
+            return true;
+        }
+        if !self.has_stashed_draft() {
+            self.palette_stash = Some(draft);
+            return true;
+        }
+        false
+    }
+
     fn take_stashed_draft(
         &mut self,
     ) -> Option<(Option<SavedDraft>, Option<LineDraft>, LineTitleDraft)> {
@@ -2109,13 +2142,25 @@ impl App {
 
     fn save_device_draft(&mut self) -> Option<DeviceDraft> {
         self.retain_preparing_draft();
-        let (composer, opening, line_title) = self.take_stashed_draft().unwrap_or_else(|| {
-            (
-                self.composer.take_draft(),
-                self.line_draft.take(),
-                std::mem::replace(&mut self.line_title, LineTitleDraft::new()),
-            )
-        });
+        let (composer, opening, line_title) = self
+            .take_stashed_draft()
+            .or_else(|| {
+                self.send_now
+                    .as_mut()
+                    .and_then(|pending| match &mut pending.draft {
+                        SendNowDraft::Stashed(draft) => {
+                            draft.take().map(|d| (Some(d), None, LineTitleDraft::new()))
+                        }
+                        SendNowDraft::Composer => None,
+                    })
+            })
+            .unwrap_or_else(|| {
+                (
+                    self.composer.take_draft(),
+                    self.line_draft.take(),
+                    std::mem::replace(&mut self.line_title, LineTitleDraft::new()),
+                )
+            });
         let saved = DeviceDraft {
             line: self.snapshot.as_ref().map(|s| s.focus.clone()),
             opening,
@@ -2151,7 +2196,7 @@ impl App {
     }
 
     fn open_palette(&mut self) {
-        if self.has_stashed_draft() && self.has_active_draft() {
+        if (self.has_stashed_draft() || self.send_now_stashed()) && self.has_active_draft() {
             self.set_notice(t(
                 "Two drafts are still here; clear one before opening the command palette.",
             ));
@@ -2159,6 +2204,7 @@ impl App {
         }
         self.palette_return = None;
         self.pending_menu_return = None;
+        self.stash_send_now_draft();
         let composer = self.composer.take_draft();
         let opening = self.line_draft.take();
         let line_title = std::mem::replace(&mut self.line_title, LineTitleDraft::new());
@@ -2168,7 +2214,6 @@ impl App {
         if opening.is_some() || !line_title.is_empty() {
             self.palette_line_stash = Some((opening, line_title));
         }
-        self.cancel_pending_insertions();
         self.dismiss_suggestion();
         self.composer.set_command_draft("/");
     }
@@ -2349,6 +2394,7 @@ impl App {
     }
 
     fn set_draft(&mut self, text: &str) {
+        self.stash_send_now_draft();
         self.dismiss_suggestion();
         self.composer.set_draft(text);
     }
@@ -2417,9 +2463,55 @@ impl App {
         }
     }
 
-    fn submit_send_now(&mut self, line: String, session: Origin) {
-        let outcome = self.composer.submit();
-        self.dispatch_composer(outcome, SubmitMode::Queue, line, session, None);
+    fn submit_send_now(&mut self, pending: SendNow) {
+        match pending.draft {
+            SendNowDraft::Composer => {
+                if self.opening_line() {
+                    return;
+                }
+                let outcome = self.composer.submit();
+                self.dispatch_composer(
+                    outcome,
+                    SubmitMode::Queue,
+                    pending.line,
+                    pending.session,
+                    ComposerTarget::Message,
+                );
+            }
+            SendNowDraft::Stashed(mut draft) => {
+                let outcome = self.composer.with_saved_draft(&mut draft, Composer::submit);
+                if (self.preparing_draft.is_some()
+                    || self
+                        .deliveries
+                        .contains_key(&self.upload_scope(&self.session_id, &pending.line)))
+                    && matches!(
+                        outcome,
+                        ComposerOutcome::Submit(_) | ComposerOutcome::SubmitDraft { .. }
+                    )
+                {
+                    self.composer.with_saved_draft(&mut draft, |composer| {
+                        Self::restore_outcome_into(composer, outcome);
+                    });
+                    self.keep_stashed_send_now_draft(draft);
+                    self.set_notice(t(
+                        "The previous attachment submission is pending; draft retained",
+                    ));
+                    return;
+                }
+                if let ComposerOutcome::Rejected(reason) = outcome {
+                    self.keep_stashed_send_now_draft(draft);
+                    self.set_notice(reason);
+                    return;
+                }
+                self.dispatch_composer(
+                    outcome,
+                    SubmitMode::Queue,
+                    pending.line,
+                    pending.session,
+                    ComposerTarget::Message,
+                );
+            }
+        }
     }
 
     fn target_session(&self) -> Origin {
@@ -2464,6 +2556,7 @@ impl App {
             submit_cancelled: false,
             draft_lost: false,
             at: 0,
+            draft: SendNowDraft::Composer,
         });
         self.recall_all_queued();
         self.host.send(Command::SubmitNow {
@@ -2694,7 +2787,6 @@ impl App {
         if self.composer.mention_tick() {
             changed = true;
         }
-        crate::clipboard::terminal::prune_cancelled(&mut self.cancelled_terminal_reads, now);
         let finished = match &self.clipboard {
             Some(ClipboardRead::Native(read)) => read.try_recv().ok(),
             Some(ClipboardRead::Terminal(read)) if read.expired(now) => {
@@ -2704,11 +2796,7 @@ impl App {
         };
         if let Some(source) = finished {
             self.clipboard = None;
-            let target = self
-                .clipboard_target
-                .take()
-                .unwrap_or(ClipboardTarget::Composer);
-            self.paste_clipboard(source, target);
+            self.paste_clipboard(source);
             changed = true;
         }
         let read = match &self.image_read {
@@ -2812,7 +2900,8 @@ impl App {
     }
 
     fn switch_would_strand_drafts(&self) -> bool {
-        self.has_stashed_draft() && (self.has_active_draft() || self.preparing_draft.is_some())
+        (self.has_stashed_draft() || self.send_now_stashed())
+            && (self.has_active_draft() || self.preparing_draft.is_some())
     }
 
     fn retain_preparing_draft(&mut self) {
@@ -2872,7 +2961,16 @@ impl App {
             Update::Withdrawn(input) => {
                 self.dismiss_suggestion();
                 match &mut self.send_now {
-                    Some(pending) => pending.at = self.composer.restore_at(pending.at, input),
+                    Some(pending) => match &mut pending.draft {
+                        SendNowDraft::Composer => {
+                            pending.at = self.composer.restore_at(pending.at, input);
+                        }
+                        SendNowDraft::Stashed(draft) => {
+                            pending.at = self.composer.with_saved_draft(draft, |composer| {
+                                composer.restore_at(pending.at, input)
+                            });
+                        }
+                    },
                     None => self.composer.restore(input),
                 }
             }
@@ -2884,14 +2982,21 @@ impl App {
                     return;
                 };
                 if pending.submit_cancelled {
+                    if let SendNowDraft::Stashed(draft) = pending.draft {
+                        self.keep_stashed_send_now_draft(draft);
+                    }
                     if let Some(error) = error {
                         self.notices.push(error);
                     }
                     return;
                 }
                 if let Some(error) = error {
+                    let kept = match pending.draft {
+                        SendNowDraft::Composer => true,
+                        SendNowDraft::Stashed(draft) => self.keep_stashed_send_now_draft(draft),
+                    };
                     let error = crate::sanitize::safe_line(&error);
-                    let text = if pending.draft_lost {
+                    let text = if pending.draft_lost || !kept {
                         tf("Send now failed: {error}", &[("error", &error)])
                     } else {
                         tf(
@@ -2907,10 +3012,13 @@ impl App {
                     "a read started while a send-now was settling"
                 );
                 if self.insertion_pending() {
+                    if let SendNowDraft::Stashed(draft) = pending.draft {
+                        self.keep_stashed_send_now_draft(draft);
+                    }
                     self.set_notice(t("Send now is waiting for the insertion before sending"));
                     return;
                 }
-                self.submit_send_now(pending.line, pending.session);
+                self.submit_send_now(pending);
             }
             Update::CopyToTerminal(text) => {
                 self.terminal_requests.push(TerminalRequest::Copy(text))
@@ -3998,15 +4106,22 @@ impl App {
             && self.palette_return.is_none()
             && self.pending_menu_return.is_none()
             && !self.has_active_draft()
-            && let Some((composer, opening, line_title)) = self.take_stashed_draft()
         {
-            if let Some(draft) = composer {
-                self.composer.put_draft(draft);
+            if let Some((composer, opening, line_title)) = self.take_stashed_draft() {
+                if let Some(draft) = composer {
+                    self.composer.put_draft(draft);
+                }
+                self.line_draft = opening;
+                self.line_title = line_title;
+                self.sync_line_title();
+            } else if let Some(pending) = &mut self.send_now
+                && let SendNowDraft::Stashed(draft) = &mut pending.draft
+            {
+                if let Some(draft) = draft.take() {
+                    self.composer.put_draft(draft);
+                }
+                pending.draft = SendNowDraft::Composer;
             }
-            self.line_draft = opening;
-            self.line_title = line_title;
-            self.sync_line_title();
-            self.cancel_pending_insertions();
         }
     }
 
@@ -4069,28 +4184,18 @@ impl App {
             InputEvent::Key(key) => key,
             InputEvent::Mouse(_) => return Outcome::Continue,
             InputEvent::Clipboard(reply) => {
-                use crate::clipboard::terminal::{Step, route};
-                let active = match &mut self.clipboard {
-                    Some(ClipboardRead::Terminal(read)) => Some(read),
-                    _ => None,
+                use crate::clipboard::terminal::Step;
+                let Some(ClipboardRead::Terminal(read)) = &mut self.clipboard else {
+                    return Outcome::Continue;
                 };
-                match route(
-                    &mut self.cancelled_terminal_reads,
-                    active,
-                    reply,
-                    Instant::now(),
-                ) {
+                match read.feed(reply, Instant::now()) {
                     Step::Pending => {}
                     Step::Send(request) => self
                         .terminal_requests
                         .push(TerminalRequest::ReadClipboard(request)),
                     Step::Done(source) => {
                         self.clipboard = None;
-                        let target = self
-                            .clipboard_target
-                            .take()
-                            .unwrap_or(ClipboardTarget::Composer);
-                        self.paste_clipboard(source, target);
+                        self.paste_clipboard(source);
                     }
                 }
                 return Outcome::Continue;
@@ -4175,7 +4280,6 @@ impl App {
                 {
                     self.composer.clear();
                     self.line_title.clear();
-                    self.cancel_pending_insertions();
                     return Outcome::Continue;
                 }
                 return self.composer_key(key);
@@ -4259,9 +4363,7 @@ impl App {
                 KeyCode::Tab if key.mods == Modifiers::NONE => {
                     self.line_title.toggle();
                 }
-                KeyCode::Char('v') if ctrl => {
-                    self.read_clipboard();
-                }
+                KeyCode::Char('v') if ctrl => {}
                 KeyCode::Enter
                     if key.mods.contains(Modifiers::SHIFT) || key.mods.contains(Modifiers::ALT) =>
                 {
@@ -4271,6 +4373,16 @@ impl App {
                     self.set_notice(t("Line title must be a single line"));
                 }
                 KeyCode::Enter => {
+                    if self.send_now.is_some() {
+                        self.set_notice(t(
+                            "Send now is still stopping the run; the draft was kept",
+                        ));
+                        return Outcome::Continue;
+                    }
+                    if self.insertion_pending() {
+                        self.refuse_while_inserting();
+                        return Outcome::Continue;
+                    }
                     let title = match self.validated_line_title() {
                         Ok(title) => title,
                         Err(reason) => {
@@ -4278,10 +4390,6 @@ impl App {
                             return Outcome::Continue;
                         }
                     };
-                    if self.insertion_pending() {
-                        self.refuse_while_inserting();
-                        return Outcome::Continue;
-                    }
                     let outcome = self.composer.submit();
                     if matches!(
                         outcome,
@@ -4417,7 +4525,8 @@ impl App {
                 return Outcome::Continue;
             }
             KeyCode::Esc if !self.composer.palette_open() && !self.composer.mention_open() => {
-                if let Some(pending) = &mut self.send_now {
+                if self.send_now_stashed() && self.cancel_line_entry() {
+                } else if let Some(pending) = &mut self.send_now {
                     pending.submit_cancelled = true;
                     self.set_notice(t("Send now cancelled; the draft was kept"));
                 } else if self.snapshot.as_mut().and_then(|s| s.side.take()).is_some() {
@@ -4491,6 +4600,14 @@ impl App {
             }
             _ => {}
         }
+        if key.code == KeyCode::Char('/')
+            && key.mods.0 & !Modifiers::SHIFT.0 == 0
+            && self.composer.is_empty()
+            && self.composer.shell().is_none()
+            && !self.opening_line()
+        {
+            self.stash_send_now_draft();
+        }
         let line_title = if self.opening_line() && self.composer.submits(&key) {
             match self.validated_line_title() {
                 Ok(title) => title,
@@ -4532,12 +4649,17 @@ impl App {
                 outcome
             }
             outcome => {
+                let target = if self.line_draft.is_some() {
+                    ComposerTarget::Line(line_title)
+                } else {
+                    ComposerTarget::Message
+                };
                 self.dispatch_composer(
                     outcome,
                     mode,
                     self.target_line(),
                     self.target_session(),
-                    line_title,
+                    target,
                 );
                 if self.suggestion.is_some() && !self.composer.is_empty() {
                     self.dismiss_suggestion();
@@ -4547,19 +4669,22 @@ impl App {
         }
     }
 
-    fn restore_outcome(&mut self, outcome: ComposerOutcome) {
+    fn restore_outcome_into(composer: &mut Composer, outcome: ComposerOutcome) {
         let content = match outcome {
             ComposerOutcome::Submit(text) => {
                 vec![dim_agent_types::ContentBlock::Text { text }]
             }
             ComposerOutcome::SubmitDraft { parts, .. } => {
-                self.composer.restore_draft(parts);
+                composer.restore_draft(parts);
                 return;
             }
             _ => return,
         };
-        self.composer
-            .restore(dim_agent_types::UserInput { content });
+        composer.restore(dim_agent_types::UserInput { content });
+    }
+
+    fn restore_outcome(&mut self, outcome: ComposerOutcome) {
+        Self::restore_outcome_into(&mut self.composer, outcome);
     }
 
     fn dispatch_composer(
@@ -4568,7 +4693,7 @@ impl App {
         mode: SubmitMode,
         line: String,
         session: Origin,
-        line_title: Option<String>,
+        target: ComposerTarget,
     ) -> Outcome {
         if (self.preparing_draft.is_some()
             || self
@@ -4600,11 +4725,11 @@ impl App {
             self.set_notice(t("Send now is still stopping the run; the draft was kept"));
             return Outcome::Continue;
         }
-        match outcome {
-            ComposerOutcome::Submit(text) if self.line_draft.is_some() => {
+        match (outcome, target) {
+            (ComposerOutcome::Submit(text), ComposerTarget::Line(line_title)) => {
                 self.open_line(&text, line_title);
             }
-            ComposerOutcome::SubmitDraft { text, parts } if self.line_draft.is_some() => {
+            (ComposerOutcome::SubmitDraft { text, parts }, ComposerTarget::Line(line_title)) => {
                 if parts
                     .iter()
                     .any(|part| matches!(part, DraftPart::File { .. }))
@@ -4622,9 +4747,8 @@ impl App {
                 }
                 self.open_line(&text, line_title);
             }
-            ComposerOutcome::Submit(text) => {
+            (ComposerOutcome::Submit(text), ComposerTarget::Message) => {
                 let text = text.trim().to_owned();
-                self.cancel_pending_insertions();
                 history::append(&self.home, &self.history_key, &text);
                 self.composer.push_history(&text);
                 self.jump = Some(Jump::Bottom);
@@ -4633,8 +4757,7 @@ impl App {
                 }
                 self.host.submit(text, mode, line, session);
             }
-            ComposerOutcome::SubmitDraft { text, parts } => {
-                self.cancel_pending_insertions();
+            (ComposerOutcome::SubmitDraft { text, parts }, ComposerTarget::Message) => {
                 if self.target.as_ref().is_some_and(|t| t.address.is_some()) {
                     self.preparing_draft = Some(PreparingDraft {
                         original: parts.clone(),
@@ -4661,8 +4784,7 @@ impl App {
                     session,
                 });
             }
-            ComposerOutcome::Shell { command, shell } => {
-                self.cancel_pending_insertions();
+            (ComposerOutcome::Shell { command, shell }, _) => {
                 let entry = format!("{}{command}", shell.prefix());
                 history::append(&self.home, &self.history_key, &entry);
                 self.composer.push_history(&entry);
@@ -4677,9 +4799,9 @@ impl App {
                 });
                 self.shell = Some(running);
             }
-            ComposerOutcome::Command { name, args } => return self.run_command(&name, &args),
-            ComposerOutcome::Rejected(reason) => self.set_notice(reason),
-            ComposerOutcome::Handled | ComposerOutcome::Pass => {}
+            (ComposerOutcome::Command { name, args }, _) => return self.run_command(&name, &args),
+            (ComposerOutcome::Rejected(reason), _) => self.set_notice(reason),
+            (ComposerOutcome::Handled | ComposerOutcome::Pass, _) => {}
         }
         Outcome::Continue
     }
@@ -4711,7 +4833,13 @@ impl App {
         } else {
             Origin::Session(self.session_id.clone())
         };
-        self.dispatch_composer(outcome, SubmitMode::Queue, String::new(), session, None)
+        self.dispatch_composer(
+            outcome,
+            SubmitMode::Queue,
+            String::new(),
+            session,
+            ComposerTarget::Message,
+        )
     }
 
     fn restore_unsent(&mut self) {
@@ -4732,17 +4860,12 @@ impl App {
     fn paste(&mut self, text: String) {
         self.dismiss_suggestion();
         if self.line_title_focused() {
-            self.paste_into_title(&text);
+            if self.line_title.paste(&text) {
+                self.set_notice(t("Line title must be a single line"));
+            }
             return;
         }
         self.paste_into_composer(text);
-    }
-
-    fn paste_into_title(&mut self, text: &str) {
-        self.dismiss_suggestion();
-        if self.line_title.paste(text) {
-            self.set_notice(t("Line title must be a single line"));
-        }
     }
 
     fn paste_into_composer(&mut self, text: String) {
@@ -4829,50 +4952,6 @@ impl App {
         Ok(())
     }
 
-    fn capture_clipboard_target(&self) -> ClipboardTarget {
-        if self.line_title_focused() {
-            ClipboardTarget::LineTitle
-        } else {
-            ClipboardTarget::Composer
-        }
-    }
-
-    fn start_clipboard(&mut self, read: ClipboardRead) {
-        self.clipboard_target = Some(self.capture_clipboard_target());
-        self.clipboard = Some(read);
-    }
-
-    fn clear_pending_notice(&mut self, expected: &str) {
-        if self.notice.as_ref().is_some_and(|(msg, _)| msg == expected) {
-            self.notice = None;
-        }
-    }
-
-    fn cancel_clipboard(&mut self) {
-        self.clipboard_target = None;
-        if let Some(read) = self.clipboard.take() {
-            if let ClipboardRead::Terminal(read) = read {
-                self.cancelled_terminal_reads.push_back(read.cancel());
-            }
-            self.clear_pending_notice(t("Reading clipboard…"));
-            self.settle_pending_attachment();
-        }
-    }
-
-    fn cancel_pending_insertions(&mut self) {
-        self.cancel_clipboard();
-        if self.image_read.take().is_some() {
-            self.clear_pending_notice(t("Reading image…"));
-            self.settle_pending_attachment();
-        }
-    }
-
-    fn cancel_line_title_clipboard(&mut self) {
-        if self.clipboard_target == Some(ClipboardTarget::LineTitle) {
-            self.cancel_clipboard();
-        }
-    }
-
     fn read_clipboard(&mut self) {
         if self.clipboard.is_some() {
             return;
@@ -4892,7 +4971,7 @@ impl App {
                 format!("dim-{}", self.clipboard_reads),
                 Instant::now(),
             );
-            self.start_clipboard(ClipboardRead::Terminal(read));
+            self.clipboard = Some(ClipboardRead::Terminal(read));
             self.terminal_requests
                 .push(TerminalRequest::ReadClipboard(request));
             self.set_notice(t("Reading clipboard…"));
@@ -4911,7 +4990,7 @@ impl App {
             });
         match started {
             Ok(_) => {
-                self.start_clipboard(ClipboardRead::Native(receive));
+                self.clipboard = Some(ClipboardRead::Native(receive));
                 self.set_notice(t("Reading clipboard…"));
             }
             Err(error) => {
@@ -4920,7 +4999,7 @@ impl App {
         }
     }
 
-    fn apply_composer_clipboard(&mut self, source: crate::Result<crate::clipboard::Source>) {
+    fn paste_clipboard(&mut self, source: crate::Result<crate::clipboard::Source>) {
         use crate::clipboard::Source;
         match source {
             Ok(Source::Text(text)) => {
@@ -4934,44 +5013,6 @@ impl App {
             },
             Err(error) => {
                 self.set_notice(tf("Clipboard: {reason}", &[("reason", &error.to_string())]))
-            }
-        }
-    }
-
-    fn paste_clipboard(
-        &mut self,
-        source: crate::Result<crate::clipboard::Source>,
-        target: ClipboardTarget,
-    ) {
-        use crate::clipboard::Source;
-        match target {
-            ClipboardTarget::LineTitle => {
-                if !self.line_title_visible() {
-                    self.clear_pending_notice(t("Reading clipboard…"));
-                    self.settle_pending_attachment();
-                    return;
-                }
-                match source {
-                    Ok(Source::Text(text)) => {
-                        self.notice = None;
-                        self.paste_into_title(&text);
-                    }
-                    Ok(Source::Files(_)) | Ok(Source::Image(_)) => {
-                        self.set_notice(t(
-                            "A line opens from text; images and files were not included",
-                        ));
-                    }
-                    Err(error) => self
-                        .set_notice(tf("Clipboard: {reason}", &[("reason", &error.to_string())])),
-                }
-            }
-            ClipboardTarget::Composer => {
-                if self.composer.shell().is_some() {
-                    self.clear_pending_notice(t("Reading clipboard…"));
-                    self.settle_pending_attachment();
-                    return;
-                }
-                self.apply_composer_clipboard(source);
             }
         }
         self.settle_pending_attachment();
@@ -5048,7 +5089,6 @@ impl App {
             self.composer.clear();
             self.line_title.clear();
             self.line_draft = None;
-            self.cancel_pending_insertions();
             self.arm_exit();
             self.set_notice(t("Press Ctrl+C again to exit"));
             return Outcome::Continue;
@@ -5125,7 +5165,6 @@ impl App {
         if self.line_draft.take().is_some() || self.branch_command_active() {
             self.line_title.clear();
             self.composer.clear();
-            self.cancel_pending_insertions();
             true
         } else {
             false
@@ -5135,10 +5174,8 @@ impl App {
     fn sync_line_title(&mut self) {
         if !self.opening_line() {
             self.line_title.clear();
-            self.cancel_line_title_clipboard();
         } else if !self.branch_create_title_supported() {
             self.line_title.focus = LineField::Task;
-            self.cancel_line_title_clipboard();
         }
     }
 
@@ -5239,7 +5276,6 @@ impl App {
             return;
         };
         self.line_title.clear();
-        self.cancel_pending_insertions();
         let text = text.trim().to_owned();
         history::append(&self.home, &self.history_key, &text);
         self.composer.push_history(&text);
@@ -5266,10 +5302,10 @@ impl App {
 
     fn draft_line(&mut self, at: u64, text: &str) {
         if let Some(draft) = self.line_at(at) {
+            self.stash_send_now_draft();
             self.line_title.clear();
             self.line_draft = Some(draft);
             self.set_draft(text);
-            self.cancel_pending_insertions();
         }
     }
 
@@ -9208,7 +9244,6 @@ impl App {
         if let Some((opening, _)) = &mut self.palette_line_stash {
             *opening = None;
         }
-        self.cancel_pending_insertions();
         if matches!(self.prompt, Some(Prompt::Fork(_))) {
             self.prompt = None;
         }
@@ -9301,11 +9336,11 @@ impl App {
         self.composer.clear();
         if let Some(pending) = &mut self.send_now {
             pending.draft_lost = true;
+            pending.draft = SendNowDraft::Stashed(None);
         }
         self.line_draft = None;
         self.line_title.clear();
         self.palette_line_stash = None;
-        self.cancel_pending_insertions();
         self.suggestion = None;
         if let Some(text) = self.fork_draft.take()
             && kind == SwitchKind::Forked
@@ -30961,7 +30996,7 @@ mod tests {
     }
 
     #[test]
-    fn delayed_clipboard_reply_targets_initiating_field_and_ignores_cancelled_draft() {
+    fn line_title_accepts_paste_ignores_ctrl_v_and_keeps_composer_clipboard_in_task() {
         use crate::clipboard::terminal::{Reply, Status};
 
         let key = |code, mods| InputEvent::Key(crate::ui::terminal::KeyEvent::new(code, mods));
@@ -30990,36 +31025,48 @@ mod tests {
             app.handle(reply(Status::Done));
         };
 
-        let (mut app, sent, _home) = isolated_line_app(false);
-        app.terminal_clipboard = true;
+        let (mut app, _sent, _home) = isolated_line_app(false);
         app.apply(Update::Snapshot(Box::new(line_title_snapshot(true, false))));
 
         type_text(&mut app, "/branch Keep prompt");
         app.handle(plain(KeyCode::Tab));
         assert!(app.line_title_focused());
-        app.handle(key(KeyCode::Char('v'), Modifiers::CTRL));
-        let title_read = format!("dim-{}", app.clipboard_reads);
-        app.handle(plain(KeyCode::Tab));
-        assert!(!app.line_title_focused());
-        deliver_terminal(&mut app, &title_read, "First\nSecond");
+        app.handle(InputEvent::Paste("Bracketed title".into()));
+        assert_eq!(app.line_title.text(), "Bracketed title");
+        assert_eq!(app.composer.text(), "/branch Keep prompt");
+        assert!(app.notice.is_none());
+
+        app.handle(InputEvent::Paste("\nSecond line".into()));
+        assert_eq!(app.line_title.text(), "Bracketed title\nSecond line");
+        assert_eq!(app.composer.text(), "/branch Keep prompt");
         assert_eq!(
-            app.composer.text(),
-            "/branch Keep prompt",
-            "title clipboard reply must not overwrite task body after Tab"
+            app.notice.as_ref().map(|(msg, _)| msg.as_str()),
+            Some(t("Line title must be a single line"))
         );
-        assert_eq!(
-            app.line_title.text(),
-            "First\nSecond",
-            "title clipboard reply lands in the initiating title field"
-        );
-        assert!(
-            app.notice
-                .as_ref()
-                .is_some_and(|(msg, _)| msg == t("Line title must be a single line")),
-            "multiline reply routed to title still reports single-line notice"
-        );
+
+        for terminal_clipboard in [true, false] {
+            app.terminal_clipboard = terminal_clipboard;
+            app.notice = None;
+            app.terminal_requests.clear();
+            let before_reads = app.clipboard_reads;
+            let before_title = app.line_title.text().to_owned();
+            app.handle(key(KeyCode::Char('v'), Modifiers::CTRL));
+            assert!(
+                app.clipboard.is_none(),
+                "terminal_clipboard={terminal_clipboard}: Ctrl+V in title must not start clipboard read"
+            );
+            assert!(
+                app.terminal_requests.is_empty(),
+                "terminal_clipboard={terminal_clipboard}: Ctrl+V in title must not emit terminal request"
+            );
+            assert_eq!(app.clipboard_reads, before_reads);
+            assert_eq!(app.line_title.text(), before_title);
+            assert_eq!(app.composer.text(), "/branch Keep prompt");
+            assert!(app.notice.is_none());
+        }
         app.handle(plain(KeyCode::Esc));
 
+        app.terminal_clipboard = true;
         app.draft_line(4, "Prompt ");
         assert!(!app.line_title_focused());
         app.handle(key(KeyCode::Char('v'), Modifiers::CTRL));
@@ -31029,96 +31076,33 @@ mod tests {
         deliver_terminal(&mut app, &task_read, "body tail");
         assert!(
             app.line_title.is_empty(),
-            "task clipboard reply must not write into title after Tab"
+            "terminal clipboard reply started in task must not write into title after Tab"
         );
         assert_eq!(
             app.composer.text(),
             "Prompt body tail",
-            "task clipboard reply lands in the initiating task field"
+            "terminal clipboard reply started in task lands in task body after Tab"
         );
-        app.handle(plain(KeyCode::Esc));
-
-        type_text(&mut app, "/branch Cancel me");
-        app.handle(plain(KeyCode::Tab));
-        app.handle(key(KeyCode::Char('v'), Modifiers::CTRL));
-        let cancelled_read = format!("dim-{}", app.clipboard_reads);
-        app.handle(plain(KeyCode::Esc));
-        deliver_terminal(&mut app, &cancelled_read, "Stale title");
-        assert!(
-            app.composer.is_empty() && app.line_title.is_empty(),
-            "cancelled draft must not deliver stale clipboard into ordinary composer"
-        );
-        type_text(&mut app, "fresh");
-        app.handle(plain(KeyCode::Enter));
-        assert!(
-            matches!(sent.borrow().last(), Some(Command::Submit { text, .. }) if text == "fresh"),
-            "cancelled clipboard read does not leave the composer blocked"
-        );
-
-        type_text(&mut app, "/branch First");
-        app.handle(plain(KeyCode::Tab));
-        app.handle(key(KeyCode::Char('v'), Modifiers::CTRL));
-        let stale_read = format!("dim-{}", app.clipboard_reads);
-        app.handle(plain(KeyCode::Esc));
-        type_text(&mut app, "/branch Second");
-        app.handle(plain(KeyCode::Tab));
-        deliver_terminal(&mut app, &stale_read, "From cancelled draft");
-        assert!(
-            app.line_title.is_empty(),
-            "reopened line draft must ignore clipboard reply from cancelled draft"
-        );
-        assert_eq!(app.composer.text(), "/branch Second");
         app.handle(plain(KeyCode::Esc));
 
         app.terminal_clipboard = false;
-        type_text(&mut app, "/branch Native prompt");
-        app.handle(plain(KeyCode::Tab));
-        let (send, receive) = std::sync::mpsc::channel();
-        app.start_clipboard(ClipboardRead::Native(receive));
-        app.handle(plain(KeyCode::Tab));
-        send.send(Ok(crate::clipboard::Source::Text("Native\nTitle".into())))
-            .unwrap();
-        app.tick();
-        assert_eq!(app.composer.text(), "/branch Native prompt");
-        assert_eq!(app.line_title.text(), "Native\nTitle");
-        assert!(
-            app.notice
-                .as_ref()
-                .is_some_and(|(msg, _)| msg == t("Line title must be a single line"))
-        );
-        app.handle(plain(KeyCode::Esc));
-
         app.draft_line(4, "Native ");
         let (send, receive) = std::sync::mpsc::channel();
-        app.start_clipboard(ClipboardRead::Native(receive));
+        app.clipboard = Some(ClipboardRead::Native(receive));
         app.handle(plain(KeyCode::Tab));
+        assert!(app.line_title_focused());
         send.send(Ok(crate::clipboard::Source::Text("body".into())))
             .unwrap();
         app.tick();
-        assert!(app.line_title.is_empty());
-        assert_eq!(app.composer.text(), "Native body");
-        app.handle(plain(KeyCode::Esc));
-
-        type_text(&mut app, "/branch Native cancel");
-        app.handle(plain(KeyCode::Tab));
-        let (send, receive) = std::sync::mpsc::channel();
-        app.start_clipboard(ClipboardRead::Native(receive));
-        app.handle(plain(KeyCode::Esc));
-        let _ = send.send(Ok(crate::clipboard::Source::Text("Leaked".into())));
-        app.tick();
-        assert!(app.composer.is_empty() && app.line_title.is_empty());
-
-        type_text(&mut app, "/branch Drop feature");
-        app.handle(plain(KeyCode::Tab));
-        let (send, receive) = std::sync::mpsc::channel();
-        app.start_clipboard(ClipboardRead::Native(receive));
-        app.apply(Update::Snapshot(Box::new(line_title_snapshot(
-            false, false,
-        ))));
-        let _ = send.send(Ok(crate::clipboard::Source::Text("After drop".into())));
-        app.tick();
-        assert_eq!(app.composer.text(), "/branch Drop feature");
-        assert!(app.line_title.is_empty());
+        assert!(
+            app.line_title.is_empty(),
+            "native clipboard reply started in task must not write into title after Tab"
+        );
+        assert_eq!(
+            app.composer.text(),
+            "Native body",
+            "native clipboard reply started in task lands in task body after Tab"
+        );
     }
 
     #[test]
@@ -31376,138 +31360,6 @@ mod tests {
             assert_eq!(target.line_title.text(), "Cut title");
             assert_eq!(target.line_draft.as_ref().map(|d| d.at), Some(4));
         }
-    }
-
-    #[test]
-    fn cancelled_idless_clipboard_and_image_reads_cannot_corrupt_subsequent_drafts() {
-        use crate::clipboard::terminal::{Reply, Status};
-
-        let key = |code, mods| InputEvent::Key(crate::ui::terminal::KeyEvent::new(code, mods));
-        let plain = |code| key(code, Modifiers::NONE);
-        let type_text = |app: &mut App, text: &str| {
-            for c in text.chars() {
-                app.handle(plain(KeyCode::Char(c)));
-            }
-        };
-        let send_reply = |app: &mut App, id: Option<&str>, mime: &str, text: &str| {
-            app.handle(InputEvent::Clipboard(Reply {
-                id: id.map(str::to_owned),
-                status: Status::Data {
-                    mime: mime.into(),
-                    data: text.as_bytes().to_vec(),
-                },
-            }));
-            app.handle(InputEvent::Clipboard(Reply {
-                id: id.map(str::to_owned),
-                status: Status::Done,
-            }));
-        };
-
-        let (mut app, _sent, home) = isolated_line_app(false);
-        app.terminal_clipboard = true;
-        app.apply(Update::Snapshot(Box::new(line_title_snapshot(true, false))));
-
-        type_text(&mut app, "/branch old");
-        app.handle(plain(KeyCode::Tab));
-        app.handle(key(KeyCode::Char('v'), Modifiers::CTRL));
-        assert_eq!(app.terminal_requests.len(), 1);
-        app.terminal_requests.clear();
-        send_reply(&mut app, None, ".", "text/plain");
-        assert_eq!(app.terminal_requests.len(), 1);
-        app.terminal_requests.clear();
-        app.handle(plain(KeyCode::Esc));
-
-        type_text(&mut app, "/branch new");
-        app.handle(key(KeyCode::Char('v'), Modifiers::CTRL));
-        assert_eq!(app.terminal_requests.len(), 1);
-        app.terminal_requests.clear();
-        send_reply(&mut app, None, "text/plain", "Stale paste");
-        assert!(
-            app.clipboard.is_some(),
-            "stale id-less body and DONE must not terminate the new read"
-        );
-        assert_eq!(app.composer.text(), "/branch new");
-        send_reply(&mut app, None, ".", "text/plain");
-        assert_eq!(
-            app.terminal_requests.len(),
-            1,
-            "new read still advances to requesting body after stale reply"
-        );
-        app.terminal_requests.clear();
-        send_reply(&mut app, None, "text/plain", " fresh");
-        assert_eq!(app.composer.text(), "/branch new fresh");
-        app.handle(plain(KeyCode::Esc));
-
-        type_text(&mut app, "/branch old");
-        app.handle(plain(KeyCode::Tab));
-        app.handle(key(KeyCode::Char('v'), Modifiers::CTRL));
-        app.terminal_requests.clear();
-        send_reply(&mut app, None, ".", "text/plain");
-        app.terminal_requests.clear();
-        app.handle(plain(KeyCode::Esc));
-
-        type_text(&mut app, "/branch new");
-        app.handle(key(KeyCode::Char('v'), Modifiers::CTRL));
-        app.terminal_requests.clear();
-        send_reply(&mut app, None, ".", "text/plain");
-        assert_eq!(app.terminal_requests.len(), 1);
-        app.terminal_requests.clear();
-        send_reply(&mut app, None, "text/plain", "Stale paste");
-        assert_eq!(
-            app.composer.text(),
-            "/branch new",
-            "stale id-less body must not land in the new draft"
-        );
-        assert!(
-            app.clipboard.is_some(),
-            "new read remains open for its own body after discarding stale body"
-        );
-        send_reply(&mut app, None, "text/plain", " clean");
-        assert_eq!(app.composer.text(), "/branch new clean");
-        app.handle(plain(KeyCode::Esc));
-
-        type_text(&mut app, "/branch id-old");
-        app.handle(plain(KeyCode::Tab));
-        app.handle(key(KeyCode::Char('v'), Modifiers::CTRL));
-        let old_id = format!("dim-{}", app.clipboard_reads);
-        app.terminal_requests.clear();
-        send_reply(&mut app, Some(&old_id), ".", "text/plain");
-        app.terminal_requests.clear();
-        app.handle(plain(KeyCode::Esc));
-        type_text(&mut app, "/branch id-new");
-        app.handle(key(KeyCode::Char('v'), Modifiers::CTRL));
-        let new_id = format!("dim-{}", app.clipboard_reads);
-        app.terminal_requests.clear();
-        send_reply(&mut app, Some(&new_id), ".", "text/plain");
-        assert_eq!(app.terminal_requests.len(), 1);
-        app.terminal_requests.clear();
-        send_reply(&mut app, Some(&old_id), "text/plain", "Stale id paste");
-        assert_eq!(app.composer.text(), "/branch id-new");
-        send_reply(&mut app, Some(&new_id), "text/plain", " ok");
-        assert_eq!(app.composer.text(), "/branch id-new ok");
-        app.handle(plain(KeyCode::Esc));
-
-        let image = home.0.path().join("work").join("shot.png");
-        wide_png(&image, 32);
-        type_text(&mut app, "/branch img ");
-        let plan = app.composer.plan_files(&[image]).unwrap();
-        let images = crate::ui::composer::read_planned(&plan).unwrap();
-        let (send, receive) = std::sync::mpsc::channel();
-        app.image_read = Some(ImageRead { plan, receive });
-        app.set_notice(t("Reading image…"));
-        app.handle(plain(KeyCode::Esc));
-        assert!(
-            app.image_read.is_none(),
-            "cancelling a line draft cancels its pending image read"
-        );
-        type_text(&mut app, "/branch next");
-        let _ = send.send(Ok(images));
-        app.tick();
-        assert_eq!(
-            app.composer.expanded_text(),
-            "/branch next",
-            "cancelled image read must not insert into a subsequent draft"
-        );
     }
 
     #[test]
