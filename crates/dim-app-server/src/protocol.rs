@@ -598,19 +598,6 @@ pub struct SessionIds {
 pub const CATALOG_SESSION_IDS_MAX: usize = 200;
 
 impl SessionIds {
-    pub(crate) fn from_ids(ids: impl IntoIterator<Item = String>) -> Self {
-        let mut set = std::collections::BTreeSet::new();
-        let mut submitted = 0usize;
-        for id in ids {
-            submitted += 1;
-            set.insert(id);
-        }
-        Self {
-            ids: set,
-            submitted,
-        }
-    }
-
     pub(crate) fn into_vec(self) -> Vec<String> {
         self.ids.into_iter().collect()
     }

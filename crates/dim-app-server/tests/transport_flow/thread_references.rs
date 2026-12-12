@@ -2561,6 +2561,12 @@ async fn submit_on_live_and_unloaded_multi_branch_targets_skips_full_catalog_and
     );
 
     let target = create_session(&server, &mut client, &work, json!({"title": "MultiBranch"})).await;
+    let mut target_keeper = Client::new_version_offering(&server, false, 4, &[FEATURE]).await;
+    assert_ok(
+        &target_keeper
+            .rpc("session.attach", json!({"sessionId": target}))
+            .await,
+    );
     submit_idle(&mut client, &target, "root prompt").await;
     let root_history = client
         .rpc(
@@ -2667,6 +2673,7 @@ async fn submit_on_live_and_unloaded_multi_branch_targets_skips_full_catalog_and
     assert_ne!(side_head, main_head_after);
 
     let caller = create_session(&server, &mut client, &work, json!({})).await;
+    assert!(agent.get_session(&target).is_some());
     let hold_live = server
         .hold_next_worktree_source()
         .expect("ManagedWorktrees installed");
@@ -2708,6 +2715,7 @@ async fn submit_on_live_and_unloaded_multi_branch_targets_skips_full_catalog_and
             .await,
     );
 
+    drop(target_keeper);
     if let Some(target_session) = agent.get_session(&target) {
         let _ = settled("target session idle-unloaded", target_session.closed()).await;
     }
@@ -2745,12 +2753,29 @@ async fn submit_on_live_and_unloaded_multi_branch_targets_skips_full_catalog_and
         agent.get_session(&target).is_none(),
         "unloaded target must stay unloaded without acquire"
     );
+    let db_conn = rusqlite::Connection::open(&db).unwrap();
+    let db_side_head: u64 = db_conn
+        .query_row(
+            "SELECT sequence FROM timeline_branches WHERE session_id = ?1 AND branch_id = ?2",
+            rusqlite::params![&target, &side_id],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap() as u64;
+    let db_main_head: u64 = db_conn
+        .query_row(
+            "SELECT sequence FROM timeline_branches WHERE session_id = ?1 AND branch_id = 'main'",
+            rusqlite::params![&target],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap() as u64;
+    drop(db_conn);
+    assert!(db_side_head >= side_head && db_side_head != db_main_head);
     let unloaded_blocks = thread_blocks(&unloaded_reply["result"]["event"]);
     assert_eq!(unloaded_blocks.len(), 1);
     assert!(
         unloaded_blocks[0].contains(&format!("branch=\"{side_id}\""))
-            && unloaded_blocks[0].contains(&format!("as-of=\"{side_head}\"")),
-        "expected unloaded switched default branch {side_id} with head {side_head}: {}",
+            && unloaded_blocks[0].contains(&format!("as-of=\"{db_side_head}\"")),
+        "expected unloaded switched default branch {side_id} with head {db_side_head} (main={db_main_head}): {}",
         unloaded_blocks[0]
     );
     assert_ok(
@@ -3325,8 +3350,9 @@ async fn web_search_and_thread_ref_capabilities_project_independently_on_wire() 
     let mut neither = Client::new_version(&server, true, 4).await;
     let mut v2 = Client::new_version(&server, true, 2).await;
 
-    let target = create_session(&server, &mut both, &work, json!({"title": "DualCap"})).await;
-    let caller = create_session(&server, &mut both, &work, json!({})).await;
+    let target = create_session(&server, &mut v2, &work, json!({"title": "DualCap"})).await;
+    let caller = create_session(&server, &mut v2, &work, json!({})).await;
+    assert_ok(&v2.rpc("session.attach", json!({"sessionId": caller})).await);
 
     let submitted = both
         .rpc(
@@ -3359,12 +3385,27 @@ async fn web_search_and_thread_ref_capabilities_project_independently_on_wire() 
             .await,
     );
 
+    loop {
+        let notice = v2.notice("session.event").await;
+        let event = &notice["params"]["event"];
+        if event["id"] == input_id {
+            assert!(
+                event["data"].get("web_search").is_none(),
+                "v2 live event must strip web_search: {event}"
+            );
+            assert!(
+                event["data"].get("references").is_none(),
+                "v2 live event must strip references: {event}"
+            );
+            break;
+        }
+    }
+
     for (label, client, expect_web, expect_ref) in [
         ("both", &mut both, true, true),
         ("only_web", &mut only_web, true, false),
         ("only_ref", &mut only_ref, false, true),
         ("neither", &mut neither, false, false),
-        ("v2", &mut v2, false, false),
     ] {
         let history = client
             .rpc(
@@ -3389,8 +3430,383 @@ async fn web_search_and_thread_ref_capabilities_project_independently_on_wire() 
             expect_ref,
             "{label} references projection: {event}"
         );
+        let display = client
+            .rpc(
+                "session.history.display",
+                json!({"sessionId": caller, "branchId": "main", "after": 0, "limit": 64}),
+            )
+            .await;
+        assert_ok(&display);
+        let item = display["result"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["id"] == input_id)
+            .expect("input item present");
+        assert_eq!(
+            item["data"].get("web_search") == Some(&json!(true)),
+            expect_web,
+            "{label} display web_search projection: {item}"
+        );
+        assert_eq!(
+            item["data"].get("references").is_some(),
+            expect_ref,
+            "{label} display references projection: {item}"
+        );
     }
 
     drop((both, only_web, only_ref, neither, v2));
+    stop_server(server, agent).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mid_lookup_and_mid_read_session_close_rejects_target_while_idle_unload_stays_readable() {
+    let dir = temp_dir("dim-thread-refs-f2-");
+    let db = dir.path().join("dimcode.sqlite");
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+
+    let model = Arc::new(ScriptedModel::default());
+    let (server, agent) = serve_ws(
+        Some(db.clone()),
+        model.clone(),
+        |cfg| {
+            cfg.idle_unload_after = Duration::from_millis(80);
+        },
+        |_| {},
+    )
+    .await;
+    let mut client = Client::new_version_offering(&server, true, 4, &[FEATURE]).await;
+    let mut closer = Client::new_version_offering(&server, true, 4, &[FEATURE]).await;
+
+    let close_at_submit =
+        create_session(&server, &mut client, &work, json!({"title": "CloseSubmit"})).await;
+    assert_ok(
+        &closer
+            .rpc("session.attach", json!({"sessionId": close_at_submit}))
+            .await,
+    );
+    submit_idle(&mut client, &close_at_submit, "CLOSE_SUBMIT_FACT").await;
+
+    let close_at_lookup =
+        create_session(&server, &mut client, &work, json!({"title": "CloseLookup"})).await;
+    assert_ok(
+        &closer
+            .rpc("session.attach", json!({"sessionId": close_at_lookup}))
+            .await,
+    );
+    submit_idle(&mut client, &close_at_lookup, "CLOSE_LOOKUP_FACT").await;
+
+    let close_at_read =
+        create_session(&server, &mut client, &work, json!({"title": "CloseRead"})).await;
+    assert_ok(
+        &closer
+            .rpc("session.attach", json!({"sessionId": close_at_read}))
+            .await,
+    );
+    submit_idle(&mut client, &close_at_read, "CLOSE_READ_FACT").await;
+
+    let idle_target =
+        create_session(&server, &mut client, &work, json!({"title": "IdleTarget"})).await;
+    submit_idle(&mut client, &idle_target, "IDLE_UNLOADED_FACT").await;
+
+    let caller = create_session(&server, &mut client, &work, json!({})).await;
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": caller,
+                    "branchId": "main",
+                    "text": "seed references",
+                    "references": [
+                        {"kind": "session", "sessionId": close_at_lookup},
+                        {"kind": "session", "sessionId": close_at_read},
+                        {"kind": "session", "sessionId": idle_target}
+                    ]
+                }),
+            )
+            .await,
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({"sessionId": caller, "branchId": "main"}),
+            )
+            .await,
+    );
+
+    let submit_hold = server
+        .hold_next_thread_lookup()
+        .expect("threads lookup hold");
+    let submit_id = client
+        .send(
+            "session.submit",
+            json!({
+                "sessionId": caller,
+                "branchId": "main",
+                "text": "race submit vs close",
+                "references": [{"kind": "session", "sessionId": close_at_submit}]
+            }),
+        )
+        .await;
+    settled("submit paused mid-lookup", submit_hold.wait_entered()).await;
+    assert_ok(
+        &closer
+            .rpc("session.close", json!({"sessionId": close_at_submit}))
+            .await,
+    );
+    submit_hold.release();
+    let submit_reply = settled("submit finishes after close", client.response(submit_id)).await;
+    assert_ok(&submit_reply);
+    assert_eq!(warning_codes(&submit_reply), vec!["closed".to_owned()]);
+    assert!(reference_ids(&submit_reply["result"]["event"]).is_empty());
+    assert!(thread_blocks(&submit_reply["result"]["event"]).is_empty());
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({"sessionId": caller, "branchId": "main"}),
+            )
+            .await,
+    );
+
+    let lookup_hold = server
+        .hold_next_thread_lookup()
+        .expect("threads lookup hold");
+    model.push(ModelAction::CallTool {
+        id: "close-lookup".into(),
+        name: "read_thread".into(),
+        input: json!({"sessionId": close_at_lookup}),
+    });
+    model.push(ModelAction::EndTurn("lookup raced".into()));
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({"sessionId": caller, "branchId": "main", "text": "read during lookup close"}),
+            )
+            .await,
+    );
+    settled("read_thread paused mid-lookup", lookup_hold.wait_entered()).await;
+    assert_ok(
+        &closer
+            .rpc("session.close", json!({"sessionId": close_at_lookup}))
+            .await,
+    );
+    lookup_hold.release();
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({"sessionId": caller, "branchId": "main"}),
+            )
+            .await,
+    );
+    let (lookup_text, lookup_err) = model
+        .last_tool_result("close-lookup")
+        .expect("close-lookup result");
+    assert!(
+        lookup_err && lookup_text.contains("is closed"),
+        "mid-lookup close must reject without storage fallback: {lookup_text}"
+    );
+    assert!(agent.get_session(&close_at_lookup).is_none());
+
+    let read_hold = server.hold_next_thread_read().expect("threads read hold");
+    model.push(ModelAction::CallTool {
+        id: "close-read".into(),
+        name: "read_thread".into(),
+        input: json!({"sessionId": close_at_read}),
+    });
+    model.push(ModelAction::EndTurn("read raced".into()));
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({"sessionId": caller, "branchId": "main", "text": "read during live close"}),
+            )
+            .await,
+    );
+    settled("read_thread paused mid-read", read_hold.wait_entered()).await;
+    assert_ok(
+        &closer
+            .rpc("session.close", json!({"sessionId": close_at_read}))
+            .await,
+    );
+    read_hold.release();
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({"sessionId": caller, "branchId": "main"}),
+            )
+            .await,
+    );
+    let (read_text, read_err) = model
+        .last_tool_result("close-read")
+        .expect("close-read result");
+    assert!(
+        read_err && read_text.contains("is closed"),
+        "mid-read close must reject without storage fallback: {read_text}"
+    );
+    assert!(agent.get_session(&close_at_read).is_none());
+
+    if let Some(idle_session) = agent.get_session(&idle_target) {
+        let _ = settled("idle target unloaded", idle_session.closed()).await;
+    }
+    assert!(agent.get_session(&idle_target).is_none());
+    model.push(ModelAction::CallTool {
+        id: "read-idle".into(),
+        name: "read_thread".into(),
+        input: json!({"sessionId": idle_target}),
+    });
+    model.push(ModelAction::EndTurn("idle ok".into()));
+    submit_idle(&mut client, &caller, "read idle unloaded target").await;
+    assert!(
+        agent.get_session(&idle_target).is_none(),
+        "idle-unloaded read must not acquire target"
+    );
+    let (idle_text, idle_err) = model
+        .last_tool_result("read-idle")
+        .expect("idle read result");
+    assert!(!idle_err, "{idle_text}");
+    assert!(idle_text.contains("IDLE_UNLOADED_FACT"), "{idle_text}");
+
+    drop((client, closer));
+    stop_server(server, agent).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn in_flight_read_thread_cancels_promptly_on_stop_and_close_for_live_and_unloaded_targets() {
+    let dir = temp_dir("dim-thread-refs-f5-");
+    let db = dir.path().join("dimcode.sqlite");
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+
+    let model = Arc::new(ScriptedModel::default());
+    let (server, agent) = serve_ws(
+        Some(db.clone()),
+        model.clone(),
+        |cfg| {
+            cfg.idle_unload_after = Duration::from_millis(80);
+        },
+        |_| {},
+    )
+    .await;
+    let mut client = Client::new_version_offering(&server, true, 4, &[FEATURE]).await;
+
+    let live_target =
+        create_session(&server, &mut client, &work, json!({"title": "LiveTarget"})).await;
+    let mut live_keeper = Client::new_version_offering(&server, true, 4, &[FEATURE]).await;
+    assert_ok(
+        &live_keeper
+            .rpc("session.attach", json!({"sessionId": live_target}))
+            .await,
+    );
+    submit_idle(&mut client, &live_target, "LIVE_CANCEL_FACT").await;
+    let unloaded_target = create_session(
+        &server,
+        &mut client,
+        &work,
+        json!({"title": "UnloadedTarget"}),
+    )
+    .await;
+    submit_idle(&mut client, &unloaded_target, "UNLOADED_CANCEL_FACT").await;
+    if let Some(unloaded_session) = agent.get_session(&unloaded_target) {
+        let _ = settled("unloaded target unloaded", unloaded_session.closed()).await;
+    }
+    assert!(agent.get_session(&unloaded_target).is_none());
+    assert!(agent.get_session(&live_target).is_some());
+
+    for (label, target_id, use_close) in [
+        ("live_stop", &live_target, false),
+        ("live_close", &live_target, true),
+        ("unloaded_stop", &unloaded_target, false),
+        ("unloaded_close", &unloaded_target, true),
+    ] {
+        let caller = create_session(&server, &mut client, &work, json!({})).await;
+        assert_ok(
+            &client
+                .rpc(
+                    "session.submit",
+                    json!({
+                        "sessionId": caller,
+                        "branchId": "main",
+                        "text": format!("seed {label}"),
+                        "references": [{"kind": "session", "sessionId": target_id}]
+                    }),
+                )
+                .await,
+        );
+        assert_ok(
+            &client
+                .rpc(
+                    "session.idle",
+                    json!({"sessionId": caller, "branchId": "main"}),
+                )
+                .await,
+        );
+
+        let read_hold = server.hold_next_thread_read().expect("threads read hold");
+        model.push(ModelAction::CallTool {
+            id: format!("blocked-{label}"),
+            name: "read_thread".into(),
+            input: json!({"sessionId": target_id}),
+        });
+        model.push(ModelAction::EndTurn("never reached".into()));
+        assert_ok(
+            &client
+                .rpc(
+                    "session.submit",
+                    json!({"sessionId": caller, "branchId": "main", "text": format!("run {label}")}),
+                )
+                .await,
+        );
+        settled(
+            &format!("{label} blocked in read"),
+            read_hold.wait_entered(),
+        )
+        .await;
+
+        if use_close {
+            let reply = settled(
+                &format!("{label} session.close cancels blocked read"),
+                client.rpc("session.close", json!({"sessionId": caller})),
+            )
+            .await;
+            assert_ok(&reply);
+            assert!(agent.get_session(&caller).is_none());
+        } else {
+            let stop = settled(
+                &format!("{label} session.stop cancels blocked read"),
+                client.rpc(
+                    "session.stop",
+                    json!({"sessionId": caller, "branchId": "main"}),
+                ),
+            )
+            .await;
+            assert_ok(&stop);
+            let idle = settled(
+                &format!("{label} settles idle promptly"),
+                client.rpc(
+                    "session.idle",
+                    json!({"sessionId": caller, "branchId": "main"}),
+                ),
+            )
+            .await;
+            assert_ok(&idle);
+        }
+        read_hold.release();
+
+        if target_id == &unloaded_target {
+            assert!(
+                agent.get_session(&unloaded_target).is_none(),
+                "{label} must not acquire unloaded target"
+            );
+        }
+    }
+
+    drop((live_keeper, client));
     stop_server(server, agent).await;
 }

@@ -4,8 +4,8 @@ use crate::{
     storage::{
         MetadataError, SessionMetadata, Title, TitleSource,
         catalog::{
-            CatalogWindow, RootBranchFacts, activity, input_preview, needs_failed_children_check,
-            partition_branch_directories, summarize_branches,
+            CatalogWindow, RootBranchFacts, ThreadReferenceTarget, activity, input_preview,
+            needs_failed_children_check, partition_branch_directories, summarize_branches,
         },
     },
 };
@@ -256,6 +256,181 @@ impl PostgresStorage {
         tokio::pin!(settled);
         loop {
             self.cancel(client.cancel_token()).await?;
+            if tokio::time::timeout(std::time::Duration::from_secs(1), &mut settled)
+                .await
+                .is_ok()
+            {
+                return Err(cancelled());
+            }
+        }
+    }
+
+    pub(in crate::storage) async fn thread_reference_targets(
+        &self,
+        session_ids: &[String],
+        version: u32,
+        hosts: &[String],
+        live_ids: &HashSet<String>,
+        cancel: CancellationToken,
+    ) -> Result<HashMap<String, ThreadReferenceTarget>> {
+        if session_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let cancelled = || AgentError::Cancelled("storage read".into());
+        let mut client = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(cancelled()),
+            client = self.client() => client?,
+        };
+        let cancel_token = client.cancel_token();
+        let read = async {
+            let tx = client
+                .build_transaction()
+                .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
+                .read_only(true)
+                .start()
+                .await
+                .map_err(db_error)?;
+            let sql = format!(
+                "SELECT c.session_id, c.cwd, s.origin, \
+                        COALESCE(m.revision,0), m.title, m.title_source, c.preview \
+                 FROM session_catalog c \
+                 JOIN agent_sessions s ON s.session_id=c.session_id COLLATE \"default\" \
+                 JOIN session_owners o ON o.session_id=s.session_id \
+                 LEFT JOIN session_metadata m ON m.session_id=s.session_id \
+                 WHERE c.session_id=ANY($1) AND {DECODABLE} \
+                   AND o.protocol_version<=$2 AND o.agent_id=ANY($3)"
+            );
+            let rows = tx
+                .query(&sql, &[&session_ids, &(version as i32), &hosts])
+                .await
+                .map_err(db_error)?;
+            let mut targets = HashMap::with_capacity(rows.len());
+            for row in rows {
+                let id: String = row.try_get(0).map_err(db_error)?;
+                let parsed = (|| -> Result<ThreadReferenceTarget> {
+                    let origin = SessionOrigin::from_stored(row.try_get(2).map_err(db_error)?)
+                        .ok_or_else(|| {
+                            AgentError::Storage("invalid stored Session origin".into())
+                        })?;
+                    let title = decode_metadata(&row, 3)?.title.map(|title| title.text);
+                    Ok(ThreadReferenceTarget {
+                        session_id: id.clone(),
+                        cwd: row.try_get(1).map_err(db_error)?,
+                        origin,
+                        title,
+                        preview: catalog_text(&row, 6)?,
+                        default_branch_id: ROOT_BRANCH_ID.to_owned(),
+                        as_of: 0,
+                    })
+                })();
+                match parsed {
+                    Ok(target) => {
+                        targets.insert(id, target);
+                    }
+                    Err(error) => {
+                        tracing::error!(session_id = %id, %error, "Invalid thread reference metadata row");
+                    }
+                }
+            }
+
+            let unloaded_ids: Vec<String> = targets
+                .keys()
+                .filter(|id| !live_ids.contains(*id))
+                .cloned()
+                .collect();
+            if !unloaded_ids.is_empty() {
+                let branch_rows = tx
+                    .query(
+                        "SELECT session_id, branch_id, sequence \
+                         FROM timeline_branches \
+                         WHERE session_id=ANY($1)",
+                        &[&unloaded_ids],
+                    )
+                    .await
+                    .map_err(db_error)?;
+                let mut branches_by_session: HashMap<String, HashMap<String, u64>> =
+                    HashMap::with_capacity(unloaded_ids.len());
+                for row in branch_rows {
+                    let session_id: String = row.try_get(0).map_err(db_error)?;
+                    let branch_id: String = row.try_get(1).map_err(db_error)?;
+                    let sequence = number(&row, 2)?;
+                    branches_by_session
+                        .entry(session_id)
+                        .or_default()
+                        .insert(branch_id, sequence);
+                }
+
+                let mut multi_ids = Vec::new();
+                for id in &unloaded_ids {
+                    if branches_by_session
+                        .get(id)
+                        .is_some_and(|branches| branches.len() > 1)
+                    {
+                        multi_ids.push(id.clone());
+                    }
+                }
+                let mut default_by_session: HashMap<String, String> = HashMap::new();
+                if !multi_ids.is_empty() {
+                    let default_rows = tx
+                        .query(
+                            "SELECT DISTINCT ON (session_id) session_id, default_branch \
+                             FROM timeline_events \
+                             WHERE session_id=ANY($1) AND branch_id='main' \
+                               AND default_branch IS NOT NULL \
+                             ORDER BY session_id, sequence DESC",
+                            &[&multi_ids],
+                        )
+                        .await
+                        .map_err(db_error)?;
+                    for row in default_rows {
+                        let session_id: String = row.try_get(0).map_err(db_error)?;
+                        if let Some(branch) =
+                            row.try_get::<_, Option<String>>(1).map_err(db_error)?
+                        {
+                            default_by_session.insert(session_id, branch);
+                        }
+                    }
+                }
+
+                for id in unloaded_ids {
+                    let Some(branches) = branches_by_session.remove(&id) else {
+                        targets.remove(&id);
+                        continue;
+                    };
+                    let Some(&main_sequence) = branches.get(ROOT_BRANCH_ID) else {
+                        targets.remove(&id);
+                        continue;
+                    };
+                    let (default_branch_id, as_of) = default_by_session
+                        .remove(&id)
+                        .and_then(|branch| {
+                            branches
+                                .get(&branch)
+                                .copied()
+                                .filter(|&head| branch == ROOT_BRANCH_ID || head > 0)
+                                .map(|head| (branch, head))
+                        })
+                        .unwrap_or_else(|| (ROOT_BRANCH_ID.to_owned(), main_sequence));
+                    if let Some(target) = targets.get_mut(&id) {
+                        target.default_branch_id = default_branch_id;
+                        target.as_of = as_of;
+                    }
+                }
+            }
+            tx.commit().await.map_err(db_error)?;
+            Ok(targets)
+        };
+        tokio::select! {
+            biased;
+            result = read => return result,
+            _ = cancel.cancelled() => {}
+        }
+        let client = deadpool_postgres::Object::take(client);
+        let settled = client.batch_execute("");
+        tokio::pin!(settled);
+        loop {
+            self.cancel(cancel_token.clone()).await?;
             if tokio::time::timeout(std::time::Duration::from_secs(1), &mut settled)
                 .await
                 .is_ok()

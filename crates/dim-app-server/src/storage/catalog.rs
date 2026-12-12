@@ -5,8 +5,8 @@ use super::{
     timeline::{Row, SessionBackend, read_sequence, stored_origin, validate_directory},
 };
 use crate::protocol::{
-    BranchSummary, Catalog, CatalogResult, SessionInfo, SessionSummary, WorkspaceSummaries,
-    WorkspaceSummariesResult, WorkspaceSummary,
+    BranchSummary, Catalog, CatalogResult, SessionInfo, SessionOrigin, SessionSummary,
+    WorkspaceSummaries, WorkspaceSummariesResult, WorkspaceSummary,
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use dim_agent_capabilities::host::{CancelledFn, call_until_cancelled};
@@ -260,8 +260,54 @@ pub(super) fn backfill(connection: &Connection) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ThreadReferenceTarget {
+    pub session_id: String,
+    pub cwd: String,
+    pub origin: SessionOrigin,
+    pub title: Option<String>,
+    pub preview: Option<String>,
+    pub default_branch_id: String,
+    pub as_of: u64,
+}
+
 #[rutis::service(name = "store")]
 impl SessionStore {
+    #[rutis::service(skip)]
+    pub(crate) async fn thread_reference_targets(
+        &self,
+        session_ids: Vec<String>,
+        version: u32,
+        hosts: Vec<String>,
+        live_ids: HashSet<String>,
+        cancel: CancellationToken,
+    ) -> Result<HashMap<String, ThreadReferenceTarget>> {
+        if session_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let timeline = match &self.backend {
+            SessionBackend::Sqlite(timeline) => timeline,
+            SessionBackend::Postgres(timeline) => {
+                return timeline
+                    .db
+                    .thread_reference_targets(&session_ids, version, &hosts, &live_ids, cancel)
+                    .await;
+            }
+        };
+        timeline
+            .db
+            .run_read_cancellable(cancel, move |connection| {
+                read_thread_reference_targets_sqlite(
+                    connection,
+                    &session_ids,
+                    version,
+                    &hosts,
+                    &live_ids,
+                )
+            })
+            .await
+    }
+
     #[rutis::service(skip)]
     pub async fn catalog_updated_at(&self, session: &str) -> Result<Option<u64>> {
         let timeline = match &self.backend {
@@ -578,6 +624,174 @@ impl SessionStore {
             next_cursor,
         })
     }
+}
+
+fn read_thread_reference_targets_sqlite(
+    connection: &mut Connection,
+    session_ids: &[String],
+    version: u32,
+    hosts: &[String],
+    live_ids: &HashSet<String>,
+) -> Result<HashMap<String, ThreadReferenceTarget>> {
+    let tx = connection
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)
+        .map_err(error)?;
+    let encoded_ids = serde_json::to_string(session_ids).map_err(error)?;
+    let encoded_hosts = serde_json::to_string(hosts).map_err(error)?;
+    let sql = format!(
+        "SELECT c.session_id, c.cwd, s.origin, m.revision, m.title, m.title_source, c.preview \
+         FROM session_catalog c \
+         CROSS JOIN agent_sessions s ON s.session_id = c.session_id \
+         CROSS JOIN session_owners o ON o.session_id = c.session_id \
+         LEFT JOIN session_metadata m ON m.session_id = c.session_id \
+         WHERE c.session_id IN (SELECT value FROM json_each(?1)) \
+           AND o.protocol_version <= ?2 \
+           AND o.agent_id IN (SELECT value FROM json_each(?3)) \
+           AND ({DECODABLE})"
+    );
+    let mut targets = HashMap::with_capacity(session_ids.len());
+    {
+        let mut statement = tx.prepare_cached(&sql).map_err(error)?;
+        let mut rows = statement
+            .query(params![&encoded_ids, i64::from(version), &encoded_hosts])
+            .map_err(error)?;
+        while let Some(row) = rows.next().map_err(error)? {
+            let id: String = match row.get(0) {
+                Ok(id) => id,
+                Err(reason) => {
+                    tracing::error!(%reason, "Invalid thread reference target row");
+                    continue;
+                }
+            };
+            let parsed = (|| -> Result<ThreadReferenceTarget> {
+                let title = metadata::decode(row, 3)
+                    .map_err(error)?
+                    .title
+                    .map(|title| title.text);
+                Ok(ThreadReferenceTarget {
+                    session_id: id.clone(),
+                    cwd: row.get(1).map_err(error)?,
+                    origin: stored_origin(row, 2)?,
+                    title,
+                    preview: row.get(6).map_err(error)?,
+                    default_branch_id: ROOT_BRANCH_ID.to_owned(),
+                    as_of: 0,
+                })
+            })();
+            match parsed {
+                Ok(target) => {
+                    targets.insert(id, target);
+                }
+                Err(reason) => {
+                    tracing::error!(session_id = %id, %reason, "Invalid thread reference metadata row");
+                }
+            }
+        }
+    }
+
+    let unloaded_ids: Vec<String> = targets
+        .keys()
+        .filter(|id| !live_ids.contains(*id))
+        .cloned()
+        .collect();
+    if !unloaded_ids.is_empty() {
+        let encoded_unloaded = serde_json::to_string(&unloaded_ids).map_err(error)?;
+        let mut branches_by_session: HashMap<String, HashMap<String, u64>> =
+            HashMap::with_capacity(unloaded_ids.len());
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "SELECT session_id, branch_id, sequence \
+                     FROM timeline_branches \
+                     WHERE session_id IN (SELECT value FROM json_each(?1))",
+                )
+                .map_err(error)?;
+            let mut rows = stmt.query([&encoded_unloaded]).map_err(error)?;
+            while let Some(row) = rows.next().map_err(error)? {
+                let session_id: String = row.get(0).map_err(error)?;
+                let branch_id: String = row.get(1).map_err(error)?;
+                let sequence = read_sequence(row, 2).map_err(error)?;
+                branches_by_session
+                    .entry(session_id)
+                    .or_default()
+                    .insert(branch_id, sequence);
+            }
+        }
+
+        let mut multi_ids: Vec<(String, HashMap<String, u64>, u64)> = Vec::new();
+        for id in unloaded_ids {
+            let Some(branches) = branches_by_session.remove(&id) else {
+                targets.remove(&id);
+                continue;
+            };
+            let Some(&main_sequence) = branches.get(ROOT_BRANCH_ID) else {
+                targets.remove(&id);
+                continue;
+            };
+            if branches.len() == 1 {
+                if let Some(target) = targets.get_mut(&id) {
+                    target.default_branch_id = ROOT_BRANCH_ID.to_owned();
+                    target.as_of = main_sequence;
+                }
+            } else {
+                multi_ids.push((id, branches, main_sequence));
+            }
+        }
+
+        if !multi_ids.is_empty() {
+            let mut default_probe = tx
+                .prepare_cached(
+                    "SELECT \
+                        (SELECT sequence FROM timeline_events INDEXED BY timeline_events_by_kind \
+                         WHERE session_id = ?1 AND branch_id = 'main' AND kind = 'branch/default' \
+                         ORDER BY sequence DESC LIMIT 1), \
+                        (SELECT sequence FROM timeline_events INDEXED BY timeline_events_by_kind \
+                         WHERE session_id = ?1 AND branch_id = 'main' AND kind = 'session/forked' \
+                         ORDER BY sequence DESC LIMIT 1)",
+                )
+                .map_err(error)?;
+            for (id, branches, main_sequence) in multi_ids {
+                let (default_seq, forked_seq): (Option<i64>, Option<i64>) = default_probe
+                    .query_row([&id], |row| Ok((row.get(0)?, row.get(1)?)))
+                    .map_err(error)?;
+                let (default_branch_id, as_of) = match default_seq {
+                    Some(seq) if forked_seq.is_none_or(|forked| seq > forked) => {
+                        let mut default_body = tx
+                            .prepare_cached(
+                                "SELECT CASE WHEN json_valid(body) \
+                                                  AND json_type(body, '$.record.event.data.branch') = 'text' \
+                                             THEN json_extract(body, '$.record.event.data.branch') END \
+                                 FROM timeline_events \
+                                 WHERE session_id = ?1 AND branch_id = 'main' AND sequence = ?2",
+                            )
+                            .map_err(error)?;
+                        let branch: Option<String> = default_body
+                            .query_row(params![&id, seq], |row| row.get(0))
+                            .optional()
+                            .map_err(error)?
+                            .flatten();
+                        match branch.and_then(|name| {
+                            branches
+                                .get(&name)
+                                .copied()
+                                .filter(|&head| name == ROOT_BRANCH_ID || head > 0)
+                                .map(|head| (name, head))
+                        }) {
+                            Some(pair) => pair,
+                            None => (ROOT_BRANCH_ID.to_owned(), main_sequence),
+                        }
+                    }
+                    _ => (ROOT_BRANCH_ID.to_owned(), main_sequence),
+                };
+                if let Some(target) = targets.get_mut(&id) {
+                    target.default_branch_id = default_branch_id;
+                    target.as_of = as_of;
+                }
+            }
+        }
+    }
+
+    Ok(targets)
 }
 
 pub(super) struct ValidatedBranches {
@@ -1537,6 +1751,150 @@ mod tests {
 
         server.shutdown();
         server.join().await.unwrap();
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn thread_reference_targets_avoids_timeline_events_for_live_and_single_branch_sessions() {
+        let directory = std::env::temp_dir().join(format!(
+            "dim-thread-ref-authorizer-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let db_path = directory.join("store.sqlite");
+        let storage = SqliteStorage::open(db_path.clone()).unwrap();
+        storage
+            .run(|conn| {
+                let tx = conn.transaction().map_err(error)?;
+                tx.execute(
+                    "INSERT INTO agents (agent_id, profile, is_default) VALUES ('default', '{}', 1)",
+                    [],
+                )
+                .map_err(error)?;
+                let config = r#"{"cwd":"/work","model":{"providerId":"p","modelId":"m"}}"#;
+                for (id, branches) in [
+                    ("s-single", vec![("main", 7i64)]),
+                    ("s-multi-main", vec![("main", 5), ("side", 12)]),
+                    ("s-multi-switched", vec![("main", 5), ("side", 19)]),
+                    ("s-multi-forked", vec![("main", 6), ("side", 19)]),
+                ] {
+                    tx.execute(
+                        "INSERT INTO agent_sessions (session_id, config, created_at_ms, origin) VALUES (?1, ?2, 1000, 'client')",
+                        params![id, config],
+                    )
+                    .map_err(error)?;
+                    tx.execute(
+                        "INSERT INTO session_owners (session_id, agent_id, protocol_version) VALUES (?1, 'default', 4)",
+                        [id],
+                    )
+                    .map_err(error)?;
+                    tx.execute(
+                        "INSERT INTO session_catalog (session_id, updated_at_ms, preview, cwd) VALUES (?1, 1000, 'hello', '/work')",
+                        [id],
+                    )
+                    .map_err(error)?;
+                    for (branch, seq) in branches {
+                        let info = format!(r#"{{"id":"{branch}"}}"#);
+                        tx.execute(
+                            "INSERT INTO timeline_branches (session_id, branch_id, info, sequence) VALUES (?1, ?2, ?3, ?4)",
+                            params![id, branch, info, seq],
+                        )
+                        .map_err(error)?;
+                    }
+                }
+                tx.execute(
+                    "INSERT INTO timeline_events (session_id, branch_id, sequence, last_sequence, batch_end, kind, body, uuid_id) \
+                     VALUES ('s-multi-switched', 'main', 3, 3, 3, 'branch/default', '{\"record\":{\"event\":{\"data\":{\"branch\":\"side\"}}}}', 0)",
+                    [],
+                )
+                .map_err(error)?;
+                tx.execute(
+                    "INSERT INTO timeline_events (session_id, branch_id, sequence, last_sequence, batch_end, kind, body, uuid_id) \
+                     VALUES ('s-multi-forked', 'main', 3, 3, 3, 'branch/default', '{\"record\":{\"event\":{\"data\":{\"branch\":\"side\"}}}}', 0), \
+                            ('s-multi-forked', 'main', 4, 4, 4, 'session/forked', '{}', 0)",
+                    [],
+                )
+                .map_err(error)?;
+                tx.commit().map_err(error)
+            })
+            .await
+            .unwrap();
+        storage.close().await.unwrap();
+
+        let record_reads = |ids: &[String], live_ids: &HashSet<String>| {
+            let mut conn = Connection::open(&db_path).unwrap();
+            let reads = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+            let log = reads.clone();
+            let _ = conn.authorizer(Some(move |ctx: rusqlite::hooks::AuthContext<'_>| {
+                if let rusqlite::hooks::AuthAction::Read {
+                    table_name,
+                    column_name,
+                } = ctx.action
+                {
+                    log.lock()
+                        .unwrap()
+                        .push((table_name.to_owned(), column_name.to_owned()));
+                }
+                rusqlite::hooks::Authorization::Allow
+            }));
+            let result = read_thread_reference_targets_sqlite(
+                &mut conn,
+                ids,
+                4,
+                &["default".to_owned()],
+                live_ids,
+            )
+            .unwrap();
+            let _ = conn.authorizer(
+                None::<fn(rusqlite::hooks::AuthContext<'_>) -> rusqlite::hooks::Authorization>,
+            );
+            let cols = reads.lock().unwrap().clone();
+            (result, cols)
+        };
+
+        let live_set = HashSet::from(["s-multi-switched".to_owned()]);
+        let (live_res, live_cols) = record_reads(&["s-multi-switched".to_owned()], &live_set);
+        assert!(live_res.contains_key("s-multi-switched"));
+        assert!(
+            !live_cols
+                .iter()
+                .any(|(t, _)| t == "timeline_events" || t == "timeline_branches"),
+            "live target must read zero timeline tables: {live_cols:?}"
+        );
+
+        let empty = HashSet::new();
+        let (single_res, single_cols) = record_reads(&["s-single".to_owned()], &empty);
+        assert_eq!(single_res["s-single"].default_branch_id, "main");
+        assert_eq!(single_res["s-single"].as_of, 7);
+        assert!(
+            !single_cols.iter().any(|(t, _)| t == "timeline_events"),
+            "unloaded single-branch target must read zero timeline_events: {single_cols:?}"
+        );
+
+        let (multi_main_res, multi_main_cols) = record_reads(&["s-multi-main".to_owned()], &empty);
+        assert_eq!(multi_main_res["s-multi-main"].default_branch_id, "main");
+        assert_eq!(multi_main_res["s-multi-main"].as_of, 5);
+        assert!(
+            !multi_main_cols
+                .iter()
+                .any(|(t, c)| t == "timeline_events" && c == "body"),
+            "unloaded multi-branch without branch/default must not read timeline_events.body: {multi_main_cols:?}"
+        );
+
+        let (switched_res, _) = record_reads(&["s-multi-switched".to_owned()], &empty);
+        assert_eq!(switched_res["s-multi-switched"].default_branch_id, "side");
+        assert_eq!(switched_res["s-multi-switched"].as_of, 19);
+
+        let (forked_res, forked_cols) = record_reads(&["s-multi-forked".to_owned()], &empty);
+        assert_eq!(forked_res["s-multi-forked"].default_branch_id, "main");
+        assert_eq!(forked_res["s-multi-forked"].as_of, 6);
+        assert!(
+            !forked_cols
+                .iter()
+                .any(|(t, c)| t == "timeline_events" && c == "body"),
+            "forked session with older branch/default must not read timeline_events.body: {forked_cols:?}"
+        );
+
         std::fs::remove_dir_all(directory).unwrap();
     }
 }

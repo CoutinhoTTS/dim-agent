@@ -1,25 +1,25 @@
-use crate::agents::AgentIndex;
-use crate::protocol::{Catalog, PROTOCOL_VERSION, SessionIds, SessionOrigin};
-use crate::storage::SessionStore;
+use crate::agents::{AgentIndex, ThreadTargetLifecycle};
+use crate::protocol::{PROTOCOL_VERSION, SessionOrigin};
+use crate::storage::{SessionStore, ThreadReferenceTarget};
 use dim_agent_capabilities::{
     context_block,
     host::{HostError, HostFuture, ToolExecutionContext},
     input_queue::{
         CheckCancelled, ResolvedReferences, SubmitCheckRequest, SubmitChecks, SubmitEntry,
     },
-    narrative::{self, Person, Query, StoredNarrativeSource},
+    narrative::{self, NarrativeSource, Person, Query, StoredNarrativeSource},
     prompt_guide::{GuideEntries, GuideEntry, GuideScope},
     timeline_tree::TimelineTree,
     tool_registry::{ToolConcurrency, ToolContribution, ToolHandler, ToolRegistry, definition},
 };
 use dim_agent_runtime::{
     AgentError, CAPABILITY_RELOADING, Names, PartRegistry, PartScope, QueryComparison, QueryFilter,
-    QueryOperand, QueryOutput, QuerySelect, QuerySpec, SessionScope, TimelineKey, TimelineQuery,
-    TimelineQueryScope, TimelineStore,
+    QueryOperand, QueryOutput, QuerySelect, QuerySpec, SessionScope, TimelineQuery,
+    TimelineQueryScope,
 };
 use dim_agent_types::{
-    InputReference, JsonObject, ROOT_BRANCH_ID, SubmitWarning, ThreadRefWarningCode, ToolCall,
-    ToolDefinition, ToolResult, ToolSource, markup,
+    InputReference, JsonObject, SubmitWarning, ThreadRefWarningCode, ToolCall, ToolDefinition,
+    ToolResult, ToolSource, markup,
 };
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
@@ -52,9 +52,36 @@ fn host_error_from_agent(error: AgentError) -> HostError {
     }
 }
 
-struct Threads {
+pub(crate) struct Threads {
     index: Arc<AgentIndex>,
     store: Arc<SessionStore>,
+    #[cfg(feature = "testing")]
+    lookup_hold: std::sync::Mutex<Option<Arc<crate::ThreadTestHold>>>,
+    #[cfg(feature = "testing")]
+    read_hold: std::sync::Mutex<Option<Arc<crate::ThreadTestHold>>>,
+}
+
+#[cfg(feature = "testing")]
+impl Threads {
+    pub(crate) fn hold_next_lookup(&self) -> Arc<crate::ThreadTestHold> {
+        let hold = Arc::new(crate::ThreadTestHold::new());
+        *self.lookup_hold.lock().unwrap() = Some(hold.clone());
+        hold
+    }
+
+    pub(crate) fn hold_next_read(&self) -> Arc<crate::ThreadTestHold> {
+        let hold = Arc::new(crate::ThreadTestHold::new());
+        *self.read_hold.lock().unwrap() = Some(hold.clone());
+        hold
+    }
+
+    fn take_lookup_hold(&self) -> Option<Arc<crate::ThreadTestHold>> {
+        self.lookup_hold.lock().unwrap().take()
+    }
+
+    fn take_read_hold(&self) -> Option<Arc<crate::ThreadTestHold>> {
+        self.read_hold.lock().unwrap().take()
+    }
 }
 
 pub(crate) struct ThreadsPlugin {
@@ -87,7 +114,14 @@ impl DynPlugin for ThreadsPlugin {
             let index = ctx.require_at(&self.index)?;
             let store = ctx.require_at(&self.store)?;
             let parts = ctx.require_at(&self.parts)?;
-            let service = Arc::new(Threads { index, store });
+            let service = Arc::new(Threads {
+                index,
+                store,
+                #[cfg(feature = "testing")]
+                lookup_hold: std::sync::Mutex::new(None),
+                #[cfg(feature = "testing")]
+                read_hold: std::sync::Mutex::new(None),
+            });
             ctx.provide_as::<Threads>(service)?;
             parts.register(ctx, PartScope::Session, SESSION_PART, |mount| {
                 Ok(Some(
@@ -199,6 +233,21 @@ struct ThreadsSession {
     stopped: CancellationToken,
 }
 
+enum LookedUpTarget {
+    Open {
+        metadata: ThreadReferenceTarget,
+        running: bool,
+    },
+    Closed,
+    Deleted,
+}
+
+struct LiveSnapshot {
+    default_branch_id: String,
+    as_of: u64,
+    running: bool,
+}
+
 impl ThreadsSession {
     fn warning(code: ThreadRefWarningCode, message: impl Into<String>) -> SubmitWarning {
         SubmitWarning {
@@ -206,6 +255,125 @@ impl ThreadsSession {
             message: message.into(),
             code: Some(code),
         }
+    }
+
+    fn capture_live_snapshot(
+        &self,
+        target_id: &str,
+        session: &dim_agent_runtime::Session,
+    ) -> Option<LiveSnapshot> {
+        let directory = crate::session_tree::directory(session).ok()?;
+        let default_branch_id = directory.default;
+        let as_of = directory
+            .lines
+            .iter()
+            .find(|entry| entry.info.id == default_branch_id)
+            .map(|entry| entry.head)?;
+        let running = self
+            .threads
+            .index
+            .line(target_id, &default_branch_id)
+            .and_then(|line| line.context().state())
+            .map(|state| state.running)
+            .unwrap_or(false);
+        Some(LiveSnapshot {
+            default_branch_id,
+            as_of,
+            running,
+        })
+    }
+
+    async fn lookup_targets(
+        &self,
+        candidates: &[String],
+        token: &CancellationToken,
+        cancel_scope: &'static str,
+    ) -> Result<HashMap<String, LookedUpTarget>, HostError> {
+        let mut results: HashMap<String, LookedUpTarget> = HashMap::with_capacity(candidates.len());
+        let mut live_snapshots: HashMap<String, LiveSnapshot> = HashMap::new();
+        let mut live_ids: HashSet<String> = HashSet::new();
+        let mut store_ids: Vec<String> = Vec::with_capacity(candidates.len());
+
+        for target_id in candidates {
+            match self.threads.index.thread_target_lifecycle(target_id) {
+                ThreadTargetLifecycle::Deleted => {
+                    results.insert(target_id.clone(), LookedUpTarget::Deleted);
+                }
+                ThreadTargetLifecycle::Closed => {
+                    results.insert(target_id.clone(), LookedUpTarget::Closed);
+                }
+                ThreadTargetLifecycle::Live(session) => {
+                    if let Some(snapshot) = self.capture_live_snapshot(target_id, &session) {
+                        live_snapshots.insert(target_id.clone(), snapshot);
+                        live_ids.insert(target_id.clone());
+                    }
+                    store_ids.push(target_id.clone());
+                }
+                ThreadTargetLifecycle::Unloaded => {
+                    store_ids.push(target_id.clone());
+                }
+            }
+        }
+
+        if store_ids.is_empty() {
+            return Ok(results);
+        }
+
+        let hosts = self.threads.index.visible_host_ids();
+        let mut stored = self
+            .threads
+            .store
+            .thread_reference_targets(
+                store_ids.clone(),
+                PROTOCOL_VERSION,
+                hosts,
+                live_ids,
+                token.clone(),
+            )
+            .await
+            .map_err(host_error_from_agent)?;
+
+        #[cfg(feature = "testing")]
+        if let Some(hold) = self.threads.take_lookup_hold() {
+            hold.mark_entered();
+            tokio::select! {
+                biased;
+                _ = token.cancelled() => return Err(HostError::Cancelled(cancel_scope.into())),
+                _ = hold.wait_released() => {}
+            }
+        }
+
+        if token.is_cancelled() {
+            return Err(HostError::Cancelled(cancel_scope.into()));
+        }
+
+        for target_id in store_ids {
+            match self.threads.index.thread_target_lifecycle(&target_id) {
+                ThreadTargetLifecycle::Deleted => {
+                    results.insert(target_id, LookedUpTarget::Deleted);
+                    continue;
+                }
+                ThreadTargetLifecycle::Closed => {
+                    results.insert(target_id, LookedUpTarget::Closed);
+                    continue;
+                }
+                ThreadTargetLifecycle::Live(_) | ThreadTargetLifecycle::Unloaded => {}
+            }
+            let Some(mut metadata) = stored.remove(&target_id) else {
+                results.insert(target_id, LookedUpTarget::Deleted);
+                continue;
+            };
+            let running = if let Some(snapshot) = live_snapshots.remove(&target_id) {
+                metadata.default_branch_id = snapshot.default_branch_id;
+                metadata.as_of = snapshot.as_of;
+                snapshot.running
+            } else {
+                false
+            };
+            results.insert(target_id, LookedUpTarget::Open { metadata, running });
+        }
+
+        Ok(results)
     }
 
     async fn resolve_references(
@@ -216,229 +384,164 @@ impl ThreadsSession {
         if request.entry == SubmitEntry::Branch || request.references.is_empty() {
             return Ok(ResolvedReferences::default());
         }
-        let linked = LinkedCancel::new(&cancel.token(), &self.stopped);
-        let token = linked.token.clone();
-        if token.is_cancelled() {
-            return Err(HostError::Cancelled(CHECK_NAME.into()));
-        }
-
-        let mut unique_ids = Vec::new();
-        let mut seen = HashSet::new();
-        for reference in request.references {
-            let InputReference::Session { session_id } = reference;
-            if seen.insert(session_id.clone()) {
-                unique_ids.push(session_id);
-            }
-        }
-
-        let mut warnings = Vec::new();
-        if unique_ids.len() > MAX_THREAD_REFERENCES {
-            let skipped = unique_ids.len() - MAX_THREAD_REFERENCES;
-            unique_ids.truncate(MAX_THREAD_REFERENCES);
-            warnings.push(Self::warning(
-                ThreadRefWarningCode::OverLimit,
-                format!(
-                    "At most {MAX_THREAD_REFERENCES} thread references are allowed per input; skipped {skipped} extra reference(s)."
-                ),
-            ));
-        }
-
-        let candidates: Vec<String> = unique_ids
-            .iter()
-            .filter(|id| *id != &self.session_id)
-            .cloned()
-            .collect();
-
-        let summaries: HashMap<String, crate::protocol::SessionSummary> = if candidates.is_empty() {
-            HashMap::new()
-        } else {
-            let page = self
-                .threads
-                .index
-                .session_catalog(
-                    Catalog {
-                        session_ids: Some(SessionIds::from_ids(candidates.clone())),
-                        limit: Some(candidates.len()),
-                        with_preview: false,
-                        with_internal: true,
-                        with_acp_sessions: true,
-                        with_automation_sessions: true,
-                        include_closed: true,
-                        ..Default::default()
-                    },
-                    None,
-                    PROTOCOL_VERSION,
-                    token.clone(),
-                )
-                .await
-                .map_err(host_error_from_agent)?;
-            page.sessions
-                .into_iter()
-                .map(|summary| (summary.session.session_id.clone(), summary))
-                .collect()
-        };
-
-        let mut blocks = Vec::new();
-        let mut admitted = Vec::new();
-        let mut total_bytes: usize = 0;
-
-        for target_id in unique_ids {
+        with_linked_cancel(&cancel.token(), &self.stopped, |token| async move {
             if token.is_cancelled() {
                 return Err(HostError::Cancelled(CHECK_NAME.into()));
             }
-            if target_id == self.session_id {
-                warnings.push(Self::warning(
-                    ThreadRefWarningCode::SelfReference,
-                    "Cannot reference the current session; use recall instead.",
-                ));
-                continue;
-            }
-            let Some(summary) = summaries.get(&target_id) else {
-                warnings.push(Self::warning(
-                    ThreadRefWarningCode::Deleted,
-                    format!("Referenced thread {target_id} was not found or has been deleted."),
-                ));
-                continue;
-            };
-            if summary.closed {
-                warnings.push(Self::warning(
-                    ThreadRefWarningCode::Closed,
-                    format!("Referenced thread {target_id} is closed."),
-                ));
-                continue;
-            }
-            match summary.session.origin {
-                Some(SessionOrigin::Internal) => {
-                    warnings.push(Self::warning(
-                        ThreadRefWarningCode::Internal,
-                        format!("Referenced thread {target_id} is an internal session."),
-                    ));
-                    continue;
+
+            let mut unique_ids = Vec::new();
+            let mut seen = HashSet::new();
+            for reference in request.references {
+                let InputReference::Session { session_id } = reference;
+                if seen.insert(session_id.clone()) {
+                    unique_ids.push(session_id);
                 }
-                Some(SessionOrigin::Automation) => {
-                    warnings.push(Self::warning(
-                        ThreadRefWarningCode::Automation,
-                        format!("Referenced thread {target_id} is an automation session."),
-                    ));
-                    continue;
-                }
-                Some(SessionOrigin::Acp) => {
-                    warnings.push(Self::warning(
-                        ThreadRefWarningCode::Acp,
-                        format!("Referenced thread {target_id} is an ACP session."),
-                    ));
-                    continue;
-                }
-                Some(SessionOrigin::Client | SessionOrigin::Unknown) | None => {}
             }
 
-            let cross_workspace = !same_workspace(&self.cwd, &summary.session.cwd);
-            if cross_workspace {
+            let mut warnings = Vec::new();
+            if unique_ids.len() > MAX_THREAD_REFERENCES {
+                let skipped = unique_ids.len() - MAX_THREAD_REFERENCES;
+                unique_ids.truncate(MAX_THREAD_REFERENCES);
                 warnings.push(Self::warning(
-                    ThreadRefWarningCode::CrossWorkspace,
+                    ThreadRefWarningCode::OverLimit,
                     format!(
-                        "Referenced thread {target_id} belongs to workspace {}; its metadata and any read_thread output are shared with the current model provider.",
-                        summary.session.cwd
-                    ),
-                ));
-            }
-            if summary.session.running {
-                warnings.push(Self::warning(
-                    ThreadRefWarningCode::Running,
-                    format!(
-                        "Referenced thread {target_id} is still running; snapshot reflects its current state."
+                        "At most {MAX_THREAD_REFERENCES} thread references are allowed per input; skipped {skipped} extra reference(s)."
                     ),
                 ));
             }
 
-            let branch_id = summary
-                .branches
-                .as_ref()
-                .map(|branches| branches.default_branch_id.as_str())
-                .unwrap_or(ROOT_BRANCH_ID);
-            let as_of = self
-                .as_of_sequence(&target_id, branch_id, summary.session.sequence, &token)
-                .await?;
-            let title = summary
-                .session
-                .title
-                .as_ref()
-                .and_then(|fields| fields.title.as_deref())
-                .unwrap_or("");
-            let remaining = MAX_TOTAL_BYTES.saturating_sub(total_bytes);
-            match render_thread_block(
-                ThreadBlockInput {
-                    session_id: &target_id,
-                    branch_id,
-                    title,
-                    workspace: &summary.session.cwd,
-                    as_of,
-                    running: summary.session.running,
-                    cross_workspace,
-                    preview: summary.preview.as_deref(),
-                },
-                remaining,
-            ) {
-                BlockFit::Fitted { block, truncated } => {
-                    if truncated {
+            let candidates: Vec<String> = unique_ids
+                .iter()
+                .filter(|id| *id != &self.session_id)
+                .cloned()
+                .collect();
+
+            let looked_up = self.lookup_targets(&candidates, &token, CHECK_NAME).await?;
+
+            let mut blocks = Vec::new();
+            let mut admitted = Vec::new();
+            let mut total_bytes: usize = 0;
+
+            for target_id in unique_ids {
+                if token.is_cancelled() {
+                    return Err(HostError::Cancelled(CHECK_NAME.into()));
+                }
+                if target_id == self.session_id {
+                    warnings.push(Self::warning(
+                        ThreadRefWarningCode::SelfReference,
+                        "Cannot reference the current session; use recall instead.",
+                    ));
+                    continue;
+                }
+                let (metadata, running) = match looked_up.get(&target_id) {
+                    Some(LookedUpTarget::Open { metadata, running }) => (metadata, *running),
+                    Some(LookedUpTarget::Closed) => {
                         warnings.push(Self::warning(
-                            ThreadRefWarningCode::Truncated,
-                            format!(
-                                "Referenced thread {target_id} metadata was truncated to fit the context budget."
-                            ),
+                            ThreadRefWarningCode::Closed,
+                            format!("Referenced thread {target_id} is closed."),
                         ));
+                        continue;
                     }
-                    total_bytes += block.len();
-                    blocks.push(block);
-                    admitted.push(InputReference::Session {
-                        session_id: target_id,
-                    });
+                    Some(LookedUpTarget::Deleted) | None => {
+                        warnings.push(Self::warning(
+                            ThreadRefWarningCode::Deleted,
+                            format!("Referenced thread {target_id} was not found or has been deleted."),
+                        ));
+                        continue;
+                    }
+                };
+                match metadata.origin {
+                    SessionOrigin::Internal => {
+                        warnings.push(Self::warning(
+                            ThreadRefWarningCode::Internal,
+                            format!("Referenced thread {target_id} is an internal session."),
+                        ));
+                        continue;
+                    }
+                    SessionOrigin::Automation => {
+                        warnings.push(Self::warning(
+                            ThreadRefWarningCode::Automation,
+                            format!("Referenced thread {target_id} is an automation session."),
+                        ));
+                        continue;
+                    }
+                    SessionOrigin::Acp => {
+                        warnings.push(Self::warning(
+                            ThreadRefWarningCode::Acp,
+                            format!("Referenced thread {target_id} is an ACP session."),
+                        ));
+                        continue;
+                    }
+                    SessionOrigin::Client | SessionOrigin::Unknown => {}
                 }
-                BlockFit::BudgetExhausted => {
+
+                let cross_workspace = !same_workspace(&self.cwd, &metadata.cwd);
+                if cross_workspace {
                     warnings.push(Self::warning(
-                        ThreadRefWarningCode::Truncated,
+                        ThreadRefWarningCode::CrossWorkspace,
                         format!(
-                            "Referenced thread {target_id} was skipped because the input reference budget ({MAX_TOTAL_BYTES} bytes) was reached."
+                            "Referenced thread {target_id} belongs to workspace {}; its metadata and any read_thread output are shared with the current model provider.",
+                            metadata.cwd
                         ),
                     ));
                 }
+                if running {
+                    warnings.push(Self::warning(
+                        ThreadRefWarningCode::Running,
+                        format!(
+                            "Referenced thread {target_id} is still running; snapshot reflects its current state."
+                        ),
+                    ));
+                }
+
+                let title = metadata.title.as_deref().unwrap_or("");
+                let remaining = MAX_TOTAL_BYTES.saturating_sub(total_bytes);
+                match render_thread_block(
+                    ThreadBlockInput {
+                        session_id: &target_id,
+                        branch_id: &metadata.default_branch_id,
+                        title,
+                        workspace: &metadata.cwd,
+                        as_of: metadata.as_of,
+                        running,
+                        cross_workspace,
+                        preview: metadata.preview.as_deref(),
+                    },
+                    remaining,
+                ) {
+                    BlockFit::Fitted { block, truncated } => {
+                        if truncated {
+                            warnings.push(Self::warning(
+                                ThreadRefWarningCode::Truncated,
+                                format!(
+                                    "Referenced thread {target_id} metadata was truncated to fit the context budget."
+                                ),
+                            ));
+                        }
+                        total_bytes += block.len();
+                        blocks.push(block);
+                        admitted.push(InputReference::Session {
+                            session_id: target_id,
+                        });
+                    }
+                    BlockFit::BudgetExhausted => {
+                        warnings.push(Self::warning(
+                            ThreadRefWarningCode::Truncated,
+                            format!(
+                                "Referenced thread {target_id} was skipped because the input reference budget ({MAX_TOTAL_BYTES} bytes) was reached."
+                            ),
+                        ));
+                    }
+                }
             }
-        }
 
-        Ok(ResolvedReferences {
-            blocks,
-            warnings,
-            references: admitted,
+            Ok(ResolvedReferences {
+                blocks,
+                warnings,
+                references: admitted,
+            })
         })
-    }
-
-    async fn as_of_sequence(
-        &self,
-        session_id: &str,
-        branch_id: &str,
-        root_sequence: u64,
-        cancel: &CancellationToken,
-    ) -> Result<u64, HostError> {
-        if branch_id == ROOT_BRANCH_ID {
-            return Ok(root_sequence);
-        }
-        if let Some((_, session)) = self.threads.index.session(session_id)
-            && !session.is_unloading()
-            && let Ok(tree) = session.session_service::<TimelineTree>()
-            && let Ok(line) = tree.line(branch_id.to_owned())
-        {
-            return Ok(line.head);
-        }
-        let key = TimelineKey {
-            session_id: session_id.to_owned(),
-            branch_id: branch_id.to_owned(),
-        };
-        let store = self.threads.store.timeline_store();
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => Err(HostError::Cancelled(CHECK_NAME.into())),
-            head = store.head(&key) => Ok(head.unwrap_or(root_sequence)),
-        }
+        .await
     }
 
     async fn is_referenced(
@@ -534,128 +637,179 @@ impl ThreadsSession {
         Ok(exists)
     }
 
+    async fn read_from_source(
+        &self,
+        source: &dyn NarrativeSource,
+        target_branch: &str,
+        query: &Query,
+        token: &CancellationToken,
+    ) -> Result<ToolResult, HostError> {
+        #[cfg(feature = "testing")]
+        if let Some(hold) = self.threads.take_read_hold() {
+            let held = HeldNarrativeSource {
+                inner: source,
+                hold: std::sync::Mutex::new(Some(hold)),
+            };
+            return narrative::read_from(&held, target_branch, None, Person::Third, query, token)
+                .await;
+        }
+        narrative::read_from(source, target_branch, None, Person::Third, query, token).await
+    }
+
+    fn lifecycle_error(&self, target_id: &str) -> Option<ToolResult> {
+        match self.threads.index.thread_target_lifecycle(target_id) {
+            ThreadTargetLifecycle::Closed => Some(ToolResult::error(format!(
+                "Referenced thread {target_id} is closed."
+            ))),
+            ThreadTargetLifecycle::Deleted => Some(ToolResult::error(format!(
+                "Referenced thread {target_id} has been deleted."
+            ))),
+            ThreadTargetLifecycle::Live(_) | ThreadTargetLifecycle::Unloaded => None,
+        }
+    }
+
     async fn read_thread(
         &self,
         call: ToolCall,
         context: ToolExecutionContext,
         cancel: CancellationToken,
     ) -> Result<ToolResult, HostError> {
-        let linked = LinkedCancel::new(&cancel, &self.stopped);
-        let token = linked.token.clone();
-        if token.is_cancelled() {
-            return Err(HostError::Cancelled(READ_THREAD_TOOL.into()));
-        }
-        let Some(target_id) = call
-            .input
-            .get("sessionId")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_owned)
-        else {
-            return Ok(ToolResult::error(
-                "read_thread: sessionId must be a non-empty string.",
-            ));
-        };
-        let mut rest: JsonObject = call.input.clone();
-        rest.remove("sessionId");
-        let query = match Query::parse(READ_THREAD_TOOL, &rest) {
-            Ok(query) => query,
-            Err(message) => return Ok(ToolResult::error(message)),
-        };
-        if target_id == self.session_id {
-            return Ok(ToolResult::error(
-                "read_thread cannot read the current session; use recall instead.",
-            ));
-        }
-        if !self
-            .is_referenced(&context.branch_id, &target_id, &token)
-            .await?
-        {
-            return Ok(ToolResult::error(format!(
-                "Thread {target_id} is not referenced in this branch."
-            )));
-        }
-
-        let page = self
-            .threads
-            .index
-            .session_catalog(
-                Catalog {
-                    session_ids: Some(SessionIds::from_ids([target_id.clone()])),
-                    limit: Some(1),
-                    with_preview: false,
-                    with_internal: true,
-                    with_acp_sessions: true,
-                    with_automation_sessions: true,
-                    include_closed: true,
-                    ..Default::default()
-                },
-                None,
-                PROTOCOL_VERSION,
-                token.clone(),
-            )
-            .await
-            .map_err(host_error_from_agent)?;
-        let Some(summary) = page
-            .sessions
-            .into_iter()
-            .find(|summary| summary.session.session_id == target_id)
-        else {
-            return Ok(ToolResult::error(format!(
-                "Referenced thread {target_id} has been deleted."
-            )));
-        };
-        if summary.closed {
-            return Ok(ToolResult::error(format!(
-                "Referenced thread {target_id} is closed."
-            )));
-        }
-        if matches!(
-            summary.session.origin,
-            Some(SessionOrigin::Internal | SessionOrigin::Automation | SessionOrigin::Acp)
-        ) {
-            return Ok(ToolResult::error(format!(
-                "Referenced thread {target_id} is not accessible."
-            )));
-        }
-        let target_branch = summary
-            .branches
-            .as_ref()
-            .map(|branches| branches.default_branch_id.as_str())
-            .unwrap_or(ROOT_BRANCH_ID);
-
-        if let Some((_, session)) = self.threads.index.session(&target_id)
-            && !session.is_unloading()
-            && let Ok(tree) = session.session_service::<TimelineTree>()
-        {
-            match narrative::read_from(&*tree, target_branch, None, Person::Third, &query, &token)
-                .await
-            {
-                Ok(result) => return Ok(result),
-                Err(_)
-                    if !token.is_cancelled()
-                        && self
-                            .threads
-                            .index
-                            .session(&target_id)
-                            .is_none_or(|(_, current)| current.is_unloading()) => {}
-                Err(error) => return Err(error),
+        with_linked_cancel(&cancel, &self.stopped, |token| async move {
+            if token.is_cancelled() {
+                return Err(HostError::Cancelled(READ_THREAD_TOOL.into()));
             }
-        }
+            let Some(target_id) = call
+                .input
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+            else {
+                return Ok(ToolResult::error(
+                    "read_thread: sessionId must be a non-empty string.",
+                ));
+            };
+            let mut rest: JsonObject = call.input.clone();
+            rest.remove("sessionId");
+            let query = match Query::parse(READ_THREAD_TOOL, &rest) {
+                Ok(query) => query,
+                Err(message) => return Ok(ToolResult::error(message)),
+            };
+            if target_id == self.session_id {
+                return Ok(ToolResult::error(
+                    "read_thread cannot read the current session; use recall instead.",
+                ));
+            }
+            if !self
+                .is_referenced(&context.branch_id, &target_id, &token)
+                .await?
+            {
+                return Ok(ToolResult::error(format!(
+                    "Thread {target_id} is not referenced in this branch."
+                )));
+            }
 
-        let source = StoredNarrativeSource::load(
-            self.threads.store.timeline_store(),
-            target_id.clone(),
-            &token,
-        )
-        .await?;
-        if source.is_empty() {
-            return Ok(ToolResult::error(format!(
-                "Referenced thread {target_id} has been deleted."
-            )));
-        }
-        narrative::read_from(&source, target_branch, None, Person::Third, &query, &token).await
+            let looked_up = self
+                .lookup_targets(std::slice::from_ref(&target_id), &token, READ_THREAD_TOOL)
+                .await?;
+            let metadata = match looked_up.get(&target_id) {
+                Some(LookedUpTarget::Open { metadata, .. }) => metadata,
+                Some(LookedUpTarget::Closed) => {
+                    return Ok(ToolResult::error(format!(
+                        "Referenced thread {target_id} is closed."
+                    )));
+                }
+                Some(LookedUpTarget::Deleted) | None => {
+                    return Ok(ToolResult::error(format!(
+                        "Referenced thread {target_id} has been deleted."
+                    )));
+                }
+            };
+            if matches!(
+                metadata.origin,
+                SessionOrigin::Internal | SessionOrigin::Automation | SessionOrigin::Acp
+            ) {
+                return Ok(ToolResult::error(format!(
+                    "Referenced thread {target_id} is not accessible."
+                )));
+            }
+            let target_branch = metadata.default_branch_id.as_str();
+
+            match self.threads.index.thread_target_lifecycle(&target_id) {
+                ThreadTargetLifecycle::Closed => {
+                    return Ok(ToolResult::error(format!(
+                        "Referenced thread {target_id} is closed."
+                    )));
+                }
+                ThreadTargetLifecycle::Deleted => {
+                    return Ok(ToolResult::error(format!(
+                        "Referenced thread {target_id} has been deleted."
+                    )));
+                }
+                ThreadTargetLifecycle::Live(session) => {
+                    if let Ok(tree) = session.session_service::<TimelineTree>() {
+                        match self
+                            .read_from_source(&*tree, target_branch, &query, &token)
+                            .await
+                        {
+                            Ok(result) => {
+                                if let Some(err) = self.lifecycle_error(&target_id) {
+                                    return Ok(err);
+                                }
+                                return Ok(result);
+                            }
+                            Err(error) if token.is_cancelled() => return Err(error),
+                            Err(error) => {
+                                match self.threads.index.thread_target_lifecycle(&target_id) {
+                                    ThreadTargetLifecycle::Closed => {
+                                        return Ok(ToolResult::error(format!(
+                                            "Referenced thread {target_id} is closed."
+                                        )));
+                                    }
+                                    ThreadTargetLifecycle::Deleted => {
+                                        return Ok(ToolResult::error(format!(
+                                            "Referenced thread {target_id} has been deleted."
+                                        )));
+                                    }
+                                    ThreadTargetLifecycle::Unloaded => {}
+                                    ThreadTargetLifecycle::Live(_) => return Err(error),
+                                }
+                            }
+                        }
+                    } else if let Some(err) = self.lifecycle_error(&target_id) {
+                        return Ok(err);
+                    }
+                }
+                ThreadTargetLifecycle::Unloaded => {}
+            }
+
+            if let Some(err) = self.lifecycle_error(&target_id) {
+                return Ok(err);
+            }
+            let source = StoredNarrativeSource::load(
+                self.threads.store.timeline_store(),
+                target_id.clone(),
+                &token,
+            )
+            .await?;
+            if let Some(err) = self.lifecycle_error(&target_id) {
+                return Ok(err);
+            }
+            if source.is_empty() {
+                return Ok(ToolResult::error(format!(
+                    "Referenced thread {target_id} has been deleted."
+                )));
+            }
+            let result = self
+                .read_from_source(&source, target_branch, &query, &token)
+                .await?;
+            if let Some(err) = self.lifecycle_error(&target_id) {
+                return Ok(err);
+            }
+            Ok(result)
+        })
+        .await
     }
 }
 
@@ -702,32 +856,56 @@ fn read_thread_definition() -> ToolDefinition {
     def
 }
 
-struct LinkedCancel {
-    token: CancellationToken,
-    _guard: tokio_util::sync::DropGuard,
+#[cfg(feature = "testing")]
+struct HeldNarrativeSource<'a> {
+    inner: &'a dyn NarrativeSource,
+    hold: std::sync::Mutex<Option<Arc<crate::ThreadTestHold>>>,
 }
 
-impl LinkedCancel {
-    fn new(a: &CancellationToken, b: &CancellationToken) -> Self {
-        let token = a.child_token();
-        if b.is_cancelled() {
-            token.cancel();
-        } else {
-            let watcher = token.clone();
-            let other = b.clone();
-            tokio::spawn(async move {
-                tokio::select! {
-                    biased;
-                    _ = other.cancelled() => watcher.cancel(),
-                    _ = watcher.cancelled() => {}
-                }
-            });
-        }
-        let guard = token.clone().drop_guard();
-        Self {
-            token,
-            _guard: guard,
-        }
+#[cfg(feature = "testing")]
+impl NarrativeSource for HeldNarrativeSource<'_> {
+    fn branch(&self, branch_id: &str) -> Result<narrative::NarrativeBranch, HostError> {
+        self.inner.branch(branch_id)
+    }
+
+    fn read<'a>(
+        &'a self,
+        branch_id: &'a str,
+        query: TimelineQuery,
+    ) -> HostFuture<'a, dim_agent_runtime::TimelineQueryReply> {
+        let hold = self.hold.lock().unwrap().take();
+        Box::pin(async move {
+            if let Some(hold) = hold {
+                hold.mark_entered();
+                hold.wait_released().await;
+            }
+            self.inner.read(branch_id, query).await
+        })
+    }
+}
+
+async fn with_linked_cancel<F, Fut, T>(
+    a: &CancellationToken,
+    b: &CancellationToken,
+    work: F,
+) -> Result<T, HostError>
+where
+    F: FnOnce(CancellationToken) -> Fut,
+    Fut: std::future::Future<Output = Result<T, HostError>>,
+{
+    let token = a.child_token();
+    if b.is_cancelled() {
+        token.cancel();
+    }
+    let _guard = token.clone().drop_guard();
+    let forward = async {
+        b.cancelled().await;
+        token.cancel();
+        std::future::pending::<()>().await
+    };
+    tokio::select! {
+        result = work(token.clone()) => result,
+        () = forward => unreachable!(),
     }
 }
 

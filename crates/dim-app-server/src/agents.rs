@@ -306,6 +306,13 @@ impl Drop for SessionUse {
     }
 }
 
+pub(crate) enum ThreadTargetLifecycle {
+    Live(Session),
+    Unloaded,
+    Closed,
+    Deleted,
+}
+
 pub(crate) enum DeleteOutcome {
     Removed(bool),
     InUse(String),
@@ -1434,8 +1441,16 @@ impl AgentIndex {
                 }),
             )
             .await?;
+        let closed_after: HashSet<String> = {
+            let inner = self.directory.inner.lock().expect("agent index");
+            page.sessions
+                .iter()
+                .filter(|summary| inner.closed(&summary.session.session_id))
+                .map(|summary| summary.session.session_id.clone())
+                .collect()
+        };
         for summary in &mut page.sessions {
-            summary.closed = closed.contains(&summary.session.session_id);
+            summary.closed = closed_after.contains(&summary.session.session_id);
             let Some((_, session)) = self.session(&summary.session.session_id) else {
                 summary.attention = Some(SessionAttention::default());
                 continue;
@@ -1483,6 +1498,33 @@ impl AgentIndex {
             }
         }
         Ok(page)
+    }
+
+    pub(crate) fn visible_host_ids(&self) -> Vec<String> {
+        self.hosts()
+            .into_iter()
+            .map(|host| host.agent_id.clone())
+            .collect()
+    }
+
+    pub(crate) fn thread_target_lifecycle(&self, id: &str) -> ThreadTargetLifecycle {
+        let inner = self.directory.inner.lock().expect("agent index");
+        if let Some(slot) = inner.sessions.get(id) {
+            if slot.deleted.load(Ordering::Acquire) {
+                return ThreadTargetLifecycle::Deleted;
+            }
+            if slot.closed.load(Ordering::Acquire) || slot.closing.load(Ordering::Acquire) {
+                return ThreadTargetLifecycle::Closed;
+            }
+        }
+        for entry in inner.agents.values() {
+            if let Some(session) = entry.host.agent.get_session(id)
+                && !session.is_unloading()
+            {
+                return ThreadTargetLifecycle::Live(session);
+            }
+        }
+        ThreadTargetLifecycle::Unloaded
     }
 
     pub(crate) async fn session_workspace_summaries(

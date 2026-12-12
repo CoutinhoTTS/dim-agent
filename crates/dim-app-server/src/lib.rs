@@ -262,6 +262,41 @@ pub struct AttachPublishHold {
 }
 
 #[cfg(feature = "testing")]
+pub struct ThreadTestHold {
+    entered_tx: tokio::sync::watch::Sender<bool>,
+    entered_rx: tokio::sync::watch::Receiver<bool>,
+    release_tx: tokio::sync::watch::Sender<bool>,
+    release_rx: tokio::sync::watch::Receiver<bool>,
+}
+#[cfg(feature = "testing")]
+impl ThreadTestHold {
+    pub(crate) fn new() -> Self {
+        let (entered_tx, entered_rx) = tokio::sync::watch::channel(false);
+        let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+        Self {
+            entered_tx,
+            entered_rx,
+            release_tx,
+            release_rx,
+        }
+    }
+    pub(crate) fn mark_entered(&self) {
+        let _ = self.entered_tx.send(true);
+    }
+    pub async fn wait_entered(&self) {
+        let mut rx = self.entered_rx.clone();
+        let _ = rx.wait_for(|&entered| entered).await;
+    }
+    pub fn release(&self) {
+        let _ = self.release_tx.send(true);
+    }
+    pub(crate) async fn wait_released(&self) {
+        let mut rx = self.release_rx.clone();
+        let _ = rx.wait_for(|&released| released).await;
+    }
+}
+
+#[cfg(feature = "testing")]
 #[derive(Default)]
 pub struct CloseHold {
     pub admission: tokio::sync::Notify,
@@ -408,6 +443,18 @@ impl RunningServer {
         self.root
             .get::<worktrees::ManagedWorktrees>()
             .map(|managed| managed.hold_next_source())
+    }
+    #[cfg(feature = "testing")]
+    pub fn hold_next_thread_lookup(&self) -> Option<Arc<ThreadTestHold>> {
+        self.root
+            .get::<threads::Threads>()
+            .map(|threads| threads.hold_next_lookup())
+    }
+    #[cfg(feature = "testing")]
+    pub fn hold_next_thread_read(&self) -> Option<Arc<ThreadTestHold>> {
+        self.root
+            .get::<threads::Threads>()
+            .map(|threads| threads.hold_next_read())
     }
     #[cfg(feature = "testing")]
     pub fn hold_next_follow(&self) -> Option<Arc<FollowHold>> {
