@@ -507,6 +507,30 @@ impl RunningServer {
             .map(|index| index.hold_next_close())
     }
     #[cfg(feature = "testing")]
+    pub fn hold_next_catalog_read(&self) -> Option<Arc<ThreadTestHold>> {
+        self.root
+            .get::<AgentIndex>()
+            .map(|index| index.hold_next_catalog_read())
+    }
+    #[cfg(feature = "testing")]
+    pub fn session_slot_counts(&self) -> Option<(usize, usize)> {
+        self.root
+            .get::<AgentIndex>()
+            .map(|index| index.session_slot_counts())
+    }
+    #[cfg(feature = "testing")]
+    pub fn has_session_slot(&self, session_id: &str) -> bool {
+        self.root
+            .get::<AgentIndex>()
+            .is_some_and(|index| index.has_session_slot(session_id))
+    }
+    #[cfg(feature = "testing")]
+    pub async fn unload_idle_sessions(&self) {
+        if let Some(index) = self.root.get::<AgentIndex>() {
+            index.unload_idle_now().await;
+        }
+    }
+    #[cfg(feature = "testing")]
     pub async fn close_session(&self, session_id: &str) -> dim_agent_runtime::Result<()> {
         self.root
             .get::<AgentIndex>()

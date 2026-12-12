@@ -607,6 +607,8 @@ pub struct AgentIndex {
     #[cfg(feature = "testing")]
     #[cfg(feature = "testing")]
     close_hold: Arc<Mutex<Option<Arc<crate::CloseHold>>>>,
+    #[cfg(feature = "testing")]
+    catalog_hold: Arc<Mutex<Option<Arc<crate::ThreadTestHold>>>>,
 }
 pub(crate) fn changes_nothing(request: &crate::agents::sessions::CallRequest) -> bool {
     matches!(
@@ -833,6 +835,37 @@ impl AgentIndex {
     #[cfg(feature = "testing")]
     pub(crate) fn uses(&self, id: &str) -> usize {
         self.directory.inner.lock().expect("agent index").uses(id)
+    }
+    #[cfg(feature = "testing")]
+    pub(crate) fn hold_next_catalog_read(&self) -> Arc<crate::ThreadTestHold> {
+        let hold = Arc::new(crate::ThreadTestHold::new());
+        *self.catalog_hold.lock().expect("catalog hold") = Some(hold.clone());
+        hold
+    }
+    #[cfg(feature = "testing")]
+    pub(crate) fn session_slot_counts(&self) -> (usize, usize) {
+        let inner = self.directory.inner.lock().expect("agent index");
+        let closed = inner
+            .sessions
+            .values()
+            .filter(|slot| slot.closed.load(Ordering::Acquire))
+            .count();
+        (inner.sessions.len(), closed)
+    }
+    #[cfg(feature = "testing")]
+    pub(crate) fn has_session_slot(&self, id: &str) -> bool {
+        self.directory
+            .inner
+            .lock()
+            .expect("agent index")
+            .sessions
+            .contains_key(id)
+    }
+    #[cfg(feature = "testing")]
+    pub(crate) async fn unload_idle_now(&self) {
+        let mut marks = HashMap::new();
+        self.unload_idle(&mut marks).await;
+        self.unload_idle(&mut marks).await;
     }
     pub fn default_host(&self) -> Option<Arc<AgentHost>> {
         self.host(Some(self.default_agent_id()))
@@ -1480,6 +1513,15 @@ impl AgentIndex {
                 }),
             )
             .await?;
+        #[cfg(feature = "testing")]
+        if let Some(hold) = self.catalog_hold.lock().expect("catalog hold").take() {
+            hold.mark_entered();
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(AgentError::Cancelled("storage read".into())),
+                _ = hold.wait_released() => {}
+            }
+        }
         for summary in &mut page.sessions {
             summary.closed = closed.contains(&summary.session.session_id);
             let Some((_, session)) = self.session(&summary.session.session_id) else {
@@ -3026,6 +3068,8 @@ impl DynPlugin for AgentsPlugin {
                 #[cfg(feature = "testing")]
                 #[cfg(feature = "testing")]
                 close_hold: Arc::new(Mutex::new(None)),
+                #[cfg(feature = "testing")]
+                catalog_hold: Arc::new(Mutex::new(None)),
             };
             let index = Arc::new(index);
             let cleanup = index.clone();

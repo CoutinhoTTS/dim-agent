@@ -3928,6 +3928,22 @@ async fn in_flight_read_thread_cancels_promptly_on_stop_and_close_for_live_and_u
     stop_server(server, agent).await;
 }
 
+async fn unload_targets(server: &RunningServer, agent: &dim_agent_runtime::Agent, ids: &[&str]) {
+    settled("targets unload", async {
+        loop {
+            server.unload_idle_sessions().await;
+            if ids
+                .iter()
+                .all(|id| agent.get_session(id).is_none() && !server.has_session_slot(id))
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mid_lookup_and_mid_read_session_delete_rejects_unloaded_target() {
     let dir = temp_dir("dim-thread-refs-f2-del-");
@@ -3940,7 +3956,7 @@ async fn mid_lookup_and_mid_read_session_delete_rejects_unloaded_target() {
         Some(db.clone()),
         model.clone(),
         |cfg| {
-            cfg.idle_unload_after = Duration::from_millis(80);
+            cfg.idle_unload_after = Duration::from_secs(3600);
         },
         |_| {},
     )
@@ -3963,7 +3979,59 @@ async fn mid_lookup_and_mid_read_session_delete_rejects_unloaded_target() {
     let idle_keep = create_session(&server, &mut client, &work, json!({"title": "IdleKeep"})).await;
     submit_idle(&mut client, &idle_keep, "IDLE_KEEP_FACT").await;
 
+    let closed_target =
+        create_session(&server, &mut client, &work, json!({"title": "ClosedKeep"})).await;
+    submit_idle(&mut client, &closed_target, "CLOSED_KEEP_FACT").await;
+    assert_ok(
+        &client
+            .rpc("session.close", json!({"sessionId": closed_target}))
+            .await,
+    );
+
+    unload_targets(
+        &server,
+        &agent,
+        &[&del_at_submit, &del_at_lookup, &del_at_read, &idle_keep],
+    )
+    .await;
+    assert!(
+        server.has_session_slot(&closed_target),
+        "explicitly closed target must retain its slot"
+    );
+    assert_eq!(server.session_slot_counts(), Some((1, 1)));
+
     let caller = create_session(&server, &mut client, &work, json!({})).await;
+    assert_eq!(server.session_slot_counts(), Some((2, 1)));
+
+    let missing_id = "missing-thread-slot-target";
+    let missing_reply = client
+        .rpc(
+            "session.submit",
+            json!({
+                "sessionId": caller,
+                "branchId": "main",
+                "text": "reference nonexistent session",
+                "references": [{"kind": "session", "sessionId": missing_id}]
+            }),
+        )
+        .await;
+    assert_ok(&missing_reply);
+    assert_eq!(warning_codes(&missing_reply), vec!["deleted".to_owned()]);
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({"sessionId": caller, "branchId": "main"}),
+            )
+            .await,
+    );
+    assert!(
+        !server.has_session_slot(missing_id),
+        "nonexistent reference target slot must be reclaimed immediately"
+    );
+    assert!(server.has_session_slot(&closed_target));
+    assert_eq!(server.session_slot_counts(), Some((2, 1)));
+
     assert_ok(
         &client
             .rpc(
@@ -3971,7 +4039,7 @@ async fn mid_lookup_and_mid_read_session_delete_rejects_unloaded_target() {
                 json!({
                     "sessionId": caller,
                     "branchId": "main",
-                    "text": "seed references before unload",
+                    "text": "seed references to unloaded targets",
                     "references": [
                         {"kind": "session", "sessionId": del_at_lookup},
                         {"kind": "session", "sessionId": del_at_read},
@@ -3989,13 +4057,15 @@ async fn mid_lookup_and_mid_read_session_delete_rejects_unloaded_target() {
             )
             .await,
     );
-
-    for id in [&del_at_submit, &del_at_lookup, &del_at_read, &idle_keep] {
-        if let Some(session) = agent.get_session(id) {
-            let _ = settled("unloaded target closed", session.closed()).await;
-        }
-        assert!(agent.get_session(id).is_none(), "{id} did not idle-unload");
+    for id in [&del_at_lookup, &del_at_read, &idle_keep] {
+        assert!(agent.get_session(id).is_none(), "{id} must stay unloaded");
+        assert!(
+            !server.has_session_slot(id),
+            "unloaded submit reference must reclaim temporary slot for {id}"
+        );
     }
+    assert!(server.has_session_slot(&closed_target));
+    assert_eq!(server.session_slot_counts(), Some((2, 1)));
 
     let submit_hold = server
         .hold_next_thread_lookup()
@@ -4012,10 +4082,18 @@ async fn mid_lookup_and_mid_read_session_delete_rejects_unloaded_target() {
         )
         .await;
     settled("submit paused after lookup", submit_hold.wait_entered()).await;
+    assert!(
+        server.has_session_slot(&del_at_submit),
+        "in-flight lookup guard must pin target slot"
+    );
     assert_ok(
         &deleter
             .rpc("session.delete", json!({"sessionId": del_at_submit}))
             .await,
+    );
+    assert!(
+        server.has_session_slot(&del_at_submit),
+        "deleter sweep must keep pinned slot until guard drops"
     );
     submit_hold.release();
     let submit_reply = client.response(submit_req).await;
@@ -4037,6 +4115,12 @@ async fn mid_lookup_and_mid_read_session_delete_rejects_unloaded_target() {
             )
             .await,
     );
+    assert!(
+        !server.has_session_slot(&del_at_submit),
+        "deleted submit target slot must be reclaimed on guard drop"
+    );
+    assert!(server.has_session_slot(&closed_target));
+    assert_eq!(server.session_slot_counts(), Some((2, 1)));
 
     let lookup_hold = server
         .hold_next_thread_lookup()
@@ -4060,11 +4144,13 @@ async fn mid_lookup_and_mid_read_session_delete_rejects_unloaded_target() {
         lookup_hold.wait_entered(),
     )
     .await;
+    assert!(server.has_session_slot(&del_at_lookup));
     assert_ok(
         &deleter
             .rpc("session.delete", json!({"sessionId": del_at_lookup}))
             .await,
     );
+    assert!(server.has_session_slot(&del_at_lookup));
     lookup_hold.release();
     assert_ok(
         &client
@@ -4082,6 +4168,12 @@ async fn mid_lookup_and_mid_read_session_delete_rejects_unloaded_target() {
         "mid-lookup delete must reject unloaded target: {lookup_text}"
     );
     assert!(agent.get_session(&del_at_lookup).is_none());
+    assert!(
+        !server.has_session_slot(&del_at_lookup),
+        "deleted lookup target slot must be reclaimed on guard drop"
+    );
+    assert!(server.has_session_slot(&closed_target));
+    assert_eq!(server.session_slot_counts(), Some((2, 1)));
 
     let read_hold = server.hold_next_thread_read().expect("threads read hold");
     model.push(ModelAction::CallTool {
@@ -4099,11 +4191,13 @@ async fn mid_lookup_and_mid_read_session_delete_rejects_unloaded_target() {
             .await,
     );
     settled("read_thread paused mid-read", read_hold.wait_entered()).await;
+    assert!(server.has_session_slot(&del_at_read));
     assert_ok(
         &deleter
             .rpc("session.delete", json!({"sessionId": del_at_read}))
             .await,
     );
+    assert!(server.has_session_slot(&del_at_read));
     read_hold.release();
     assert_ok(
         &client
@@ -4119,6 +4213,12 @@ async fn mid_lookup_and_mid_read_session_delete_rejects_unloaded_target() {
         "mid-read delete must reject unloaded target: {read_text}"
     );
     assert!(agent.get_session(&del_at_read).is_none());
+    assert!(
+        !server.has_session_slot(&del_at_read),
+        "deleted read target slot must be reclaimed on guard drop"
+    );
+    assert!(server.has_session_slot(&closed_target));
+    assert_eq!(server.session_slot_counts(), Some((2, 1)));
 
     model.push(ModelAction::CallTool {
         id: "idle-keep".into(),
@@ -4135,6 +4235,39 @@ async fn mid_lookup_and_mid_read_session_delete_rejects_unloaded_target() {
         !keep_err && keep_text.contains("IDLE_KEEP_FACT"),
         "{keep_text}"
     );
+    assert!(
+        !server.has_session_slot(&idle_keep),
+        "normal unloaded read_thread must reclaim temporary slot immediately"
+    );
+    assert!(server.has_session_slot(&closed_target));
+    assert_eq!(server.session_slot_counts(), Some((2, 1)));
+
+    let closed_ref = client
+        .rpc(
+            "session.submit",
+            json!({
+                "sessionId": caller,
+                "branchId": "main",
+                "text": "reference closed target",
+                "references": [{"kind": "session", "sessionId": closed_target}]
+            }),
+        )
+        .await;
+    assert_ok(&closed_ref);
+    assert_eq!(warning_codes(&closed_ref), vec!["closed".to_owned()]);
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({"sessionId": caller, "branchId": "main"}),
+            )
+            .await,
+    );
+    assert!(
+        server.has_session_slot(&closed_target),
+        "explicitly closed target slot must remain preserved after sweep"
+    );
+    assert_eq!(server.session_slot_counts(), Some((2, 1)));
 
     drop((client, deleter));
     stop_server(server, agent).await;
@@ -4148,7 +4281,15 @@ async fn in_flight_lookup_cancels_promptly_on_stop_and_close() {
     std::fs::create_dir_all(&work).unwrap();
 
     let model = Arc::new(ScriptedModel::default());
-    let (server, agent) = serve_ws(Some(db.clone()), model.clone(), |_| {}, |_| {}).await;
+    let (server, agent) = serve_ws(
+        Some(db.clone()),
+        model.clone(),
+        |cfg| {
+            cfg.idle_unload_after = Duration::from_secs(3600);
+        },
+        |_| {},
+    )
+    .await;
     let mut client = Client::new_version_offering(&server, true, 4, &[FEATURE]).await;
 
     let target = create_session(
@@ -4160,8 +4301,34 @@ async fn in_flight_lookup_cancels_promptly_on_stop_and_close() {
     .await;
     submit_idle(&mut client, &target, "LOOKUP_CANCEL_FACT").await;
 
-    for (label, use_close) in [("lookup_stop", false), ("lookup_close", true)] {
+    let closed_keep = create_session(
+        &server,
+        &mut client,
+        &work,
+        json!({"title": "CancelClosedKeep"}),
+    )
+    .await;
+    submit_idle(&mut client, &closed_keep, "CANCEL_CLOSED_KEEP").await;
+    assert_ok(
+        &client
+            .rpc("session.close", json!({"sessionId": closed_keep}))
+            .await,
+    );
+
+    unload_targets(&server, &agent, &[&target]).await;
+    assert!(server.has_session_slot(&closed_keep));
+    assert_eq!(server.session_slot_counts(), Some((1, 1)));
+
+    let mut expected_total = 1usize;
+    let mut expected_closed = 1usize;
+    for (label, hold_read, use_close) in [
+        ("lookup_stop", false, false),
+        ("read_stop", true, false),
+        ("lookup_close", false, true),
+        ("read_close", true, true),
+    ] {
         let caller = create_session(&server, &mut client, &work, json!({})).await;
+        expected_total += 1;
         assert_ok(
             &client
                 .rpc(
@@ -4183,16 +4350,25 @@ async fn in_flight_lookup_cancels_promptly_on_stop_and_close() {
                 )
                 .await,
         );
+        assert!(agent.get_session(&target).is_none());
+        assert!(!server.has_session_slot(&target));
+        assert_eq!(
+            server.session_slot_counts(),
+            Some((expected_total, expected_closed))
+        );
 
-        let lookup_hold = server
-            .hold_next_thread_lookup()
-            .expect("threads lookup hold");
+        let hold = if hold_read {
+            server.hold_next_thread_read().expect("threads read hold")
+        } else {
+            server
+                .hold_next_thread_lookup()
+                .expect("threads lookup hold")
+        };
         model.push(ModelAction::CallTool {
             id: format!("blocked-{label}"),
             name: "read_thread".into(),
             input: json!({"sessionId": target}),
         });
-        model.push(ModelAction::EndTurn("never reached".into()));
         assert_ok(
             &client
                 .rpc(
@@ -4201,23 +4377,24 @@ async fn in_flight_lookup_cancels_promptly_on_stop_and_close() {
                 )
                 .await,
         );
-        settled(
-            &format!("{label} blocked in lookup"),
-            lookup_hold.wait_entered(),
-        )
-        .await;
+        settled(&format!("{label} blocked"), hold.wait_entered()).await;
+        assert!(
+            server.has_session_slot(&target),
+            "{label} must pin unloaded target slot while in flight"
+        );
 
         if use_close {
             let reply = settled(
-                &format!("{label} session.close cancels blocked lookup"),
+                &format!("{label} session.close cancels blocked call"),
                 client.rpc("session.close", json!({"sessionId": caller})),
             )
             .await;
             assert_ok(&reply);
             assert!(agent.get_session(&caller).is_none());
+            expected_closed += 1;
         } else {
             let stop = settled(
-                &format!("{label} session.stop cancels blocked lookup"),
+                &format!("{label} session.stop cancels blocked call"),
                 client.rpc(
                     "session.stop",
                     json!({"sessionId": caller, "branchId": "main"}),
@@ -4235,7 +4412,21 @@ async fn in_flight_lookup_cancels_promptly_on_stop_and_close() {
             .await;
             assert_ok(&idle);
         }
-        lookup_hold.release();
+        hold.release();
+
+        assert!(
+            !server.has_session_slot(&target),
+            "{label} cancellation must reclaim temporary target slot immediately"
+        );
+        assert!(agent.get_session(&target).is_none());
+        assert!(
+            server.has_session_slot(&closed_keep),
+            "{label} must preserve explicitly closed session slot"
+        );
+        assert_eq!(
+            server.session_slot_counts(),
+            Some((expected_total, expected_closed))
+        );
     }
 
     drop(client);
@@ -4555,53 +4746,174 @@ async fn catalog_and_summaries_keep_single_sample_closed_flag_under_concurrent_c
     let mut reader = Client::new_version_offering(&server, true, 4, &[FEATURE]).await;
     let mut closer = Client::new_version_offering(&server, true, 4, &[FEATURE]).await;
 
-    let mut sessions = Vec::new();
-    for i in 0..12 {
-        let id = create_session(
-            &server,
-            &mut reader,
-            &work,
-            json!({"title": format!("Cat{i}")}),
-        )
+    let cat_default =
+        create_session(&server, &mut reader, &work, json!({"title": "CatDefault"})).await;
+    submit_idle(&mut reader, &cat_default, "cat default prompt").await;
+
+    let sum_default =
+        create_session(&server, &mut reader, &work, json!({"title": "SumDefault"})).await;
+    submit_idle(&mut reader, &sum_default, "sum default prompt").await;
+
+    let cat_include =
+        create_session(&server, &mut reader, &work, json!({"title": "CatInclude"})).await;
+    submit_idle(&mut reader, &cat_include, "cat include prompt").await;
+
+    let sum_include =
+        create_session(&server, &mut reader, &work, json!({"title": "SumInclude"})).await;
+    submit_idle(&mut reader, &sum_include, "sum include prompt").await;
+
+    let hold = server.hold_next_catalog_read().expect("catalog read hold");
+    let cat_req = reader.send("session.catalog", json!({})).await;
+    settled(
+        "catalog default paused after store read",
+        hold.wait_entered(),
+    )
+    .await;
+    assert_ok(
+        &closer
+            .rpc("session.close", json!({"sessionId": cat_default}))
+            .await,
+    );
+    hold.release();
+    let cat = reader.response(cat_req).await;
+    assert_ok(&cat);
+    let cat_rows = cat["result"]["sessions"].as_array().unwrap();
+    let cat_target_row = cat_rows
+        .iter()
+        .find(|row| row["sessionId"] == cat_default.as_str())
+        .expect("mid-flight closed session must still be in initial sample");
+    assert_eq!(cat_target_row["closed"], false, "{cat}");
+    for row in cat_rows {
+        assert_eq!(
+            row["closed"], false,
+            "default session.catalog must never return closed=true: {cat}"
+        );
+    }
+
+    let hold = server.hold_next_catalog_read().expect("catalog read hold");
+    let sum_req = reader.send("session.summaries", json!({})).await;
+    settled(
+        "summaries default paused after store read",
+        hold.wait_entered(),
+    )
+    .await;
+    assert_ok(
+        &closer
+            .rpc("session.close", json!({"sessionId": sum_default}))
+            .await,
+    );
+    hold.release();
+    let sum = reader.response(sum_req).await;
+    assert_ok(&sum);
+    let sum_rows = sum["result"].as_array().unwrap();
+    assert!(
+        !sum_rows
+            .iter()
+            .any(|row| row["sessionId"] == cat_default.as_str()),
+        "already closed session must be excluded from default session.summaries: {sum}"
+    );
+    let sum_target_row = sum_rows
+        .iter()
+        .find(|row| row["sessionId"] == sum_default.as_str())
+        .expect("mid-flight closed session must still be in initial summaries sample");
+    assert_eq!(sum_target_row["closed"], false, "{sum}");
+    for row in sum_rows {
+        assert_eq!(
+            row["closed"], false,
+            "default session.summaries must never return closed=true: {sum}"
+        );
+    }
+
+    let hold = server.hold_next_catalog_read().expect("catalog read hold");
+    let cat_inc_req = reader
+        .send("session.catalog", json!({"includeClosed": true}))
         .await;
-        submit_idle(&mut reader, &id, &format!("cat prompt {i}")).await;
-        sessions.push(id);
+    settled(
+        "catalog includeClosed paused after store read",
+        hold.wait_entered(),
+    )
+    .await;
+    assert_ok(
+        &closer
+            .rpc("session.close", json!({"sessionId": cat_include}))
+            .await,
+    );
+    hold.release();
+    let cat_inc = reader.response(cat_inc_req).await;
+    assert_ok(&cat_inc);
+    let cat_inc_rows = cat_inc["result"]["sessions"].as_array().unwrap();
+    for (id, expected_closed) in [
+        (&cat_default, true),
+        (&sum_default, true),
+        (&cat_include, false),
+        (&sum_include, false),
+    ] {
+        let row = cat_inc_rows
+            .iter()
+            .find(|row| row["sessionId"] == id.as_str())
+            .expect("session must appear in catalog with includeClosed=true");
+        assert_eq!(
+            row["closed"], expected_closed,
+            "catalog includeClosed must match single pre-close sample for {id}: {row}"
+        );
     }
 
-    for target in &sessions[..8] {
-        let cat_fut = reader.rpc("session.catalog", json!({}));
-        let close_fut = closer.rpc("session.close", json!({"sessionId": target}));
-        let (cat, closed) = tokio::join!(cat_fut, close_fut);
-        assert_ok(&cat);
-        assert_ok(&closed);
-        for row in cat["result"]["sessions"].as_array().unwrap() {
-            assert_eq!(
-                row["closed"], false,
-                "default session.catalog must never return closed=true: {cat}"
-            );
-        }
+    let hold = server.hold_next_catalog_read().expect("catalog read hold");
+    let sum_inc_req = reader
+        .send("session.summaries", json!({"includeClosed": true}))
+        .await;
+    settled(
+        "summaries includeClosed paused after store read",
+        hold.wait_entered(),
+    )
+    .await;
+    assert_ok(
+        &closer
+            .rpc("session.close", json!({"sessionId": sum_include}))
+            .await,
+    );
+    hold.release();
+    let sum_inc = reader.response(sum_inc_req).await;
+    assert_ok(&sum_inc);
+    let sum_inc_rows = sum_inc["result"].as_array().unwrap();
+    for (id, expected_closed) in [
+        (&cat_default, true),
+        (&sum_default, true),
+        (&cat_include, true),
+        (&sum_include, false),
+    ] {
+        let row = sum_inc_rows
+            .iter()
+            .find(|row| row["sessionId"] == id.as_str())
+            .expect("session must appear in summaries with includeClosed=true");
+        assert_eq!(
+            row["closed"], expected_closed,
+            "summaries includeClosed must match single pre-close sample for {id}: {row}"
+        );
     }
 
-    for target in &sessions[8..] {
-        let sum_fut = reader.rpc("session.summaries", json!({}));
-        let close_fut = closer.rpc("session.close", json!({"sessionId": target}));
-        let (sum, closed) = tokio::join!(sum_fut, close_fut);
-        assert_ok(&sum);
-        assert_ok(&closed);
-        for row in sum["result"].as_array().unwrap() {
-            assert_eq!(
-                row["closed"], false,
-                "default session.summaries must never return closed=true: {sum}"
-            );
-        }
-    }
+    let default_after_cat = reader.rpc("session.catalog", json!({})).await;
+    assert_ok(&default_after_cat);
+    assert!(
+        default_after_cat["result"]["sessions"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "all closed sessions must be excluded after close: {default_after_cat}"
+    );
+    let default_after_sum = reader.rpc("session.summaries", json!({})).await;
+    assert_ok(&default_after_sum);
+    assert!(
+        default_after_sum["result"].as_array().unwrap().is_empty(),
+        "all closed sessions must be excluded from summaries after close: {default_after_sum}"
+    );
 
     let including = reader
         .rpc("session.catalog", json!({"includeClosed": true}))
         .await;
     assert_ok(&including);
     let rows = including["result"]["sessions"].as_array().unwrap();
-    for id in &sessions {
+    for id in [&cat_default, &sum_default, &cat_include, &sum_include] {
         let row = rows
             .iter()
             .find(|row| row["sessionId"] == id.as_str())
@@ -4613,7 +4925,7 @@ async fn catalog_and_summaries_keep_single_sample_closed_flag_under_concurrent_c
         .await;
     assert_ok(&including_summaries);
     let summary_rows = including_summaries["result"].as_array().unwrap();
-    for id in &sessions {
+    for id in [&cat_default, &sum_default, &cat_include, &sum_include] {
         let row = summary_rows
             .iter()
             .find(|row| row["sessionId"] == id.as_str())

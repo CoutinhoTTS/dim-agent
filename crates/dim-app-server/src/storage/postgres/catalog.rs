@@ -1239,6 +1239,7 @@ mod tests {
                                     "pg-single" => &[("main", 7)],
                                     "pg-multi" => &[("main", 5), ("side-old", 12), ("side", 19)],
                                     "pg-forked" => &[("main", 6), ("side", 19)],
+                                    "pg-unswitched" => &[("main", 4), ("side", 9)],
                                     _ => &[],
                                 };
                                 for &(branch, seq) in pairs {
@@ -1251,27 +1252,50 @@ mod tests {
                                 }
                             }
                         } else if bound_sql.contains("FROM timeline_events") {
+                            let stored_events: &[(&str, i64, &str, Option<&str>)] = &[
+                                ("pg-multi", 2, "branch/default", Some("side-old")),
+                                ("pg-multi", 4, "branch/default", Some("side")),
+                                ("pg-forked", 1, "branch/default", Some("side")),
+                                ("pg-forked", 2, "session/forked", Some("main")),
+                            ];
                             if bound_sql.contains("kind, default_branch") {
-                                if ids.iter().any(|id| id == "pg-multi") {
-                                    out.extend_from_slice(&pg_data_row(&[
-                                        Some(b"pg-multi"),
-                                        Some(b"branch/default"),
-                                        Some(b"side"),
-                                    ]));
-                                }
-                                if ids.iter().any(|id| id == "pg-forked") {
-                                    out.extend_from_slice(&pg_data_row(&[
-                                        Some(b"pg-forked"),
-                                        Some(b"session/forked"),
-                                        None,
-                                    ]));
+                                for id in &ids {
+                                    if let Some(&(_, _, kind, branch)) = stored_events
+                                        .iter()
+                                        .filter(|&&(sid, _, k, _)| {
+                                            sid == id
+                                                && (k == "branch/default" || k == "session/forked")
+                                        })
+                                        .max_by_key(|&&(_, seq, _, _)| seq)
+                                    {
+                                        out.extend_from_slice(&pg_data_row(&[
+                                            Some(id.as_bytes()),
+                                            Some(kind.as_bytes()),
+                                            branch.map(str::as_bytes),
+                                        ]));
+                                    }
                                 }
                             } else {
                                 for id in &ids {
-                                    if id == "pg-multi" || id == "pg-forked" {
+                                    let default_row = stored_events
+                                        .iter()
+                                        .filter(|&&(sid, _, k, _)| {
+                                            sid == id && k == "branch/default"
+                                        })
+                                        .max_by_key(|&&(_, seq, _, _)| seq);
+                                    let forked_seq = stored_events
+                                        .iter()
+                                        .filter(|&&(sid, _, k, _)| {
+                                            sid == id && k == "session/forked"
+                                        })
+                                        .map(|&(_, seq, _, _)| seq)
+                                        .max();
+                                    if let Some(&(_, default_seq, _, branch)) = default_row
+                                        && forked_seq.is_none_or(|forked| default_seq > forked)
+                                    {
                                         out.extend_from_slice(&pg_data_row(&[
                                             Some(id.as_bytes()),
-                                            Some(b"side"),
+                                            branch.map(str::as_bytes),
                                         ]));
                                     }
                                 }
@@ -1336,11 +1360,14 @@ mod tests {
             "unloaded single-branch PG target must read zero timeline_events or timeline_payloads: {single_sql:?}"
         );
 
-        let (multi_res, multi_sql) = run_case(&["pg-multi", "pg-forked"], &[]).await;
+        let (multi_res, multi_sql) =
+            run_case(&["pg-multi", "pg-forked", "pg-unswitched"], &[]).await;
         assert_eq!(multi_res["pg-multi"].default_branch_id, "side");
         assert_eq!(multi_res["pg-multi"].as_of, 19);
         assert_eq!(multi_res["pg-forked"].default_branch_id, "main");
         assert_eq!(multi_res["pg-forked"].as_of, 6);
+        assert_eq!(multi_res["pg-unswitched"].default_branch_id, "main");
+        assert_eq!(multi_res["pg-unswitched"].as_of, 4);
         assert!(
             !multi_sql.iter().any(|s| s.contains("timeline_payloads")
                 || s.contains("timeline_inputs")
@@ -1350,10 +1377,14 @@ mod tests {
             "unloaded multi-branch PG target must never read timeline_payloads: {multi_sql:?}"
         );
         assert!(
-            multi_sql.iter().any(|s| s.contains("timeline_events")
+            multi_sql.iter().any(|s| s == THREAD_TARGET_DEFAULT_SQL
+                && s.contains("MATERIALIZED")
+                && s.contains("unnest($1::text[])")
+                && s.contains("LIMIT 1")
                 && s.contains("branch/default")
-                && s.contains("session/forked")),
-            "PG multi-branch default lookup must handle both branch/default and session/forked: {multi_sql:?}"
+                && s.contains("session/forked")
+                && !s.contains("DISTINCT ON")),
+            "PG multi-branch lookup must use MATERIALIZED dual LIMIT 1 probes: {multi_sql:?}"
         );
 
         server.abort();

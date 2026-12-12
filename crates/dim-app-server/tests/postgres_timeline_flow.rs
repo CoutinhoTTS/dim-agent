@@ -2198,6 +2198,34 @@ async fn postgres_upgrades_format_4_to_5_as_pure_marker_and_persists_input_refer
     )
     .await
     .unwrap();
+    observer
+        .execute(
+            &format!(
+                "INSERT INTO {schema}.timeline_events \
+                 (session_id, branch_id, sequence, batch_end, event_id, uuid_id, kind, \
+                  created_at, context_render, context_state, is_activity, default_branch) \
+                 SELECT 'pg-multi', 'main', i, i, convert_to('pg-multi-' || i, 'UTF8'), FALSE, \
+                        CASE WHEN i % 100 = 0 THEN 'branch/default' ELSE 'text' END, \
+                        1005 + i, FALSE, FALSE, FALSE, \
+                        CASE WHEN i % 100 = 0 THEN \
+                            CASE WHEN i % 200 = 0 THEN 'side' ELSE 'side-old' END \
+                        END \
+                 FROM generate_series(6, 10000) AS i"
+            ),
+            &[],
+        )
+        .await
+        .unwrap();
+    observer
+        .execute(
+            &format!(
+                "UPDATE {schema}.timeline_branches SET sequence = 10000 \
+                 WHERE session_id = 'pg-multi' AND branch_id = 'main'"
+            ),
+            &[],
+        )
+        .await
+        .unwrap();
 
     publish(
         pg.as_ref(),
@@ -2297,24 +2325,63 @@ async fn postgres_upgrades_format_4_to_5_as_pure_marker_and_persists_input_refer
     );
 
     observer
+        .batch_execute(&format!("VACUUM ANALYZE {schema}.timeline_events;"))
+        .await
+        .unwrap();
+    observer
         .batch_execute(&format!(
-            "SET search_path TO {schema}; BEGIN READ ONLY; SET LOCAL enable_seqscan = off;"
+            "BEGIN READ ONLY; SET LOCAL search_path TO {schema};"
         ))
         .await
         .unwrap();
     let explain_rows = observer
         .query(
-            &format!("EXPLAIN (COSTS OFF) {THREAD_TARGET_DEFAULT_SQL}"),
+            &format!(
+                "EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF) {THREAD_TARGET_DEFAULT_SQL}"
+            ),
             &[&vec!["pg-multi".to_owned()]],
         )
         .await
         .unwrap();
     observer.batch_execute("COMMIT;").await.unwrap();
     let plan: Vec<String> = explain_rows.into_iter().map(|row| row.get(0)).collect();
+    let event_scans: Vec<u64> = plan
+        .iter()
+        .filter(|line| {
+            line.contains("on timeline_events") || line.contains("on timeline_event_kinds")
+        })
+        .map(|line| {
+            let after = line
+                .split("actual rows=")
+                .nth(1)
+                .unwrap_or_else(|| panic!("expected actual rows in plan line: {line}"));
+            let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+            digits
+                .parse::<u64>()
+                .unwrap_or_else(|_| panic!("expected integer actual rows in plan line: {line}"))
+        })
+        .collect();
+    assert!(
+        !event_scans.is_empty() && event_scans.iter().all(|&rows| rows <= 1),
+        "each timeline_events scan must read at most 1 row per target: {event_scans:?}, plan={plan:?}"
+    );
+    assert!(
+        plan.iter().any(|line| {
+            line.contains("using timeline_event_kinds") && line.contains("Backward")
+        }),
+        "PG multi-branch default lookup must use backward timeline_event_kinds scan: {plan:?}"
+    );
     assert!(
         plan.iter()
-            .any(|line| line.contains("timeline_event_kinds")),
-        "PG multi-branch default lookup must use timeline_event_kinds index: {plan:?}"
+            .any(|line| line.contains("using timeline_events_pkey")),
+        "PG multi-branch default lookup must point-read default_branch via primary key: {plan:?}"
+    );
+    assert!(
+        !plan.iter().any(|line| line.contains("Seq Scan")
+            || line.contains("Bitmap Heap Scan")
+            || line.contains("Bitmap Index Scan")
+            || line.contains("Sort")),
+        "PG multi-branch default lookup must not scan or sort switch history: {plan:?}"
     );
     assert!(
         !plan.iter().any(|line| line.contains("timeline_payloads")
