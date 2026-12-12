@@ -15,11 +15,24 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use tokio_postgres::{Row, Transaction, types::ToSql};
 use tokio_util::sync::CancellationToken;
 
-pub const THREAD_TARGET_DEFAULT_SQL: &str = "SELECT DISTINCT ON (session_id) session_id, kind, default_branch \
-     FROM timeline_events \
-     WHERE session_id = ANY($1) AND branch_id = 'main' \
-       AND kind IN ('branch/default', 'session/forked') \
-     ORDER BY session_id, sequence DESC";
+pub const THREAD_TARGET_DEFAULT_SQL: &str = "WITH probes AS MATERIALIZED (\
+     SELECT t.session_id, \
+         (SELECT e.sequence FROM timeline_events e \
+          WHERE e.session_id = t.session_id AND e.branch_id = 'main' \
+            AND e.kind = 'branch/default' \
+          ORDER BY e.sequence DESC LIMIT 1) AS default_seq, \
+         (SELECT e.sequence FROM timeline_events e \
+          WHERE e.session_id = t.session_id AND e.branch_id = 'main' \
+            AND e.kind = 'session/forked' \
+          ORDER BY e.sequence DESC LIMIT 1) AS forked_seq \
+     FROM unnest($1::text[]) AS t(session_id)) \
+     SELECT p.session_id, \
+         (SELECT e.default_branch FROM timeline_events e \
+          WHERE e.session_id = p.session_id AND e.branch_id = 'main' \
+            AND e.sequence = p.default_seq) AS default_branch \
+     FROM probes p \
+     WHERE p.default_seq IS NOT NULL \
+       AND (p.forked_seq IS NULL OR p.default_seq > p.forked_seq)";
 
 pub(crate) async fn create(
     tx: &Transaction<'_>,
@@ -440,10 +453,8 @@ impl PostgresStorage {
                         .map_err(db_error)?;
                     for row in default_rows {
                         let session_id: String = row.try_get(0).map_err(db_error)?;
-                        let kind: String = row.try_get(1).map_err(db_error)?;
-                        if kind == "branch/default"
-                            && let Some(branch) =
-                                row.try_get::<_, Option<String>>(2).map_err(db_error)?
+                        if let Some(branch) =
+                            row.try_get::<_, Option<String>>(1).map_err(db_error)?
                         {
                             default_by_session.insert(session_id, branch);
                         }
