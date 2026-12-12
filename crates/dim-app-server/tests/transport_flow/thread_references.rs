@@ -2505,8 +2505,7 @@ async fn read_thread_tool_modes_and_bounded_cancellation() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn submit_on_live_and_unloaded_multi_branch_targets_skips_full_catalog_and_aligns_branch_head()
- {
+async fn submit_on_live_and_unloaded_multi_branch_targets_skips_full_catalog_and_aligns_head() {
     use std::os::unix::fs::DirBuilderExt;
     let dir = temp_dir("tr-f1-");
     let sock_dir = dir.path().join("s");
