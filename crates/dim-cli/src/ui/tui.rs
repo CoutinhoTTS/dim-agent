@@ -31691,6 +31691,24 @@ mod tests {
                 app.handle(plain(KeyCode::Char(c)));
             }
         };
+        let describe_commands = |commands: &[Command]| -> Vec<String> {
+            commands
+                .iter()
+                .map(|command| match command {
+                    Command::Submit { text, mode, .. } => format!("submit({mode:?}, {text:?})"),
+                    Command::OpenLine {
+                        parent,
+                        at,
+                        prompt,
+                        title,
+                        ..
+                    } => format!(
+                        "open_line(parent={parent:?}, at={at}, prompt={prompt:?}, title={title:?})"
+                    ),
+                    _ => "other".to_owned(),
+                })
+                .collect()
+        };
         let running_with_queue = |queued: &[(&str, &str)]| {
             let mut snapshot = line_title_snapshot(true, true);
             snapshot.queued = queued
@@ -31724,23 +31742,6 @@ mod tests {
             type_text(&mut app, "New title");
             assert!(app.line_title_focused());
 
-            let before_title_enter = sent.borrow().len();
-            app.handle(plain(KeyCode::Enter));
-            assert_eq!(
-                sent.borrow().len(),
-                before_title_enter,
-                "fullscreen={fullscreen}: title Enter must be refused while send-now is stopping"
-            );
-            assert!(
-                app.notice
-                    .as_ref()
-                    .is_some_and(|(msg, _)| msg.contains("still stopping the run")),
-                "fullscreen={fullscreen}: refused title Enter explains why: {:?}",
-                app.notice
-            );
-            assert_eq!(app.composer.text(), "/branch temporary");
-            assert_eq!(app.line_title.text(), "New title");
-
             app.apply(Update::Withdrawn(dim_agent_types::UserInput {
                 content: vec![dim_agent_types::ContentBlock::Text {
                     text: "queued".into(),
@@ -31758,7 +31759,7 @@ mod tests {
                     emitted.len(),
                     1,
                     "fullscreen={fullscreen}: stop must emit exactly one command for the origin draft: {}",
-                    describe(emitted).join(", ")
+                    describe_commands(emitted).join(", ")
                 );
                 assert!(
                     matches!(
@@ -31770,7 +31771,7 @@ mod tests {
                         } if text == "queued\noriginal"
                     ),
                     "fullscreen={fullscreen}: stop must submit recalled + original draft, not temporary /branch: {}",
-                    describe(emitted).join(", ")
+                    describe_commands(emitted).join(", ")
                 );
             }
             assert_eq!(app.composer.text(), "/branch temporary");
@@ -31806,6 +31807,22 @@ mod tests {
             app.draft_line(4, "cut task");
             app.handle(plain(KeyCode::Tab));
             type_text(&mut app, "Cut title");
+            let before_title_enter = sent.borrow().len();
+            app.handle(plain(KeyCode::Enter));
+            assert_eq!(
+                sent.borrow().len(),
+                before_title_enter,
+                "fullscreen={fullscreen}: title Enter must be refused while send-now is stopping"
+            );
+            assert!(
+                app.notice
+                    .as_ref()
+                    .is_some_and(|(msg, _)| msg.contains("still stopping the run")),
+                "fullscreen={fullscreen}: refused title Enter explains why: {:?}",
+                app.notice
+            );
+            assert_eq!(app.composer.text(), "cut task");
+            assert_eq!(app.line_title.text(), "Cut title");
             app.apply(Update::Withdrawn(dim_agent_types::UserInput {
                 content: vec![dim_agent_types::ContentBlock::Text {
                     text: "recalled b".into(),
@@ -31827,7 +31844,7 @@ mod tests {
                         } if text == "recalled b\norigin b"
                     ),
                     "fullscreen={fullscreen}: stop must not open temporary b draft: {}",
-                    describe(emitted).join(", ")
+                    describe_commands(emitted).join(", ")
                 );
             }
             assert_eq!(app.line_draft.as_ref().map(|d| d.at), Some(4));
@@ -31910,6 +31927,25 @@ mod tests {
             }
         };
 
+        let describe_commands = |commands: &[Command]| -> Vec<String> {
+            commands
+                .iter()
+                .map(|command| match command {
+                    Command::Submit { text, mode, .. } => format!("submit({mode:?}, {text:?})"),
+                    Command::OpenLine {
+                        parent,
+                        at,
+                        prompt,
+                        title,
+                        ..
+                    } => format!(
+                        "open_line(parent={parent:?}, at={at}, prompt={prompt:?}, title={title:?})"
+                    ),
+                    _ => "other".to_owned(),
+                })
+                .collect()
+        };
+
         for fullscreen in [false, true] {
             let (mut app, sent, _home) = isolated_line_app(fullscreen);
             app.apply(Update::Snapshot(Box::new(line_title_snapshot(true, true))));
@@ -31933,7 +31969,7 @@ mod tests {
                     emitted.len(),
                     1,
                     "fullscreen={fullscreen}: stop must submit only the origin draft: {}",
-                    describe(emitted).join(", ")
+                    describe_commands(emitted).join(", ")
                 );
                 assert!(
                     matches!(
@@ -31945,7 +31981,7 @@ mod tests {
                         } if text == "original"
                     ),
                     "fullscreen={fullscreen}: stop must not bypass title validation or open /branch: {}",
-                    describe(emitted).join(", ")
+                    describe_commands(emitted).join(", ")
                 );
             }
             assert_eq!(app.composer.text(), "/branch temporary");
