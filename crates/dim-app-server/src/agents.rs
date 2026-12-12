@@ -1514,12 +1514,15 @@ impl AgentIndex {
             )
             .await?;
         #[cfg(feature = "testing")]
-        if let Some(hold) = self.catalog_hold.lock().expect("catalog hold").take() {
-            hold.mark_entered();
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => return Err(AgentError::Cancelled("storage read".into())),
-                _ = hold.wait_released() => {}
+        {
+            let catalog_hold = self.catalog_hold.lock().expect("catalog hold").take();
+            if let Some(hold) = catalog_hold {
+                hold.mark_entered();
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(AgentError::Cancelled("storage read".into())),
+                    _ = hold.wait_released() => {}
+                }
             }
         }
         for summary in &mut page.sessions {
