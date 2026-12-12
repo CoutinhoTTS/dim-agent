@@ -1718,7 +1718,7 @@ enum ClipboardRead {
 
 enum SendNowDraft {
     Composer,
-    Stashed(Option<SavedDraft>),
+    Stashed(Option<Box<SavedDraft>>),
 }
 
 struct SendNow {
@@ -2102,20 +2102,20 @@ impl App {
             return;
         };
         if matches!(pending.draft, SendNowDraft::Composer) {
-            pending.draft = SendNowDraft::Stashed(self.composer.take_draft());
+            pending.draft = SendNowDraft::Stashed(self.composer.take_draft().map(Box::new));
         }
     }
 
-    fn keep_stashed_send_now_draft(&mut self, draft: Option<SavedDraft>) -> bool {
+    fn keep_stashed_send_now_draft(&mut self, draft: Option<Box<SavedDraft>>) -> bool {
         let Some(draft) = draft else {
             return true;
         };
         if !self.has_active_draft() && !self.composer.palette_open() {
-            self.composer.put_draft(draft);
+            self.composer.put_draft(*draft);
             return true;
         }
         if !self.has_stashed_draft() {
-            self.palette_stash = Some(draft);
+            self.palette_stash = Some(*draft);
             return true;
         }
         false
@@ -2148,9 +2148,9 @@ impl App {
                 self.send_now
                     .as_mut()
                     .and_then(|pending| match &mut pending.draft {
-                        SendNowDraft::Stashed(draft) => {
-                            draft.take().map(|d| (Some(d), None, LineTitleDraft::new()))
-                        }
+                        SendNowDraft::Stashed(draft) => draft
+                            .take()
+                            .map(|d| (Some(*d), None, LineTitleDraft::new())),
                         SendNowDraft::Composer => None,
                     })
             })
@@ -4118,7 +4118,7 @@ impl App {
                 && let SendNowDraft::Stashed(draft) = &mut pending.draft
             {
                 if let Some(draft) = draft.take() {
-                    self.composer.put_draft(draft);
+                    self.composer.put_draft(*draft);
                 }
                 pending.draft = SendNowDraft::Composer;
             }

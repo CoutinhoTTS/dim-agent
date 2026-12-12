@@ -211,7 +211,7 @@ impl Composer {
 
     pub(super) fn with_saved_draft<R>(
         &mut self,
-        draft: &mut Option<SavedDraft>,
+        draft: &mut Option<Box<SavedDraft>>,
         f: impl FnOnce(&mut Self) -> R,
     ) -> R {
         let area = std::mem::replace(&mut self.area, TextArea::new());
@@ -228,10 +228,10 @@ impl Composer {
         let picker = std::mem::take(&mut self.picker);
 
         if let Some(target) = draft.take() {
-            self.put_draft(target);
+            self.put_draft(*target);
         }
         let result = f(self);
-        *draft = self.take_draft();
+        *draft = self.take_draft().map(Box::new);
 
         self.area = area;
         self.state = state;
