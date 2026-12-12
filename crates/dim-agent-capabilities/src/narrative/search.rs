@@ -64,7 +64,7 @@ struct Search<'a> {
     reader: &'static str,
 }
 struct Line<'a> {
-    tree: &'a TimelineTree,
+    source: &'a dyn NarrativeSource,
     id: String,
 }
 impl Line<'_> {
@@ -72,10 +72,7 @@ impl Line<'_> {
         &self,
         query: TimelineQuery,
     ) -> Result<dim_agent_runtime::TimelineQueryReply, HostError> {
-        self.tree
-            .read(self.id.clone(), query)
-            .await
-            .map_err(HostError::from_agent)
+        self.source.read(&self.id, query).await
     }
 }
 impl Search<'_> {
@@ -670,30 +667,20 @@ fn text_candidates(words: &[String]) -> Option<QueryFilter> {
 }
 
 pub(super) async fn run(
-    tree: &TimelineTree,
+    source: &dyn NarrativeSource,
     branch_id: &str,
-    head: u64,
+    branch: NarrativeBranch,
     person: Person,
     arguments: &Query,
     cancel: &CancellationToken,
 ) -> Result<ToolResult, HostError> {
-    let mut chain = vec![branch_id.to_owned()];
-    while let Some(parent) = tree
-        .line(chain.last().unwrap().clone())
-        .map_err(HostError::from_agent)?
-        .info
-        .parent
-    {
-        chain.push(parent);
-    }
-    chain.reverse();
     let search = Search {
         branch: Line {
-            tree,
+            source,
             id: branch_id.to_owned(),
         },
-        head,
-        chain,
+        head: branch.head,
+        chain: branch.chain,
         cancel,
         person,
         reader: arguments.reader,
@@ -869,31 +856,21 @@ fn mark_current(
 }
 
 pub(super) async fn open(
-    tree: &TimelineTree,
+    source: &dyn NarrativeSource,
     branch_id: &str,
-    head: u64,
+    branch: NarrativeBranch,
     person: Person,
     arguments: &Query,
     cancel: &CancellationToken,
 ) -> Result<ToolResult, HostError> {
     let id = arguments.open.as_ref().expect("open argument");
-    let mut chain = vec![branch_id.to_owned()];
-    while let Some(parent) = tree
-        .line(chain.last().unwrap().clone())
-        .map_err(HostError::from_agent)?
-        .info
-        .parent
-    {
-        chain.push(parent);
-    }
-    chain.reverse();
     let search = Search {
         branch: Line {
-            tree,
+            source,
             id: branch_id.to_owned(),
         },
-        head,
-        chain,
+        head: branch.head,
+        chain: branch.chain,
         cancel,
         person,
         reader: arguments.reader,
@@ -1090,31 +1067,21 @@ impl Search<'_> {
 }
 
 pub(super) async fn index(
-    tree: &TimelineTree,
+    source: &dyn NarrativeSource,
     branch_id: &str,
-    head: u64,
+    branch: NarrativeBranch,
     calling_turn: &str,
     person: Person,
     arguments: &Query,
     cancel: &CancellationToken,
 ) -> Result<ToolResult, HostError> {
-    let mut chain = vec![branch_id.to_owned()];
-    while let Some(parent) = tree
-        .line(chain.last().unwrap().clone())
-        .map_err(HostError::from_agent)?
-        .info
-        .parent
-    {
-        chain.push(parent);
-    }
-    chain.reverse();
     let search = Search {
         branch: Line {
-            tree,
+            source,
             id: branch_id.to_owned(),
         },
-        head,
-        chain,
+        head: branch.head,
+        chain: branch.chain,
         cancel,
         person,
         reader: arguments.reader,
