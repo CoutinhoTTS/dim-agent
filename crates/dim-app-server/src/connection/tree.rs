@@ -229,6 +229,7 @@ impl Connection {
                     branch_id: branch.clone(),
                     user: data.user.clone(),
                     mode: data.effective_mode(),
+                    references: Vec::new(),
                 },
             )
             .await?;
@@ -964,6 +965,7 @@ impl Connection {
                         }],
                     }),
                     mode: InputMode::Queue,
+                    references: Vec::new(),
                 },
             )
             .await?;

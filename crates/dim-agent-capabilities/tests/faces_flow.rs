@@ -702,6 +702,7 @@ async fn input_queue_update_answers_as_the_typed_service_does() {
                 text: "edited".into(),
             }],
         },
+        references: Vec::new(),
     };
     let typed = queue.update(missing.clone()).await.unwrap();
     let wire = call(
@@ -2336,6 +2337,8 @@ async fn registration_faces_match_binding_and_wire_contracts() {
                         Ok(SubmitCheckReply::Proceed {
                             blocks: Vec::new(),
                             warnings: Vec::new(),
+                            coded_warnings: Vec::new(),
+                            references: None,
                         })
                     }
                     SubmitEntry::Branch => Ok(SubmitCheckReply::Block {
@@ -2344,6 +2347,8 @@ async fn registration_faces_match_binding_and_wire_contracts() {
                     SubmitEntry::Submit => Ok(SubmitCheckReply::Proceed {
                         blocks: vec!["<dim-hooks kind=\"prompt-submit\">after</dim-hooks>".into()],
                         warnings: vec!["note".into()],
+                        coded_warnings: Vec::new(),
+                        references: None,
                     }),
                 }
             })
@@ -2358,6 +2363,7 @@ async fn registration_faces_match_binding_and_wire_contracts() {
             }],
         }),
         mode: InputMode::Queue,
+        references: Vec::new(),
     };
     let direct_check = checks
         .check(submit_req.clone(), cancelled_on(&CancellationToken::new()))
@@ -2399,6 +2405,7 @@ async fn registration_faces_match_binding_and_wire_contracts() {
         branch_id: "main".into(),
         user: None,
         mode: InputMode::Queue,
+        references: Vec::new(),
     };
     assert!(matches!(
         checks
@@ -2429,6 +2436,7 @@ async fn registration_faces_match_binding_and_wire_contracts() {
         branch_id: "main".into(),
         user: None,
         mode: InputMode::Steer,
+        references: Vec::new(),
     };
     let cancel_entered_wire = cancel_entered.clone();
     let wire_interrupted = settle(

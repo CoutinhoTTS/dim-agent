@@ -171,6 +171,8 @@ pub struct InputMessageData {
         deserialize_with = "crate::optional_non_null"
     )]
     pub handover: Option<InputHandover>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub references: Vec<InputReference>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -302,6 +304,11 @@ impl InputMessageData {
         }
         if self.user.is_none() && self.blocks.is_empty() {
             return Err("input must contain user content or blocks");
+        }
+        if self.references.iter().any(|reference| match reference {
+            InputReference::Session { session_id } => session_id.trim().is_empty(),
+        }) {
+            return Err("reference sessionId must not be empty");
         }
         Ok(())
     }

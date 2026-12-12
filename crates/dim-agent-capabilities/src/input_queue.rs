@@ -50,6 +50,8 @@ pub struct WithdrawalOutcome {
 pub struct InputUpdateRequest {
     pub input_id: String,
     pub user: UserInput,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub references: Vec<InputReference>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -445,12 +447,14 @@ impl InputQueue {
         entry: SubmitEntry,
         mode: InputMode,
         user: &mut Option<UserInput>,
+        references: &mut Vec<InputReference>,
     ) -> Result<Vec<SubmitWarning>> {
         let check = SubmitCheckRequest {
             entry,
             branch_id: self.timeline.branch_id(),
             user: user.clone(),
             mode,
+            references: references.clone(),
         };
         let answer = self
             .checks
@@ -462,6 +466,7 @@ impl InputQueue {
                 SubmitCheckError::Closed { message } => AgentError::Reloading(message),
             })?;
         *user = answer.user;
+        *references = answer.references;
         Ok(answer.warnings)
     }
 
@@ -477,12 +482,14 @@ impl InputQueue {
         let candidate = InputMessageData {
             user: Some(request.user),
             mode: Some(InputMode::Queue),
+            references: request.references,
             ..Default::default()
         };
         candidate
             .validate()
             .map_err(|reason| AgentError::InvalidInput(reason.into()))?;
         let mut updated_user = candidate.user;
+        let mut updated_references = candidate.references;
 
         let _guard = tokio::select! {
             biased;
@@ -516,7 +523,12 @@ impl InputQueue {
         let mut loaded = HashMap::from([(request.input_id.clone(), target_original)]);
 
         let warnings = self
-            .run_submit_checks(SubmitEntry::Submit, InputMode::Queue, &mut updated_user)
+            .run_submit_checks(
+                SubmitEntry::Submit,
+                InputMode::Queue,
+                &mut updated_user,
+                &mut updated_references,
+            )
             .await?;
 
         let (new_id, new_sequence, last_sequence) = loop {
@@ -564,6 +576,7 @@ impl InputQueue {
                             mode: Some(InputMode::Queue),
                             web_search: original.web_search,
                             handover: None,
+                            references: updated_references.clone(),
                         })
                         .into(),
                     );
@@ -581,6 +594,7 @@ impl InputQueue {
                             mode: Some(InputMode::Queue),
                             web_search: original.web_search,
                             handover: None,
+                            references: original.references.clone(),
                         })
                         .into(),
                     );
@@ -640,7 +654,12 @@ impl InputQueue {
                 .validate()
                 .map_err(|reason| AgentError::InvalidInput(reason.into()))?;
             warnings = self
-                .run_submit_checks(SubmitEntry::Steer, InputMode::Steer, &mut steer.user)
+                .run_submit_checks(
+                    SubmitEntry::Steer,
+                    InputMode::Steer,
+                    &mut steer.user,
+                    &mut steer.references,
+                )
                 .await?;
         }
         let (withdrawal, replacement) = self.withdraw_commit(request).await?;
@@ -835,14 +854,29 @@ pub struct SubmitCheckRequest {
     pub branch_id: String,
     pub user: Option<UserInput>,
     pub mode: InputMode,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub references: Vec<InputReference>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CodedSubmitWarning {
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<ThreadRefWarningCode>,
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum SubmitCheckReply {
+    #[serde(rename_all = "camelCase")]
     Proceed {
         blocks: Vec<String>,
         warnings: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        coded_warnings: Vec<CodedSubmitWarning>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        references: Option<Vec<InputReference>>,
     },
     Block {
         message: String,
@@ -854,6 +888,8 @@ pub enum SubmitCheckReply {
 pub struct SubmitCheckAnswer {
     pub user: Option<UserInput>,
     pub warnings: Vec<SubmitWarning>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub references: Vec<InputReference>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, thiserror::Error)]
@@ -1000,6 +1036,8 @@ impl SubmitChecks {
         let run = async {
             let mut blocks = Vec::new();
             let mut warnings = Vec::new();
+            let mut references = request.references.clone();
+            let mut references_resolved = false;
             for registration in self.checks.all() {
                 if self.closed.is_cancelled() {
                     return Err(SubmitCheckError::Closed {
@@ -1020,6 +1058,8 @@ impl SubmitChecks {
                     Ok(SubmitCheckReply::Proceed {
                         blocks: added,
                         warnings: raised,
+                        coded_warnings,
+                        references: resolved,
                     }) => {
                         for block in added {
                             if !markup::runtime_context(1, &block) {
@@ -1034,7 +1074,17 @@ impl SubmitChecks {
                         warnings.extend(raised.into_iter().map(|message| SubmitWarning {
                             check: registration.name.clone(),
                             message,
+                            code: None,
                         }));
+                        warnings.extend(coded_warnings.into_iter().map(|warning| SubmitWarning {
+                            check: registration.name.clone(),
+                            message: warning.message,
+                            code: warning.code,
+                        }));
+                        if let Some(resolved) = resolved {
+                            references = resolved;
+                            references_resolved = true;
+                        }
                     }
                     Ok(SubmitCheckReply::Block { message }) => {
                         if self.closed.is_cancelled() {
@@ -1072,9 +1122,18 @@ impl SubmitChecks {
                     message: "submit checks were interrupted".into(),
                 });
             }
+            if !request.references.is_empty()
+                && request.entry != SubmitEntry::Branch
+                && !references_resolved
+            {
+                return Err(SubmitCheckError::Blocked {
+                    message: "Thread references are unavailable on this server".into(),
+                });
+            }
             let mut user = request.user;
             match request.entry {
                 SubmitEntry::Branch => {
+                    references.clear();
                     if !blocks.is_empty() {
                         tracing::warn!(
                             contexts = blocks.len(),
@@ -1084,7 +1143,11 @@ impl SubmitChecks {
                 }
                 SubmitEntry::Submit | SubmitEntry::Steer => place_blocks(&mut user, blocks),
             }
-            Ok(SubmitCheckAnswer { user, warnings })
+            Ok(SubmitCheckAnswer {
+                user,
+                warnings,
+                references,
+            })
         };
         tokio::pin!(run);
         tokio::select! {
@@ -1122,6 +1185,8 @@ struct UpdateParams {
     branch_id: String,
     input_id: String,
     user: UserInput,
+    #[serde(default)]
+    references: Vec<InputReference>,
 }
 
 #[derive(serde::Deserialize)]
@@ -1137,6 +1202,8 @@ struct WithdrawParams {
     steer: Option<UserInput>,
     #[serde(default, deserialize_with = "crate::host::optional_non_null")]
     steer_sequence: Option<u64>,
+    #[serde(default)]
+    references: Vec<InputReference>,
 }
 
 pub struct InputMethodsPlugin {
@@ -1188,14 +1255,18 @@ impl DynPlugin for InputMethodsPlugin {
                     let MethodCall {
                         method,
                         params: value,
-                        ..
+                        origin,
                     } = call;
+                    let thread_ref = origin
+                        .caller
+                        .as_ref()
+                        .is_none_or(|caller| caller.offers(THREAD_REF_FEATURE));
                     let tree = tree.clone();
                     let scope = scope.clone();
                     let files = files.clone();
                     Box::pin(async move {
                         if method == "session.input.pending" {
-                            return pending::read(&tree, value, &cancel).await;
+                            return pending::read(&tree, value, thread_ref, &cancel).await;
                         }
                         if method == "session.input.update" {
                             let p: UpdateParams = params(value)?;
@@ -1221,11 +1292,12 @@ impl DynPlugin for InputMethodsPlugin {
                                     serde_json::to_value(InputUpdateRequest {
                                         input_id: p.input_id,
                                         user: p.user,
+                                        references: p.references,
                                     })
                                     .expect("an update request is data"),
                                 ],
                             ));
-                            let outcome: InputUpdateOutcome = serde_json::from_value(
+                            let mut outcome: InputUpdateOutcome = serde_json::from_value(
                                 tokio::select! {
                                     biased;
                                     _ = cancel.cancelled() => return Err(RpcError::interrupted()),
@@ -1234,10 +1306,20 @@ impl DynPlugin for InputMethodsPlugin {
                                 .unwrap_or_default(),
                             )
                             .map_err(|error| RpcError::app(-32603, "update", error.to_string()))?;
+                            if !thread_ref {
+                                outcome.warnings = outcome
+                                    .warnings
+                                    .into_iter()
+                                    .map(SubmitWarning::without_code)
+                                    .collect();
+                            }
                             return reply(outcome);
                         }
                         let p: WithdrawParams = params(value)?;
-                        let (user, web_search) = match (p.steer, p.steer_sequence) {
+                        if !p.references.is_empty() && p.steer.is_none() {
+                            return Err(RpcError::invalid("references require explicit steer"));
+                        }
+                        let (user, web_search, references) = match (p.steer, p.steer_sequence) {
                             (Some(_), Some(_)) => {
                                 return Err(RpcError::invalid(
                                     "steer and steerSequence are mutually exclusive",
@@ -1251,9 +1333,9 @@ impl DynPlugin for InputMethodsPlugin {
                                         &tree, &p.branch_id, &p.input_id, sequence,
                                     ) => result?,
                                 };
-                                (original.user, original.web_search)
+                                (original.user, original.web_search, original.references)
                             }
-                            (user, None) => (user, None),
+                            (user, None) => (user, None, p.references),
                         };
                         if let Some(user) = &user {
                             SessionFiles::validate_uploads(
@@ -1268,6 +1350,7 @@ impl DynPlugin for InputMethodsPlugin {
                             user: Some(user),
                             mode: Some(InputMode::Steer),
                             web_search,
+                            references,
                             ..Default::default()
                         });
                         let withdrawal = scope.line_call(LineCall::new(
@@ -1347,7 +1430,16 @@ impl DynPlugin for InputMethodsPlugin {
                         if let Some(event) = replacement {
                             result["steer"] = serde_json::json!({"inputId": event.id, "sequence": event.sequence});
                             if !outcome.warnings.is_empty() {
-                                result["warnings"] = serde_json::json!(outcome.warnings);
+                                let warnings: Vec<_> = if thread_ref {
+                                    outcome.warnings
+                                } else {
+                                    outcome
+                                        .warnings
+                                        .into_iter()
+                                        .map(SubmitWarning::without_code)
+                                        .collect()
+                                };
+                                result["warnings"] = serde_json::json!(warnings);
                             }
                         }
                         reply(result)
@@ -1390,6 +1482,7 @@ mod tests {
             branch_id: "main".into(),
             user,
             mode: InputMode::Queue,
+            references: Vec::new(),
         }
     }
 
@@ -1423,10 +1516,15 @@ mod tests {
                     Answer::Proceed(blocks) => Ok(SubmitCheckReply::Proceed {
                         blocks,
                         warnings: Vec::new(),
+                        coded_warnings: Vec::new(),
+                        references: None,
                     }),
-                    Answer::ProceedWith { blocks, warnings } => {
-                        Ok(SubmitCheckReply::Proceed { blocks, warnings })
-                    }
+                    Answer::ProceedWith { blocks, warnings } => Ok(SubmitCheckReply::Proceed {
+                        blocks,
+                        warnings,
+                        coded_warnings: Vec::new(),
+                        references: None,
+                    }),
                     Answer::Block(message) => Ok(SubmitCheckReply::Block { message }),
                     Answer::Fail => Err(HostError::failed("the check failed")),
                     Answer::Gate { entered, cancelled } => {
@@ -1552,6 +1650,7 @@ mod tests {
             Ok(SubmitCheckAnswer {
                 user: placed("hi", &["1", "2", "3"]),
                 warnings: Vec::new(),
+                references: Vec::new(),
             })
         );
         assert_eq!(*log.lock().unwrap(), ["alpha", "mid", "zeta"]);
@@ -1592,12 +1691,15 @@ mod tests {
                     SubmitWarning {
                         check: "alpha".into(),
                         message: "alpha failed".into(),
+                        code: None,
                     },
                     SubmitWarning {
                         check: "zeta".into(),
                         message: "zeta failed".into(),
+                        code: None,
                     },
                 ],
+                references: Vec::new(),
             })
         );
         part.shutdown().await.unwrap();
@@ -1635,6 +1737,7 @@ mod tests {
             Ok(SubmitCheckAnswer {
                 user: placed("hi", &["kept"]),
                 warnings: Vec::new(),
+                references: Vec::new(),
             })
         );
         part.shutdown().await.unwrap();
@@ -1665,6 +1768,7 @@ mod tests {
             Ok(SubmitCheckAnswer {
                 user: placed("hi", &["b"]),
                 warnings: Vec::new(),
+                references: Vec::new(),
             })
         );
         assert_eq!(*log.lock().unwrap(), ["alpha", "beta"]);
@@ -1805,6 +1909,7 @@ mod tests {
             Ok(SubmitCheckAnswer {
                 user: placed("hi", &[]),
                 warnings: Vec::new(),
+                references: Vec::new(),
             })
         );
         assert_eq!(*log.lock().unwrap(), ["dup"]);
@@ -1848,6 +1953,7 @@ mod tests {
             Ok(SubmitCheckAnswer {
                 user: placed("hi", &[]),
                 warnings: Vec::new(),
+                references: Vec::new(),
             })
         );
         assert_eq!(

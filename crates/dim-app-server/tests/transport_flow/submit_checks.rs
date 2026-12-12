@@ -71,14 +71,20 @@ impl TestCheck {
             Answer::Proceed => SubmitCheckReply::Proceed {
                 blocks: Vec::new(),
                 warnings: Vec::new(),
+                coded_warnings: Vec::new(),
+                references: None,
             },
             Answer::ProceedWith(blocks) => SubmitCheckReply::Proceed {
                 blocks,
                 warnings: Vec::new(),
+                coded_warnings: Vec::new(),
+                references: None,
             },
             Answer::ProceedWithWarnings(warnings) => SubmitCheckReply::Proceed {
                 blocks: Vec::new(),
                 warnings,
+                coded_warnings: Vec::new(),
+                references: None,
             },
             Answer::Block(message) => SubmitCheckReply::Block { message },
         })

@@ -208,6 +208,7 @@ impl Flow {
                 mode: Some(InputMode::Append),
                 web_search: None,
                 handover: None,
+                references: Vec::new(),
             })
             .into(),
         )

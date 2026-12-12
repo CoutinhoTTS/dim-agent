@@ -182,6 +182,8 @@ impl HooksRuntime {
             return Ok(SubmitCheckReply::Proceed {
                 blocks: Vec::new(),
                 warnings: Vec::new(),
+                coded_warnings: Vec::new(),
+                references: None,
             });
         };
         let matching = handlers(&snapshot, HookEvent::UserPromptSubmit, None, &[]);
@@ -189,6 +191,8 @@ impl HooksRuntime {
             return Ok(SubmitCheckReply::Proceed {
                 blocks: Vec::new(),
                 warnings: Vec::new(),
+                coded_warnings: Vec::new(),
+                references: None,
             });
         }
         let mut payload = self.payload(HookEvent::UserPromptSubmit, &request.branch_id);
@@ -222,7 +226,12 @@ impl HooksRuntime {
                 PromptDecision::None => {}
             }
         }
-        Ok(SubmitCheckReply::Proceed { blocks, warnings })
+        Ok(SubmitCheckReply::Proceed {
+            blocks,
+            warnings,
+            coded_warnings: Vec::new(),
+            references: None,
+        })
     }
 
     async fn run_ordered<T>(

@@ -390,6 +390,8 @@ impl SkillSubmitCheck {
         let nothing = SubmitCheckReply::Proceed {
             blocks: Vec::new(),
             warnings: Vec::new(),
+            coded_warnings: Vec::new(),
+            references: None,
         };
         if request.entry == SubmitEntry::Branch {
             return Ok(nothing);
@@ -437,6 +439,8 @@ impl SkillSubmitCheck {
         Ok(SubmitCheckReply::Proceed {
             blocks,
             warnings: Vec::new(),
+            coded_warnings: Vec::new(),
+            references: None,
         })
     }
 }

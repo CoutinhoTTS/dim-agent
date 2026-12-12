@@ -370,6 +370,7 @@ impl Projection {
                         user: Some(user.clone()),
                         applied: false,
                         has_raw_blocks: Some(!data.blocks.is_empty()),
+                        references: data.references.clone(),
                     });
                 } else if let Some(text) = data.blocks.iter().find_map(|block| {
                     let dim_agent_types::InputBlock::Raw { text, .. } = block;

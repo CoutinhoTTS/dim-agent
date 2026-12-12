@@ -1567,7 +1567,10 @@ fn visible_under(mode: ToolMode, name: &str) -> bool {
     match mode {
         ToolMode::Normal => !matches!(name, "codemode" | "execute"),
         ToolMode::Codemode => matches!(name, "codemode" | "skill"),
-        ToolMode::Shell => matches!(name, "execute" | "ask_user" | "goal_update" | "recall"),
+        ToolMode::Shell => matches!(
+            name,
+            "execute" | "ask_user" | "goal_update" | "recall" | "read_thread"
+        ),
     }
 }
 
@@ -2055,6 +2058,32 @@ mod tests {
         );
         assert!(
             serde_json::from_value::<ToolRegistrationOptions>(json!({ "other": true })).is_err()
+        );
+    }
+
+    #[test]
+    fn read_thread_is_visible_in_normal_and_shell_and_delegated_in_codemode() {
+        let declared = vec![
+            definition("execute", "", json!({})),
+            definition("codemode", "", json!({})),
+            definition("read_file", "", json!({})),
+            definition("read_thread", "", json!({})),
+        ];
+        let (normal, normal_delegated) = project(ToolMode::Normal, &declared);
+        assert!(normal.iter().any(|tool| tool.name == "read_thread"));
+        assert!(normal_delegated.is_empty());
+
+        let (shell, shell_delegated) = project(ToolMode::Shell, &declared);
+        assert!(shell.iter().any(|tool| tool.name == "read_thread"));
+        assert!(!shell.iter().any(|tool| tool.name == "read_file"));
+        assert!(shell_delegated.is_empty());
+
+        let (codemode, codemode_delegated) = project(ToolMode::Codemode, &declared);
+        assert!(!codemode.iter().any(|tool| tool.name == "read_thread"));
+        assert!(
+            codemode_delegated
+                .iter()
+                .any(|tool| tool.name == "read_thread")
         );
     }
 }

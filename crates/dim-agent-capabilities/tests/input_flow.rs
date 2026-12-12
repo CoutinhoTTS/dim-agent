@@ -1087,6 +1087,8 @@ async fn held_input_update_preserves_order_recovers_after_restart_and_honors_sub
                 Ok(SubmitCheckReply::Proceed {
                     blocks: vec!["<dim-hooks kind=\"prompt-submit\">checked</dim-hooks>".into()],
                     warnings: vec!["policy warning".into()],
+                    coded_warnings: Vec::new(),
+                    references: None,
                 })
             }
         }
@@ -1243,6 +1245,7 @@ async fn held_input_update_preserves_order_recovers_after_restart_and_honors_sub
                     text: "mutate hidden".into(),
                 }],
             },
+            references: Vec::new(),
         })
         .await
         .unwrap_err();
@@ -1257,6 +1260,7 @@ async fn held_input_update_preserves_order_recovers_after_restart_and_honors_sub
                     text: "blocked edit".into(),
                 }],
             },
+            references: Vec::new(),
         })
         .await
         .unwrap_err();
@@ -1274,6 +1278,7 @@ async fn held_input_update_preserves_order_recovers_after_restart_and_honors_sub
                     text: "edited target".into(),
                 }],
             },
+            references: Vec::new(),
         })
         .await
         .unwrap();
@@ -1370,6 +1375,7 @@ async fn held_input_update_preserves_order_recovers_after_restart_and_honors_sub
                     text: "already active".into(),
                 }],
             },
+            references: Vec::new(),
         })
         .await
         .unwrap();
@@ -1427,6 +1433,7 @@ async fn held_input_update_preserves_order_recovers_after_restart_and_honors_sub
                             text: "storage fail".into(),
                         }],
                     },
+                    references: Vec::new(),
                 })
                 .await
         }

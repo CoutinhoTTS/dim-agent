@@ -29,6 +29,7 @@ const MARKERS: &[&str] = &[
     "dim-skill",
     "dim-state",
     "dim-summary",
+    "dim-thread",
     "dim-workflow",
 ];
 
