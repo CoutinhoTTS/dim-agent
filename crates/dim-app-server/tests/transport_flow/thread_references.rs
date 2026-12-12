@@ -2507,7 +2507,14 @@ async fn read_thread_tool_modes_and_bounded_cancellation() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn submit_on_live_and_unloaded_multi_branch_targets_skips_full_catalog_and_aligns_branch_head()
  {
-    let dir = temp_dir("dim-thread-refs-f1-");
+    use std::os::unix::fs::DirBuilderExt;
+    let dir = temp_dir("tr-f1-");
+    let sock_dir = dir.path().join("s");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&sock_dir)
+        .unwrap();
+    let sock = sock_dir.join("d.sock");
     let db = dir.path().join("dimcode.sqlite");
     let home = dir.path().join("home");
     let work = dir.path().join("work");
@@ -2519,13 +2526,15 @@ async fn submit_on_live_and_unloaded_multi_branch_targets_skips_full_catalog_and
         Some(db.clone()),
         model.clone(),
         |cfg| {
+            cfg.unix_path = Some(sock);
+            cfg.websocket_address = None;
             cfg.product_home = Some(home.clone());
             cfg.idle_unload_after = Duration::from_millis(80);
         },
         |_| {},
     )
     .await;
-    let mut client = Client::new_version_offering(&server, true, 4, &[FEATURE]).await;
+    let mut client = Client::new_version_offering(&server, false, 4, &[FEATURE]).await;
 
     let target = create_session(&server, &mut client, &work, json!({"title": "MultiBranch"})).await;
     submit_idle(&mut client, &target, "root prompt").await;
