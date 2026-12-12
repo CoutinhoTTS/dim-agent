@@ -808,11 +808,8 @@ fn run_terminal(
                         full.follow();
                     }
                     KeyCode::Char('q') if key.mods.0 == 0 => {
-                        if let Some(text) = full.focused_text(&app)
-                            && !app.composer.quote(&text)
-                            && app.composer.shell().is_some()
-                        {
-                            app.set_notice(t("Leave shell mode to quote a message"));
+                        if let Some(text) = full.focused_text(&app) {
+                            app.quote_into_composer(&text);
                         }
                         full.clear_focus();
                         full.follow();
@@ -1716,18 +1713,15 @@ enum ClipboardRead {
     Terminal(crate::clipboard::terminal::Read),
 }
 
-enum SendNowDraft {
-    Composer,
-    Stashed(Option<Box<SavedDraft>>),
-}
-
 struct SendNow {
     line: String,
     session: Origin,
     submit_cancelled: bool,
     draft_lost: bool,
     at: usize,
-    draft: SendNowDraft,
+    draft: Option<Box<SavedDraft>>,
+    in_composer: bool,
+    restore_on_return: bool,
 }
 
 enum ComposerTarget {
@@ -2087,26 +2081,31 @@ impl App {
         self.palette_stash.is_some() || self.palette_line_stash.is_some()
     }
 
-    fn send_now_stashed(&self) -> bool {
-        matches!(
-            self.send_now,
-            Some(SendNow {
-                draft: SendNowDraft::Stashed(_),
-                ..
-            })
-        )
+    fn has_detached_send_now_draft(&self) -> bool {
+        self.send_now
+            .as_ref()
+            .is_some_and(|pending| !pending.in_composer && pending.draft.is_some())
     }
 
-    fn stash_send_now_draft(&mut self) {
+    fn detach_send_now_for_overlay(&mut self) -> bool {
         let Some(pending) = &mut self.send_now else {
-            return;
+            return false;
         };
-        if matches!(pending.draft, SendNowDraft::Composer) {
-            pending.draft = SendNowDraft::Stashed(self.composer.take_draft().map(Box::new));
+        if !pending.in_composer {
+            return false;
+        }
+        pending.in_composer = false;
+        pending.restore_on_return = true;
+        true
+    }
+
+    fn leave_send_now_composer(&mut self) {
+        if let Some(pending) = &mut self.send_now {
+            pending.in_composer = false;
         }
     }
 
-    fn keep_stashed_send_now_draft(&mut self, draft: Option<Box<SavedDraft>>) -> bool {
+    fn keep_send_now_draft(&mut self, draft: Option<Box<SavedDraft>>) -> bool {
         let Some(draft) = draft else {
             return true;
         };
@@ -2147,14 +2146,22 @@ impl App {
             .or_else(|| {
                 self.send_now
                     .as_mut()
-                    .and_then(|pending| match &mut pending.draft {
-                        SendNowDraft::Stashed(draft) => draft
+                    .filter(|pending| !pending.in_composer)
+                    .and_then(|pending| {
+                        pending.restore_on_return = false;
+                        pending
+                            .draft
                             .take()
-                            .map(|d| (Some(*d), None, LineTitleDraft::new())),
-                        SendNowDraft::Composer => None,
+                            .map(|d| (Some(*d), None, LineTitleDraft::new()))
                     })
             })
             .unwrap_or_else(|| {
+                if let Some(pending) = &mut self.send_now
+                    && pending.in_composer
+                {
+                    pending.in_composer = false;
+                    pending.draft = None;
+                }
                 (
                     self.composer.take_draft(),
                     self.line_draft.take(),
@@ -2196,7 +2203,7 @@ impl App {
     }
 
     fn open_palette(&mut self) {
-        if (self.has_stashed_draft() || self.send_now_stashed()) && self.has_active_draft() {
+        if self.has_stashed_draft() && self.has_active_draft() {
             self.set_notice(t(
                 "Two drafts are still here; clear one before opening the command palette.",
             ));
@@ -2204,7 +2211,9 @@ impl App {
         }
         self.palette_return = None;
         self.pending_menu_return = None;
-        self.stash_send_now_draft();
+        if self.detach_send_now_for_overlay() {
+            self.composer.clear();
+        }
         let composer = self.composer.take_draft();
         let opening = self.line_draft.take();
         let line_title = std::mem::replace(&mut self.line_title, LineTitleDraft::new());
@@ -2394,9 +2403,17 @@ impl App {
     }
 
     fn set_draft(&mut self, text: &str) {
-        self.stash_send_now_draft();
+        self.leave_send_now_composer();
         self.dismiss_suggestion();
         self.composer.set_draft(text);
+    }
+
+    fn quote_into_composer(&mut self, text: &str) {
+        if self.composer.quote(text) {
+            self.leave_send_now_composer();
+        } else if self.composer.shell().is_some() {
+            self.set_notice(t("Leave shell mode to quote a message"));
+        }
     }
 
     fn save_suggestion_flip(&mut self) {
@@ -2463,54 +2480,56 @@ impl App {
         }
     }
 
-    fn submit_send_now(&mut self, pending: SendNow) {
-        match pending.draft {
-            SendNowDraft::Composer => {
-                if self.opening_line() {
-                    return;
-                }
-                let outcome = self.composer.submit();
-                self.dispatch_composer(
-                    outcome,
-                    SubmitMode::Queue,
-                    pending.line,
-                    pending.session,
-                    ComposerTarget::Message,
-                );
-            }
-            SendNowDraft::Stashed(mut draft) => {
-                let outcome = self.composer.with_saved_draft(&mut draft, Composer::submit);
-                if (self.preparing_draft.is_some()
-                    || self
-                        .deliveries
-                        .contains_key(&self.upload_scope(&self.session_id, &pending.line)))
-                    && matches!(
-                        outcome,
-                        ComposerOutcome::Submit(_) | ComposerOutcome::SubmitDraft { .. }
-                    )
-                {
-                    self.composer.with_saved_draft(&mut draft, |composer| {
+    fn attachment_submission_pending(&self, line: &str) -> bool {
+        self.preparing_draft.is_some()
+            || self
+                .deliveries
+                .contains_key(&self.upload_scope(&self.session_id, line))
+    }
+
+    fn submit_send_now(&mut self, mut pending: SendNow) {
+        let outcome = self
+            .composer
+            .with_saved_draft(&mut pending.draft, Composer::submit);
+        if self.attachment_submission_pending(&pending.line)
+            && matches!(
+                outcome,
+                ComposerOutcome::Submit(_) | ComposerOutcome::SubmitDraft { .. }
+            )
+        {
+            if !pending.in_composer {
+                self.composer
+                    .with_saved_draft(&mut pending.draft, |composer| {
                         Self::restore_outcome_into(composer, outcome);
                     });
-                    self.keep_stashed_send_now_draft(draft);
-                    self.set_notice(t(
-                        "The previous attachment submission is pending; draft retained",
-                    ));
-                    return;
-                }
-                if let ComposerOutcome::Rejected(reason) = outcome {
-                    self.keep_stashed_send_now_draft(draft);
-                    self.set_notice(reason);
-                    return;
-                }
-                self.dispatch_composer(
-                    outcome,
-                    SubmitMode::Queue,
-                    pending.line,
-                    pending.session,
-                    ComposerTarget::Message,
-                );
+                self.keep_send_now_draft(pending.draft);
             }
+            self.set_notice(t(
+                "The previous attachment submission is pending; draft retained",
+            ));
+            return;
+        }
+        if let ComposerOutcome::Rejected(reason) = outcome {
+            if !pending.in_composer {
+                self.keep_send_now_draft(pending.draft);
+            }
+            self.set_notice(reason);
+            return;
+        }
+        if pending.in_composer
+            && !matches!(outcome, ComposerOutcome::Handled | ComposerOutcome::Pass)
+        {
+            self.composer.clear();
+        }
+        self.dispatch_composer(
+            outcome,
+            SubmitMode::Queue,
+            pending.line,
+            pending.session,
+            ComposerTarget::Message,
+        );
+        if pending.in_composer {
+            self.restore_stashed_draft();
         }
     }
 
@@ -2545,24 +2564,41 @@ impl App {
     }
 
     fn send_now(&mut self) {
+        if let Some(pending) = &self.send_now
+            && !pending.submit_cancelled
+        {
+            self.notice = None;
+            return;
+        }
+        let line = self.target_line();
+        let session = self.target_session();
+        let draft = self.composer.clone_draft().map(Box::new);
         if let Some(pending) = &mut self.send_now {
+            pending.line = line;
+            pending.session = session;
             pending.submit_cancelled = false;
+            pending.draft_lost = false;
+            if !pending.in_composer {
+                pending.at = 0;
+            }
+            pending.draft = draft;
+            pending.in_composer = true;
+            pending.restore_on_return = false;
             self.notice = None;
             return;
         }
         self.send_now = Some(SendNow {
-            line: self.target_line(),
-            session: self.target_session(),
+            line: line.clone(),
+            session: session.clone(),
             submit_cancelled: false,
             draft_lost: false,
             at: 0,
-            draft: SendNowDraft::Composer,
+            draft,
+            in_composer: true,
+            restore_on_return: false,
         });
         self.recall_all_queued();
-        self.host.send(Command::SubmitNow {
-            line: self.target_line(),
-            session: self.target_session(),
-        });
+        self.host.send(Command::SubmitNow { line, session });
     }
 
     fn withdraw(&mut self, id: String) {
@@ -2895,13 +2931,16 @@ impl App {
         }
         let key = self.upload_scope(&self.session_id, &self.target_line());
         if let Some(parts) = self.retained_uploads.remove(&key) {
+            self.leave_send_now_composer();
             self.composer.restore_draft(parts);
         }
     }
 
     fn switch_would_strand_drafts(&self) -> bool {
-        (self.has_stashed_draft() || self.send_now_stashed())
-            && (self.has_active_draft() || self.preparing_draft.is_some())
+        let drafts = usize::from(self.has_stashed_draft())
+            + usize::from(self.has_detached_send_now_draft())
+            + usize::from(self.has_active_draft() || self.preparing_draft.is_some());
+        drafts > 1
     }
 
     fn retain_preparing_draft(&mut self) {
@@ -2912,6 +2951,7 @@ impl App {
             {
                 self.retain_upload(sid, pending.line, pending.original);
             } else {
+                self.leave_send_now_composer();
                 self.composer.restore_draft(pending.original);
             }
         }
@@ -2961,16 +3001,19 @@ impl App {
             Update::Withdrawn(input) => {
                 self.dismiss_suggestion();
                 match &mut self.send_now {
-                    Some(pending) => match &mut pending.draft {
-                        SendNowDraft::Composer => {
-                            pending.at = self.composer.restore_at(pending.at, input);
-                        }
-                        SendNowDraft::Stashed(draft) => {
-                            pending.at = self.composer.with_saved_draft(draft, |composer| {
+                    Some(pending) if !pending.draft_lost => {
+                        pending.at = self
+                            .composer
+                            .with_saved_draft(&mut pending.draft, |composer| {
                                 composer.restore_at(pending.at, input)
                             });
+                        if pending.in_composer
+                            && let Some(draft) = pending.draft.as_deref()
+                        {
+                            self.composer.put_draft(draft.clone());
                         }
-                    },
+                    }
+                    Some(_) => {}
                     None => self.composer.restore(input),
                 }
             }
@@ -2982,8 +3025,8 @@ impl App {
                     return;
                 };
                 if pending.submit_cancelled {
-                    if let SendNowDraft::Stashed(draft) = pending.draft {
-                        self.keep_stashed_send_now_draft(draft);
+                    if !pending.in_composer {
+                        self.keep_send_now_draft(pending.draft);
                     }
                     if let Some(error) = error {
                         self.notices.push(error);
@@ -2991,9 +3034,10 @@ impl App {
                     return;
                 }
                 if let Some(error) = error {
-                    let kept = match pending.draft {
-                        SendNowDraft::Composer => true,
-                        SendNowDraft::Stashed(draft) => self.keep_stashed_send_now_draft(draft),
+                    let kept = if pending.in_composer {
+                        true
+                    } else {
+                        self.keep_send_now_draft(pending.draft)
                     };
                     let error = crate::sanitize::safe_line(&error);
                     let text = if pending.draft_lost || !kept {
@@ -3012,8 +3056,8 @@ impl App {
                     "a read started while a send-now was settling"
                 );
                 if self.insertion_pending() {
-                    if let SendNowDraft::Stashed(draft) = pending.draft {
-                        self.keep_stashed_send_now_draft(draft);
+                    if !pending.in_composer {
+                        self.keep_send_now_draft(pending.draft);
                     }
                     self.set_notice(t("Send now is waiting for the insertion before sending"));
                     return;
@@ -3972,12 +4016,14 @@ impl App {
                         "The session or line changed during upload; the draft was kept",
                     ));
                 } else if pending.cancel.is_cancelled() {
+                    self.leave_send_now_composer();
                     self.composer.restore_draft(parts);
                     self.set_notice(tf(
                         "{reason}; draft retained",
                         &[("reason", t("Attachment preparation cancelled"))],
                     ));
                 } else if let Some(message) = error {
+                    self.leave_send_now_composer();
                     self.composer.restore_draft(parts);
                     self.set_notice(tf("{reason}; draft retained", &[("reason", t(&message))]));
                 } else {
@@ -4041,6 +4087,7 @@ impl App {
             Update::DraftNotSent { parts, message } => {
                 self.preparing_draft = None;
                 self.notices.push(message);
+                self.leave_send_now_composer();
                 self.composer.restore_draft(parts);
             }
             Update::SubmitNotSent(message) => {
@@ -4108,6 +4155,7 @@ impl App {
             && !self.has_active_draft()
         {
             if let Some((composer, opening, line_title)) = self.take_stashed_draft() {
+                self.leave_send_now_composer();
                 if let Some(draft) = composer {
                     self.composer.put_draft(draft);
                 }
@@ -4115,12 +4163,13 @@ impl App {
                 self.line_title = line_title;
                 self.sync_line_title();
             } else if let Some(pending) = &mut self.send_now
-                && let SendNowDraft::Stashed(draft) = &mut pending.draft
+                && pending.restore_on_return
             {
-                if let Some(draft) = draft.take() {
-                    self.composer.put_draft(*draft);
+                if let Some(draft) = pending.draft.as_deref() {
+                    self.composer.put_draft(draft.clone());
                 }
-                pending.draft = SendNowDraft::Composer;
+                pending.in_composer = true;
+                pending.restore_on_return = false;
             }
         }
     }
@@ -4525,7 +4574,12 @@ impl App {
                 return Outcome::Continue;
             }
             KeyCode::Esc if !self.composer.palette_open() && !self.composer.mention_open() => {
-                if self.send_now_stashed() && self.cancel_line_entry() {
+                if self
+                    .send_now
+                    .as_ref()
+                    .is_some_and(|pending| !pending.in_composer)
+                    && self.cancel_line_entry()
+                {
                 } else if let Some(pending) = &mut self.send_now {
                     pending.submit_cancelled = true;
                     self.set_notice(t("Send now cancelled; the draft was kept"));
@@ -4606,7 +4660,7 @@ impl App {
             && self.composer.shell().is_none()
             && !self.opening_line()
         {
-            self.stash_send_now_draft();
+            self.detach_send_now_for_overlay();
         }
         let line_title = if self.opening_line() && self.composer.submits(&key) {
             match self.validated_line_title() {
@@ -4619,9 +4673,20 @@ impl App {
         } else {
             None
         };
+        let before = self
+            .send_now
+            .as_ref()
+            .filter(|pending| pending.in_composer)
+            .map(|_| self.composer.draft_state());
         let outcome = self
             .composer
             .handle_key_with_triggers(key, self.line_draft.is_none());
+        if let Some(before) = before
+            && self.composer.draft_state() != before
+        {
+            self.leave_send_now_composer();
+            self.composer.clear_saved_draft();
+        }
         let result = self.finish_composer(outcome, mode, line_title);
         self.sync_line_title();
         result
@@ -4695,10 +4760,7 @@ impl App {
         session: Origin,
         target: ComposerTarget,
     ) -> Outcome {
-        if (self.preparing_draft.is_some()
-            || self
-                .deliveries
-                .contains_key(&self.upload_scope(&self.session_id, &line)))
+        if self.attachment_submission_pending(&line)
             && matches!(
                 outcome,
                 ComposerOutcome::Submit(_) | ComposerOutcome::SubmitDraft { .. }
@@ -4883,7 +4945,20 @@ impl App {
         };
         match paths {
             Some(paths) => self.attach_paths(&paths),
-            None => self.composer.paste(&text),
+            None => {
+                let before = self
+                    .send_now
+                    .as_ref()
+                    .filter(|pending| pending.in_composer)
+                    .map(|_| self.composer.draft_state());
+                self.composer.paste(&text);
+                if let Some(before) = before
+                    && self.composer.draft_state() != before
+                {
+                    self.leave_send_now_composer();
+                    self.composer.clear_saved_draft();
+                }
+            }
         }
     }
 
@@ -5062,6 +5137,7 @@ impl App {
             && self.composer.shell().is_some()
             && !matches!(self.prompt, Some(Prompt::Ask(_)))
         {
+            self.leave_send_now_composer();
             self.composer.clear();
             return Outcome::Continue;
         }
@@ -5086,6 +5162,7 @@ impl App {
             return Outcome::Continue;
         }
         if self.has_active_draft() {
+            self.leave_send_now_composer();
             self.composer.clear();
             self.line_title.clear();
             self.line_draft = None;
@@ -5302,10 +5379,11 @@ impl App {
 
     fn draft_line(&mut self, at: u64, text: &str) {
         if let Some(draft) = self.line_at(at) {
-            self.stash_send_now_draft();
+            self.detach_send_now_for_overlay();
             self.line_title.clear();
             self.line_draft = Some(draft);
-            self.set_draft(text);
+            self.dismiss_suggestion();
+            self.composer.set_draft(text);
         }
     }
 
@@ -5524,6 +5602,7 @@ impl App {
                 self.switches.begin(SwitchKind::Resumed);
                 self.host.send(Command::CloseSessions);
                 self.prompt = None;
+                self.leave_send_now_composer();
                 self.composer.clear();
                 self.host.send(Command::Resume(id));
             }
@@ -7116,6 +7195,7 @@ impl App {
                 Outcome::Continue
             }
             "branch" if args.is_empty() => {
+                self.detach_send_now_for_overlay();
                 self.dismiss_suggestion();
                 self.composer.set_command_draft("/branch ");
                 Outcome::Continue
@@ -9336,7 +9416,9 @@ impl App {
         self.composer.clear();
         if let Some(pending) = &mut self.send_now {
             pending.draft_lost = true;
-            pending.draft = SendNowDraft::Stashed(None);
+            pending.draft = None;
+            pending.in_composer = false;
+            pending.restore_on_return = false;
         }
         self.line_draft = None;
         self.line_title.clear();
@@ -9371,11 +9453,7 @@ impl App {
         match action {
             TimelineAction::Jump => self.jump_to(index),
             TimelineAction::Edit => self.set_draft(&text),
-            TimelineAction::Quote => {
-                if !self.composer.quote(&text) && self.composer.shell().is_some() {
-                    self.set_notice(t("Leave shell mode to quote a message"));
-                }
-            }
+            TimelineAction::Quote => self.quote_into_composer(&text),
             TimelineAction::Branch => {
                 if let Some(at) = cut {
                     self.draft_line(at, &text);
@@ -31987,6 +32065,9 @@ mod tests {
                 app.handle(plain(KeyCode::Esc));
                 assert_eq!(app.composer.text(), "baseline");
                 app.handle(plain(KeyCode::Down));
+                assert_eq!(app.composer.text(), "run");
+                app.handle(plain(KeyCode::Down));
+                assert_eq!(app.composer.text(), "original");
                 app.handle(plain(KeyCode::Down));
                 assert!(
                     app.composer.is_empty(),
@@ -32015,6 +32096,9 @@ mod tests {
                 );
                 assert_eq!(app.composer.text(), "baseline");
                 app.handle(plain(KeyCode::Down));
+                assert_eq!(app.composer.text(), "run");
+                app.handle(plain(KeyCode::Down));
+                assert_eq!(app.composer.text(), "original");
                 app.handle(plain(KeyCode::Down));
                 assert!(
                     app.composer.is_empty(),
@@ -32329,10 +32413,11 @@ mod tests {
                 let (mut app, _sent, _home) = setup(fullscreen);
                 type_text(&mut app, "original");
                 app.handle(key(KeyCode::Enter, Modifiers::CTRL));
-                app.handle(key(KeyCode::Char('p'), Modifiers::CTRL));
-                type_text(&mut app, "timeline");
-                app.handle(plain(KeyCode::Enter));
-                assert!(matches!(app.prompt, Some(Prompt::Timeline(_))));
+                app.handle(plain(KeyCode::End));
+                for _ in 0..8 {
+                    app.handle(plain(KeyCode::Backspace));
+                }
+                assert!(app.composer.is_empty());
                 assert!(!app.switch_would_strand_drafts());
                 let saved = app
                     .save_device_draft()
@@ -32351,8 +32436,10 @@ mod tests {
                 app.handle(plain(KeyCode::Up));
                 assert_eq!(app.composer.text(), "baseline");
                 app.handle(key(KeyCode::Char('p'), Modifiers::CTRL));
-                type_text(&mut app, "timeline");
-                app.handle(plain(KeyCode::Enter));
+                app.composer.clear();
+                app.run_command("timeline", "");
+                assert!(matches!(app.prompt, Some(Prompt::Timeline(_))));
+                assert!(app.composer.is_empty());
                 assert!(
                     app.switch_would_strand_drafts(),
                     "device switch fullscreen={fullscreen}: palette_stash + detached send_now must block"

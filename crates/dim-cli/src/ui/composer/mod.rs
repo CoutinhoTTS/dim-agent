@@ -88,6 +88,51 @@ pub(super) struct SavedDraft {
     saved_shell: Option<Shell>,
 }
 
+#[derive(PartialEq, Eq)]
+pub(super) struct DraftState {
+    text: String,
+    elements: Vec<(std::ops::Range<usize>, ElementKind)>,
+    shell: Option<Shell>,
+    skill_draft: bool,
+    history_index: Option<usize>,
+}
+
+fn clone_area_and_tokens(area: &TextArea, tokens: &[Token]) -> (TextArea, Vec<Token>) {
+    let mut cloned = TextArea::new();
+    cloned.set_text(area.text());
+    let mut cloned_tokens = Vec::with_capacity(tokens.len());
+    for element in area.elements() {
+        let Some(id) =
+            cloned.restore_element(element.range.clone(), element.kind, element.display.clone())
+        else {
+            continue;
+        };
+        if let Some(token) = tokens.iter().find(|token| token.id == element.id) {
+            let mut token = token.clone();
+            token.id = id;
+            cloned_tokens.push(token);
+        }
+    }
+    cloned.set_cursor(area.cursor());
+    (cloned, cloned_tokens)
+}
+
+impl Clone for SavedDraft {
+    fn clone(&self) -> Self {
+        let (area, tokens) = clone_area_and_tokens(&self.area, &self.tokens);
+        Self {
+            area,
+            state: self.state,
+            tokens,
+            shell: self.shell,
+            skill_draft: self.skill_draft,
+            recalled: self.recalled.clone(),
+            saved_draft: self.saved_draft.clone(),
+            saved_shell: self.saved_shell,
+        }
+    }
+}
+
 pub struct Composer {
     area: TextArea,
     state: TextAreaState,
@@ -168,6 +213,47 @@ impl Composer {
 
     pub(super) fn has_draft(&self) -> bool {
         !self.is_empty() || self.shell.is_some() || self.skill_draft || self.history_index.is_some()
+    }
+
+    pub(super) fn clone_draft(&self) -> Option<SavedDraft> {
+        if !self.has_draft() {
+            return None;
+        }
+        let (area, tokens) = clone_area_and_tokens(&self.area, &self.tokens);
+        Some(SavedDraft {
+            recalled: self.history_index.map(|i| {
+                self.history.get(i).cloned().unwrap_or_else(|| {
+                    format!("{}{}", self.shell.map_or("", Shell::prefix), self.text())
+                })
+            }),
+            area,
+            saved_draft: self.saved_draft.clone(),
+            saved_shell: self.saved_shell,
+            state: self.state,
+            tokens,
+            shell: self.shell,
+            skill_draft: self.skill_draft,
+        })
+    }
+
+    pub(super) fn draft_state(&self) -> DraftState {
+        DraftState {
+            text: self.area.text().to_owned(),
+            elements: self
+                .area
+                .elements()
+                .iter()
+                .map(|element| (element.range.clone(), element.kind))
+                .collect(),
+            shell: self.shell,
+            skill_draft: self.skill_draft,
+            history_index: self.history_index,
+        }
+    }
+
+    pub(super) fn clear_saved_draft(&mut self) {
+        self.saved_draft.clear();
+        self.saved_shell = None;
     }
 
     pub(super) fn take_draft(&mut self) -> Option<SavedDraft> {
