@@ -61,8 +61,44 @@ impl LineInput {
         self.area.insert_str(&line);
     }
 
+    pub fn paste_raw_line_breaks(&mut self, text: &str) -> bool {
+        let mut cleaned = String::with_capacity(text.len());
+        let mut chars = text.chars().peekable();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '\r' => {
+                    if chars.peek() == Some(&'\n') {
+                        chars.next();
+                    }
+                    cleaned.push('\n');
+                }
+                '\n' | '\u{0085}' | '\u{2028}' | '\u{2029}' => cleaned.push('\n'),
+                c if c.is_control() => {}
+                c => cleaned.push(c),
+            }
+        }
+        let multiline = cleaned.contains('\n');
+        self.area.insert_str(&cleaned);
+        multiline
+    }
+
     pub fn view(&self, width: usize) -> (String, usize) {
         window(self.text(), self.cursor(), width)
+    }
+
+    pub fn view_showing_line_breaks(&self, width: usize) -> (String, usize) {
+        let text = self.text();
+        let cursor = self.cursor();
+        let mut shown = String::with_capacity(text.len());
+        let mut mapped_cursor = 0;
+        for (byte_index, ch) in text.char_indices() {
+            let rendered = if ch == '\n' { '↵' } else { ch };
+            shown.push(rendered);
+            if byte_index < cursor {
+                mapped_cursor = shown.len();
+            }
+        }
+        window(&shown, mapped_cursor, width)
     }
 }
 

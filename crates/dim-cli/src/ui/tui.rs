@@ -378,13 +378,18 @@ fn run_terminal(
                 let saved = DeviceDraft {
                     line: old.snapshot.as_ref().map(|s| s.focus.clone()),
                     opening: old.line_draft.take(),
+                    line_title: std::mem::replace(&mut old.line_title, LineTitleDraft::new()),
                     composer: old
                         .palette_stash
                         .take()
                         .or_else(|| old.composer.take_draft()),
                     question: old.question_stash.take(),
                 };
-                if saved.composer.is_some() || saved.opening.is_some() || saved.question.is_some() {
+                if saved.composer.is_some()
+                    || saved.opening.is_some()
+                    || !saved.line_title.is_empty()
+                    || saved.question.is_some()
+                {
                     drafts.insert(previous, saved);
                 }
                 if let Some(saved) = drafts.remove(&key) {
@@ -397,6 +402,8 @@ fn run_terminal(
                     if let Some(draft) = saved.composer {
                         app.composer.put_draft(draft);
                     }
+                    app.line_title = saved.line_title;
+                    app.sync_line_title();
                     if let Some(Prompt::Ask(current)) = &mut app.prompt
                         && let Some(saved) = saved.question
                         && current.call == saved.call
@@ -721,6 +728,7 @@ fn run_terminal(
                     MouseOutcome::Composer { cell, area } => {
                         if mouse && app.prompt.is_none() && !app.composer.palette_open() {
                             full.clear_focus();
+                            app.focus_line_task();
                             app.composer.click(cell, area);
                             dirty = true;
                         }
@@ -786,7 +794,9 @@ fn run_terminal(
             Wait::Event(InputEvent::Key(key))
                 if full.is_some()
                     && (app.keyboard_free() || app.shows_member())
-                    && ((key.code == KeyCode::Tab && key.mods.0 == 0)
+                    && ((key.code == KeyCode::Tab
+                        && key.mods.0 == 0
+                        && !app.line_title_visible())
                         || full.as_ref().is_some_and(FullScreen::focused)) =>
             {
                 let Some(full) = &mut full else { continue };
@@ -857,7 +867,8 @@ fn run_terminal(
                     && key.mods.0 == 0
                     && (matches!(key.code, KeyCode::PageUp | KeyCode::PageDown)
                         || (matches!(key.code, KeyCode::Home | KeyCode::End)
-                            && app.composer.is_empty())) =>
+                            && app.composer.is_empty()
+                            && !app.line_title_focused())) =>
             {
                 if let Some(full) = &mut full {
                     if key.code == KeyCode::PageUp && full.at_top() && !app.shows_member() {
@@ -1474,6 +1485,7 @@ struct App {
     upgrade: Option<UpgradeDialog>,
     update_requested: bool,
     line_draft: Option<LineDraft>,
+    line_title: LineTitleDraft,
     fork_draft: Option<String>,
     management_edits: Vec<ManagementDraft>,
     management_named: Option<(Area, ManagementAction, Option<String>)>,
@@ -1611,8 +1623,83 @@ struct PreparingDraft {
 struct DeviceDraft {
     line: Option<String>,
     opening: Option<LineDraft>,
+    line_title: LineTitleDraft,
     composer: Option<SavedDraft>,
     question: Option<AskUserPrompt>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum LineField {
+    #[default]
+    Task,
+    Title,
+}
+
+struct LineTitleDraft {
+    input: crate::ui::line_input::LineInput,
+    focus: LineField,
+}
+
+impl LineTitleDraft {
+    fn new() -> Self {
+        Self {
+            input: crate::ui::line_input::LineInput::new(""),
+            focus: LineField::Task,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.input.clear();
+        self.focus = LineField::Task;
+    }
+
+    fn is_empty(&self) -> bool {
+        self.input.is_empty()
+    }
+
+    fn text(&self) -> &str {
+        self.input.text()
+    }
+
+    fn toggle(&mut self) {
+        self.focus = match self.focus {
+            LineField::Task => LineField::Title,
+            LineField::Title => LineField::Task,
+        };
+    }
+
+    fn handle_key(&mut self, key: KeyEvent) -> bool {
+        self.input.handle_key(key)
+    }
+
+    fn paste(&mut self, text: &str) -> bool {
+        self.input.paste_raw_line_breaks(text)
+    }
+
+    fn view(&self, width: usize) -> (String, usize) {
+        self.input.view_showing_line_breaks(width)
+    }
+}
+
+fn validate_branch_title(raw: &str) -> Result<Option<String>, String> {
+    if raw
+        .chars()
+        .any(|c| matches!(c, '\r' | '\n' | '\u{0085}' | '\u{2028}' | '\u{2029}'))
+    {
+        return Err(t("Line title must be a single line").to_owned());
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.chars().count() > dim_agent_types::BRANCH_TITLE_LIMIT {
+        return Err(tf(
+            "Line title must be at most {limit} characters",
+            &[("limit", &dim_agent_types::BRANCH_TITLE_LIMIT.to_string())],
+        ));
+    }
+    debug_assert!(dim_agent_types::is_valid_branch_title(trimmed));
+    Ok(Some(trimmed.to_owned()))
 }
 
 struct LineDraft {
@@ -1620,6 +1707,7 @@ struct LineDraft {
     projection_id: u64,
     parent: String,
     at: u64,
+    message_number: Option<usize>,
 }
 
 const OVERLAY_PALETTE_WIDTH: usize = 80;
@@ -1872,6 +1960,7 @@ impl App {
             upgrade: None,
             update_requested: false,
             line_draft: None,
+            line_title: LineTitleDraft::new(),
             fork_draft: None,
             management_edits: Vec::new(),
             management_named: None,
@@ -2902,6 +2991,7 @@ impl App {
                     self.queue_rows = 0;
                 }
                 self.sync_prompt();
+                self.sync_line_title();
                 self.queue_notification(was_running && !switched);
                 self.queue_background_notifications();
             }
@@ -4004,6 +4094,7 @@ impl App {
                     && !self.composer.mention_open()
                 {
                     self.composer.clear();
+                    self.line_title.clear();
                     return Outcome::Continue;
                 }
                 return self.composer_key(key);
@@ -4078,9 +4169,76 @@ impl App {
 
     fn composer_key(&mut self, key: KeyEvent) -> Outcome {
         let ctrl = key.mods.contains(Modifiers::CTRL);
-        let ctrl_enter = key.code == KeyCode::Enter && ctrl;
         let picker = self.composer.palette_open() || self.composer.mention_open();
-        if ctrl_enter && !picker {
+        if self.line_title_focused() {
+            match key.code {
+                KeyCode::Esc => {
+                    self.cancel_line_entry();
+                }
+                KeyCode::Tab | KeyCode::BackTab
+                    if key.mods == Modifiers::NONE || key.mods == Modifiers::SHIFT =>
+                {
+                    self.line_title.toggle();
+                }
+                KeyCode::Char('v') if ctrl => {
+                    self.read_clipboard();
+                }
+                KeyCode::Enter
+                    if key.mods.contains(Modifiers::SHIFT) || key.mods.contains(Modifiers::ALT) =>
+                {
+                    self.set_notice(t("Line title must be a single line"));
+                }
+                KeyCode::Char('j') if ctrl && key.mods == Modifiers::CTRL => {
+                    self.set_notice(t("Line title must be a single line"));
+                }
+                KeyCode::Enter => {
+                    if let Err(reason) = self.validated_line_title() {
+                        self.set_notice(reason);
+                        return Outcome::Continue;
+                    }
+                    if self.insertion_pending() {
+                        self.refuse_while_inserting();
+                        return Outcome::Continue;
+                    }
+                    let outcome = self.composer.submit();
+                    if matches!(
+                        outcome,
+                        ComposerOutcome::Handled | ComposerOutcome::Rejected(_)
+                    ) {
+                        self.focus_line_task();
+                    }
+                    let result = self.finish_composer(outcome, SubmitMode::Queue);
+                    self.sync_line_title();
+                    return result;
+                }
+                _ => {
+                    self.line_title.handle_key(key);
+                }
+            }
+            return Outcome::Continue;
+        }
+        if self.line_title_visible() && !picker {
+            match key.code {
+                KeyCode::Tab | KeyCode::BackTab
+                    if key.mods == Modifiers::NONE || key.mods == Modifiers::SHIFT =>
+                {
+                    self.line_title.toggle();
+                    return Outcome::Continue;
+                }
+                KeyCode::Enter
+                    if !key.mods.contains(Modifiers::SHIFT)
+                        && !key.mods.contains(Modifiers::ALT) =>
+                {
+                    if let Err(reason) = self.validated_line_title() {
+                        self.set_notice(reason);
+                        return Outcome::Continue;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let ctrl_enter = key.code == KeyCode::Enter && ctrl;
+        if ctrl_enter && !picker && !self.opening_line() {
             if self.shell.is_some()
                 && (self.composer.shell().is_some()
                     || self.composer.text().trim_start().starts_with('!'))
@@ -4123,6 +4281,7 @@ impl App {
         if self.suggestion.is_some()
             && self.composer.is_empty()
             && self.prompt.is_none()
+            && !self.line_title_visible()
             && key.mods.0 == 0
         {
             let accept = match key.code {
@@ -4193,8 +4352,7 @@ impl App {
                     self.set_notice(t("Send now cancelled; the draft was kept"));
                 } else if self.snapshot.as_mut().and_then(|s| s.side.take()).is_some() {
                     self.host.send(Command::CloseSide);
-                } else if self.line_draft.take().is_some() {
-                    self.composer.clear();
+                } else if self.cancel_line_entry() {
                 } else if self.shell.is_some() {
                     self.stop_shell();
                 } else if self.running() {
@@ -4233,13 +4391,17 @@ impl App {
                 return Outcome::Continue;
             }
             KeyCode::Enter
-                if key.mods.0 == 0 && self.composer.is_empty() && !self.queued().is_empty() =>
+                if key.mods.0 == 0
+                    && !self.opening_line()
+                    && self.composer.is_empty()
+                    && !self.queued().is_empty() =>
             {
                 self.steer();
                 return Outcome::Continue;
             }
             KeyCode::Enter
                 if key.mods.0 == 0
+                    && !self.opening_line()
                     && self.composer.is_empty()
                     && self.snapshot.as_ref().is_some_and(|snapshot| {
                         snapshot.tasks.iter().any(|task| task.finished.is_none())
@@ -4258,7 +4420,14 @@ impl App {
             }
             _ => {}
         }
-        match self.composer.handle_key(key) {
+        let outcome = self.composer.handle_key(key);
+        let result = self.finish_composer(outcome, mode);
+        self.sync_line_title();
+        result
+    }
+
+    fn finish_composer(&mut self, outcome: ComposerOutcome, mode: SubmitMode) -> Outcome {
+        match outcome {
             ComposerOutcome::Command { name, args } => {
                 let menu = self.composer.take_palette_return();
                 let outcome = self.run_command(&name, &args);
@@ -4267,16 +4436,16 @@ impl App {
                 } else if name == "update" {
                     self.pending_menu_return = menu;
                 }
-                return outcome;
+                outcome
             }
             outcome => {
                 self.dispatch_composer(outcome, mode, self.target_line(), self.target_session());
+                if self.suggestion.is_some() && !self.composer.is_empty() {
+                    self.dismiss_suggestion();
+                }
+                Outcome::Continue
             }
         }
-        if self.suggestion.is_some() && !self.composer.is_empty() {
-            self.dismiss_suggestion();
-        }
-        Outcome::Continue
     }
 
     fn restore_outcome(&mut self, outcome: ComposerOutcome) {
@@ -4459,6 +4628,12 @@ impl App {
 
     fn paste(&mut self, text: String) {
         self.dismiss_suggestion();
+        if self.line_title_focused() {
+            if self.line_title.paste(&text) {
+                self.set_notice(t("Line title must be a single line"));
+            }
+            return;
+        }
         let base = self
             .target
             .as_ref()
@@ -4595,6 +4770,11 @@ impl App {
                 self.notice = None;
                 self.paste(text);
             }
+            Ok(Source::Files(_)) | Ok(Source::Image(_)) if self.line_title_focused() => {
+                self.set_notice(t(
+                    "A line opens from text; images and files were not included",
+                ));
+            }
             Ok(Source::Files(paths)) => self.attach_paths(&paths),
             Ok(Source::Image(image)) => match self.composer.attach_image(image) {
                 Ok(()) => self.notice = None,
@@ -4674,8 +4854,10 @@ impl App {
             }
             return Outcome::Continue;
         }
-        if !self.composer.is_empty() {
+        if !self.composer.is_empty() || !self.line_title.is_empty() || self.line_draft.is_some() {
             self.composer.clear();
+            self.line_title.clear();
+            self.line_draft = None;
             self.arm_exit();
             self.set_notice(t("Press Ctrl+C again to exit"));
             return Outcome::Continue;
@@ -4715,7 +4897,123 @@ impl App {
         format!("{}{place}", truncate_cells(&prefix, cells))
     }
 
+    fn branch_command_active(&self) -> bool {
+        self.composer.command_entry()
+            && !self.composer.slash_palette_open()
+            && self
+                .composer
+                .text()
+                .trim_start()
+                .strip_prefix("/branch")
+                .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+    }
+
+    fn opening_line(&self) -> bool {
+        self.line_draft.is_some() || self.branch_command_active()
+    }
+
+    fn branch_create_title_supported(&self) -> bool {
+        self.snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.branch_create_title)
+    }
+
+    fn line_title_visible(&self) -> bool {
+        self.opening_line() && self.branch_create_title_supported()
+    }
+
+    fn line_title_focused(&self) -> bool {
+        self.line_title_visible() && self.line_title.focus == LineField::Title
+    }
+
+    fn focus_line_task(&mut self) {
+        self.line_title.focus = LineField::Task;
+    }
+
+    fn cancel_line_entry(&mut self) -> bool {
+        if self.line_draft.take().is_some() || self.branch_command_active() {
+            self.line_title.clear();
+            self.composer.clear();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn sync_line_title(&mut self) {
+        if !self.opening_line() {
+            self.line_title.clear();
+        } else if !self.branch_create_title_supported() {
+            self.line_title.focus = LineField::Task;
+        }
+    }
+
+    fn validated_line_title(&self) -> Result<Option<String>, String> {
+        if !self.branch_create_title_supported() {
+            return Ok(None);
+        }
+        validate_branch_title(self.line_title.text())
+    }
+
+    fn cut_message_count(&self, at: u64) -> Option<usize> {
+        let snapshot = self.snapshot.as_ref()?;
+        if !snapshot.history_complete {
+            return None;
+        }
+        let inherited = if snapshot.focus == ROOT_BRANCH_ID {
+            0
+        } else {
+            snapshot
+                .lines
+                .iter()
+                .find(|line| line.id == snapshot.focus)?
+                .cut?
+                .messages
+        };
+        let own = snapshot
+            .rows
+            .iter()
+            .filter(|row| {
+                row.line.is_none()
+                    && row.kind == RowKind::UserMessage
+                    && row.cut.is_some_and(|cut| cut < at)
+            })
+            .count();
+        let total = inherited + own;
+        (total > 0).then_some(total)
+    }
+
+    fn line_box_title(&self) -> Option<String> {
+        if !self.line_title_visible() {
+            return None;
+        }
+        let snapshot = self.snapshot.as_ref()?;
+        let (parent, message_number) = match &self.line_draft {
+            Some(draft) => (draft.parent.as_str(), draft.message_number),
+            None => (
+                snapshot.focus.as_str(),
+                snapshot
+                    .ended
+                    .and_then(|(sequence, _)| self.cut_message_count(sequence)),
+            ),
+        };
+        let base = tf(
+            "⑂ new line from {id}",
+            &[("id", &line_name(&snapshot.lines, parent))],
+        );
+        Some(match message_number {
+            Some(count) => format!(
+                "{base} · {}",
+                tf("after message {count}", &[("count", &count.to_string())])
+            ),
+            None => base,
+        })
+    }
+
     fn workspace_place(&self, cells: usize) -> String {
+        if self.line_title_visible() {
+            return t("Tab switch field · Enter open · Esc cancel").to_owned();
+        }
         if let Some(draft) = &self.line_draft {
             let lines = self.snapshot.as_ref().map_or(&[][..], |s| &s.lines[..]);
             return tf(
@@ -4743,9 +5041,17 @@ impl App {
     }
 
     fn open_line(&mut self, text: &str) {
+        let title = match self.validated_line_title() {
+            Ok(title) => title,
+            Err(reason) => {
+                self.set_notice(reason);
+                return;
+            }
+        };
         let Some(draft) = self.line_draft.take() else {
             return;
         };
+        self.line_title.clear();
         let text = text.trim().to_owned();
         history::append(&self.home, &self.history_key, &text);
         self.composer.push_history(&text);
@@ -4755,11 +5061,13 @@ impl App {
             parent: draft.parent,
             at: draft.at,
             prompt: text,
+            title,
         });
     }
 
     fn draft_line(&mut self, at: u64, text: &str) {
         if let Some(draft) = self.line_at(at) {
+            self.line_title.clear();
             self.line_draft = Some(draft);
             self.set_draft(text);
         }
@@ -4779,11 +5087,15 @@ impl App {
             self.set_notice(format!("{} {}", t("Line has ended:"), line.id));
             return None;
         }
+        let session_id = snapshot.session_id.clone();
+        let projection_id = snapshot.projection_id;
+        let parent = snapshot.focus.clone();
         Some(LineDraft {
-            session_id: snapshot.session_id.clone(),
-            projection_id: snapshot.projection_id,
-            parent: snapshot.focus.clone(),
+            session_id,
+            projection_id,
+            parent,
             at,
+            message_number: self.cut_message_count(at),
         })
     }
 
@@ -6573,6 +6885,11 @@ impl App {
                 Outcome::Continue
             }
             "branch" => {
+                if let Err(reason) = self.validated_line_title() {
+                    self.composer.set_command_draft(&format!("/branch {args}"));
+                    self.set_notice(reason);
+                    return Outcome::Continue;
+                }
                 match self.head_cut().and_then(|at| self.line_at(at)) {
                     Some(draft) => {
                         self.line_draft = Some(draft);
@@ -7220,46 +7537,144 @@ impl App {
         let palette_overlay = self.fullscreen
             && self.composer.slash_palette_open()
             && (self.prompt.is_none() || command_entry);
-        let (cursor_row, cursor_col) = if self.composer.is_empty() || palette_overlay {
-            let offer = self
-                .suggestion
-                .as_ref()
-                .filter(|_| shell.is_none() && self.prompt.is_none() && !palette_overlay)
-                .filter(|_| cols >= 20)
-                .map(|suggestion| truncate_cells(&suggestion.text, text_width))
-                .filter(|text| !text.is_empty());
-            let placeholder = match offer {
-                Some(text) => text,
-                None if shell.is_some() => t(SHELL_PLACEHOLDER).to_owned(),
-                None => t(COMPOSER_PLACEHOLDER).to_owned(),
-            };
-            rows.push(format!(
-                "{}{}",
-                fg(prompt, prompt_color),
-                fg(&placeholder, &p.muted)
-            ));
-            (0, prompt_width)
-        } else {
-            let (input_rows, cursor) =
-                self.composer
-                    .render_rows(text_width as u16, input_budget, p);
-            for (i, row) in input_rows.into_iter().enumerate() {
-                let lead = if i == 0 {
-                    fg(prompt, prompt_color)
+        let line_title_visible = self.line_title_visible();
+        let (cursor_row, cursor_col, task_row_offset, task_col_offset, task_width, task_row_count) =
+            if line_title_visible {
+                let title_focused = self.line_title_focused();
+                let title_label = t("Title (optional)");
+                let task_label = t("Task");
+                let marker = "\u{203a} ";
+                let marker_width = 2;
+                let label_width = width_of(title_label).max(width_of(task_label));
+                let inline = label_width + 2 + marker_width + 12 <= inner;
+                let (field_start, field_width) = if inline {
+                    let label_col = label_width + 2;
+                    let start = label_col + marker_width;
+                    (start, inner.saturating_sub(start).max(1))
                 } else {
-                    " ".repeat(prompt_width)
+                    (marker_width, inner.saturating_sub(marker_width).max(1))
                 };
-                rows.push(format!("{lead}{row}"));
-            }
-            (cursor.1 as usize, prompt_width + cursor.0 as usize)
-        };
+                let (shown_title, title_cursor_col) = self.line_title.view(field_width);
+                let title_lead = if title_focused {
+                    fg(marker, prompt_color)
+                } else {
+                    " ".repeat(marker_width)
+                };
+                if inline {
+                    let label_col = label_width + 2;
+                    let title_pad = " ".repeat(label_col.saturating_sub(width_of(title_label)));
+                    let title_label_styled =
+                        fg(title_label, if title_focused { &p.text } else { &p.muted });
+                    rows.push(format!(
+                        "{title_label_styled}{title_pad}{title_lead}{}",
+                        fg(&shown_title, &p.text)
+                    ));
+                } else {
+                    let value = if self.line_title.is_empty() {
+                        fg(&truncate_cells(title_label, field_width), &p.muted)
+                    } else {
+                        fg(&shown_title, &p.text)
+                    };
+                    rows.push(format!("{title_lead}{value}"));
+                }
+                let task_lead = if !title_focused {
+                    fg(marker, prompt_color)
+                } else {
+                    " ".repeat(marker_width)
+                };
+                let task_prefix = if inline {
+                    let label_col = label_width + 2;
+                    let task_pad = " ".repeat(label_col.saturating_sub(width_of(task_label)));
+                    let task_label_styled =
+                        fg(task_label, if !title_focused { &p.text } else { &p.muted });
+                    format!("{task_label_styled}{task_pad}{task_lead}")
+                } else {
+                    task_lead
+                };
+                let cont_indent = " ".repeat(field_start);
+                let task_budget = input_budget.saturating_sub(1).max(1);
+                let (task_cursor_row, task_cursor_col, task_rows) =
+                    if self.composer.is_empty() || palette_overlay {
+                        rows.push(format!(
+                            "{task_prefix}{}",
+                            fg(t(COMPOSER_PLACEHOLDER), &p.muted)
+                        ));
+                        (0, 0, 1)
+                    } else {
+                        let (input_rows, cursor) =
+                            self.composer
+                                .render_rows(field_width as u16, task_budget, p);
+                        let count = input_rows.len();
+                        for (i, row) in input_rows.into_iter().enumerate() {
+                            if i == 0 {
+                                rows.push(format!("{task_prefix}{row}"));
+                            } else {
+                                rows.push(format!("{cont_indent}{row}"));
+                            }
+                        }
+                        (cursor.1 as usize, cursor.0 as usize, count)
+                    };
+                let (cursor_row, cursor_col) = if title_focused {
+                    (0, field_start + title_cursor_col)
+                } else {
+                    (1 + task_cursor_row, field_start + task_cursor_col)
+                };
+                (
+                    cursor_row,
+                    cursor_col,
+                    1,
+                    field_start,
+                    field_width,
+                    task_rows,
+                )
+            } else if self.composer.is_empty() || palette_overlay {
+                let offer = self
+                    .suggestion
+                    .as_ref()
+                    .filter(|_| shell.is_none() && self.prompt.is_none() && !palette_overlay)
+                    .filter(|_| cols >= 20)
+                    .map(|suggestion| truncate_cells(&suggestion.text, text_width))
+                    .filter(|text| !text.is_empty());
+                let placeholder = match offer {
+                    Some(text) => text,
+                    None if shell.is_some() => t(SHELL_PLACEHOLDER).to_owned(),
+                    None => t(COMPOSER_PLACEHOLDER).to_owned(),
+                };
+                rows.push(format!(
+                    "{}{}",
+                    fg(prompt, prompt_color),
+                    fg(&placeholder, &p.muted)
+                ));
+                (0, prompt_width, 0, prompt_width, text_width, 1)
+            } else {
+                let (input_rows, cursor) =
+                    self.composer
+                        .render_rows(text_width as u16, input_budget, p);
+                let count = input_rows.len();
+                for (i, row) in input_rows.into_iter().enumerate() {
+                    let lead = if i == 0 {
+                        fg(prompt, prompt_color)
+                    } else {
+                        " ".repeat(prompt_width)
+                    };
+                    rows.push(format!("{lead}{row}"));
+                }
+                (
+                    cursor.1 as usize,
+                    prompt_width + cursor.0 as usize,
+                    0,
+                    prompt_width,
+                    text_width,
+                    count,
+                )
+            };
         let box_top = live.len();
         if self.prompt.is_none() && !palette_overlay {
             frame.composer = Some(Rect::new(
-                (MARGIN + 2 + prompt_width) as u16,
-                (box_top + 1 - frame.dock) as u16,
-                text_width as u16,
-                rows.len() as u16,
+                (MARGIN + 2 + task_col_offset) as u16,
+                (box_top + 1 + task_row_offset - frame.dock) as u16,
+                task_width as u16,
+                task_row_count as u16,
             ));
         }
         if self.fullscreen {
@@ -7284,9 +7699,11 @@ impl App {
         let room = outer.saturating_sub(2);
         let max_border = outer.saturating_sub(6);
         let title = shell_title
-            .map(|text| clip(text, max_border).0)
-            .filter(|text| !text.is_empty())
-            .map(|text| fg(&text, shell_color));
+            .map(|text| (text.to_owned(), shell_color))
+            .or_else(|| self.line_box_title().map(|text| (text, &p.accent)))
+            .map(|(text, color)| (clip(&text, max_border).0, color))
+            .filter(|(text, _)| !text.is_empty())
+            .map(|(text, color)| fg(&text, color));
         let left = title.as_deref().map_or(0, |text| width_of(text) + 3);
         let model = self
             .label
@@ -8601,6 +9018,7 @@ impl App {
         self.awaiting_window = true;
         self.pending_line = Some(line);
         self.line_draft = None;
+        self.line_title.clear();
         if matches!(self.prompt, Some(Prompt::Fork(_))) {
             self.prompt = None;
         }
@@ -8695,6 +9113,7 @@ impl App {
             pending.draft_lost = true;
         }
         self.line_draft = None;
+        self.line_title.clear();
         self.suggestion = None;
         if let Some(text) = self.fork_draft.take()
             && kind == SwitchKind::Forked
@@ -10371,15 +10790,16 @@ fn side_panel(side: &SideLine, reply: Frame, height: usize, cols: usize, p: &Pal
         _ => crate::ui::lines_panel::state_label(&side.state),
     };
     rows.push(fg(&truncate_cells(&format!("⑂ {state}"), inner), &p.muted));
-    let title = paint(
-        &truncate_cells(
-            &format!(
-                "⑂ {} · {}",
-                crate::sanitize::safe(side.purpose.lines().next().unwrap_or_default()),
-                short_id(&side.id)
-            ),
-            inner.saturating_sub(4),
+    let header = match side.label() {
+        Some(label) => format!(
+            "⑂ {} · {}",
+            crate::sanitize::safe(label),
+            short_id(&side.id)
         ),
+        None => format!("⑂ {}", short_id(&side.id)),
+    };
+    let title = paint(
+        &truncate_cells(&header, inner.saturating_sub(4)),
         Paint {
             fg: Some(&p.accent),
             bold: true,
@@ -10656,12 +11076,13 @@ fn line_path(lines: &[LineView], line: &str) -> String {
 
 fn line_name(lines: &[LineView], line: &str) -> String {
     const NAME_COLUMNS: usize = 24;
-    match lines.iter().find(|view| view.id == line) {
-        Some(view) if !view.purpose.is_empty() => {
-            let first = view.purpose.lines().next().unwrap_or_default();
-            truncate_cells(&crate::sanitize::safe(first), NAME_COLUMNS)
-        }
-        _ => short_id(line).to_owned(),
+    match lines
+        .iter()
+        .find(|view| view.id == line)
+        .and_then(LineView::label)
+    {
+        Some(label) => truncate_cells(&crate::sanitize::safe(label), NAME_COLUMNS),
+        None => short_id(line).to_owned(),
     }
 }
 
@@ -11090,6 +11511,7 @@ mod tests {
                     LineView {
                         id: "main".into(),
                         parent: None,
+                        title: None,
                         purpose: String::new(),
                         state: LineState::Main,
                         running: Some(false),
@@ -11099,6 +11521,7 @@ mod tests {
                     LineView {
                         id: "b-7c".into(),
                         parent: Some("main".into()),
+                        title: None,
                         purpose: "parser race".into(),
                         state: LineState::Working,
                         running: Some(true),
@@ -11684,6 +12107,7 @@ mod tests {
         LineView {
             id: id.into(),
             parent: (id != "main").then(|| "main".into()),
+            title: None,
             purpose: String::new(),
             state,
             running,
@@ -13414,6 +13838,7 @@ mod tests {
             lines: vec![LineView {
                 id: "main".into(),
                 parent: None,
+                title: None,
                 purpose: String::new(),
                 state: LineState::Main,
                 running: Some(false),
@@ -16449,6 +16874,7 @@ mod tests {
                 parent,
                 at,
                 prompt,
+                ..
             }) => assert_eq!(
                 (
                     session_id.as_str(),
@@ -16623,6 +17049,7 @@ mod tests {
         };
         app.apply(snapshot(Some(SideLine {
             id: "b-7c".into(),
+            title: None,
             purpose: "try the parser".into(),
             state: LineState::Working,
             rows: vec![
@@ -16645,6 +17072,7 @@ mod tests {
             .collect();
         let side = SideLine {
             id: "b-7c".into(),
+            title: None,
             purpose: "long".into(),
             state: LineState::Working,
             rows: long,
@@ -17267,6 +17695,7 @@ mod tests {
                     LineView {
                         id: "main".into(),
                         parent: None,
+                        title: None,
                         purpose: String::new(),
                         state: LineState::Main,
                         running: Some(false),
@@ -17276,6 +17705,7 @@ mod tests {
                     LineView {
                         id: "b-7c".into(),
                         parent: Some("main".into()),
+                        title: None,
                         purpose: "parser race".into(),
                         state: LineState::Waiting,
                         running: Some(false),
@@ -17545,6 +17975,7 @@ mod tests {
             lines: vec![crate::model::view::LineView {
                 id: "main".into(),
                 parent: None,
+                title: None,
                 purpose: String::new(),
                 state: LineState::Main,
                 running: Some(true),
@@ -17570,6 +18001,7 @@ mod tests {
                 crate::model::view::LineView {
                     id: "main".into(),
                     parent: None,
+                    title: None,
                     purpose: String::new(),
                     state: LineState::Main,
                     running: Some(false),
@@ -17579,6 +18011,7 @@ mod tests {
                 crate::model::view::LineView {
                     id: "b-91".into(),
                     parent: Some("main".into()),
+                    title: None,
                     purpose: "review".into(),
                     state: LineState::Working,
                     running: Some(true),
@@ -18417,6 +18850,7 @@ mod tests {
             focus: "main".into(),
             side: Some(SideLine {
                 id: "side".into(),
+                title: None,
                 purpose: "inspect".into(),
                 state: LineState::Working,
                 rows: vec![std::sync::Arc::new(thought)],
@@ -18798,6 +19232,7 @@ mod tests {
             thought.row_id = "thought-side".into();
             drawn.app.snapshot.as_mut().unwrap().side = Some(SideLine {
                 id: "side".into(),
+                title: None,
                 purpose: "inspect".into(),
                 state: LineState::Working,
                 rows: vec![std::sync::Arc::new(thought)],
@@ -22853,6 +23288,7 @@ mod tests {
                     history_complete: true,
                     side: Some(SideLine {
                         id: "side".into(),
+                        title: None,
                         purpose: "Check the build".into(),
                         state: LineState::Working,
                         rows,
@@ -29724,5 +30160,337 @@ mod tests {
             Some((0, HISTORY_WINDOW)),
             "the jump schedules the page instead of saying it is already shown"
         );
+    }
+
+    #[test]
+    fn branch_title_entry_supports_slash_branch_and_b_in_scrollback_and_fullscreen() {
+        use crate::model::view::TurnEnd;
+        use crate::ui::render::panel::{strip_escapes, visible_width};
+
+        let key = |code, mods| InputEvent::Key(crate::ui::terminal::KeyEvent::new(code, mods));
+        let plain = |code| key(code, Modifiers::NONE);
+        let type_text = |app: &mut App, text: &str| {
+            for c in text.chars() {
+                app.handle(plain(KeyCode::Char(c)));
+            }
+        };
+        let screen = |app: &mut App, size: (u16, u16)| {
+            let frame = app.frame(size);
+            assert!(
+                frame
+                    .live
+                    .iter()
+                    .all(|row| visible_width(row) <= size.0 as usize),
+                "every live row fits {size:?}"
+            );
+            frame
+                .live
+                .iter()
+                .map(|row| strip_escapes(row))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        for fullscreen in [false, true] {
+            let (mut app, sent) = fullscreen_app();
+            app.fullscreen = fullscreen;
+            let make_snapshot = |offers_title: bool| ViewSnapshot {
+                session_id: "s1".into(),
+                projection_id: 7,
+                focus: "main".into(),
+                history_complete: true,
+                branch_create_title: offers_title,
+                ended: Some((9, TurnEnd::Completed)),
+                rows: vec![
+                    std::sync::Arc::new(ViewRow {
+                        row_id: "u1".into(),
+                        provisional_id: None,
+                        kind: RowKind::UserMessage,
+                        display: None,
+                        text: "first ask".into(),
+                        text_revision: 0,
+                        streaming: false,
+                        replaceable: false,
+                        elapsed_ms: None,
+                        tone: None,
+                        call_id: None,
+                        tool_lookup_done: false,
+                        tool_name: None,
+                        tool_input: None,
+                        batch: None,
+                        parent_call_id: None,
+                        pending: false,
+                        parked: false,
+                        result_text: None,
+                        result_is_error: false,
+                        diff: None,
+                        exit_code: None,
+                        member: None,
+                        cut: Some(0),
+                        line: None,
+                        parent_row: None,
+                        compaction: None,
+                        failure: None,
+                        reportable: false,
+                    }),
+                    std::sync::Arc::new(ViewRow {
+                        row_id: "u2".into(),
+                        provisional_id: None,
+                        kind: RowKind::UserMessage,
+                        display: None,
+                        text: "Compare the two parser versions.".into(),
+                        text_revision: 0,
+                        streaming: false,
+                        replaceable: false,
+                        elapsed_ms: None,
+                        tone: None,
+                        call_id: None,
+                        tool_lookup_done: false,
+                        tool_name: None,
+                        tool_input: None,
+                        batch: None,
+                        parent_call_id: None,
+                        pending: false,
+                        parked: false,
+                        result_text: None,
+                        result_is_error: false,
+                        diff: None,
+                        exit_code: None,
+                        member: None,
+                        cut: Some(4),
+                        line: None,
+                        parent_row: None,
+                        compaction: None,
+                        failure: None,
+                        reportable: false,
+                    }),
+                ],
+                lines: vec![
+                    LineView {
+                        id: "main".into(),
+                        parent: None,
+                        title: None,
+                        purpose: String::new(),
+                        state: LineState::Main,
+                        running: Some(false),
+                        branch_point: None,
+                        cut: None,
+                    },
+                    LineView {
+                        id: "b-titled".into(),
+                        parent: Some("main".into()),
+                        title: Some("Parser regression".into()),
+                        purpose: "Compare the two parser versions.".into(),
+                        state: LineState::Working,
+                        running: Some(true),
+                        branch_point: Some(4),
+                        cut: Some(crate::model::view::LineCut {
+                            sequence: 4,
+                            messages: 1,
+                        }),
+                    },
+                ],
+                ..ViewSnapshot::default()
+            };
+
+            app.apply(Update::Snapshot(Box::new(make_snapshot(true))));
+            assert_eq!(
+                line_name(&app.snapshot.as_ref().unwrap().lines, "b-titled"),
+                "Parser regression"
+            );
+            let mut side_snap = make_snapshot(true);
+            side_snap.side = Some(SideLine {
+                id: "b-titled".into(),
+                title: Some("Parser regression".into()),
+                purpose: "Compare the two parser versions.".into(),
+                state: LineState::Working,
+                rows: Vec::new(),
+            });
+            app.apply(Update::Snapshot(Box::new(side_snap)));
+            let side_shown = screen(&mut app, (100, 32));
+            assert!(
+                side_shown.contains("⑂ Parser regression · b-titled"),
+                "side panel prefers title: {side_shown}"
+            );
+            app.apply(Update::Snapshot(Box::new(make_snapshot(true))));
+
+            app.draft_line(4, "Compare the two parser versions.");
+            let shown = screen(&mut app, (100, 32));
+            assert!(
+                shown.contains("new line from main · after message 1"),
+                "{shown}"
+            );
+            assert!(shown.contains("Title (optional)"), "{shown}");
+            assert!(shown.contains("Task"), "{shown}");
+            assert!(
+                shown.contains("Tab switch field · Enter open · Esc cancel"),
+                "{shown}"
+            );
+            assert!(
+                !app.line_title_focused(),
+                "default focus stays on task body"
+            );
+            let narrow = screen(&mut app, (28, 20));
+            assert!(
+                narrow.contains("Title"),
+                "narrow layout stays readable: {narrow}"
+            );
+
+            app.handle(key(KeyCode::Enter, Modifiers::SHIFT));
+            type_text(&mut app, "Report the first differing token.");
+            app.handle(plain(KeyCode::Tab));
+            assert!(app.line_title_focused(), "Tab switches focus to title");
+
+            app.handle(InputEvent::Paste("First line\nSecond line".into()));
+            assert!(
+                app.notice
+                    .as_ref()
+                    .is_some_and(|(msg, _)| msg == t("Line title must be a single line")),
+                "multiline paste prompts immediately"
+            );
+            let with_break = screen(&mut app, (100, 32));
+            assert!(
+                with_break.contains("First line↵Second line"),
+                "line break renders safely on a single row: {with_break}"
+            );
+            let before = sent.borrow().len();
+            app.handle(plain(KeyCode::Enter));
+            assert_eq!(
+                sent.borrow().len(),
+                before,
+                "multiline title is refused before creation"
+            );
+            assert_eq!(
+                app.composer.text(),
+                "Compare the two parser versions.\nReport the first differing token.",
+                "task draft is preserved after multiline title refusal"
+            );
+
+            app.line_title.clear();
+            app.line_title.toggle();
+            type_text(
+                &mut app,
+                &"x".repeat(dim_agent_types::BRANCH_TITLE_LIMIT + 1),
+            );
+            app.handle(plain(KeyCode::Enter));
+            assert_eq!(
+                sent.borrow().len(),
+                before,
+                "over-limit title is refused before creation"
+            );
+            assert!(
+                app.notice
+                    .as_ref()
+                    .is_some_and(|(msg, _)| msg.contains("120")),
+                "over-limit notice names the character limit"
+            );
+
+            app.line_title.clear();
+            app.line_title.toggle();
+            type_text(&mut app, "Parser regression");
+            app.handle(key(KeyCode::Enter, Modifiers::SHIFT));
+            assert!(
+                app.notice
+                    .as_ref()
+                    .is_some_and(|(msg, _)| msg == t("Line title must be a single line"))
+            );
+            app.handle(plain(KeyCode::Enter));
+            match sent.borrow().last() {
+                Some(Command::OpenLine {
+                    parent,
+                    at,
+                    prompt,
+                    title,
+                    ..
+                }) => {
+                    assert_eq!(parent, "main");
+                    assert_eq!(*at, 4);
+                    assert_eq!(
+                        prompt,
+                        "Compare the two parser versions.\nReport the first differing token."
+                    );
+                    assert_eq!(title.as_deref(), Some("Parser regression"));
+                }
+                other => panic!(
+                    "fullscreen={fullscreen}: expected OpenLine, got {:?}",
+                    other.is_some()
+                ),
+            }
+            assert!(app.line_draft.is_none() && app.line_title.is_empty());
+
+            app.draft_line(4, "cancel me");
+            app.handle(plain(KeyCode::Tab));
+            type_text(&mut app, "Abandoned title");
+            let count = sent.borrow().len();
+            app.handle(plain(KeyCode::Esc));
+            assert_eq!(sent.borrow().len(), count, "Esc cancels without opening");
+            assert!(
+                app.line_draft.is_none() && app.line_title.is_empty() && app.composer.is_empty()
+            );
+
+            type_text(&mut app, "/branch Verify the existing fixtures");
+            let slash_view = screen(&mut app, (100, 32));
+            assert!(slash_view.contains("Title (optional)"), "{slash_view}");
+            app.handle(plain(KeyCode::Tab));
+            type_text(&mut app, "   ");
+            app.handle(plain(KeyCode::Tab));
+            assert!(!app.line_title_focused(), "Tab switches back to task");
+            app.handle(plain(KeyCode::Enter));
+            match sent.borrow().last() {
+                Some(Command::OpenLine { prompt, title, .. }) => {
+                    assert_eq!(prompt, "Verify the existing fixtures");
+                    assert_eq!(*title, None, "whitespace-only title is omitted");
+                }
+                _ => panic!("expected untitled OpenLine from /branch"),
+            }
+
+            type_text(&mut app, "/branch ");
+            app.handle(plain(KeyCode::Tab));
+            type_text(&mut app, "From slash");
+            let count = sent.borrow().len();
+            app.handle(plain(KeyCode::Enter));
+            assert_eq!(sent.borrow().len(), count, "empty task does not open");
+            assert!(
+                !app.line_title_focused(),
+                "focus returns to task to complete /branch"
+            );
+            assert_eq!(
+                app.line_title.text(),
+                "From slash",
+                "title draft survives empty task rejection"
+            );
+            type_text(&mut app, "Run the suite");
+            app.handle(plain(KeyCode::Enter));
+            match sent.borrow().last() {
+                Some(Command::OpenLine { prompt, title, .. }) => {
+                    assert_eq!(prompt, "Run the suite");
+                    assert_eq!(title.as_deref(), Some("From slash"));
+                }
+                _ => panic!("expected titled OpenLine from /branch"),
+            }
+
+            type_text(&mut app, "/branch ");
+            app.handle(plain(KeyCode::Tab));
+            assert!(app.line_title_focused());
+            app.apply(Update::Snapshot(Box::new(make_snapshot(false))));
+            assert!(
+                !app.line_title_visible() && !app.line_title_focused(),
+                "losing server feature hides title input and drops title focus"
+            );
+            let hidden = screen(&mut app, (100, 32));
+            assert!(
+                !hidden.contains("Title (optional)"),
+                "title input is hidden when feature is absent: {hidden}"
+            );
+            type_text(&mut app, "Legacy task");
+            app.handle(plain(KeyCode::Enter));
+            match sent.borrow().last() {
+                Some(Command::OpenLine { prompt, title, .. }) => {
+                    assert_eq!(prompt, "Legacy task");
+                    assert_eq!(*title, None);
+                }
+                _ => panic!("expected untitled OpenLine without feature"),
+            }
+        }
     }
 }

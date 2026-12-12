@@ -219,6 +219,16 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Fork the session before “{message}”?" => "¿Bifurcar la sesión antes de «{message}»?",
         "Fork the session after the last turn?" => "¿Bifurcar la sesión tras el último turno?",
         "⑂ new line from {id} · Esc cancel" => "⑂ nueva línea desde {id} · Esc cancelar",
+        "⑂ new line from {id}" => "⑂ nueva línea desde {id}",
+        "Title (optional)" => "Título (opcional)",
+        "Task" => "Tarea",
+        "Tab switch field · Enter open · Esc cancel" => {
+            "Tab cambiar campo · Enter abrir · Esc cancelar"
+        }
+        "Line title must be a single line" => "El título de la línea debe ser de una sola línea",
+        "Line title must be at most {limit} characters" => {
+            "El título de la línea debe tener como máximo {limit} caracteres"
+        }
         "A fork copies main; b opens a line here" => {
             "Una bifurcación copia main; b abre una línea aquí"
         }

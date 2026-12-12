@@ -6,7 +6,7 @@ use dim_agent_types::{
     ApprovalCallView, ApprovalDecision, DEFAULT_BRANCH_ID, ModelId, ModelPreferences,
     ROOT_BRANCH_ID,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::time::Instant;
@@ -1977,7 +1977,18 @@ impl Worker {
                 parent,
                 at,
                 prompt,
+                title,
             } => {
+                #[derive(Serialize)]
+                #[serde(rename_all = "camelCase")]
+                struct BranchCreateParams<'a> {
+                    session_id: &'a str,
+                    parent_branch_id: &'a str,
+                    at: u64,
+                    prompt: &'a str,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    title: Option<&'a str>,
+                }
                 #[derive(Deserialize)]
                 struct Opened {
                     branch: OpenedBranch,
@@ -1988,6 +1999,12 @@ impl Worker {
                 #[serde(rename_all = "camelCase")]
                 struct OpenedBranch {
                     branch_id: String,
+                    #[serde(default)]
+                    parent_branch_id: Option<String>,
+                    #[serde(default)]
+                    branch_point: Option<u64>,
+                    #[serde(default)]
+                    title: Option<String>,
                 }
                 if !self.attached(&session_id, projection_id) {
                     self.send(Update::Notice(
@@ -1995,18 +2012,43 @@ impl Worker {
                     ));
                     return Ok(());
                 }
+                let title = title.as_deref().filter(|_| {
+                    self.client
+                        .offers(crate::model::session::BRANCH_CREATE_TITLE_FEATURE)
+                });
+                let params = serde_json::to_value(BranchCreateParams {
+                    session_id: &self.session_id,
+                    parent_branch_id: &parent,
+                    at,
+                    prompt: &prompt,
+                    title,
+                })?;
                 let opened = self
                     .client
-                    .typed::<Opened>(
-                        "session.branch_create",
-                        json!({
-                            "sessionId": self.session_id, "parentBranchId": parent,
-                            "at": at, "prompt": prompt,
-                        }),
-                    )
+                    .typed::<Opened>("session.branch_create", params)
                     .await;
                 if let Ok(opened) = &opened {
                     self.report_warnings(&opened.warnings);
+                    let purpose = prompt.lines().next().unwrap_or_default().trim().to_owned();
+                    self.projection.directory(&dim_client::wire::BranchEntry {
+                        title: opened
+                            .branch
+                            .title
+                            .clone()
+                            .or_else(|| title.map(str::to_owned)),
+                        purpose: (!purpose.is_empty()).then_some(purpose),
+                        cut_messages: None,
+                        end: None,
+                        branch_id: opened.branch.branch_id.clone(),
+                        parent_branch_id: opened
+                            .branch
+                            .parent_branch_id
+                            .clone()
+                            .or_else(|| Some(parent.clone())),
+                        branch_point: opened.branch.branch_point.or(Some(at)),
+                        state: "open".into(),
+                        head: 0,
+                    });
                     self.discover_branch(&opened.branch.branch_id);
                     self.line_projection(&opened.branch.branch_id);
                     self.side = Some(opened.branch.branch_id.clone());
@@ -5887,6 +5929,7 @@ impl Worker {
         let mut lines = vec![LineView {
             id: ROOT_BRANCH_ID.into(),
             parent: None,
+            title: None,
             purpose: String::new(),
             state: LineState::Main,
             running: running(ROOT_BRANCH_ID),
@@ -6171,6 +6214,7 @@ impl Worker {
             let line = snapshot.lines.iter().find(|line| &line.id == id)?;
             Some(SideLine {
                 id: id.clone(),
+                title: line.title.clone(),
                 purpose: line.purpose.clone(),
                 state: line.state.clone(),
                 rows: self
@@ -6210,6 +6254,9 @@ impl Worker {
             .workflow
             .inventory(self.client.supports(&["workflow.status"]));
         snapshot.workflow_control = self.client.supports(&["workflow.control"]);
+        snapshot.branch_create_title = self
+            .client
+            .offers(crate::model::session::BRANCH_CREATE_TITLE_FEATURE);
         self.send(Update::Snapshot(Box::new(snapshot)));
         self.publish_member();
     }
@@ -8062,5 +8109,188 @@ mod tests {
             .await
             .expect("a replayed approval is applied");
         assert_eq!(worker.projection.approvals().len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn open_line_negotiates_title_feature_and_projects_reply_title() {
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        for offers_title in [true, false] {
+            let home = tempfile::tempdir().unwrap();
+            let endpoint = home.path().join("daemon.sock");
+            let listener = tokio::net::UnixListener::bind(&endpoint).unwrap();
+            std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let options = Options::parse(
+                ["--home".into(), home.path().to_str().unwrap().to_owned()].into_iter(),
+            )
+            .unwrap();
+            let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let recorded = std::sync::Arc::clone(&sent);
+            tokio::spawn(async move {
+                let _home = home;
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let (reader, mut writer) = stream.into_split();
+                let mut lines = BufReader::new(reader).lines();
+                let mut next_id = 1u64;
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let Ok(request) = serde_json::from_str::<serde_json::Value>(&line) else {
+                        return;
+                    };
+                    let method = request["method"].as_str().unwrap_or("");
+                    let reply = match method {
+                        "hello" => {
+                            let mut features = TEST_FEATURES.to_vec();
+                            features.extend([
+                                "session.attach",
+                                "session.branches",
+                                "session.branch_create",
+                            ]);
+                            if offers_title {
+                                features.push(crate::model::session::BRANCH_CREATE_TITLE_FEATURE);
+                            }
+                            json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                                "instanceId":"title-test","serverVersion":"test","protocolVersion":4,
+                                "features":features,"daemonProfile":{"kind":"product"}
+                            }})
+                        }
+                        "session.attach" => json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                            "sequence":5,"model":{"providerId":"test","modelId":"test"}
+                        }}),
+                        "session.branches" => json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                            "defaultBranchId":"main",
+                            "branches":[{"branchId":"main","state":"open","head":5}]
+                        }}),
+                        "session.history" => json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                            "events":[],"through":5,"nextAfter":5,"done":true
+                        }}),
+                        "session.branch_create" => {
+                            recorded.lock().unwrap().push(request["params"].clone());
+                            let branch_id = format!("b-{next_id}");
+                            next_id += 1;
+                            let mut branch = json!({
+                                "branchId": branch_id,
+                                "parentBranchId": request["params"]["parentBranchId"],
+                                "branchPoint": request["params"]["at"],
+                            });
+                            if let Some(title) = request["params"].get("title") {
+                                branch["title"] = title.clone();
+                            }
+                            json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                                "branch": branch,
+                                "warnings": []
+                            }})
+                        }
+                        _ => continue,
+                    };
+                    if writer
+                        .write_all(format!("{reply}\n").as_bytes())
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            });
+            let client = Client::connect(&dim_client::ConnectionConfig {
+                endpoint,
+                server: dim_client::Server {
+                    program: std::env::current_exe().unwrap(),
+                    embedded: false,
+                },
+                profile: None,
+                client_kind: "cli",
+                client_name: "dim-cli-test",
+                protocol_version: 4,
+            })
+            .await
+            .unwrap();
+            let (updates, receiver) = mpsc::channel();
+            let mut worker = Worker::new(
+                options,
+                client,
+                updates,
+                rutis::Ctx::root().unwrap(),
+                tokio::sync::oneshot::channel().0,
+            );
+            worker
+                .attach("s1".into(), SwitchKind::Resumed, true)
+                .await
+                .unwrap();
+            let initial = receiver
+                .try_iter()
+                .filter_map(|update| match update {
+                    Update::Snapshot(view) => Some(*view),
+                    _ => None,
+                })
+                .last()
+                .expect("attach publishes snapshot");
+            assert_eq!(initial.branch_create_title, offers_title);
+
+            worker
+                .command(Command::OpenLine {
+                    session_id: "s1".into(),
+                    projection_id: worker.projection_id,
+                    parent: "main".into(),
+                    at: 5,
+                    prompt: "Compare two parser versions.\nReport the first differing token."
+                        .into(),
+                    title: Some("Parser regression".into()),
+                })
+                .await
+                .unwrap();
+            worker
+                .command(Command::OpenLine {
+                    session_id: "s1".into(),
+                    projection_id: worker.projection_id,
+                    parent: "main".into(),
+                    at: 5,
+                    prompt: "Verify fixtures".into(),
+                    title: None,
+                })
+                .await
+                .unwrap();
+
+            let requests = sent.lock().unwrap().clone();
+            assert_eq!(requests.len(), 2);
+            assert_eq!(
+                requests[0]["prompt"],
+                json!("Compare two parser versions.\nReport the first differing token.")
+            );
+            if offers_title {
+                assert_eq!(requests[0]["title"], json!("Parser regression"));
+            } else {
+                assert!(
+                    requests[0].get("title").is_none(),
+                    "title must be omitted when server does not advertise the feature: {}",
+                    requests[0]
+                );
+            }
+            assert!(
+                requests[1].get("title").is_none(),
+                "None title must be omitted on the wire: {}",
+                requests[1]
+            );
+
+            let snapshots: Vec<_> = receiver
+                .try_iter()
+                .filter_map(|update| match update {
+                    Update::Snapshot(view) => Some(*view),
+                    _ => None,
+                })
+                .collect();
+            let first_side = snapshots
+                .iter()
+                .find_map(|view| view.side.as_ref().filter(|side| side.id == "b-1"))
+                .expect("opening a line publishes the side panel immediately");
+            assert_eq!(
+                first_side.title.as_deref(),
+                offers_title.then_some("Parser regression")
+            );
+            assert_eq!(first_side.purpose, "Compare two parser versions.");
+        }
     }
 }
