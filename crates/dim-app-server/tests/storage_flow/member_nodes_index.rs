@@ -53,14 +53,12 @@ fn member_node_delete_plan(connection: &Connection) -> Vec<String> {
 
 fn as_previous_format(connection: &Connection) {
     connection
-        .execute_batch(&format!(
+        .execute_batch(
             "DROP INDEX timeline_member_nodes_by_session;
              DROP TABLE agent_store_format;
-             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = {}));
-             INSERT INTO agent_store_format VALUES ({});",
-            STORE_FORMAT - 1,
-            STORE_FORMAT - 1
-        ))
+             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 63));
+             INSERT INTO agent_store_format VALUES (63);",
+        )
         .unwrap();
 }
 
@@ -69,10 +67,7 @@ fn marker_text(sql: &str, version: u32) -> String {
         &format!("(version = {STORE_FORMAT})"),
         &format!("(version = {version})"),
     )
-    .replace(
-        &format!("(version = {})", STORE_FORMAT - 1),
-        &format!("(version = {version})"),
-    )
+    .replace("(version = 63)", &format!("(version = {version})"))
 }
 
 async fn member_session(store: &SqliteTimelineStore, session: &str, inputs: u64) {
@@ -149,7 +144,7 @@ async fn a_store_one_format_behind_gains_the_member_node_session_index_in_place(
     let mut expected: Vec<String> = current
         .iter()
         .filter(|sql| sql.as_str() != MEMBER_NODE_SESSION_INDEX)
-        .map(|sql| marker_text(sql, STORE_FORMAT - 1))
+        .map(|sql| marker_text(sql, 63))
         .collect();
     expected.sort();
     assert_eq!(
