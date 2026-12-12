@@ -202,7 +202,8 @@ impl DynPlugin for ThreadsSessionPlugin {
             });
 
             let checker = session.clone();
-            checks.register_reference_resolver(
+            SubmitChecks::register_reference_resolver(
+                &checks,
                 ctx,
                 CHECK_NAME.into(),
                 move |request, cancel| {
@@ -320,18 +321,16 @@ impl ThreadsSession {
         }
 
         let hosts = self.threads.index.visible_host_ids();
-        let mut stored = self
-            .threads
-            .store
-            .thread_reference_targets(
-                store_ids.clone(),
-                PROTOCOL_VERSION,
-                hosts,
-                live_ids,
-                token.clone(),
-            )
-            .await
-            .map_err(host_error_from_agent)?;
+        let mut stored = crate::storage::thread_reference_targets(
+            &self.threads.store,
+            store_ids.clone(),
+            PROTOCOL_VERSION,
+            hosts,
+            live_ids,
+            token.clone(),
+        )
+        .await
+        .map_err(host_error_from_agent)?;
 
         #[cfg(feature = "testing")]
         if let Some(hold) = self.threads.take_lookup_hold() {

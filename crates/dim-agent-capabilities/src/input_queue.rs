@@ -1065,48 +1065,9 @@ impl SubmitChecks {
             .get(branch_id)
             .and_then(|(_, queue)| queue.upgrade())
     }
-}
 
-#[rutis::service]
-impl SubmitChecks {
-    pub fn register(
-        &self,
-        ctx: &Ctx,
-        name: String,
-        check: impl Fn(
-            SubmitCheckRequest,
-            CheckCancelled,
-        ) -> BoxFuture<'static, std::result::Result<SubmitCheckReply, HostError>>
-        + Send
-        + Sync
-        + 'static,
-    ) -> std::result::Result<(), SubmitCheckRegistrationError> {
-        if self.closed.is_cancelled() {
-            return Err(SubmitCheckRegistrationError::Closed {
-                message: "submit checks are closed".into(),
-            });
-        }
-        if name.is_empty() {
-            return Err(SubmitCheckRegistrationError::Invalid {
-                message: "submit check name must not be empty".into(),
-            });
-        }
-        self.checks
-            .register(ctx, name.clone(), Arc::new(check))
-            .map(|_| ())
-            .map_err(|error| match error.kind() {
-                Some(ErrorKind::PluginFailed(_)) => {
-                    SubmitCheckRegistrationError::Duplicate { name }
-                }
-                _ => SubmitCheckRegistrationError::Closed {
-                    message: error.to_string(),
-                },
-            })
-    }
-
-    #[rutis::service(skip)]
     pub fn register_reference_resolver(
-        &self,
+        checks: &Self,
         ctx: &Ctx,
         name: String,
         resolver: impl Fn(
@@ -1118,7 +1079,7 @@ impl SubmitChecks {
         + Sync
         + 'static,
     ) -> std::result::Result<(), SubmitCheckRegistrationError> {
-        if self.closed.is_cancelled() {
+        if checks.closed.is_cancelled() {
             return Err(SubmitCheckRegistrationError::Closed {
                 message: "submit checks are closed".into(),
             });
@@ -1129,7 +1090,7 @@ impl SubmitChecks {
             });
         }
         let id = {
-            let mut slot = self.reference_resolver.lock().unwrap();
+            let mut slot = checks.reference_resolver.lock().unwrap();
             if let Some((_, existing, _)) = &slot.active {
                 return Err(SubmitCheckRegistrationError::Duplicate {
                     name: existing.clone(),
@@ -1140,7 +1101,7 @@ impl SubmitChecks {
             slot.active = Some((id, name, Arc::new(resolver)));
             id
         };
-        let slot = Arc::downgrade(&self.reference_resolver);
+        let slot = Arc::downgrade(&checks.reference_resolver);
         let registered = ctx.effect(move || async move {
             if let Some(slot) = slot.upgrade() {
                 let mut guard = slot.lock().unwrap();
@@ -1153,7 +1114,7 @@ impl SubmitChecks {
         match registered {
             Ok(_) => Ok(()),
             Err(error) => {
-                let mut guard = self.reference_resolver.lock().unwrap();
+                let mut guard = checks.reference_resolver.lock().unwrap();
                 if guard.active.as_ref().is_some_and(|(at, _, _)| *at == id) {
                     guard.active = None;
                 }
@@ -1164,16 +1125,7 @@ impl SubmitChecks {
         }
     }
 
-    pub async fn check(
-        &self,
-        request: SubmitCheckRequest,
-        cancelled: CancelledFn,
-    ) -> std::result::Result<SubmitCheckAnswer, SubmitCheckError> {
-        self.check_with_references(request, true, cancelled).await
-    }
-
-    #[rutis::service(skip)]
-    pub async fn check_with_references(
+    async fn check_with_references(
         &self,
         request: SubmitCheckRequest,
         resolve_references: bool,
@@ -1361,6 +1313,52 @@ impl SubmitChecks {
             }
             result = &mut run => result,
         }
+    }
+}
+
+#[rutis::service]
+impl SubmitChecks {
+    pub fn register(
+        &self,
+        ctx: &Ctx,
+        name: String,
+        check: impl Fn(
+            SubmitCheckRequest,
+            CheckCancelled,
+        ) -> BoxFuture<'static, std::result::Result<SubmitCheckReply, HostError>>
+        + Send
+        + Sync
+        + 'static,
+    ) -> std::result::Result<(), SubmitCheckRegistrationError> {
+        if self.closed.is_cancelled() {
+            return Err(SubmitCheckRegistrationError::Closed {
+                message: "submit checks are closed".into(),
+            });
+        }
+        if name.is_empty() {
+            return Err(SubmitCheckRegistrationError::Invalid {
+                message: "submit check name must not be empty".into(),
+            });
+        }
+        self.checks
+            .register(ctx, name.clone(), Arc::new(check))
+            .map(|_| ())
+            .map_err(|error| match error.kind() {
+                Some(ErrorKind::PluginFailed(_)) => {
+                    SubmitCheckRegistrationError::Duplicate { name }
+                }
+                _ => SubmitCheckRegistrationError::Closed {
+                    message: error.to_string(),
+                },
+            })
+    }
+
+    pub async fn check(
+        &self,
+        request: SubmitCheckRequest,
+        cancelled: CancelledFn,
+    ) -> std::result::Result<SubmitCheckAnswer, SubmitCheckError> {
+        self.check_with_references(request, true, cancelled).await
     }
 }
 
@@ -2217,17 +2215,20 @@ mod tests {
             }
             async fn apply(&self, ctx: &Ctx, (): Self::Deps) -> rutis::Result {
                 let fail = self.fail;
-                let res =
-                    self.checks
-                        .register_reference_resolver(ctx, self.name.into(), move |_, _| {
-                            Box::pin(async move {
-                                if fail {
-                                    Err(HostError::failed("resolver unavailable"))
-                                } else {
-                                    Ok(ResolvedReferences::default())
-                                }
-                            })
-                        });
+                let res = SubmitChecks::register_reference_resolver(
+                    &self.checks,
+                    ctx,
+                    self.name.into(),
+                    move |_, _| {
+                        Box::pin(async move {
+                            if fail {
+                                Err(HostError::failed("resolver unavailable"))
+                            } else {
+                                Ok(ResolvedReferences::default())
+                            }
+                        })
+                    },
+                );
                 *self.err.lock().unwrap() = res.err();
                 Ok(())
             }

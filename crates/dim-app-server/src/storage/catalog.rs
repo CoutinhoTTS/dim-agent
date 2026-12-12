@@ -271,43 +271,42 @@ pub(crate) struct ThreadReferenceTarget {
     pub as_of: u64,
 }
 
+pub(crate) async fn thread_reference_targets(
+    store: &SessionStore,
+    session_ids: Vec<String>,
+    version: u32,
+    hosts: Vec<String>,
+    live_ids: HashSet<String>,
+    cancel: CancellationToken,
+) -> Result<HashMap<String, ThreadReferenceTarget>> {
+    if session_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let timeline = match &store.backend {
+        SessionBackend::Sqlite(timeline) => timeline,
+        SessionBackend::Postgres(timeline) => {
+            return timeline
+                .db
+                .thread_reference_targets(&session_ids, version, &hosts, &live_ids, cancel)
+                .await;
+        }
+    };
+    timeline
+        .db
+        .run_read_cancellable(cancel, move |connection| {
+            read_thread_reference_targets_sqlite(
+                connection,
+                &session_ids,
+                version,
+                &hosts,
+                &live_ids,
+            )
+        })
+        .await
+}
+
 #[rutis::service(name = "store")]
 impl SessionStore {
-    #[rutis::service(skip)]
-    pub(crate) async fn thread_reference_targets(
-        &self,
-        session_ids: Vec<String>,
-        version: u32,
-        hosts: Vec<String>,
-        live_ids: HashSet<String>,
-        cancel: CancellationToken,
-    ) -> Result<HashMap<String, ThreadReferenceTarget>> {
-        if session_ids.is_empty() {
-            return Ok(HashMap::new());
-        }
-        let timeline = match &self.backend {
-            SessionBackend::Sqlite(timeline) => timeline,
-            SessionBackend::Postgres(timeline) => {
-                return timeline
-                    .db
-                    .thread_reference_targets(&session_ids, version, &hosts, &live_ids, cancel)
-                    .await;
-            }
-        };
-        timeline
-            .db
-            .run_read_cancellable(cancel, move |connection| {
-                read_thread_reference_targets_sqlite(
-                    connection,
-                    &session_ids,
-                    version,
-                    &hosts,
-                    &live_ids,
-                )
-            })
-            .await
-    }
-
     #[rutis::service(skip)]
     pub async fn catalog_updated_at(&self, session: &str) -> Result<Option<u64>> {
         let timeline = match &self.backend {
