@@ -178,6 +178,9 @@ fn decode_metadata(row: &Row, column: usize) -> Result<SessionMetadata> {
 }
 
 const DECODABLE: &str = "c.model_provider_id IS NOT NULL AND c.model_id IS NOT NULL";
+const THREAD_TARGET_CANCEL_RETRY_INTERVAL: std::time::Duration =
+    std::time::Duration::from_millis(500);
+const THREAD_TARGET_CANCEL_SETTLE_BUDGET: std::time::Duration = std::time::Duration::from_secs(3);
 
 fn summary(row: &Row, id: String, updated_at: u64) -> Result<SessionSummary> {
     Ok(SessionSummary {
@@ -427,17 +430,33 @@ impl PostgresStorage {
             _ = cancel.cancelled() => {}
         }
         let client = deadpool_postgres::Object::take(client);
-        let settled = client.batch_execute("");
-        tokio::pin!(settled);
-        loop {
-            self.cancel(cancel_token.clone()).await?;
-            if tokio::time::timeout(std::time::Duration::from_secs(1), &mut settled)
-                .await
-                .is_ok()
-            {
-                return Err(cancelled());
+        {
+            let settled = client.batch_execute("");
+            tokio::pin!(settled);
+            let deadline = tokio::time::Instant::now() + THREAD_TARGET_CANCEL_SETTLE_BUDGET;
+            loop {
+                let Some(remaining) = deadline.checked_duration_since(tokio::time::Instant::now())
+                else {
+                    break;
+                };
+                if remaining.is_zero() {
+                    break;
+                }
+                let _ = tokio::time::timeout(remaining, self.cancel(cancel_token.clone())).await;
+                let Some(wait) = deadline
+                    .checked_duration_since(tokio::time::Instant::now())
+                    .map(|left| left.min(THREAD_TARGET_CANCEL_RETRY_INTERVAL))
+                    .filter(|wait| !wait.is_zero())
+                else {
+                    break;
+                };
+                if tokio::time::timeout(wait, &mut settled).await.is_ok() {
+                    break;
+                }
             }
         }
+        drop(client);
+        Err(cancelled())
     }
 
     pub(in crate::storage) async fn catalog(

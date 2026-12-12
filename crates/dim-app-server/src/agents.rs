@@ -313,6 +313,45 @@ pub(crate) enum ThreadTargetLifecycle {
     Deleted,
 }
 
+pub(crate) struct ThreadTargetGuard {
+    index: Arc<AgentIndex>,
+    id: String,
+    slot: Option<Arc<SessionSlot>>,
+}
+
+impl ThreadTargetGuard {
+    pub(crate) fn lifecycle(&self) -> ThreadTargetLifecycle {
+        let slot = self.slot.as_ref().expect("thread target guard active");
+        if slot.deleted.load(Ordering::Acquire) {
+            return ThreadTargetLifecycle::Deleted;
+        }
+        if slot.closed.load(Ordering::Acquire) || slot.closing.load(Ordering::Acquire) {
+            return ThreadTargetLifecycle::Closed;
+        }
+        let inner = self.index.directory.inner.lock().expect("agent index");
+        for entry in inner.agents.values() {
+            if let Some(session) = entry.host.agent.get_session(&self.id)
+                && !session.is_unloading()
+            {
+                return ThreadTargetLifecycle::Live(session);
+            }
+        }
+        ThreadTargetLifecycle::Unloaded
+    }
+}
+
+impl Drop for ThreadTargetGuard {
+    fn drop(&mut self) {
+        drop(self.slot.take());
+        self.index
+            .directory
+            .inner
+            .lock()
+            .expect("agent index")
+            .sweep();
+    }
+}
+
 pub(crate) enum DeleteOutcome {
     Removed(bool),
     InUse(String),
@@ -1499,24 +1538,13 @@ impl AgentIndex {
             .collect()
     }
 
-    pub(crate) fn thread_target_lifecycle(&self, id: &str) -> ThreadTargetLifecycle {
-        let inner = self.directory.inner.lock().expect("agent index");
-        if let Some(slot) = inner.sessions.get(id) {
-            if slot.deleted.load(Ordering::Acquire) {
-                return ThreadTargetLifecycle::Deleted;
-            }
-            if slot.closed.load(Ordering::Acquire) || slot.closing.load(Ordering::Acquire) {
-                return ThreadTargetLifecycle::Closed;
-            }
+    pub(crate) fn observe_thread_target(self: &Arc<Self>, id: &str) -> ThreadTargetGuard {
+        let slot = self.slot(id);
+        ThreadTargetGuard {
+            index: self.clone(),
+            id: id.to_owned(),
+            slot: Some(slot),
         }
-        for entry in inner.agents.values() {
-            if let Some(session) = entry.host.agent.get_session(id)
-                && !session.is_unloading()
-            {
-                return ThreadTargetLifecycle::Live(session);
-            }
-        }
-        ThreadTargetLifecycle::Unloaded
     }
 
     pub(crate) async fn session_workspace_summaries(

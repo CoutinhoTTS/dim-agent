@@ -1,4 +1,4 @@
-use crate::agents::{AgentIndex, ThreadTargetLifecycle};
+use crate::agents::{AgentIndex, ThreadTargetGuard, ThreadTargetLifecycle};
 use crate::protocol::{PROTOCOL_VERSION, SessionOrigin};
 use crate::storage::{SessionStore, ThreadReferenceTarget};
 use dim_agent_capabilities::{
@@ -238,6 +238,7 @@ enum LookedUpTarget {
     Open {
         metadata: ThreadReferenceTarget,
         running: bool,
+        guard: ThreadTargetGuard,
     },
     Closed,
     Deleted,
@@ -291,12 +292,15 @@ impl ThreadsSession {
         cancel_scope: &'static str,
     ) -> Result<HashMap<String, LookedUpTarget>, HostError> {
         let mut results: HashMap<String, LookedUpTarget> = HashMap::with_capacity(candidates.len());
+        let mut guards: HashMap<String, ThreadTargetGuard> =
+            HashMap::with_capacity(candidates.len());
         let mut live_snapshots: HashMap<String, LiveSnapshot> = HashMap::new();
         let mut live_ids: HashSet<String> = HashSet::new();
         let mut store_ids: Vec<String> = Vec::with_capacity(candidates.len());
 
         for target_id in candidates {
-            match self.threads.index.thread_target_lifecycle(target_id) {
+            let guard = self.threads.index.observe_thread_target(target_id);
+            match guard.lifecycle() {
                 ThreadTargetLifecycle::Deleted => {
                     results.insert(target_id.clone(), LookedUpTarget::Deleted);
                 }
@@ -308,9 +312,11 @@ impl ThreadsSession {
                         live_snapshots.insert(target_id.clone(), snapshot);
                         live_ids.insert(target_id.clone());
                     }
+                    guards.insert(target_id.clone(), guard);
                     store_ids.push(target_id.clone());
                 }
                 ThreadTargetLifecycle::Unloaded => {
+                    guards.insert(target_id.clone(), guard);
                     store_ids.push(target_id.clone());
                 }
             }
@@ -347,7 +353,11 @@ impl ThreadsSession {
         }
 
         for target_id in store_ids {
-            match self.threads.index.thread_target_lifecycle(&target_id) {
+            let Some(guard) = guards.remove(&target_id) else {
+                results.insert(target_id, LookedUpTarget::Deleted);
+                continue;
+            };
+            match guard.lifecycle() {
                 ThreadTargetLifecycle::Deleted => {
                     results.insert(target_id, LookedUpTarget::Deleted);
                     continue;
@@ -369,7 +379,14 @@ impl ThreadsSession {
             } else {
                 false
             };
-            results.insert(target_id, LookedUpTarget::Open { metadata, running });
+            results.insert(
+                target_id,
+                LookedUpTarget::Open {
+                    metadata,
+                    running,
+                    guard,
+                },
+            );
         }
 
         Ok(results)
@@ -433,7 +450,9 @@ impl ThreadsSession {
                     continue;
                 }
                 let (metadata, running) = match looked_up.get(&target_id) {
-                    Some(LookedUpTarget::Open { metadata, running }) => (metadata, *running),
+                    Some(LookedUpTarget::Open {
+                        metadata, running, ..
+                    }) => (metadata, *running),
                     Some(LookedUpTarget::Closed) => {
                         warnings.push(Self::warning(
                             ThreadRefWarningCode::Closed,
@@ -655,8 +674,8 @@ impl ThreadsSession {
         narrative::read_from(source, target_branch, None, Person::Third, query, token).await
     }
 
-    fn lifecycle_error(&self, target_id: &str) -> Option<ToolResult> {
-        match self.threads.index.thread_target_lifecycle(target_id) {
+    fn lifecycle_error(guard: &ThreadTargetGuard, target_id: &str) -> Option<ToolResult> {
+        match guard.lifecycle() {
             ThreadTargetLifecycle::Closed => Some(ToolResult::error(format!(
                 "Referenced thread {target_id} is closed."
             ))),
@@ -709,11 +728,13 @@ impl ThreadsSession {
                 )));
             }
 
-            let looked_up = self
+            let mut looked_up = self
                 .lookup_targets(std::slice::from_ref(&target_id), &token, READ_THREAD_TOOL)
                 .await?;
-            let metadata = match looked_up.get(&target_id) {
-                Some(LookedUpTarget::Open { metadata, .. }) => metadata,
+            let (metadata, guard) = match looked_up.remove(&target_id) {
+                Some(LookedUpTarget::Open {
+                    metadata, guard, ..
+                }) => (metadata, guard),
                 Some(LookedUpTarget::Closed) => {
                     return Ok(ToolResult::error(format!(
                         "Referenced thread {target_id} is closed."
@@ -735,7 +756,7 @@ impl ThreadsSession {
             }
             let target_branch = metadata.default_branch_id.as_str();
 
-            match self.threads.index.thread_target_lifecycle(&target_id) {
+            match guard.lifecycle() {
                 ThreadTargetLifecycle::Closed => {
                     return Ok(ToolResult::error(format!(
                         "Referenced thread {target_id} is closed."
@@ -753,46 +774,54 @@ impl ThreadsSession {
                             .await
                         {
                             Ok(result) => {
-                                if let Some(err) = self.lifecycle_error(&target_id) {
+                                if let Some(err) = Self::lifecycle_error(&guard, &target_id) {
                                     return Ok(err);
                                 }
                                 return Ok(result);
                             }
                             Err(error) if token.is_cancelled() => return Err(error),
-                            Err(error) => {
-                                match self.threads.index.thread_target_lifecycle(&target_id) {
-                                    ThreadTargetLifecycle::Closed => {
-                                        return Ok(ToolResult::error(format!(
-                                            "Referenced thread {target_id} is closed."
-                                        )));
-                                    }
-                                    ThreadTargetLifecycle::Deleted => {
-                                        return Ok(ToolResult::error(format!(
-                                            "Referenced thread {target_id} has been deleted."
-                                        )));
-                                    }
-                                    ThreadTargetLifecycle::Unloaded => {}
-                                    ThreadTargetLifecycle::Live(_) => return Err(error),
+                            Err(error) => match guard.lifecycle() {
+                                ThreadTargetLifecycle::Closed => {
+                                    return Ok(ToolResult::error(format!(
+                                        "Referenced thread {target_id} is closed."
+                                    )));
                                 }
-                            }
+                                ThreadTargetLifecycle::Deleted => {
+                                    return Ok(ToolResult::error(format!(
+                                        "Referenced thread {target_id} has been deleted."
+                                    )));
+                                }
+                                ThreadTargetLifecycle::Unloaded => {}
+                                ThreadTargetLifecycle::Live(_) => return Err(error),
+                            },
                         }
-                    } else if let Some(err) = self.lifecycle_error(&target_id) {
+                    } else if let Some(err) = Self::lifecycle_error(&guard, &target_id) {
                         return Ok(err);
                     }
                 }
                 ThreadTargetLifecycle::Unloaded => {}
             }
 
-            if let Some(err) = self.lifecycle_error(&target_id) {
+            if let Some(err) = Self::lifecycle_error(&guard, &target_id) {
                 return Ok(err);
             }
-            let source = StoredNarrativeSource::load(
+            let source = match StoredNarrativeSource::load(
                 self.threads.store.timeline_store(),
                 target_id.clone(),
                 &token,
             )
-            .await?;
-            if let Some(err) = self.lifecycle_error(&target_id) {
+            .await
+            {
+                Ok(source) => source,
+                Err(error) if token.is_cancelled() => return Err(error),
+                Err(error) => {
+                    if let Some(err) = Self::lifecycle_error(&guard, &target_id) {
+                        return Ok(err);
+                    }
+                    return Err(error);
+                }
+            };
+            if let Some(err) = Self::lifecycle_error(&guard, &target_id) {
                 return Ok(err);
             }
             if source.is_empty() {
@@ -800,10 +829,20 @@ impl ThreadsSession {
                     "Referenced thread {target_id} has been deleted."
                 )));
             }
-            let result = self
+            let result = match self
                 .read_from_source(&source, target_branch, &query, &token)
-                .await?;
-            if let Some(err) = self.lifecycle_error(&target_id) {
+                .await
+            {
+                Ok(result) => result,
+                Err(error) if token.is_cancelled() => return Err(error),
+                Err(error) => {
+                    if let Some(err) = Self::lifecycle_error(&guard, &target_id) {
+                        return Ok(err);
+                    }
+                    return Err(error);
+                }
+            };
+            if let Some(err) = Self::lifecycle_error(&guard, &target_id) {
                 return Ok(err);
             }
             Ok(result)
