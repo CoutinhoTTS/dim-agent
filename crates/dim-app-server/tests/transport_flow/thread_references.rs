@@ -2520,24 +2520,6 @@ async fn submit_on_live_and_unloaded_multi_branch_targets_skips_full_catalog_and
     let work = dir.path().join("work");
     std::fs::create_dir_all(&home).unwrap();
     std::fs::create_dir_all(&work).unwrap();
-    let model_cfg = json!({
-        "defaultModel": {"providerId": "local", "modelId": "scripted"},
-        "providers": [{
-            "id": "local",
-            "kind": "openai-compatible",
-            "baseUrl": "http://127.0.0.1:1/v1",
-            "models": [{
-                "id": "scripted",
-                "contextWindow": 128000,
-                "maxOutputTokens": 4096,
-                "config": {"maxTokens": 64}
-            }]
-        }]
-    });
-    let catalog = Arc::new(
-        dim_agent_aimux::AimuxModels::from_config(serde_json::from_value(model_cfg).unwrap())
-            .unwrap(),
-    );
 
     let model = Arc::new(ScriptedModel::default());
     let (server, agent) = serve_ws(
@@ -2547,13 +2529,36 @@ async fn submit_on_live_and_unloaded_multi_branch_targets_skips_full_catalog_and
             cfg.unix_path = Some(sock);
             cfg.websocket_address = None;
             cfg.product_home = Some(home.clone());
-            cfg.model_catalog = Some(catalog);
             cfg.idle_unload_after = Duration::from_millis(80);
         },
         |_| {},
     )
     .await;
     let mut client = Client::new_version_offering(&server, false, 4, &[FEATURE]).await;
+    let capabilities = dim_agent_types::CatalogCapabilities::with_limits(128_000, 16_384);
+    assert_ok(
+        &client
+            .rpc(
+                "provider.create",
+                json!({
+                    "providerId": "018ec73f-0000-7000-8000-000000000099",
+                    "displayName": "Fixture",
+                    "connection": {
+                        "driverKind": "openai-compatible",
+                        "baseUrl": "http://127.0.0.1:1/v1",
+                        "auth": {"type": "anonymous"}
+                    },
+                    "models": [{
+                        "modelId": "scripted",
+                        "displayName": "scripted",
+                        "status": "active",
+                        "capabilities": capabilities
+                    }],
+                    "enabled": true
+                }),
+            )
+            .await,
+    );
 
     let target = create_session(&server, &mut client, &work, json!({"title": "MultiBranch"})).await;
     submit_idle(&mut client, &target, "root prompt").await;
