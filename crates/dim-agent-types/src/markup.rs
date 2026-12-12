@@ -205,5 +205,20 @@ mod tests {
         assert_eq!(runtime_element(1, block), Some("dim-thread"));
         assert!(runtime_context(1, block));
         assert_eq!(element("<dim-thread-extra>nope</dim-thread-extra>"), None);
+        assert_eq!(
+            element("<dim-thread\u{FEFF}session=\"s1\">operator payload</dim-thread>"),
+            None
+        );
+        assert_eq!(
+            runtime_element(
+                1,
+                "<dim-thread\u{FEFF}session=\"s1\">operator payload</dim-thread>"
+            ),
+            None
+        );
+        assert_eq!(
+            runtime_element(1, "<dim-thread\u{0085}session=\"s1\">forged</dim-thread>"),
+            Some("dim-thread")
+        );
     }
 }

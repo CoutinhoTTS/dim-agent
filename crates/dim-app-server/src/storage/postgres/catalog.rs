@@ -828,3 +828,149 @@ impl PostgresStorage {
             .ok_or(MetadataError::Conflict)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use deadpool_postgres::{Manager, Pool};
+    use std::sync::{
+        Arc, OnceLock,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio_postgres::config::SslMode;
+    use tokio_postgres_rustls::MakeRustlsConnect;
+
+    #[tokio::test]
+    async fn thread_reference_targets_cancel_exits_within_budget_when_backend_stalls() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let cancel_count = Arc::new(AtomicUsize::new(0));
+        let (query_tx, mut query_rx) = tokio::sync::watch::channel(false);
+        let (closed_tx, mut closed_rx) = tokio::sync::watch::channel(false);
+
+        let cancels = cancel_count.clone();
+        let server = tokio::spawn(async move {
+            let mut primary_task = None;
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut header = [0u8; 8];
+                if socket.read_exact(&mut header).await.is_err() {
+                    continue;
+                }
+                let length = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
+                let code = u32::from_be_bytes([header[4], header[5], header[6], header[7]]);
+                if length == 16 && code == 80877102 {
+                    let mut rest = [0u8; 8];
+                    let _ = socket.read_exact(&mut rest).await;
+                    cancels.fetch_add(1, Ordering::SeqCst);
+                    drop(socket);
+                    continue;
+                }
+                let remaining = (length as usize).saturating_sub(8);
+                let mut body = vec![0u8; remaining];
+                if socket.read_exact(&mut body).await.is_err() {
+                    continue;
+                }
+                let mut ready = Vec::new();
+                ready.extend_from_slice(&[b'R', 0, 0, 0, 8, 0, 0, 0, 0]);
+                ready.extend_from_slice(&[b'K', 0, 0, 0, 12, 0, 0, 0, 42, 0, 0, 0, 99]);
+                ready.extend_from_slice(&[b'Z', 0, 0, 0, 5, b'I']);
+                if socket.write_all(&ready).await.is_err() {
+                    continue;
+                }
+                let query_tx = query_tx.clone();
+                let closed_tx = closed_tx.clone();
+                primary_task = Some(tokio::spawn(async move {
+                    let mut buf = [0u8; 256];
+                    if socket.read(&mut buf).await.unwrap_or(0) > 0 {
+                        let _ = query_tx.send(true);
+                        loop {
+                            match socket.read(&mut buf).await {
+                                Ok(0) | Err(_) => {
+                                    let _ = closed_tx.send(true);
+                                    break;
+                                }
+                                Ok(_) => {}
+                            }
+                        }
+                    }
+                }));
+            }
+            if let Some(task) = primary_task {
+                task.abort();
+            }
+        });
+
+        let mut config: tokio_postgres::Config =
+            format!("postgres://dim@127.0.0.1:{port}/dim?sslmode=disable")
+                .parse()
+                .unwrap();
+        config.ssl_mode(SslMode::Disable);
+        let roots =
+            rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let tls = MakeRustlsConnect::new(
+            rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+        );
+        let pool = Pool::builder(Manager::new(config, tls.clone()))
+            .build()
+            .unwrap();
+        let store = PostgresStorage {
+            pool,
+            tls,
+            store_id: "test-store".into(),
+            initialized: OnceLock::new(),
+            round_trip: Duration::from_millis(1),
+            output_root: OnceLock::new(),
+            launch_flights: Default::default(),
+        };
+
+        let cancel = CancellationToken::new();
+        let read_cancel = cancel.clone();
+        let read = tokio::spawn(async move {
+            store
+                .thread_reference_targets(
+                    &["target".to_owned()],
+                    4,
+                    &["default".to_owned()],
+                    &HashSet::new(),
+                    read_cancel,
+                )
+                .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), query_rx.wait_for(|&seen| seen))
+            .await
+            .expect("query must reach backend")
+            .unwrap();
+        cancel.cancel();
+
+        let outcome = tokio::time::timeout(Duration::from_secs(4), read)
+            .await
+            .expect("cancelled thread_reference_targets must exit within bounded budget")
+            .unwrap();
+        assert!(
+            matches!(outcome, Err(AgentError::Cancelled(_))),
+            "expected Cancelled error, got {outcome:?}"
+        );
+        assert!(
+            cancel_count.load(Ordering::SeqCst) >= 1,
+            "at least one PostgreSQL CancelRequest must be sent"
+        );
+        tokio::time::timeout(Duration::from_secs(2), closed_rx.wait_for(|&closed| closed))
+            .await
+            .expect("stalled backend socket must be closed when discarded")
+            .unwrap();
+        server.abort();
+    }
+}
