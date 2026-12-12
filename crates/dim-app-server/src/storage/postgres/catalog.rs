@@ -859,6 +859,37 @@ mod tests {
     use tokio_postgres::config::SslMode;
     use tokio_postgres_rustls::MakeRustlsConnect;
 
+    fn test_postgres_storage(port: u16) -> PostgresStorage {
+        let mut config: tokio_postgres::Config =
+            format!("postgres://dim@127.0.0.1:{port}/dim?sslmode=disable")
+                .parse()
+                .unwrap();
+        config.ssl_mode(SslMode::Disable);
+        let roots =
+            rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let tls = MakeRustlsConnect::new(
+            rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+        );
+        let pool = Pool::builder(Manager::new(config, tls.clone()))
+            .build()
+            .unwrap();
+        PostgresStorage {
+            pool,
+            tls,
+            store_id: "test-store".into(),
+            initialized: OnceLock::new(),
+            round_trip: Duration::from_millis(1),
+            output_root: OnceLock::new(),
+            launch_flights: Default::default(),
+        }
+    }
+
     #[tokio::test]
     async fn thread_reference_targets_cancel_exits_within_budget_when_backend_stalls() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -922,34 +953,7 @@ mod tests {
             }
         });
 
-        let mut config: tokio_postgres::Config =
-            format!("postgres://dim@127.0.0.1:{port}/dim?sslmode=disable")
-                .parse()
-                .unwrap();
-        config.ssl_mode(SslMode::Disable);
-        let roots =
-            rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let tls = MakeRustlsConnect::new(
-            rustls::ClientConfig::builder_with_provider(Arc::new(
-                rustls::crypto::ring::default_provider(),
-            ))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-        );
-        let pool = Pool::builder(Manager::new(config, tls.clone()))
-            .build()
-            .unwrap();
-        let store = PostgresStorage {
-            pool,
-            tls,
-            store_id: "test-store".into(),
-            initialized: OnceLock::new(),
-            round_trip: Duration::from_millis(1),
-            output_root: OnceLock::new(),
-            launch_flights: Default::default(),
-        };
+        let store = test_postgres_storage(port);
 
         let cancel = CancellationToken::new();
         let read_cancel = cancel.clone();
@@ -987,6 +991,317 @@ mod tests {
             .await
             .expect("stalled backend socket must be closed when discarded")
             .unwrap();
+        server.abort();
+    }
+
+    fn pg_frame(tag: u8, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(5 + payload.len());
+        out.push(tag);
+        out.extend_from_slice(&((payload.len() + 4) as u32).to_be_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn pg_row_desc(cols: &[(&str, u32)]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&(cols.len() as i16).to_be_bytes());
+        for &(name, oid) in cols {
+            buf.extend_from_slice(name.as_bytes());
+            buf.push(0);
+            buf.extend_from_slice(&0i32.to_be_bytes());
+            buf.extend_from_slice(&0i16.to_be_bytes());
+            buf.extend_from_slice(&oid.to_be_bytes());
+            buf.extend_from_slice(&(-1i16).to_be_bytes());
+            buf.extend_from_slice(&(-1i32).to_be_bytes());
+            buf.extend_from_slice(&1i16.to_be_bytes());
+        }
+        pg_frame(b'T', &buf)
+    }
+
+    fn pg_data_row(values: &[Option<&[u8]>]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&(values.len() as i16).to_be_bytes());
+        for value in values {
+            match value {
+                None => buf.extend_from_slice(&(-1i32).to_be_bytes()),
+                Some(bytes) => {
+                    buf.extend_from_slice(&(bytes.len() as i32).to_be_bytes());
+                    buf.extend_from_slice(bytes);
+                }
+            }
+        }
+        pg_frame(b'D', &buf)
+    }
+
+    fn pg_param_desc(oids: &[u32]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&(oids.len() as i16).to_be_bytes());
+        for &oid in oids {
+            buf.extend_from_slice(&oid.to_be_bytes());
+        }
+        pg_frame(b't', &buf)
+    }
+
+    #[tokio::test]
+    async fn thread_reference_targets_skips_events_for_single_branch_and_handles_fork() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let queries = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let active = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+
+        let recorded = queries.clone();
+        let active_ids = active.clone();
+        let server = tokio::spawn(async move {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let mut hdr = [0u8; 8];
+            if socket.read_exact(&mut hdr).await.is_err() {
+                return;
+            }
+            let len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+            let mut startup = vec![0u8; len.saturating_sub(8)];
+            if socket.read_exact(&mut startup).await.is_err() {
+                return;
+            }
+            let mut ready = Vec::new();
+            ready.extend_from_slice(&[b'R', 0, 0, 0, 8, 0, 0, 0, 0]);
+            ready.extend_from_slice(&[b'K', 0, 0, 0, 12, 0, 0, 0, 7, 0, 0, 0, 9]);
+            ready.extend_from_slice(&[b'Z', 0, 0, 0, 5, b'I']);
+            if socket.write_all(&ready).await.is_err() {
+                return;
+            }
+
+            let mut parsed: HashMap<String, String> = HashMap::new();
+            let mut bound_sql = String::new();
+            let mut in_tx = false;
+            loop {
+                let mut msg = [0u8; 5];
+                if socket.read_exact(&mut msg).await.is_err() {
+                    break;
+                }
+                let tag = msg[0];
+                let body_len =
+                    u32::from_be_bytes([msg[1], msg[2], msg[3], msg[4]]).saturating_sub(4) as usize;
+                let mut body = vec![0u8; body_len];
+                if socket.read_exact(&mut body).await.is_err() {
+                    break;
+                }
+                let mut out = Vec::new();
+                match tag {
+                    b'Q' => {
+                        let sql = std::str::from_utf8(&body)
+                            .unwrap_or("")
+                            .trim_end_matches('\0');
+                        if sql.starts_with("BEGIN") {
+                            in_tx = true;
+                            out.extend_from_slice(&pg_frame(b'C', b"BEGIN\0"));
+                        } else if sql.starts_with("COMMIT") {
+                            in_tx = false;
+                            out.extend_from_slice(&pg_frame(b'C', b"COMMIT\0"));
+                        } else {
+                            out.extend_from_slice(&pg_frame(b'C', b"OK\0"));
+                        }
+                        out.extend_from_slice(&[b'Z', 0, 0, 0, 5, if in_tx { b'T' } else { b'I' }]);
+                    }
+                    b'P' => {
+                        let mut parts = body.split(|&b| b == 0);
+                        let name =
+                            String::from_utf8_lossy(parts.next().unwrap_or(&[])).into_owned();
+                        let sql = String::from_utf8_lossy(parts.next().unwrap_or(&[])).into_owned();
+                        recorded.lock().unwrap().push(sql.clone());
+                        parsed.insert(name, sql);
+                        out.extend_from_slice(&pg_frame(b'1', &[]));
+                    }
+                    b'D' => {
+                        let name = String::from_utf8_lossy(
+                            body.get(1..)
+                                .unwrap_or(&[])
+                                .split(|&b| b == 0)
+                                .next()
+                                .unwrap_or(&[]),
+                        )
+                        .into_owned();
+                        let sql = parsed.get(&name).map(String::as_str).unwrap_or("");
+                        if sql.contains("FROM session_catalog") {
+                            out.extend_from_slice(&pg_param_desc(&[1009, 23, 1009]));
+                            out.extend_from_slice(&pg_row_desc(&[
+                                ("session_id", 25),
+                                ("cwd", 25),
+                                ("origin", 25),
+                                ("revision", 20),
+                                ("title", 17),
+                                ("title_source", 25),
+                                ("preview", 17),
+                            ]));
+                        } else if sql.contains("FROM timeline_branches") {
+                            out.extend_from_slice(&pg_param_desc(&[1009]));
+                            out.extend_from_slice(&pg_row_desc(&[
+                                ("session_id", 25),
+                                ("branch_id", 25),
+                                ("sequence", 20),
+                            ]));
+                        } else if sql.contains("kind, default_branch") {
+                            out.extend_from_slice(&pg_param_desc(&[1009]));
+                            out.extend_from_slice(&pg_row_desc(&[
+                                ("session_id", 25),
+                                ("kind", 25),
+                                ("default_branch", 25),
+                            ]));
+                        } else {
+                            out.extend_from_slice(&pg_param_desc(&[1009]));
+                            out.extend_from_slice(&pg_row_desc(&[
+                                ("session_id", 25),
+                                ("default_branch", 25),
+                            ]));
+                        }
+                    }
+                    b'B' => {
+                        let mut parts = body.split(|&b| b == 0);
+                        let _portal = parts.next();
+                        let stmt =
+                            String::from_utf8_lossy(parts.next().unwrap_or(&[])).into_owned();
+                        bound_sql = parsed.get(&stmt).cloned().unwrap_or_default();
+                        out.extend_from_slice(&pg_frame(b'2', &[]));
+                    }
+                    b'E' => {
+                        let ids = active_ids.lock().unwrap().clone();
+                        let zero_i64 = 0i64.to_be_bytes();
+                        if bound_sql.contains("FROM session_catalog") {
+                            for id in &ids {
+                                out.extend_from_slice(&pg_data_row(&[
+                                    Some(id.as_bytes()),
+                                    Some(b"/work"),
+                                    Some(b"client"),
+                                    Some(&zero_i64),
+                                    None,
+                                    None,
+                                    Some(b"hello"),
+                                ]));
+                            }
+                        } else if bound_sql.contains("FROM timeline_branches") {
+                            for id in &ids {
+                                let pairs: &[(&str, i64)] = match id.as_str() {
+                                    "pg-single" => &[("main", 7)],
+                                    "pg-multi" => &[("main", 5), ("side-old", 12), ("side", 19)],
+                                    "pg-forked" => &[("main", 6), ("side", 19)],
+                                    _ => &[],
+                                };
+                                for &(branch, seq) in pairs {
+                                    let seq_bytes = seq.to_be_bytes();
+                                    out.extend_from_slice(&pg_data_row(&[
+                                        Some(id.as_bytes()),
+                                        Some(branch.as_bytes()),
+                                        Some(&seq_bytes),
+                                    ]));
+                                }
+                            }
+                        } else if bound_sql.contains("FROM timeline_events") {
+                            if bound_sql.contains("kind, default_branch") {
+                                if ids.iter().any(|id| id == "pg-multi") {
+                                    out.extend_from_slice(&pg_data_row(&[
+                                        Some(b"pg-multi"),
+                                        Some(b"branch/default"),
+                                        Some(b"side"),
+                                    ]));
+                                }
+                                if ids.iter().any(|id| id == "pg-forked") {
+                                    out.extend_from_slice(&pg_data_row(&[
+                                        Some(b"pg-forked"),
+                                        Some(b"session/forked"),
+                                        None,
+                                    ]));
+                                }
+                            } else {
+                                for id in &ids {
+                                    if id == "pg-multi" || id == "pg-forked" {
+                                        out.extend_from_slice(&pg_data_row(&[
+                                            Some(id.as_bytes()),
+                                            Some(b"side"),
+                                        ]));
+                                    }
+                                }
+                            }
+                        }
+                        out.extend_from_slice(&pg_frame(b'C', b"SELECT 1\0"));
+                    }
+                    b'C' => out.extend_from_slice(&pg_frame(b'3', &[])),
+                    b'S' => {
+                        out.extend_from_slice(&[b'Z', 0, 0, 0, 5, if in_tx { b'T' } else { b'I' }]);
+                    }
+                    b'X' => break,
+                    _ => {}
+                }
+                if !out.is_empty() && socket.write_all(&out).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let store = test_postgres_storage(port);
+        let run_case = |ids: &[&str], live: &[&str]| {
+            let store = &store;
+            let queries = queries.clone();
+            let active = active.clone();
+            let id_vec: Vec<String> = ids.iter().map(|s| (*s).to_owned()).collect();
+            let live_set: HashSet<String> = live.iter().map(|s| (*s).to_owned()).collect();
+            async move {
+                queries.lock().unwrap().clear();
+                *active.lock().unwrap() = id_vec.clone();
+                let res = store
+                    .thread_reference_targets(
+                        &id_vec,
+                        4,
+                        &["default".to_owned()],
+                        &live_set,
+                        CancellationToken::new(),
+                    )
+                    .await
+                    .unwrap();
+                let ran = queries.lock().unwrap().clone();
+                (res, ran)
+            }
+        };
+
+        let (live_res, live_sql) = run_case(&["pg-multi"], &["pg-multi"]).await;
+        assert!(live_res.contains_key("pg-multi"));
+        assert!(
+            !live_sql.iter().any(|s| s.contains("timeline_branches")
+                || s.contains("timeline_events")
+                || s.contains("timeline_payloads")),
+            "live PG target must not read timeline tables: {live_sql:?}"
+        );
+
+        let (single_res, single_sql) = run_case(&["pg-single"], &[]).await;
+        assert_eq!(single_res["pg-single"].default_branch_id, "main");
+        assert_eq!(single_res["pg-single"].as_of, 7);
+        assert!(
+            !single_sql
+                .iter()
+                .any(|s| s.contains("timeline_events") || s.contains("timeline_payloads")),
+            "unloaded single-branch PG target must read zero timeline_events or timeline_payloads: {single_sql:?}"
+        );
+
+        let (multi_res, multi_sql) = run_case(&["pg-multi", "pg-forked"], &[]).await;
+        assert_eq!(multi_res["pg-multi"].default_branch_id, "side");
+        assert_eq!(multi_res["pg-multi"].as_of, 19);
+        assert_eq!(multi_res["pg-forked"].default_branch_id, "main");
+        assert_eq!(multi_res["pg-forked"].as_of, 6);
+        assert!(
+            !multi_sql.iter().any(|s| s.contains("timeline_payloads")
+                || s.contains("timeline_inputs")
+                || s.contains("timeline_outputs")
+                || s.contains("timeline_tool_results")
+                || s.contains("timeline_facts")),
+            "unloaded multi-branch PG target must never read timeline_payloads: {multi_sql:?}"
+        );
+        assert!(
+            multi_sql.iter().any(|s| s.contains("timeline_events")
+                && s.contains("branch/default")
+                && s.contains("session/forked")),
+            "PG multi-branch default lookup must handle both branch/default and session/forked: {multi_sql:?}"
+        );
+
         server.abort();
     }
 }
