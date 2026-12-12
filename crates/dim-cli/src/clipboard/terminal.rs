@@ -1,6 +1,7 @@
 use super::{IMAGE_READ_LIMIT, Source};
 use crate::{Result, images};
 use base64::{Engine, engine::general_purpose::STANDARD};
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(60);
@@ -65,6 +66,17 @@ pub struct Read {
     mime: Option<String>,
     data: Vec<u8>,
     deadline: Instant,
+    received_data: bool,
+    saw_id: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct CancelledRead {
+    id: String,
+    wanted_mime: String,
+    deadline: Instant,
+    saw_id: bool,
+    receiving: bool,
 }
 
 pub enum Step {
@@ -81,6 +93,8 @@ impl Read {
             mime: None,
             data: Vec::new(),
             deadline: now + ANSWER_TIMEOUT,
+            received_data: false,
+            saw_id: false,
         };
         (read, request)
     }
@@ -89,9 +103,26 @@ impl Read {
         now >= self.deadline
     }
 
+    fn wanted_mime(&self) -> &str {
+        self.mime.as_deref().unwrap_or(".")
+    }
+
+    pub fn cancel(self) -> CancelledRead {
+        CancelledRead {
+            id: self.id,
+            wanted_mime: self.mime.unwrap_or_else(|| ".".to_owned()),
+            deadline: self.deadline,
+            saw_id: self.saw_id,
+            receiving: self.received_data,
+        }
+    }
+
     pub fn feed(&mut self, reply: Reply, now: Instant) -> Step {
-        if reply.id.as_ref().is_some_and(|id| *id != self.id) {
-            return Step::Pending;
+        if let Some(id) = reply.id.as_deref() {
+            if id != self.id {
+                return Step::Pending;
+            }
+            self.saw_id = true;
         }
         match reply.status {
             Status::Ok => Step::Pending,
@@ -109,6 +140,7 @@ impl Read {
                 if mime != wanted {
                     return Step::Pending;
                 }
+                self.received_data = true;
                 if self.data.len() + data.len() > limit {
                     return Step::Done(Err("Clipboard content exceeds its size limit".into()));
                 }
@@ -117,6 +149,7 @@ impl Read {
             }
             Status::Done => match self.mime.take() {
                 None => {
+                    self.received_data = false;
                     let listed = String::from_utf8_lossy_owned(std::mem::take(&mut self.data))
                         .split_whitespace()
                         .map(str::to_owned)
@@ -130,6 +163,7 @@ impl Read {
                     Step::Send(request)
                 }
                 Some(mime) => {
+                    self.received_data = false;
                     let data = std::mem::take(&mut self.data);
                     Step::Done(if mime.starts_with("image/") {
                         images::from_bytes(data).map(Source::Image)
@@ -140,6 +174,101 @@ impl Read {
                     })
                 }
             },
+        }
+    }
+}
+
+pub fn prune_cancelled(cancelled: &mut VecDeque<CancelledRead>, now: Instant) {
+    cancelled.retain(|entry| now < entry.deadline);
+}
+
+pub fn route(
+    cancelled: &mut VecDeque<CancelledRead>,
+    active: Option<&mut Read>,
+    reply: Reply,
+    now: Instant,
+) -> Step {
+    prune_cancelled(cancelled, now);
+    if let Some(id) = reply.id.as_deref() {
+        if let Some(pos) = cancelled.iter().position(|entry| entry.id == id) {
+            if matches!(reply.status, Status::Done | Status::Error(_)) {
+                cancelled.remove(pos);
+            }
+            return Step::Pending;
+        }
+        return match active {
+            Some(read) => read.feed(reply, now),
+            None => Step::Pending,
+        };
+    }
+    match &reply.status {
+        Status::Ok => match active {
+            Some(read) => read.feed(reply, now),
+            None => Step::Pending,
+        },
+        Status::Data { mime, .. } => {
+            if let Some(read) = active {
+                if read.received_data && read.wanted_mime() == mime.as_str() {
+                    return read.feed(reply, now);
+                }
+                if let Some(entry) = cancelled
+                    .iter_mut()
+                    .find(|entry| !entry.saw_id && entry.wanted_mime == mime.as_str())
+                {
+                    entry.receiving = true;
+                    return Step::Pending;
+                }
+                return read.feed(reply, now);
+            }
+            if let Some(entry) = cancelled
+                .iter_mut()
+                .find(|entry| !entry.saw_id && entry.wanted_mime == mime.as_str())
+            {
+                entry.receiving = true;
+            }
+            Step::Pending
+        }
+        Status::Done => {
+            if let Some(pos) = cancelled
+                .iter()
+                .position(|entry| !entry.saw_id && entry.receiving)
+            {
+                cancelled.remove(pos);
+                return Step::Pending;
+            }
+            if let Some(read) = active {
+                if read.received_data {
+                    return read.feed(reply, now);
+                }
+                if let Some(pos) = cancelled.iter().position(|entry| !entry.saw_id) {
+                    cancelled.remove(pos);
+                    return Step::Pending;
+                }
+                return read.feed(reply, now);
+            }
+            if let Some(pos) = cancelled.iter().position(|entry| !entry.saw_id) {
+                cancelled.remove(pos);
+            }
+            Step::Pending
+        }
+        Status::Error(_) => {
+            let active_receiving = active.as_ref().is_some_and(|read| read.received_data);
+            if let Some(pos) = cancelled
+                .iter()
+                .position(|entry| !entry.saw_id && entry.receiving)
+                .or_else(|| {
+                    (!active_receiving)
+                        .then(|| cancelled.iter().position(|entry| !entry.saw_id))
+                        .flatten()
+                })
+            {
+                cancelled.remove(pos);
+                return Step::Pending;
+            }
+            match active {
+                Some(read) => read.feed(reply, now),
+                None => Step::Pending,
+            }
         }
     }
 }
@@ -306,5 +435,178 @@ mod tests {
             None
         );
         assert_eq!(parse(b"5522;type=read:status=DATA;aGk="), None);
+    }
+
+    #[test]
+    fn cancelled_reads_isolate_stale_idless_and_identified_replies_until_expiry() {
+        let now = Instant::now();
+        let idless_data = |mime: &str, bytes: &[u8]| Reply {
+            id: None,
+            status: Status::Data {
+                mime: mime.into(),
+                data: bytes.to_vec(),
+            },
+        };
+        let idless_done = || Reply {
+            id: None,
+            status: Status::Done,
+        };
+
+        let mut cancelled = VecDeque::new();
+        let (mut first, _) = Read::start("dim-1".into(), now);
+        assert!(matches!(
+            route(
+                &mut cancelled,
+                Some(&mut first),
+                idless_data(".", b"text/plain"),
+                now
+            ),
+            Step::Pending
+        ));
+        assert!(matches!(
+            route(&mut cancelled, Some(&mut first), idless_done(), now),
+            Step::Send(_)
+        ));
+        cancelled.push_back(first.cancel());
+
+        let (mut second, _) = Read::start("dim-2".into(), now);
+        assert!(matches!(
+            route(
+                &mut cancelled,
+                Some(&mut second),
+                idless_data("text/plain", b"stale"),
+                now
+            ),
+            Step::Pending
+        ));
+        assert!(matches!(
+            route(&mut cancelled, Some(&mut second), idless_done(), now),
+            Step::Pending
+        ));
+        assert!(cancelled.is_empty());
+        assert!(matches!(
+            route(
+                &mut cancelled,
+                Some(&mut second),
+                idless_data(".", b"text/plain"),
+                now
+            ),
+            Step::Pending
+        ));
+        assert!(matches!(
+            route(&mut cancelled, Some(&mut second), idless_done(), now),
+            Step::Send(_)
+        ));
+        assert!(matches!(
+            route(
+                &mut cancelled,
+                Some(&mut second),
+                idless_data("text/plain", b"fresh"),
+                now
+            ),
+            Step::Pending
+        ));
+        let Step::Done(Ok(Source::Text(text))) =
+            route(&mut cancelled, Some(&mut second), idless_done(), now)
+        else {
+            panic!("expected fresh text");
+        };
+        assert_eq!(text, "fresh");
+
+        let (mut third, _) = Read::start("dim-3".into(), now);
+        assert!(matches!(
+            route(
+                &mut cancelled,
+                Some(&mut third),
+                idless_data(".", b"text/plain"),
+                now
+            ),
+            Step::Pending
+        ));
+        assert!(matches!(
+            route(&mut cancelled, Some(&mut third), idless_done(), now),
+            Step::Send(_)
+        ));
+        cancelled.push_back(third.cancel());
+
+        let (mut fourth, _) = Read::start("dim-4".into(), now);
+        assert!(matches!(
+            route(
+                &mut cancelled,
+                Some(&mut fourth),
+                idless_data(".", b"text/plain"),
+                now
+            ),
+            Step::Pending
+        ));
+        assert!(matches!(
+            route(&mut cancelled, Some(&mut fourth), idless_done(), now),
+            Step::Send(_)
+        ));
+        assert!(matches!(
+            route(
+                &mut cancelled,
+                Some(&mut fourth),
+                idless_data("text/plain", b"stale"),
+                now
+            ),
+            Step::Pending
+        ));
+        assert!(matches!(
+            route(&mut cancelled, Some(&mut fourth), idless_done(), now),
+            Step::Pending
+        ));
+        assert!(cancelled.is_empty());
+        assert!(matches!(
+            route(
+                &mut cancelled,
+                Some(&mut fourth),
+                idless_data("text/plain", b"clean"),
+                now
+            ),
+            Step::Pending
+        ));
+        let Step::Done(Ok(Source::Text(text))) =
+            route(&mut cancelled, Some(&mut fourth), idless_done(), now)
+        else {
+            panic!("expected clean text");
+        };
+        assert_eq!(text, "clean");
+
+        let (fifth, _) = Read::start("dim-5".into(), now);
+        cancelled.push_back(fifth.cancel());
+        let (mut sixth, _) = Read::start("dim-6".into(), now);
+        assert!(matches!(
+            route(
+                &mut cancelled,
+                Some(&mut sixth),
+                Reply {
+                    id: None,
+                    status: Status::Error("EPERM".into()),
+                },
+                now
+            ),
+            Step::Pending
+        ));
+        assert!(cancelled.is_empty());
+
+        let (seventh, _) = Read::start("dim-7".into(), now);
+        cancelled.push_back(seventh.cancel());
+        let later = now + ANSWER_TIMEOUT;
+        let (mut eighth, _) = Read::start("dim-8".into(), later);
+        assert!(matches!(
+            route(
+                &mut cancelled,
+                Some(&mut eighth),
+                idless_data(".", b"text/plain"),
+                later
+            ),
+            Step::Pending
+        ));
+        assert!(cancelled.is_empty());
+        assert!(matches!(
+            route(&mut cancelled, Some(&mut eighth), idless_done(), later),
+            Step::Send(_)
+        ));
     }
 }
