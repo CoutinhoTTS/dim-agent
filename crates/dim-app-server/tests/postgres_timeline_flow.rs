@@ -1931,3 +1931,135 @@ async fn correlated_and_partitioned_text_queries_match_stores_and_bound_reads() 
         .await
         .unwrap();
 }
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database"]
+async fn postgres_upgrades_format_4_to_5_as_pure_marker_and_persists_input_references() {
+    let url_file = PathBuf::from(
+        std::env::var_os("DIM_TEST_POSTGRES_URL_FILE").expect("DIM_TEST_POSTGRES_URL_FILE"),
+    );
+    let base_url = std::fs::read_to_string(&url_file)
+        .expect("read DIM_TEST_POSTGRES_URL_FILE")
+        .trim()
+        .to_owned();
+    let schema = format!("dim_v4_v5_{}", Uuid::new_v4().simple());
+    let (observer, conn) = tokio_postgres::connect(&base_url, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    observer
+        .batch_execute(&format!("CREATE SCHEMA {schema}"))
+        .await
+        .unwrap();
+    let sep = if base_url.contains('?') { '&' } else { '?' };
+    let scoped = format!("{base_url}{sep}options=-csearch_path%3D{schema}");
+
+    let first = PostgresStorage::open(&scoped).await.unwrap();
+    let version: i32 = observer
+        .query_one(
+            &format!("SELECT version FROM {schema}.dim_store_format WHERE singleton"),
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(version, 5);
+    drop(first);
+
+    observer
+        .execute(
+            &format!("UPDATE {schema}.dim_store_format SET version = 4 WHERE singleton"),
+            &[],
+        )
+        .await
+        .unwrap();
+
+    let upgraded = PostgresStorage::open(&scoped).await.unwrap();
+    let after: i32 = observer
+        .query_one(
+            &format!("SELECT version FROM {schema}.dim_store_format WHERE singleton"),
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(after, 5);
+
+    let pg = PostgresTimelineStore::new(upgraded);
+    pg.create_session("s1", &SessionConfig::default())
+        .await
+        .unwrap();
+    let mut with_ref = InputMessageData::text("pg ref", Some(InputMode::Queue));
+    with_ref.references = vec![dim_agent_types::InputReference::Session {
+        session_id: "pg-target".into(),
+    }];
+    let record = StoredEvent {
+        event: Arc::new(AgentEvent {
+            id: "in-pg-1".into(),
+            sequence: 1,
+            create_at: 1000,
+            tags: None,
+            parent_call_id: None,
+            kind: EventKind::InputMessage(with_ref.clone()),
+        }),
+        batch_end: 1,
+        trace: None,
+    };
+    publish(
+        pg.as_ref(),
+        &TimelineKey {
+            session_id: "s1".into(),
+            branch_id: "main".into(),
+        },
+        &[record],
+    )
+    .await
+    .unwrap();
+    let read = pg
+        .query(
+            &TimelineReadScope {
+                key: TimelineKey {
+                    session_id: "s1".into(),
+                    branch_id: "main".into(),
+                },
+                through: 1,
+                segments: vec![TimelineReadSegment {
+                    branch_id: "main".into(),
+                    from: 1,
+                    through: 1,
+                    stored_through: 1,
+                    tail: vec![],
+                }],
+            },
+            &query(None),
+            None,
+        )
+        .await
+        .unwrap();
+    let QueryOutput::Events { events } = read.result else {
+        panic!("expected events");
+    };
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].event.kind, EventKind::InputMessage(with_ref));
+    pg.shutdown().await.unwrap();
+
+    observer
+        .execute(
+            &format!("UPDATE {schema}.dim_store_format SET version = 6 WHERE singleton"),
+            &[],
+        )
+        .await
+        .unwrap();
+    let refused = PostgresStorage::open(&scoped)
+        .await
+        .err()
+        .expect("v6 must be rejected");
+    assert!(refused.to_string().contains("v6"), "{refused}");
+
+    observer
+        .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+        .await
+        .unwrap();
+}
