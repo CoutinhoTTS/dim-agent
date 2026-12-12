@@ -31234,7 +31234,7 @@ mod tests {
             app.composer.push_history("!echo from-history");
 
             type_text(&mut app, "!echo saved");
-            assert_eq!(app.composer.shell(), Some(Shell::Public));
+            assert_eq!(app.composer.shell(), Some(Shell::Recorded));
             open_timeline_b(&mut app);
             clear_task(&mut app);
             assert!(
@@ -31266,7 +31266,7 @@ mod tests {
                     ..
                 }) if prompt == "!echo ok" && title.as_deref() == Some("Check")
             ));
-            assert_eq!(app.composer.shell(), Some(Shell::Public));
+            assert_eq!(app.composer.shell(), Some(Shell::Recorded));
             assert_eq!(app.composer.text(), "echo saved");
             assert!(app.line_draft.is_none() && app.line_title.is_empty());
             app.handle(plain(KeyCode::Enter));
@@ -31605,7 +31605,10 @@ mod tests {
                     .into_iter(),
                 )
                 .unwrap();
-                let link = crate::client::connect(&options, "en").await.unwrap();
+                let link = crate::client::connect_inner(&options, true, "en")
+                    .await
+                    .unwrap()
+                    .unwrap();
                 let devices = Devices::new(options);
                 let target = devices.initial(&link.client);
                 server.abort();
@@ -31619,7 +31622,7 @@ mod tests {
             app.handle(plain(KeyCode::Tab));
             type_text(&mut app, "@remote");
             let theme = test_theme();
-            let _ = app.composer.mention_panel(80, theme.palette());
+            let _ = app.composer.mention_panel(80, &theme.palette);
             assert!(app.composer.mention_searching());
             app.notice = None;
             let before = sent.borrow().len();
