@@ -30162,9 +30162,145 @@ mod tests {
         );
     }
 
+    struct IsolatedHome(tempfile::TempDir);
+
+    impl Drop for IsolatedHome {
+        fn drop(&mut self) {
+            history::flush();
+        }
+    }
+
+    fn isolated_line_app(
+        fullscreen: bool,
+    ) -> (
+        App,
+        std::rc::Rc<std::cell::RefCell<Vec<Command>>>,
+        IsolatedHome,
+    ) {
+        let home = IsolatedHome(tempfile::tempdir().unwrap());
+        let work = home.0.path().join("work");
+        std::fs::create_dir(&work).unwrap();
+        let theme = test_theme();
+        let sent = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut app = App::new(
+            Box::new(Recorder(sent.clone())),
+            MarkdownRenderer::new(&theme),
+            theme.palette.clone(),
+            home.0.path().to_path_buf(),
+            work.to_string_lossy().into_owned(),
+        );
+        app.fullscreen = fullscreen;
+        app.window_floor = 0;
+        app.history_floor = 0;
+        (app, sent, home)
+    }
+
+    fn line_title_snapshot(offers_title: bool, running: bool) -> ViewSnapshot {
+        use crate::model::view::TurnEnd;
+
+        ViewSnapshot {
+            session_id: "s1".into(),
+            projection_id: 7,
+            focus: "main".into(),
+            running,
+            history_complete: true,
+            branch_create_title: offers_title,
+            ended: Some((9, TurnEnd::Completed)),
+            rows: vec![
+                std::sync::Arc::new(ViewRow {
+                    row_id: "u1".into(),
+                    provisional_id: None,
+                    kind: RowKind::UserMessage,
+                    display: None,
+                    text: "first ask".into(),
+                    text_revision: 0,
+                    streaming: false,
+                    replaceable: false,
+                    elapsed_ms: None,
+                    tone: None,
+                    call_id: None,
+                    tool_lookup_done: false,
+                    tool_name: None,
+                    tool_input: None,
+                    batch: None,
+                    parent_call_id: None,
+                    pending: false,
+                    parked: false,
+                    result_text: None,
+                    result_is_error: false,
+                    diff: None,
+                    exit_code: None,
+                    member: None,
+                    cut: Some(0),
+                    line: None,
+                    parent_row: None,
+                    compaction: None,
+                    failure: None,
+                    reportable: false,
+                }),
+                std::sync::Arc::new(ViewRow {
+                    row_id: "u2".into(),
+                    provisional_id: None,
+                    kind: RowKind::UserMessage,
+                    display: None,
+                    text: "Compare the two parser versions.".into(),
+                    text_revision: 0,
+                    streaming: false,
+                    replaceable: false,
+                    elapsed_ms: None,
+                    tone: None,
+                    call_id: None,
+                    tool_lookup_done: false,
+                    tool_name: None,
+                    tool_input: None,
+                    batch: None,
+                    parent_call_id: None,
+                    pending: false,
+                    parked: false,
+                    result_text: None,
+                    result_is_error: false,
+                    diff: None,
+                    exit_code: None,
+                    member: None,
+                    cut: Some(4),
+                    line: None,
+                    parent_row: None,
+                    compaction: None,
+                    failure: None,
+                    reportable: false,
+                }),
+            ],
+            lines: vec![
+                LineView {
+                    id: "main".into(),
+                    parent: None,
+                    title: None,
+                    purpose: String::new(),
+                    state: LineState::Main,
+                    running: Some(running),
+                    branch_point: None,
+                    cut: None,
+                },
+                LineView {
+                    id: "b-titled".into(),
+                    parent: Some("main".into()),
+                    title: Some("Parser regression".into()),
+                    purpose: "Compare the two parser versions.".into(),
+                    state: LineState::Working,
+                    running: Some(true),
+                    branch_point: Some(4),
+                    cut: Some(crate::model::view::LineCut {
+                        sequence: 4,
+                        messages: 1,
+                    }),
+                },
+            ],
+            ..ViewSnapshot::default()
+        }
+    }
+
     #[test]
     fn branch_title_entry_supports_slash_branch_and_b_in_scrollback_and_fullscreen() {
-        use crate::model::view::TurnEnd;
         use crate::ui::render::panel::{strip_escapes, visible_width};
 
         let key = |code, mods| InputEvent::Key(crate::ui::terminal::KeyEvent::new(code, mods));
@@ -30192,106 +30328,9 @@ mod tests {
         };
 
         for fullscreen in [false, true] {
-            let (mut app, sent) = fullscreen_app();
-            app.fullscreen = fullscreen;
-            let make_snapshot = |offers_title: bool| ViewSnapshot {
-                session_id: "s1".into(),
-                projection_id: 7,
-                focus: "main".into(),
-                history_complete: true,
-                branch_create_title: offers_title,
-                ended: Some((9, TurnEnd::Completed)),
-                rows: vec![
-                    std::sync::Arc::new(ViewRow {
-                        row_id: "u1".into(),
-                        provisional_id: None,
-                        kind: RowKind::UserMessage,
-                        display: None,
-                        text: "first ask".into(),
-                        text_revision: 0,
-                        streaming: false,
-                        replaceable: false,
-                        elapsed_ms: None,
-                        tone: None,
-                        call_id: None,
-                        tool_lookup_done: false,
-                        tool_name: None,
-                        tool_input: None,
-                        batch: None,
-                        parent_call_id: None,
-                        pending: false,
-                        parked: false,
-                        result_text: None,
-                        result_is_error: false,
-                        diff: None,
-                        exit_code: None,
-                        member: None,
-                        cut: Some(0),
-                        line: None,
-                        parent_row: None,
-                        compaction: None,
-                        failure: None,
-                        reportable: false,
-                    }),
-                    std::sync::Arc::new(ViewRow {
-                        row_id: "u2".into(),
-                        provisional_id: None,
-                        kind: RowKind::UserMessage,
-                        display: None,
-                        text: "Compare the two parser versions.".into(),
-                        text_revision: 0,
-                        streaming: false,
-                        replaceable: false,
-                        elapsed_ms: None,
-                        tone: None,
-                        call_id: None,
-                        tool_lookup_done: false,
-                        tool_name: None,
-                        tool_input: None,
-                        batch: None,
-                        parent_call_id: None,
-                        pending: false,
-                        parked: false,
-                        result_text: None,
-                        result_is_error: false,
-                        diff: None,
-                        exit_code: None,
-                        member: None,
-                        cut: Some(4),
-                        line: None,
-                        parent_row: None,
-                        compaction: None,
-                        failure: None,
-                        reportable: false,
-                    }),
-                ],
-                lines: vec![
-                    LineView {
-                        id: "main".into(),
-                        parent: None,
-                        title: None,
-                        purpose: String::new(),
-                        state: LineState::Main,
-                        running: Some(false),
-                        branch_point: None,
-                        cut: None,
-                    },
-                    LineView {
-                        id: "b-titled".into(),
-                        parent: Some("main".into()),
-                        title: Some("Parser regression".into()),
-                        purpose: "Compare the two parser versions.".into(),
-                        state: LineState::Working,
-                        running: Some(true),
-                        branch_point: Some(4),
-                        cut: Some(crate::model::view::LineCut {
-                            sequence: 4,
-                            messages: 1,
-                        }),
-                    },
-                ],
-                ..ViewSnapshot::default()
-            };
+            let (mut app, sent, home) = isolated_line_app(fullscreen);
+            assert_ne!(app.home, std::path::Path::new("/tmp"));
+            let make_snapshot = |offers_title: bool| line_title_snapshot(offers_title, false);
 
             app.apply(Update::Snapshot(Box::new(make_snapshot(true))));
             assert_eq!(
@@ -30491,6 +30530,431 @@ mod tests {
                 }
                 _ => panic!("expected untitled OpenLine without feature"),
             }
+            history::flush();
+            assert!(
+                home.0.path().join("input-history.json").exists(),
+                "history writes stay inside the test-owned home"
+            );
         }
+    }
+
+    #[test]
+    fn line_title_keeps_shift_tab_for_permissions_while_tab_switches_fields() {
+        let key = |code, mods| InputEvent::Key(crate::ui::terminal::KeyEvent::new(code, mods));
+        let plain = |code| key(code, Modifiers::NONE);
+        let type_text = |app: &mut App, text: &str| {
+            for c in text.chars() {
+                app.handle(plain(KeyCode::Char(c)));
+            }
+        };
+
+        for fullscreen in [false, true] {
+            for via_b in [false, true] {
+                let (mut app, sent, _home) = isolated_line_app(fullscreen);
+                app.apply(Update::Snapshot(Box::new(line_title_snapshot(true, false))));
+                if via_b {
+                    app.draft_line(4, "Compare versions");
+                } else {
+                    type_text(&mut app, "/branch Compare versions");
+                }
+                assert!(app.line_title_visible() && !app.line_title_focused());
+
+                for backtab in [
+                    key(KeyCode::BackTab, Modifiers::SHIFT),
+                    key(KeyCode::BackTab, Modifiers::NONE),
+                ] {
+                    let before = sent.borrow().len();
+                    app.handle(backtab);
+                    assert!(
+                        !app.line_title_focused(),
+                        "fullscreen={fullscreen} via_b={via_b}: Shift+Tab keeps focus in task"
+                    );
+                    assert_eq!(sent.borrow().len(), before + 1);
+                    assert!(
+                        matches!(
+                            sent.borrow().last(),
+                            Some(Command::SetPermission {
+                                change: crate::permission::PresetSelection::Next,
+                                ..
+                            })
+                        ),
+                        "fullscreen={fullscreen} via_b={via_b}: Shift+Tab cycles permissions"
+                    );
+                }
+
+                let before = sent.borrow().len();
+                app.handle(plain(KeyCode::Tab));
+                assert!(
+                    app.line_title_focused(),
+                    "fullscreen={fullscreen} via_b={via_b}: Tab switches to title"
+                );
+                assert_eq!(
+                    sent.borrow().len(),
+                    before,
+                    "Tab does not emit SetPermission"
+                );
+                app.handle(plain(KeyCode::Tab));
+                assert!(
+                    !app.line_title_focused(),
+                    "fullscreen={fullscreen} via_b={via_b}: Tab switches back to task"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn line_draft_title_enter_never_runs_shell_while_normal_shell_still_works() {
+        let key = |code, mods| InputEvent::Key(crate::ui::terminal::KeyEvent::new(code, mods));
+        let plain = |code| key(code, Modifiers::NONE);
+        let type_text = |app: &mut App, text: &str| {
+            for c in text.chars() {
+                app.handle(plain(KeyCode::Char(c)));
+            }
+        };
+
+        for fullscreen in [false, true] {
+            let (mut app, sent, _home) = isolated_line_app(fullscreen);
+            app.apply(Update::Snapshot(Box::new(line_title_snapshot(true, false))));
+            app.draft_line(4, "initial");
+            for _ in 0.."initial".len() {
+                app.handle(plain(KeyCode::Backspace));
+            }
+            assert!(app.composer.is_empty());
+
+            type_text(&mut app, "!echo ok");
+            app.handle(plain(KeyCode::Tab));
+            assert!(app.line_title_focused());
+            type_text(&mut app, "Shell check");
+            app.handle(plain(KeyCode::Enter));
+
+            assert!(
+                !sent
+                    .borrow()
+                    .iter()
+                    .any(|command| matches!(command, Command::ShellRun { .. })),
+                "fullscreen={fullscreen}: line title Enter must never execute ShellRun"
+            );
+            assert!(
+                matches!(
+                    sent.borrow().last(),
+                    Some(Command::OpenLine {
+                        parent,
+                        at: 4,
+                        prompt,
+                        title,
+                        ..
+                    }) if parent == "main"
+                        && prompt == "!echo ok"
+                        && title.as_deref() == Some("Shell check")
+                ),
+                "fullscreen={fullscreen}: line title Enter opens the line with literal prompt"
+            );
+
+            type_text(&mut app, "!echo ok");
+            app.handle(plain(KeyCode::Enter));
+            assert!(
+                matches!(
+                    sent.borrow().last(),
+                    Some(Command::ShellRun {
+                        command,
+                        private: false,
+                        ..
+                    }) if command == "echo ok"
+                ),
+                "fullscreen={fullscreen}: ordinary composer shell entry still runs ShellRun"
+            );
+        }
+    }
+
+    #[test]
+    fn line_title_validation_preserves_draft_on_ctrl_s_and_unmatched_mention_submit() {
+        let key = |code, mods| InputEvent::Key(crate::ui::terminal::KeyEvent::new(code, mods));
+        let plain = |code| key(code, Modifiers::NONE);
+        let type_text = |app: &mut App, text: &str| {
+            for c in text.chars() {
+                app.handle(plain(KeyCode::Char(c)));
+            }
+        };
+
+        for fullscreen in [false, true] {
+            let (mut app, sent, _home) = isolated_line_app(fullscreen);
+            app.apply(Update::Snapshot(Box::new(line_title_snapshot(true, true))));
+            app.draft_line(4, "Keep this task body");
+            app.handle(plain(KeyCode::Tab));
+            app.handle(InputEvent::Paste("Bad\nTitle".into()));
+            app.handle(plain(KeyCode::Tab));
+            assert!(!app.line_title_focused());
+
+            let before = sent.borrow().len();
+            app.handle(key(KeyCode::Char('s'), Modifiers::CTRL));
+            assert_eq!(
+                sent.borrow().len(),
+                before,
+                "fullscreen={fullscreen}: Ctrl+S refuses invalid title before creating"
+            );
+            assert_eq!(
+                app.composer.text(),
+                "Keep this task body",
+                "fullscreen={fullscreen}: Ctrl+S refusal preserves task draft"
+            );
+            assert_eq!(app.line_title.text(), "Bad\nTitle");
+            assert_eq!(
+                app.line_draft.as_ref().map(|d| (d.parent.as_str(), d.at)),
+                Some(("main", 4))
+            );
+
+            app.line_title.clear();
+            app.line_title.toggle();
+            type_text(&mut app, "Fixed title");
+            app.handle(plain(KeyCode::Enter));
+            assert_eq!(sent.borrow().len(), before + 1);
+            assert!(matches!(
+                sent.borrow().last(),
+                Some(Command::OpenLine {
+                    parent,
+                    at: 4,
+                    prompt,
+                    title,
+                    ..
+                }) if parent == "main"
+                    && prompt == "Keep this task body"
+                    && title.as_deref() == Some("Fixed title")
+            ));
+
+            app.apply(Update::Snapshot(Box::new(line_title_snapshot(true, false))));
+            app.draft_line(4, "Check ");
+            app.handle(plain(KeyCode::Tab));
+            app.handle(InputEvent::Paste("Multi\nLine".into()));
+            app.handle(plain(KeyCode::Tab));
+            type_text(&mut app, "@missing");
+            assert!(app.composer.mention_open());
+
+            let before = sent.borrow().len();
+            app.handle(plain(KeyCode::Enter));
+            assert_eq!(
+                sent.borrow().len(),
+                before,
+                "fullscreen={fullscreen}: unmatched @query Enter refuses invalid title"
+            );
+            assert_eq!(
+                app.composer.text(),
+                "Check @missing",
+                "fullscreen={fullscreen}: unmatched @query refusal preserves task draft"
+            );
+            assert_eq!(app.line_title.text(), "Multi\nLine");
+            assert_eq!(
+                app.line_draft.as_ref().map(|d| (d.parent.as_str(), d.at)),
+                Some(("main", 4))
+            );
+
+            app.handle(plain(KeyCode::Esc));
+            app.line_title.clear();
+            app.line_title.toggle();
+            type_text(&mut app, "Clean title");
+            app.handle(plain(KeyCode::Enter));
+            assert_eq!(sent.borrow().len(), before + 1);
+            assert!(matches!(
+                sent.borrow().last(),
+                Some(Command::OpenLine {
+                    parent,
+                    at: 4,
+                    prompt,
+                    title,
+                    ..
+                }) if parent == "main"
+                    && prompt == "Check @missing"
+                    && title.as_deref() == Some("Clean title")
+            ));
+        }
+    }
+
+    #[test]
+    fn delayed_clipboard_reply_targets_initiating_field_and_ignores_cancelled_draft() {
+        use crate::clipboard::terminal::{Reply, Status};
+
+        let key = |code, mods| InputEvent::Key(crate::ui::terminal::KeyEvent::new(code, mods));
+        let plain = |code| key(code, Modifiers::NONE);
+        let type_text = |app: &mut App, text: &str| {
+            for c in text.chars() {
+                app.handle(plain(KeyCode::Char(c)));
+            }
+        };
+        let deliver_terminal = |app: &mut App, id: &str, text: &str| {
+            let reply = |status| {
+                InputEvent::Clipboard(Reply {
+                    id: Some(id.to_owned()),
+                    status,
+                })
+            };
+            app.handle(reply(Status::Data {
+                mime: ".".into(),
+                data: b"text/plain".to_vec(),
+            }));
+            app.handle(reply(Status::Done));
+            app.handle(reply(Status::Data {
+                mime: "text/plain".into(),
+                data: text.as_bytes().to_vec(),
+            }));
+            app.handle(reply(Status::Done));
+        };
+
+        let (mut app, sent, _home) = isolated_line_app(false);
+        app.terminal_clipboard = true;
+        app.apply(Update::Snapshot(Box::new(line_title_snapshot(true, false))));
+
+        type_text(&mut app, "/branch Keep prompt");
+        app.handle(plain(KeyCode::Tab));
+        assert!(app.line_title_focused());
+        app.handle(key(KeyCode::Char('v'), Modifiers::CTRL));
+        let title_read = format!("dim-{}", app.clipboard_reads);
+        app.handle(plain(KeyCode::Tab));
+        assert!(!app.line_title_focused());
+        deliver_terminal(&mut app, &title_read, "First\nSecond");
+        assert_eq!(
+            app.composer.text(),
+            "/branch Keep prompt",
+            "title clipboard reply must not overwrite task body after Tab"
+        );
+        assert_eq!(
+            app.line_title.text(),
+            "First\nSecond",
+            "title clipboard reply lands in the initiating title field"
+        );
+        assert!(
+            app.notice
+                .as_ref()
+                .is_some_and(|(msg, _)| msg == t("Line title must be a single line")),
+            "multiline reply routed to title still reports single-line notice"
+        );
+        app.handle(plain(KeyCode::Esc));
+
+        app.draft_line(4, "Prompt ");
+        assert!(!app.line_title_focused());
+        app.handle(key(KeyCode::Char('v'), Modifiers::CTRL));
+        let task_read = format!("dim-{}", app.clipboard_reads);
+        app.handle(plain(KeyCode::Tab));
+        assert!(app.line_title_focused());
+        deliver_terminal(&mut app, &task_read, "body tail");
+        assert!(
+            app.line_title.is_empty(),
+            "task clipboard reply must not write into title after Tab"
+        );
+        assert_eq!(
+            app.composer.text(),
+            "Prompt body tail",
+            "task clipboard reply lands in the initiating task field"
+        );
+        app.handle(plain(KeyCode::Esc));
+
+        type_text(&mut app, "/branch Cancel me");
+        app.handle(plain(KeyCode::Tab));
+        app.handle(key(KeyCode::Char('v'), Modifiers::CTRL));
+        let cancelled_read = format!("dim-{}", app.clipboard_reads);
+        app.handle(plain(KeyCode::Esc));
+        deliver_terminal(&mut app, &cancelled_read, "Stale title");
+        assert!(
+            app.composer.is_empty() && app.line_title.is_empty(),
+            "cancelled draft must not deliver stale clipboard into ordinary composer"
+        );
+        type_text(&mut app, "fresh");
+        app.handle(plain(KeyCode::Enter));
+        assert!(
+            matches!(sent.borrow().last(), Some(Command::Submit { text, .. }) if text == "fresh"),
+            "cancelled clipboard read does not leave the composer blocked"
+        );
+
+        type_text(&mut app, "/branch First");
+        app.handle(plain(KeyCode::Tab));
+        app.handle(key(KeyCode::Char('v'), Modifiers::CTRL));
+        let stale_read = format!("dim-{}", app.clipboard_reads);
+        app.handle(plain(KeyCode::Esc));
+        type_text(&mut app, "/branch Second");
+        app.handle(plain(KeyCode::Tab));
+        deliver_terminal(&mut app, &stale_read, "From cancelled draft");
+        assert!(
+            app.line_title.is_empty(),
+            "reopened line draft must ignore clipboard reply from cancelled draft"
+        );
+        assert_eq!(app.composer.text(), "/branch Second");
+    }
+
+    #[test]
+    fn command_palette_stashes_and_restores_line_title_without_leaking_to_temp_commands() {
+        let key = |code, mods| InputEvent::Key(crate::ui::terminal::KeyEvent::new(code, mods));
+        let plain = |code| key(code, Modifiers::NONE);
+        let type_text = |app: &mut App, text: &str| {
+            for c in text.chars() {
+                app.handle(plain(KeyCode::Char(c)));
+            }
+        };
+
+        let (mut app, sent, _home) = isolated_line_app(false);
+        app.apply(Update::Snapshot(Box::new(line_title_snapshot(true, false))));
+
+        type_text(&mut app, "/branch task");
+        app.handle(plain(KeyCode::Tab));
+        type_text(&mut app, "Title A");
+        app.handle(plain(KeyCode::Tab));
+        app.handle(key(KeyCode::Char('p'), Modifiers::CTRL));
+        app.handle(plain(KeyCode::Esc));
+        assert_eq!(app.composer.text(), "/branch task");
+        assert_eq!(app.line_title.text(), "Title A");
+        app.handle(plain(KeyCode::Enter));
+        assert!(matches!(
+            sent.borrow().last(),
+            Some(Command::OpenLine { prompt, title, .. })
+                if prompt == "task" && title.as_deref() == Some("Title A")
+        ));
+
+        type_text(&mut app, "/branch stashed task");
+        app.handle(plain(KeyCode::Tab));
+        type_text(&mut app, "Title A");
+        app.handle(plain(KeyCode::Tab));
+        app.handle(key(KeyCode::Char('p'), Modifiers::CTRL));
+        type_text(&mut app, "branch");
+        app.handle(plain(KeyCode::Tab));
+        type_text(&mut app, "temp");
+        assert!(
+            app.line_title.is_empty(),
+            "temporary /branch command must not borrow stashed title"
+        );
+        app.handle(plain(KeyCode::Enter));
+        assert!(matches!(
+            sent.borrow().last(),
+            Some(Command::OpenLine { prompt, title, .. })
+                if prompt == "temp" && title.is_none()
+        ));
+        assert_eq!(app.composer.text(), "/branch stashed task");
+        assert_eq!(app.line_title.text(), "Title A");
+        app.handle(plain(KeyCode::Enter));
+        assert!(matches!(
+            sent.borrow().last(),
+            Some(Command::OpenLine { prompt, title, .. })
+                if prompt == "stashed task" && title.as_deref() == Some("Title A")
+        ));
+
+        app.draft_line(4, "from cut");
+        app.handle(plain(KeyCode::Tab));
+        type_text(&mut app, "Title B");
+        app.handle(plain(KeyCode::Tab));
+        app.handle(key(KeyCode::Char('p'), Modifiers::CTRL));
+        type_text(&mut app, "branch");
+        app.handle(plain(KeyCode::Tab));
+        type_text(&mut app, "temp from b");
+        app.handle(plain(KeyCode::Enter));
+        assert!(matches!(
+            sent.borrow().last(),
+            Some(Command::OpenLine { at: 9, prompt, title, .. })
+                if prompt == "temp from b" && title.is_none()
+        ));
+        assert_eq!(app.composer.text(), "from cut");
+        assert_eq!(app.line_title.text(), "Title B");
+        assert_eq!(app.line_draft.as_ref().map(|d| d.at), Some(4));
+        app.handle(plain(KeyCode::Enter));
+        assert!(matches!(
+            sent.borrow().last(),
+            Some(Command::OpenLine { at: 4, prompt, title, .. })
+                if prompt == "from cut" && title.as_deref() == Some("Title B")
+        ));
     }
 }

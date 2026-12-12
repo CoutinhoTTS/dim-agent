@@ -8128,8 +8128,7 @@ mod tests {
             .unwrap();
             let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
             let recorded = std::sync::Arc::clone(&sent);
-            tokio::spawn(async move {
-                let _home = home;
+            let server = tokio::spawn(async move {
                 let Ok((stream, _)) = listener.accept().await else {
                     return;
                 };
@@ -8169,16 +8168,36 @@ mod tests {
                         }}),
                         "session.branch_create" => {
                             recorded.lock().unwrap().push(request["params"].clone());
-                            let branch_id = format!("b-{next_id}");
+                            let seq = next_id;
+                            let branch_id = format!("b-{seq}");
                             next_id += 1;
-                            let mut branch = json!({
-                                "branchId": branch_id,
-                                "parentBranchId": request["params"]["parentBranchId"],
-                                "branchPoint": request["params"]["at"],
-                            });
-                            if let Some(title) = request["params"].get("title") {
-                                branch["title"] = title.clone();
-                            }
+                            let branch = if offers_title {
+                                match seq {
+                                    1 => json!({
+                                        "branchId": branch_id,
+                                        "parentBranchId": request["params"]["parentBranchId"],
+                                        "branchPoint": request["params"]["at"],
+                                        "title": "Server canonical title",
+                                    }),
+                                    2 => json!({
+                                        "branchId": branch_id,
+                                        "parentBranchId": request["params"]["parentBranchId"],
+                                        "branchPoint": request["params"]["at"],
+                                        "title": "Server generated title",
+                                    }),
+                                    3 => json!({
+                                        "branchId": branch_id,
+                                    }),
+                                    _ => json!({
+                                        "branchId": branch_id,
+                                        "title": "   ",
+                                    }),
+                                }
+                            } else {
+                                json!({
+                                    "branchId": branch_id,
+                                })
+                            };
                             json!({"jsonrpc":"2.0","id":request["id"],"result":{
                                 "branch": branch,
                                 "warnings": []
@@ -8220,13 +8239,17 @@ mod tests {
                 .attach("s1".into(), SwitchKind::Resumed, true)
                 .await
                 .unwrap();
-            let initial = receiver
-                .try_iter()
-                .filter_map(|update| match update {
-                    Update::Snapshot(view) => Some(*view),
-                    _ => None,
-                })
-                .last()
+            let drain_snapshots = || {
+                receiver
+                    .try_iter()
+                    .filter_map(|update| match update {
+                        Update::Snapshot(view) => Some(*view),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let initial = drain_snapshots()
+                .pop()
                 .expect("attach publishes snapshot");
             assert_eq!(initial.branch_create_title, offers_title);
 
@@ -8238,30 +8261,123 @@ mod tests {
                     at: 5,
                     prompt: "Compare two parser versions.\nReport the first differing token."
                         .into(),
-                    title: Some("Parser regression".into()),
+                    title: Some("Requested title".into()),
                 })
                 .await
                 .unwrap();
+            let first = drain_snapshots()
+                .into_iter()
+                .next()
+                .expect("first open publishes a snapshot immediately");
+            let first_side = first.side.as_ref().expect("first side panel");
+            assert_eq!(first_side.id, "b-1");
+            assert_eq!(first_side.purpose, "Compare two parser versions.");
+            let first_line = first
+                .lines
+                .iter()
+                .find(|line| line.id == "b-1")
+                .expect("first line in directory snapshot");
+            assert_eq!(first_line.parent.as_deref(), Some("main"));
+            assert_eq!(first_line.branch_point, Some(5));
+            if offers_title {
+                assert_eq!(first_side.title.as_deref(), Some("Server canonical title"));
+                assert_eq!(first_line.title.as_deref(), Some("Server canonical title"));
+            } else {
+                assert_eq!(first_side.title, None);
+                assert_eq!(first_side.label(), Some("Compare two parser versions."));
+                assert_eq!(first_line.title, None);
+                assert_eq!(first_line.label(), Some("Compare two parser versions."));
+            }
+
             worker
                 .command(Command::OpenLine {
                     session_id: "s1".into(),
                     projection_id: worker.projection_id,
                     parent: "main".into(),
                     at: 5,
-                    prompt: "Verify fixtures".into(),
+                    prompt: "Verify fixtures\nsecond line".into(),
                     title: None,
                 })
                 .await
                 .unwrap();
+            let second = drain_snapshots()
+                .into_iter()
+                .next()
+                .expect("second open publishes a snapshot immediately");
+            let second_side = second.side.as_ref().expect("second side panel");
+            assert_eq!(second_side.id, "b-2");
+            assert_eq!(second_side.purpose, "Verify fixtures");
+            let second_line = second
+                .lines
+                .iter()
+                .find(|line| line.id == "b-2")
+                .expect("second line in directory snapshot");
+            assert_eq!(second_line.parent.as_deref(), Some("main"));
+            assert_eq!(second_line.branch_point, Some(5));
+            if offers_title {
+                assert_eq!(second_side.title.as_deref(), Some("Server generated title"));
+                assert_eq!(second_line.title.as_deref(), Some("Server generated title"));
+            } else {
+                assert_eq!(second_side.title, None);
+                assert_eq!(second_side.label(), Some("Verify fixtures"));
+                assert_eq!(second_line.title, None);
+                assert_eq!(second_line.label(), Some("Verify fixtures"));
+            }
+
+            if offers_title {
+                worker
+                    .command(Command::OpenLine {
+                        session_id: "s1".into(),
+                        projection_id: worker.projection_id,
+                        parent: "main".into(),
+                        at: 5,
+                        prompt: "Missing reply fields".into(),
+                        title: Some("Client fallback title".into()),
+                    })
+                    .await
+                    .unwrap();
+                let third = drain_snapshots()
+                    .into_iter()
+                    .next()
+                    .expect("third open publishes a snapshot immediately");
+                let third_side = third.side.as_ref().expect("third side panel");
+                let third_line = third
+                    .lines
+                    .iter()
+                    .find(|line| line.id == "b-3")
+                    .expect("third line in directory snapshot");
+                assert_eq!(third_side.title.as_deref(), Some("Client fallback title"));
+                assert_eq!(third_line.title.as_deref(), Some("Client fallback title"));
+                assert_eq!(third_line.parent.as_deref(), Some("main"));
+                assert_eq!(third_line.branch_point, Some(5));
+
+                worker
+                    .command(Command::OpenLine {
+                        session_id: "s1".into(),
+                        projection_id: worker.projection_id,
+                        parent: "main".into(),
+                        at: 5,
+                        prompt: "Whitespace reply title".into(),
+                        title: Some("Blank reply fallback".into()),
+                    })
+                    .await
+                    .unwrap();
+                let fourth = drain_snapshots()
+                    .into_iter()
+                    .next()
+                    .expect("fourth open publishes a snapshot immediately");
+                let fourth_side = fourth.side.as_ref().expect("fourth side panel");
+                assert_eq!(fourth_side.title.as_deref(), Some("Blank reply fallback"));
+            }
 
             let requests = sent.lock().unwrap().clone();
-            assert_eq!(requests.len(), 2);
+            assert_eq!(requests.len(), if offers_title { 4 } else { 2 });
             assert_eq!(
                 requests[0]["prompt"],
                 json!("Compare two parser versions.\nReport the first differing token.")
             );
             if offers_title {
-                assert_eq!(requests[0]["title"], json!("Parser regression"));
+                assert_eq!(requests[0]["title"], json!("Requested title"));
             } else {
                 assert!(
                     requests[0].get("title").is_none(),
@@ -8275,22 +8391,9 @@ mod tests {
                 requests[1]
             );
 
-            let snapshots: Vec<_> = receiver
-                .try_iter()
-                .filter_map(|update| match update {
-                    Update::Snapshot(view) => Some(*view),
-                    _ => None,
-                })
-                .collect();
-            let first_side = snapshots
-                .iter()
-                .find_map(|view| view.side.as_ref().filter(|side| side.id == "b-1"))
-                .expect("opening a line publishes the side panel immediately");
-            assert_eq!(
-                first_side.title.as_deref(),
-                offers_title.then_some("Parser regression")
-            );
-            assert_eq!(first_side.purpose, "Compare two parser versions.");
+            drop(worker);
+            server.await.unwrap();
+            drop(home);
         }
     }
 }

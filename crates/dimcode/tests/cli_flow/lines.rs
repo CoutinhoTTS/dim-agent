@@ -2936,164 +2936,17 @@ fn tui_a_launch_home_shell_command_does_not_run_in_the_resumed_session() {
 }
 
 #[test]
-fn tui_branch_title_entry_and_lines_list_follow_server_feature_and_fallbacks() {
-    let run_case = |offers_title: bool| {
-        let home = Home::new();
-        let (created_tx, created_rx) = std::sync::mpsc::channel::<Value>();
-        let daemon = home.daemon(move |wire| {
-            let mut features = vec![
-                "session.methods",
-                "session.branches",
-                "session.branch.get",
-                "session.branch_create",
-                "session.branch_set_default",
-                "session.branch_end",
-            ];
-            if offers_title {
-                features.push("session.branch_create.title");
-            }
-            wire.hello(&features);
-            wire.2 = true;
-            let attach = wire.read("session.attach");
-            wire.reply(&attach, attach_record(&attach));
-            let branches = next(wire);
-            assert_eq!(branches["method"], "session.branches");
-            wire.reply(&branches, directory("main", &[("main", None)]));
-            let mut next_id = 1u64;
-            loop {
-                let request = next(wire);
-                match request["method"].as_str().unwrap() {
-                    "session.history" => {
-                        if request["params"]["branchId"] == "main" {
-                            wire.reply(
-                                &request,
-                                history(
-                                    5,
-                                    vec![
-                                        said(1, "hello"),
-                                        applied(2, "input-1"),
-                                        consumed(3, "input-1"),
-                                        json!({
-                                            "id": "end-1", "sequence": 5, "create_at": 1,
-                                            "type": "turn", "name": "end",
-                                            "data": {"turn_id": "t1", "status": "completed", "reason": "done"}
-                                        }),
-                                    ],
-                                ),
-                            );
-                        } else {
-                            wire.reply(&request, history(1, vec![]));
-                        }
-                    }
-                    "session.branch_create" => {
-                        let params = request["params"].clone();
-                        let branch_id = format!("b-line-{next_id}");
-                        next_id += 1;
-                        let title = params.get("title").cloned();
-                        let mut branch = json!({
-                            "branchId": branch_id,
-                            "parentBranchId": params["parentBranchId"],
-                            "branchPoint": params["at"],
-                        });
-                        if let Some(title) = title.clone() {
-                            branch["title"] = title;
-                        }
-                        wire.reply(&request, json!({"branch": branch, "warnings": []}));
-                        let mut event = json!({
-                            "id": format!("create-{branch_id}"),
-                            "sequence": 5 + next_id,
-                            "create_at": 1,
-                            "type": "branch",
-                            "name": "create",
-                            "data": {
-                                "branch": branch_id,
-                                "at": {"kind": "sequence", "sequence": params["at"]},
-                                "source": {"kind": "user", "operation_id": format!("op-{next_id}")},
-                                "prompt": params["prompt"],
-                            }
-                        });
-                        if let Some(title) = title {
-                            event["title"] = title;
-                        }
-                        wire.notice(
-                            "session.event",
-                            json!({"sessionId": "session", "branchId": "main", "event": event}),
-                        );
-                        created_tx.send(params).unwrap();
-                    }
-                    "session.branch.get" => {
-                        let id = request["params"]["branchId"].as_str().unwrap().to_owned();
-                        wire.reply(&request, entry(&id, "main"));
-                    }
-                    other => panic!("unexpected {other}: {request}"),
-                }
-            }
-        });
-        let mut command = home.command();
-        command.args(["tui", "--scrollback", "--resume", "session"]);
-        sized(&mut command, 120, 36);
-        let mut terminal = Terminal::launch_tui(command);
-        terminal.until("test / model");
-
-        if offers_title {
-            terminal.write(b"/branch Compare versions\tParser regression\r");
-            let first = created_rx.recv_timeout(PATIENCE).unwrap();
-            assert_eq!(first["prompt"], json!("Compare versions"));
-            assert_eq!(first["title"], json!("Parser regression"));
-            terminal.until("Parser regression");
-
-            terminal.write(b"\x1b[27u");
-            terminal.write(b"/branch Verify fixtures\r");
-            let second = created_rx.recv_timeout(PATIENCE).unwrap();
-            assert_eq!(second["prompt"], json!("Verify fixtures"));
-            assert!(
-                second.get("title").is_none(),
-                "blank title must be omitted: {second}"
-            );
-            terminal.until("Verify fixtures");
-
-            terminal.write(b"\x1b[27u");
-            terminal.write(b"/lines\r");
-            terminal.until("Parser regression");
-            terminal.until("Verify fixtures");
-        } else {
-            terminal.write(b"/branch Legacy task");
-            terminal.until("/branch Legacy task");
-            assert!(
-                !terminal.transcript.contains("Title (optional)"),
-                "title input must stay hidden without server feature: {}",
-                terminal.transcript
-            );
-            terminal.write(b"\r");
-            let created = created_rx.recv_timeout(PATIENCE).unwrap();
-            assert_eq!(created["prompt"], json!("Legacy task"));
-            assert!(
-                created.get("title").is_none(),
-                "title must not be sent without server feature: {created}"
-            );
-        }
-
-        home.kill(&terminal);
-        terminal.wait();
-        daemon.join().unwrap();
-    };
-
-    run_case(true);
-    run_case(false);
-}
-
-#[test]
-fn real_server_branch_title_persists_across_scrollback_fullscreen_and_reconnect() {
+fn real_server_branch_create_title_wire_roundtrip() {
     use dim_agent_capabilities::defaults;
     use dim_agent_runtime::{AgentBuilder, AgentConfig, SessionLines};
     use dim_agent_types::{InputMode, ROOT_BRANCH_ID};
     use dim_app_server::{ServerConfig, serve};
+    use dim_client::wire::{BranchDirectory, BranchEntry, Event, EventContent, HistoryWindow};
 
-    let home = Home::new();
-    let project = home.0.join("work");
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("work");
     fs::create_dir(&project).unwrap();
-    fs::create_dir_all(home.0.join("rust")).unwrap();
-    let socket = home.0.join("rust/daemon.sock");
+    let socket = dir.path().join("d.sock");
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -3107,7 +2960,7 @@ fn real_server_branch_title_persists_across_scrollback_fullscreen_and_reconnect(
             builder,
             ServerConfig {
                 unix_path: Some(socket.clone()),
-                database_path: Some(home.0.join("dimcode.sqlite")),
+                database_path: Some(dir.path().join("dimcode.sqlite")),
                 daemon_profile: dim_app_server::protocol::DaemonProfile::Product,
                 ..Default::default()
             },
@@ -3155,78 +3008,118 @@ fn real_server_branch_title_persists_across_scrollback_fullscreen_and_reconnect(
             .await
             .unwrap();
         session.idle(ROOT_BRANCH_ID).await.unwrap();
+        let main_history: HistoryWindow = client
+            .typed(
+                "session.history",
+                json!({"sessionId": session_id, "branchId": ROOT_BRANCH_ID}),
+            )
+            .await
+            .unwrap();
+        let at = main_history.through;
 
-        let mut scrollback_cmd = home.command();
-        scrollback_cmd.args(["tui", "--scrollback", "--resume", &session_id]);
-        sized(&mut scrollback_cmd, 120, 36);
-        let mut scrollback = Terminal::launch_tui(scrollback_cmd);
-        scrollback.until("Compare the two parser versions.");
+        let titled_reply: Value = client
+            .typed(
+                "session.branch_create",
+                json!({
+                    "sessionId": session_id,
+                    "parentBranchId": ROOT_BRANCH_ID,
+                    "at": at,
+                    "prompt": "Compare the two parser versions.\nReport the first differing token.",
+                    "title": "Parser regression",
+                }),
+            )
+            .await
+            .unwrap();
+        let titled_id = titled_reply["branch"]["branchId"]
+            .as_str()
+            .expect("titled branchId")
+            .to_owned();
+        assert_eq!(
+            titled_reply["branch"]["title"],
+            json!("Parser regression"),
+            "create reply echoes explicit title: {titled_reply}"
+        );
 
-        scrollback.write(b"/timeline\r");
-        scrollback.until("Timeline");
-        scrollback.write(b"b");
-        scrollback.until("Title (optional)");
-        scrollback.write(b"\x1b[200~\nReport the first differing token.\x1b[201~");
-        scrollback.write(b"\tParser regression\r");
-        scrollback.until("Parser regression");
+        let untitled_reply: Value = client
+            .typed(
+                "session.branch_create",
+                json!({
+                    "sessionId": session_id,
+                    "parentBranchId": ROOT_BRANCH_ID,
+                    "at": at,
+                    "prompt": "Verify the existing fixtures\nwith details",
+                }),
+            )
+            .await
+            .unwrap();
+        let untitled_id = untitled_reply["branch"]["branchId"]
+            .as_str()
+            .expect("untitled branchId")
+            .to_owned();
+        assert_eq!(
+            untitled_reply["branch"]["title"],
+            json!("Verify the existing fixtures"),
+            "untitled create reply carries derived title: {untitled_reply}"
+        );
 
-        scrollback.write(b"\x1b[27u");
-        scrollback.write(b"/branch Verify the existing fixtures\r");
-        scrollback.until("Verify the existing fixtures");
-
-        scrollback.write(b"\x1b[27u");
-        scrollback.write(b"/branch Cancelled line\tShould not create");
-        scrollback.until("Should not create");
-        scrollback.write(b"\x1b[27u");
-
-        scrollback.write(b"/lines\r");
-        scrollback.until("Parser regression");
-        scrollback.until("Verify the existing fixtures");
-        home.kill(&scrollback);
-        scrollback.wait();
-
-        let branches: dim_client::wire::BranchDirectory = client
+        let branches: BranchDirectory = client
             .typed("session.branches", json!({"sessionId": session_id}))
             .await
             .unwrap();
-        assert_eq!(
-            branches.branches.len(),
-            3,
-            "Esc cancel created no extra line: {:?}",
-            branches
-                .branches
-                .iter()
-                .map(|b| (&b.branch_id, &b.title))
-                .collect::<Vec<_>>()
-        );
         let titled = branches
             .branches
             .iter()
-            .find(|b| b.title.as_deref() == Some("Parser regression"))
-            .expect("titled line persisted on real server");
+            .find(|b| b.branch_id == titled_id)
+            .expect("titled line in directory");
+        assert_eq!(titled.title.as_deref(), Some("Parser regression"));
         let untitled = branches
             .branches
             .iter()
-            .find(|b| b.title.as_deref() == Some("Verify the existing fixtures"))
-            .expect("untitled line named by first line of prompt on real server");
-        assert!(
-            titled.branch_point.is_some() && titled.branch_point < untitled.branch_point,
-            "b cuts at the selected message before /branch at conversation end: titled={:?} untitled={:?}",
-            titled.branch_point,
-            untitled.branch_point
+            .find(|b| b.branch_id == untitled_id)
+            .expect("untitled line in directory");
+        assert_eq!(
+            untitled.title.as_deref(),
+            Some("Verify the existing fixtures")
         );
-        let detail: dim_client::wire::BranchEntry = client
+
+        let detail: BranchEntry = client
             .typed(
                 "session.branch.get",
-                json!({"sessionId": session_id, "branchId": titled.branch_id}),
+                json!({"sessionId": session_id, "branchId": titled_id}),
             )
             .await
             .unwrap();
         assert_eq!(detail.title.as_deref(), Some("Parser regression"));
-        let child_history: dim_client::wire::HistoryWindow = client
+
+        let after_create: HistoryWindow = client
             .typed(
                 "session.history",
-                json!({"sessionId": session_id, "branchId": titled.branch_id}),
+                json!({"sessionId": session_id, "branchId": ROOT_BRANCH_ID}),
+            )
+            .await
+            .unwrap();
+        let create_titles: Vec<(String, Option<String>)> = after_create
+            .events
+            .into_iter()
+            .filter_map(|raw| serde_json::from_value::<Event>(raw).ok())
+            .filter_map(|event| match event.content {
+                EventContent::BranchCreate(data) => Some((data.branch, data.title)),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            create_titles.contains(&(titled_id.clone(), Some("Parser regression".into()))),
+            "branch/create envelope decodes explicit title: {create_titles:?}"
+        );
+        assert!(
+            create_titles.contains(&(untitled_id, Some("Verify the existing fixtures".into()))),
+            "branch/create envelope decodes derived title: {create_titles:?}"
+        );
+
+        let child_history: HistoryWindow = client
+            .typed(
+                "session.history",
+                json!({"sessionId": session_id, "branchId": titled_id}),
             )
             .await
             .unwrap();
@@ -3241,20 +3134,9 @@ fn real_server_branch_title_persists_across_scrollback_fullscreen_and_reconnect(
             "multiline task body stays intact as the child line's first input"
         );
 
-        let mut fullscreen_cmd = home.command();
-        fullscreen_cmd.args(["tui", "--fullscreen", "--resume", &session_id]);
-        sized(&mut fullscreen_cmd, 120, 36);
-        let mut fullscreen = Terminal::launch_tui(fullscreen_cmd);
-        fullscreen.until("Compare the two parser versions.");
-        fullscreen.write(b"/branch Fullscreen check\tFullscreen title");
-        fullscreen.until("Fullscreen title");
-        fullscreen.write(b"\x1b[27u");
-        fullscreen.write(b"/lines\r");
-        fullscreen.until("Parser regression");
-        fullscreen.until("Verify the existing fixtures");
-        home.kill(&fullscreen);
-        fullscreen.wait();
-
+        drop(client);
+        drop(session);
         server.shutdown();
+        server.join().await.unwrap();
     });
 }

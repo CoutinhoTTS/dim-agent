@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import {readdirSync, readFileSync} from 'node:fs';
 import test from 'node:test';
 import {replyFrames} from './tui-tmux/model.mjs';
-import {reflowComplete} from './tui-tmux/harness.mjs';
+import {reflowComplete, resolveRunRoot, socketRoot} from './tui-tmux/harness.mjs';
 import {scenarios} from './tui-tmux/scenarios.mjs';
 
 const workflowsDirectory = new URL('../.github/workflows/', import.meta.url);
@@ -138,4 +138,11 @@ test('a resize waits for a reflow frame, not a cursor report from the old one', 
   assert(!reflowComplete('\u001b[3J rows without a completed frame'), 'the clear alone is not the new frame');
   assert(reflowComplete('\u001b[?25h old\u001b[3J rows\u001b[?25h'), 'the clear and the completed frame after it are');
   assert(!reflowComplete('\u001b[3J rows\u001b[?25h\u001b[3J next rewrite'), 'a later clear restarts the wait');
+});
+
+test('a custom tmux run root stays inside the requested directory instead of /tmp', () => {
+  const custom = resolveRunRoot('/var/folders/custom-root', 'abc-1');
+  assert.equal(custom, '/var/folders/custom-root/dt-abc-1');
+  const fallback = resolveRunRoot(undefined, 'abc-1');
+  assert.equal(fallback, `${socketRoot()}/dimtui-abc-1`);
 });
