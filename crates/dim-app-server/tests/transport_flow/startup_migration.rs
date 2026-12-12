@@ -807,6 +807,10 @@ async fn the_daemon_exits_within_a_bounded_time_when_startup_times_out() {
         stderr.contains("cancellation budget"),
         "a parked migration thread must trigger the bounded cancellation join error: {stderr}"
     );
+    assert!(
+        !stderr.contains("the next startup recovers through the cutover journal"),
+        "a migration timed out before cutover must not claim cutover journal recovery: {stderr}"
+    );
     assert_eq!(
         stored_format(&database),
         Some(61),

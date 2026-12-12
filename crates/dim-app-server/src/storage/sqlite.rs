@@ -2879,6 +2879,7 @@ impl SqliteStoragePlugin {
         &self,
         ctx: &Ctx,
         close_budget: Duration,
+        #[cfg(test)] before_admit: Option<BeforeAdmitHook>,
         #[cfg(test)] before_provide: Option<BeforeProvideHook>,
     ) -> rutis::Result {
         let path = self.path.clone();
@@ -2898,9 +2899,15 @@ impl SqliteStoragePlugin {
                 output_root,
                 pg.map(super::PostgresStorage::store_id),
                 offline_migration,
-                || match pg {
-                    Some(pg) => runtime.block_on(pg.admit()),
-                    None => Ok(()),
+                || {
+                    #[cfg(test)]
+                    if let Some(before_admit) = before_admit {
+                        before_admit();
+                    }
+                    match pg {
+                        Some(pg) => runtime.block_on(pg.admit()),
+                        None => Ok(()),
+                    }
                 },
                 migration_fault,
                 super::migrate::MigrationProgress::with_cancel(
@@ -3029,6 +3036,8 @@ impl Plugin for SqliteStoragePlugin {
             OPEN_CANCEL_JOIN_BUDGET,
             #[cfg(test)]
             None,
+            #[cfg(test)]
+            None,
         )
         .await
     }
@@ -3064,6 +3073,9 @@ async fn an_ordinary_v64_open_does_not_arm_a_migration_lease() {
 }
 
 #[cfg(test)]
+type BeforeAdmitHook = Box<dyn FnOnce() + Send>;
+
+#[cfg(test)]
 type BeforeProvideHook = Box<dyn FnOnce(&SqliteStorage) + Send>;
 
 #[cfg(test)]
@@ -3071,6 +3083,26 @@ type AfterApplyHook = Box<dyn FnOnce() + Send>;
 
 #[cfg(test)]
 type CloseBlockerGate = Arc<(Mutex<(bool, bool)>, Condvar)>;
+
+#[cfg(test)]
+fn block_on_gate(gate: &CloseBlockerGate) {
+    let (lock, cv) = gate.as_ref();
+    let mut state = lock.lock().unwrap();
+    state.0 = true;
+    cv.notify_all();
+    while !state.1 {
+        state = cv.wait(state).unwrap();
+    }
+}
+
+#[cfg(test)]
+fn wait_for_gate_entry(gate: &CloseBlockerGate, timeout: Duration) -> bool {
+    let (lock, cv) = gate.as_ref();
+    let (state, _) = cv
+        .wait_timeout_while(lock.lock().unwrap(), timeout, |state| !state.0)
+        .unwrap();
+    state.0
+}
 
 #[cfg(test)]
 struct HoldOnDrop(CloseBlockerGate);
@@ -3085,13 +3117,7 @@ impl HoldOnDrop {
 #[cfg(test)]
 impl Drop for HoldOnDrop {
     fn drop(&mut self) {
-        let (lock, cv) = &*self.0;
-        let mut state = lock.lock().unwrap();
-        state.0 = true;
-        cv.notify_all();
-        while !state.1 {
-            state = cv.wait(state).unwrap();
-        }
+        block_on_gate(&self.0);
     }
 }
 
@@ -3159,6 +3185,7 @@ async fn wait_for_database_unlock(canonical: &Path) {
 struct HookedSqliteStoragePlugin {
     inner: SqliteStoragePlugin,
     close_budget: Duration,
+    before_admit: Mutex<Option<BeforeAdmitHook>>,
     before_provide: Mutex<Option<BeforeProvideHook>>,
     after_apply: Mutex<Option<AfterApplyHook>>,
 }
@@ -3170,10 +3197,11 @@ impl Plugin for HookedSqliteStoragePlugin {
         "SqliteStorage"
     }
     async fn apply(&self, ctx: &Ctx, (): Self::Deps) -> rutis::Result {
+        let before_admit = self.before_admit.lock().unwrap().take();
         let before_provide = self.before_provide.lock().unwrap().take();
         let outcome = self
             .inner
-            .apply_with_close_budget(ctx, self.close_budget, before_provide)
+            .apply_with_close_budget(ctx, self.close_budget, before_admit, before_provide)
             .await;
         if outcome.is_ok()
             && let Some(after_apply) = self.after_apply.lock().unwrap().take()
@@ -3207,6 +3235,12 @@ async fn close_storage_within_budget_times_out_while_keeping_the_lease_locked() 
     assert!(
         failure.to_string().contains("cancellation budget"),
         "bounded close timeout must report the cancellation budget: {failure}"
+    );
+    assert!(
+        !failure
+            .to_string()
+            .contains("the next startup recovers through the cutover journal"),
+        "bounded close timeout after store open must not claim cutover journal recovery: {failure}"
     );
     tokio::task::spawn_blocking({
         let gate = gate.clone();
@@ -3246,6 +3280,7 @@ async fn a_shutdown_before_provide_bounds_the_registered_close_effect() {
     let _plugin = root.plugin(HookedSqliteStoragePlugin {
         inner: SqliteStoragePlugin::new(path),
         close_budget: Duration::from_millis(200),
+        before_admit: Mutex::new(None),
         before_provide: Mutex::new(Some(Box::new(move |db| {
             install_close_blocker(db, blocker_gate);
             let _ = hook_tx.send(shutdown_root.shutdown());
@@ -3284,6 +3319,12 @@ async fn a_shutdown_before_provide_bounds_the_registered_close_effect() {
             .any(|message| message.contains("cancellation budget")),
         "a blocked close after a failed provide must report the cancellation budget: {reported:?}"
     );
+    assert!(
+        !reported.iter().any(
+            |message| message.contains("the next startup recovers through the cutover journal")
+        ),
+        "a blocked close after a failed provide must not claim cutover journal recovery: {reported:?}"
+    );
     tokio::task::spawn_blocking({
         let gate = gate.clone();
         move || wait_for_close_blocker_entry(&gate)
@@ -3313,6 +3354,7 @@ async fn a_published_store_still_uses_unbounded_close_on_normal_shutdown() {
     let plugin = root.plugin(HookedSqliteStoragePlugin {
         inner: SqliteStoragePlugin::new(path),
         close_budget: Duration::from_millis(200),
+        before_admit: Mutex::new(None),
         before_provide: Mutex::new(Some(Box::new(move |db| {
             install_close_blocker(db, blocker_gate);
         }))),
@@ -3371,6 +3413,7 @@ async fn a_shutdown_after_apply_before_activation_bounds_the_registered_close_ef
     let plugin = root.plugin(HookedSqliteStoragePlugin {
         inner: SqliteStoragePlugin::new(path),
         close_budget: Duration::from_millis(200),
+        before_admit: Mutex::new(None),
         before_provide: Mutex::new(Some(Box::new(move |db| {
             install_close_blocker(db, blocker_gate);
         }))),
@@ -3419,6 +3462,12 @@ async fn a_shutdown_after_apply_before_activation_bounds_the_registered_close_ef
             .any(|message| message.contains("cancellation budget")),
         "a blocked close after post-apply pre-activation shutdown must report the cancellation budget: {reported:?}"
     );
+    assert!(
+        !reported.iter().any(
+            |message| message.contains("the next startup recovers through the cutover journal")
+        ),
+        "a blocked close after post-apply pre-activation shutdown must not claim cutover journal recovery: {reported:?}"
+    );
     tokio::task::spawn_blocking({
         let gate = gate.clone();
         move || wait_for_close_blocker_entry(&gate)
@@ -3431,4 +3480,268 @@ async fn a_shutdown_after_apply_before_activation_bounds_the_registered_close_ef
     );
     drop(release);
     wait_for_database_unlock(&canonical).await;
+}
+
+#[cfg(test)]
+fn create_empty_v61_store(path: &Path) {
+    let connection = Connection::open(path).unwrap();
+    functions(&connection).unwrap();
+    let entries = schema_of(LEGACY_V61_FORMAT);
+    for (_, sql) in entries
+        .iter()
+        .filter(|(_, sql)| sql.starts_with("CREATE TABLE "))
+    {
+        connection.execute_batch(sql).unwrap();
+    }
+    for (_, sql) in entries
+        .iter()
+        .filter(|(_, sql)| !sql.starts_with("CREATE TABLE "))
+    {
+        connection.execute_batch(sql).unwrap();
+    }
+    connection
+        .execute(
+            "INSERT INTO agent_store_format VALUES (?1)",
+            [LEGACY_V61_FORMAT],
+        )
+        .unwrap();
+    connection.close().unwrap();
+}
+
+#[cfg(test)]
+async fn run_open_timeout_case(
+    path: PathBuf,
+    canonical: &Path,
+    migration_fault: Option<fn(&str) -> Result<()>>,
+    before_admit: Option<BeforeAdmitHook>,
+    gate: CloseBlockerGate,
+    release: ReleaseOnDrop,
+) -> Vec<String> {
+    let captured_errors = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sink_errors = captured_errors.clone();
+    let root = Ctx::root_with_sink(
+        tokio::runtime::Handle::current(),
+        Arc::new(move |error| {
+            sink_errors.lock().unwrap().push(error.to_string());
+        }),
+    );
+    let mut inner = SqliteStoragePlugin::new(path);
+    inner.migration_fault = migration_fault;
+    let plugin = root.plugin(HookedSqliteStoragePlugin {
+        inner,
+        close_budget: Duration::from_millis(200),
+        before_admit: Mutex::new(before_admit),
+        before_provide: Mutex::new(None),
+        after_apply: Mutex::new(None),
+    });
+
+    let entered = tokio::task::spawn_blocking({
+        let gate = gate.clone();
+        move || wait_for_gate_entry(&gate, Duration::from_secs(5))
+    })
+    .await
+    .unwrap();
+    if !entered {
+        drop(release);
+        let _ = root.shutdown().await;
+        let reported = captured_errors.lock().unwrap().clone();
+        panic!("the store open thread never reached the stall point: {reported:?}");
+    }
+
+    let started = Instant::now();
+    let shutdown_result = match tokio::time::timeout(Duration::from_secs(2), root.shutdown()).await
+    {
+        Ok(result) => result,
+        Err(_) => {
+            drop(release);
+            let _ = root.shutdown().await;
+            panic!("root shutdown during a blocked open must stay within the cancellation budget");
+        }
+    };
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "root shutdown must finish near the cancellation budget: {:?}",
+        started.elapsed()
+    );
+    let mut reported = captured_errors.lock().unwrap().clone();
+    if let Err(error) = shutdown_result {
+        reported.push(error.to_string());
+    }
+    if let Ok(Err(error)) = tokio::time::timeout(Duration::from_secs(2), &plugin).await {
+        reported.push(error.to_string());
+    }
+    assert!(
+        matches!(try_lock_database(canonical).unwrap(), Err(())),
+        "the stalled open thread must keep the database lease locked until it exits"
+    );
+    drop(release);
+    wait_for_database_unlock(canonical).await;
+    reported
+}
+
+#[cfg(test)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_non_migrating_open_timeout_omits_the_cutover_journal_note() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("dimcode.sqlite");
+    let seed = SqliteStorage::open(path.clone()).unwrap();
+    let canonical = seed.path.clone();
+    seed.close().await.unwrap();
+
+    let (gate, release) = close_blocker_gate();
+    let blocker_gate = gate.clone();
+    let reported = run_open_timeout_case(
+        path,
+        &canonical,
+        None,
+        Some(Box::new(move || block_on_gate(&blocker_gate))),
+        gate,
+        release,
+    )
+    .await;
+    assert!(
+        reported.iter().any(|message| {
+            message.contains("the store open kept the database locked")
+                && message.contains("cancellation budget")
+        }),
+        "a blocked non-migrating open must report the cancellation budget: {reported:?}"
+    );
+    assert!(
+        !reported.iter().any(
+            |message| message.contains("the next startup recovers through the cutover journal")
+        ),
+        "a blocked non-migrating open must not claim cutover journal recovery: {reported:?}"
+    );
+}
+
+#[cfg(test)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cutover_open_timeout_reports_journal_recovery_only_while_cutover_is_pending() {
+    static CUTOVER_OPEN_STALL: Mutex<Option<(&'static str, CloseBlockerGate)>> = Mutex::new(None);
+
+    struct ResetCutoverOpenStall;
+    impl Drop for ResetCutoverOpenStall {
+        fn drop(&mut self) {
+            *CUTOVER_OPEN_STALL.lock().unwrap() = None;
+        }
+    }
+
+    fn stall_at_cutover_stage(stage: &str) -> Result<()> {
+        let gate = {
+            let slot = CUTOVER_OPEN_STALL.lock().unwrap();
+            slot.as_ref()
+                .filter(|(target, _)| *target == stage)
+                .map(|(_, gate)| gate.clone())
+        };
+        if let Some(gate) = gate {
+            block_on_gate(&gate);
+        }
+        Ok(())
+    }
+
+    let _reset = ResetCutoverOpenStall;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("dimcode.sqlite");
+    create_empty_v61_store(&path);
+    let canonical = path.canonicalize().unwrap();
+
+    let (gate, release) = close_blocker_gate();
+    *CUTOVER_OPEN_STALL.lock().unwrap() = Some(("after_commit_marker", gate.clone()));
+    let after_commit_reported = run_open_timeout_case(
+        path.clone(),
+        &canonical,
+        Some(stall_at_cutover_stage),
+        None,
+        gate,
+        release,
+    )
+    .await;
+    *CUTOVER_OPEN_STALL.lock().unwrap() = None;
+    let after_commit_timeouts: Vec<&String> = after_commit_reported
+        .iter()
+        .filter(|message| {
+            message.contains("the store open kept the database locked")
+                && message.contains("cancellation budget")
+        })
+        .collect();
+    assert!(
+        !after_commit_timeouts.is_empty(),
+        "a timeout after writing the cutover journal must report the cancellation budget: {after_commit_reported:?}"
+    );
+    assert!(
+        after_commit_timeouts.iter().all(
+            |message| message.contains("the next startup recovers through the cutover journal")
+        ),
+        "a timeout after writing the cutover journal must report cutover journal recovery: {after_commit_reported:?}"
+    );
+    assert!(
+        super::migrate::commit_path(&canonical).is_file(),
+        "the cutover journal must remain on disk for the next startup"
+    );
+
+    let (gate, release) = close_blocker_gate();
+    *CUTOVER_OPEN_STALL.lock().unwrap() = Some(("after_remove_wal", gate.clone()));
+    let recovery_reported = run_open_timeout_case(
+        path.clone(),
+        &canonical,
+        Some(stall_at_cutover_stage),
+        None,
+        gate,
+        release,
+    )
+    .await;
+    *CUTOVER_OPEN_STALL.lock().unwrap() = None;
+    let recovery_timeouts: Vec<&String> = recovery_reported
+        .iter()
+        .filter(|message| {
+            message.contains("the store open kept the database locked")
+                && message.contains("cancellation budget")
+        })
+        .collect();
+    assert!(
+        !recovery_timeouts.is_empty(),
+        "a timeout while recovering a pending cutover journal must report the cancellation budget: {recovery_reported:?}"
+    );
+    assert!(
+        recovery_timeouts.iter().all(
+            |message| message.contains("the next startup recovers through the cutover journal")
+        ),
+        "a timeout while recovering a pending cutover journal must report cutover journal recovery: {recovery_reported:?}"
+    );
+    assert!(
+        super::migrate::commit_path(&canonical).is_file(),
+        "the cutover journal must still remain on disk after an interrupted recovery"
+    );
+
+    let (gate, release) = close_blocker_gate();
+    let blocker_gate = gate.clone();
+    let post_cutover_reported = run_open_timeout_case(
+        path.clone(),
+        &canonical,
+        None,
+        Some(Box::new(move || block_on_gate(&blocker_gate))),
+        gate,
+        release,
+    )
+    .await;
+    assert!(
+        !super::migrate::commit_path(&canonical).exists(),
+        "finishing cutover must remove the cutover journal before opening the upgraded store"
+    );
+    assert!(
+        post_cutover_reported.iter().any(|message| {
+            message.contains("the store open kept the database locked")
+                && message.contains("cancellation budget")
+        }),
+        "a post-cutover open timeout must still report the cancellation budget: {post_cutover_reported:?}"
+    );
+    assert!(
+        !post_cutover_reported.iter().any(
+            |message| message.contains("the next startup recovers through the cutover journal")
+        ),
+        "a timeout after the cutover journal is removed must not claim cutover journal recovery: {post_cutover_reported:?}"
+    );
+
+    let reopened = SqliteStorage::open(path).expect("the migrated store must open cleanly");
+    reopened.close().await.unwrap();
 }
