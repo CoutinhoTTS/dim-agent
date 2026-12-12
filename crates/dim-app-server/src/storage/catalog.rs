@@ -260,8 +260,29 @@ pub(super) fn backfill(connection: &Connection) -> Result<()> {
     Ok(())
 }
 
+#[cfg(any(test, feature = "testing"))]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ThreadLookupReadTrace {
+    pub reads: Vec<(String, String)>,
+    pub body_lookups: Vec<(String, String, i64)>,
+}
+
+const SQLITE_THREAD_DEFAULT_PROBE_SQL: &str = "SELECT \
+    (SELECT sequence FROM timeline_events INDEXED BY timeline_events_by_kind \
+     WHERE session_id = ?1 AND branch_id = 'main' AND kind = 'branch/default' \
+     ORDER BY sequence DESC LIMIT 1), \
+    (SELECT sequence FROM timeline_events INDEXED BY timeline_events_by_kind \
+     WHERE session_id = ?1 AND branch_id = 'main' AND kind = 'session/forked' \
+     ORDER BY sequence DESC LIMIT 1)";
+
+const SQLITE_THREAD_DEFAULT_BODY_SQL: &str = "SELECT CASE WHEN json_valid(body) \
+                  AND json_type(body, '$.record.event.data.branch') = 'text' \
+             THEN json_extract(body, '$.record.event.data.branch') END \
+ FROM timeline_events \
+ WHERE session_id = ?1 AND branch_id = 'main' AND sequence = ?2";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ThreadReferenceTarget {
+pub struct ThreadReferenceTarget {
     pub session_id: String,
     pub cwd: String,
     pub origin: SessionOrigin,
@@ -278,6 +299,9 @@ pub(crate) async fn thread_reference_targets(
     hosts: Vec<String>,
     live_ids: HashSet<String>,
     cancel: CancellationToken,
+    #[cfg(feature = "testing")] trace: Option<
+        std::sync::Arc<std::sync::Mutex<ThreadLookupReadTrace>>,
+    >,
 ) -> Result<HashMap<String, ThreadReferenceTarget>> {
     if session_ids.is_empty() {
         return Ok(HashMap::new());
@@ -300,6 +324,10 @@ pub(crate) async fn thread_reference_targets(
                 version,
                 &hosts,
                 &live_ids,
+                #[cfg(feature = "testing")]
+                trace.as_ref(),
+                #[cfg(all(test, not(feature = "testing")))]
+                None,
             )
         })
         .await
@@ -631,166 +659,189 @@ fn read_thread_reference_targets_sqlite(
     version: u32,
     hosts: &[String],
     live_ids: &HashSet<String>,
+    #[cfg(any(test, feature = "testing"))] trace: Option<
+        &std::sync::Arc<std::sync::Mutex<ThreadLookupReadTrace>>,
+    >,
 ) -> Result<HashMap<String, ThreadReferenceTarget>> {
-    let tx = connection
-        .transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)
-        .map_err(error)?;
-    let encoded_ids = serde_json::to_string(session_ids).map_err(error)?;
-    let encoded_hosts = serde_json::to_string(hosts).map_err(error)?;
-    let sql = format!(
-        "SELECT c.session_id, c.cwd, s.origin, m.revision, m.title, m.title_source, c.preview \
-         FROM session_catalog c \
-         CROSS JOIN agent_sessions s ON s.session_id = c.session_id \
-         CROSS JOIN session_owners o ON o.session_id = c.session_id \
-         LEFT JOIN session_metadata m ON m.session_id = c.session_id \
-         WHERE c.session_id IN (SELECT value FROM json_each(?1)) \
-           AND o.protocol_version <= ?2 \
-           AND o.agent_id IN (SELECT value FROM json_each(?3)) \
-           AND ({DECODABLE})"
-    );
-    let mut targets = HashMap::with_capacity(session_ids.len());
-    {
-        let mut statement = tx.prepare_cached(&sql).map_err(error)?;
-        let mut rows = statement
-            .query(params![&encoded_ids, i64::from(version), &encoded_hosts])
+    #[cfg(any(test, feature = "testing"))]
+    if let Some(trace) = trace {
+        let log = trace.clone();
+        let _ = connection.authorizer(Some(move |ctx: rusqlite::hooks::AuthContext<'_>| {
+            if let rusqlite::hooks::AuthAction::Read {
+                table_name,
+                column_name,
+            } = ctx.action
+            {
+                log.lock()
+                    .unwrap()
+                    .reads
+                    .push((table_name.to_owned(), column_name.to_owned()));
+            }
+            rusqlite::hooks::Authorization::Allow
+        }));
+    }
+    let outcome = (|| -> Result<HashMap<String, ThreadReferenceTarget>> {
+        let tx = connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)
             .map_err(error)?;
-        while let Some(row) = rows.next().map_err(error)? {
-            let id: String = match row.get(0) {
-                Ok(id) => id,
-                Err(reason) => {
-                    tracing::error!(%reason, "Invalid thread reference target row");
-                    continue;
-                }
-            };
-            let parsed = (|| -> Result<ThreadReferenceTarget> {
-                let title = metadata::decode(row, 3)
-                    .map_err(error)?
-                    .title
-                    .map(|title| title.text);
-                Ok(ThreadReferenceTarget {
-                    session_id: id.clone(),
-                    cwd: row.get(1).map_err(error)?,
-                    origin: stored_origin(row, 2)?,
-                    title,
-                    preview: row.get(6).map_err(error)?,
-                    default_branch_id: ROOT_BRANCH_ID.to_owned(),
-                    as_of: 0,
-                })
-            })();
-            match parsed {
-                Ok(target) => {
-                    targets.insert(id, target);
-                }
-                Err(reason) => {
-                    tracing::error!(session_id = %id, %reason, "Invalid thread reference metadata row");
-                }
-            }
-        }
-    }
-
-    let unloaded_ids: Vec<String> = targets
-        .keys()
-        .filter(|id| !live_ids.contains(*id))
-        .cloned()
-        .collect();
-    if !unloaded_ids.is_empty() {
-        let encoded_unloaded = serde_json::to_string(&unloaded_ids).map_err(error)?;
-        let mut branches_by_session: HashMap<String, HashMap<String, u64>> =
-            HashMap::with_capacity(unloaded_ids.len());
+        let encoded_ids = serde_json::to_string(session_ids).map_err(error)?;
+        let encoded_hosts = serde_json::to_string(hosts).map_err(error)?;
+        let sql = format!(
+            "SELECT c.session_id, c.cwd, s.origin, m.revision, m.title, m.title_source, c.preview \
+             FROM session_catalog c \
+             CROSS JOIN agent_sessions s ON s.session_id = c.session_id \
+             CROSS JOIN session_owners o ON o.session_id = c.session_id \
+             LEFT JOIN session_metadata m ON m.session_id = c.session_id \
+             WHERE c.session_id IN (SELECT value FROM json_each(?1)) \
+               AND o.protocol_version <= ?2 \
+               AND o.agent_id IN (SELECT value FROM json_each(?3)) \
+               AND ({DECODABLE})"
+        );
+        let mut targets = HashMap::with_capacity(session_ids.len());
         {
-            let mut stmt = tx
-                .prepare_cached(
-                    "SELECT session_id, branch_id, sequence \
-                     FROM timeline_branches \
-                     WHERE session_id IN (SELECT value FROM json_each(?1))",
-                )
+            let mut statement = tx.prepare_cached(&sql).map_err(error)?;
+            let mut rows = statement
+                .query(params![&encoded_ids, i64::from(version), &encoded_hosts])
                 .map_err(error)?;
-            let mut rows = stmt.query([&encoded_unloaded]).map_err(error)?;
             while let Some(row) = rows.next().map_err(error)? {
-                let session_id: String = row.get(0).map_err(error)?;
-                let branch_id: String = row.get(1).map_err(error)?;
-                let sequence = read_sequence(row, 2).map_err(error)?;
-                branches_by_session
-                    .entry(session_id)
-                    .or_default()
-                    .insert(branch_id, sequence);
-            }
-        }
-
-        let mut multi_ids: Vec<(String, HashMap<String, u64>, u64)> = Vec::new();
-        for id in unloaded_ids {
-            let Some(branches) = branches_by_session.remove(&id) else {
-                targets.remove(&id);
-                continue;
-            };
-            let Some(&main_sequence) = branches.get(ROOT_BRANCH_ID) else {
-                targets.remove(&id);
-                continue;
-            };
-            if branches.len() == 1 {
-                if let Some(target) = targets.get_mut(&id) {
-                    target.default_branch_id = ROOT_BRANCH_ID.to_owned();
-                    target.as_of = main_sequence;
-                }
-            } else {
-                multi_ids.push((id, branches, main_sequence));
-            }
-        }
-
-        if !multi_ids.is_empty() {
-            let mut default_probe = tx
-                .prepare_cached(
-                    "SELECT \
-                        (SELECT sequence FROM timeline_events INDEXED BY timeline_events_by_kind \
-                         WHERE session_id = ?1 AND branch_id = 'main' AND kind = 'branch/default' \
-                         ORDER BY sequence DESC LIMIT 1), \
-                        (SELECT sequence FROM timeline_events INDEXED BY timeline_events_by_kind \
-                         WHERE session_id = ?1 AND branch_id = 'main' AND kind = 'session/forked' \
-                         ORDER BY sequence DESC LIMIT 1)",
-                )
-                .map_err(error)?;
-            for (id, branches, main_sequence) in multi_ids {
-                let (default_seq, forked_seq): (Option<i64>, Option<i64>) = default_probe
-                    .query_row([&id], |row| Ok((row.get(0)?, row.get(1)?)))
-                    .map_err(error)?;
-                let (default_branch_id, as_of) = match default_seq {
-                    Some(seq) if forked_seq.is_none_or(|forked| seq > forked) => {
-                        let mut default_body = tx
-                            .prepare_cached(
-                                "SELECT CASE WHEN json_valid(body) \
-                                                  AND json_type(body, '$.record.event.data.branch') = 'text' \
-                                             THEN json_extract(body, '$.record.event.data.branch') END \
-                                 FROM timeline_events \
-                                 WHERE session_id = ?1 AND branch_id = 'main' AND sequence = ?2",
-                            )
-                            .map_err(error)?;
-                        let branch: Option<String> = default_body
-                            .query_row(params![&id, seq], |row| row.get(0))
-                            .optional()
-                            .map_err(error)?
-                            .flatten();
-                        match branch.and_then(|name| {
-                            branches
-                                .get(&name)
-                                .copied()
-                                .filter(|&head| name == ROOT_BRANCH_ID || head > 0)
-                                .map(|head| (name, head))
-                        }) {
-                            Some(pair) => pair,
-                            None => (ROOT_BRANCH_ID.to_owned(), main_sequence),
-                        }
+                let id: String = match row.get(0) {
+                    Ok(id) => id,
+                    Err(reason) => {
+                        tracing::error!(%reason, "Invalid thread reference target row");
+                        continue;
                     }
-                    _ => (ROOT_BRANCH_ID.to_owned(), main_sequence),
                 };
-                if let Some(target) = targets.get_mut(&id) {
-                    target.default_branch_id = default_branch_id;
-                    target.as_of = as_of;
+                let parsed = (|| -> Result<ThreadReferenceTarget> {
+                    let title = metadata::decode(row, 3)
+                        .map_err(error)?
+                        .title
+                        .map(|title| title.text);
+                    Ok(ThreadReferenceTarget {
+                        session_id: id.clone(),
+                        cwd: row.get(1).map_err(error)?,
+                        origin: stored_origin(row, 2)?,
+                        title,
+                        preview: row.get(6).map_err(error)?,
+                        default_branch_id: ROOT_BRANCH_ID.to_owned(),
+                        as_of: 0,
+                    })
+                })();
+                match parsed {
+                    Ok(target) => {
+                        targets.insert(id, target);
+                    }
+                    Err(reason) => {
+                        tracing::error!(session_id = %id, %reason, "Invalid thread reference metadata row");
+                    }
                 }
             }
         }
-    }
 
-    Ok(targets)
+        let unloaded_ids: Vec<String> = targets
+            .keys()
+            .filter(|id| !live_ids.contains(*id))
+            .cloned()
+            .collect();
+        if !unloaded_ids.is_empty() {
+            let encoded_unloaded = serde_json::to_string(&unloaded_ids).map_err(error)?;
+            let mut branches_by_session: HashMap<String, HashMap<String, u64>> =
+                HashMap::with_capacity(unloaded_ids.len());
+            {
+                let mut stmt = tx
+                    .prepare_cached(
+                        "SELECT session_id, branch_id, sequence \
+                         FROM timeline_branches \
+                         WHERE session_id IN (SELECT value FROM json_each(?1))",
+                    )
+                    .map_err(error)?;
+                let mut rows = stmt.query([&encoded_unloaded]).map_err(error)?;
+                while let Some(row) = rows.next().map_err(error)? {
+                    let session_id: String = row.get(0).map_err(error)?;
+                    let branch_id: String = row.get(1).map_err(error)?;
+                    let sequence = read_sequence(row, 2).map_err(error)?;
+                    branches_by_session
+                        .entry(session_id)
+                        .or_default()
+                        .insert(branch_id, sequence);
+                }
+            }
+
+            let mut multi_ids: Vec<(String, HashMap<String, u64>, u64)> = Vec::new();
+            for id in unloaded_ids {
+                let Some(branches) = branches_by_session.remove(&id) else {
+                    targets.remove(&id);
+                    continue;
+                };
+                let Some(&main_sequence) = branches.get(ROOT_BRANCH_ID) else {
+                    targets.remove(&id);
+                    continue;
+                };
+                if branches.len() == 1 {
+                    if let Some(target) = targets.get_mut(&id) {
+                        target.default_branch_id = ROOT_BRANCH_ID.to_owned();
+                        target.as_of = main_sequence;
+                    }
+                } else {
+                    multi_ids.push((id, branches, main_sequence));
+                }
+            }
+
+            if !multi_ids.is_empty() {
+                let mut default_probe = tx
+                    .prepare_cached(SQLITE_THREAD_DEFAULT_PROBE_SQL)
+                    .map_err(error)?;
+                for (id, branches, main_sequence) in multi_ids {
+                    let (default_seq, forked_seq): (Option<i64>, Option<i64>) = default_probe
+                        .query_row([&id], |row| Ok((row.get(0)?, row.get(1)?)))
+                        .map_err(error)?;
+                    let (default_branch_id, as_of) = match default_seq {
+                        Some(seq) if forked_seq.is_none_or(|forked| seq > forked) => {
+                            #[cfg(any(test, feature = "testing"))]
+                            if let Some(trace) = trace {
+                                trace.lock().unwrap().body_lookups.push((
+                                    id.clone(),
+                                    ROOT_BRANCH_ID.to_owned(),
+                                    seq,
+                                ));
+                            }
+                            let mut default_body = tx
+                                .prepare_cached(SQLITE_THREAD_DEFAULT_BODY_SQL)
+                                .map_err(error)?;
+                            let branch: Option<String> = default_body
+                                .query_row(params![&id, seq], |row| row.get(0))
+                                .optional()
+                                .map_err(error)?
+                                .flatten();
+                            match branch.and_then(|name| {
+                                branches
+                                    .get(&name)
+                                    .copied()
+                                    .filter(|&head| name == ROOT_BRANCH_ID || head > 0)
+                                    .map(|head| (name, head))
+                            }) {
+                                Some(pair) => pair,
+                                None => (ROOT_BRANCH_ID.to_owned(), main_sequence),
+                            }
+                        }
+                        _ => (ROOT_BRANCH_ID.to_owned(), main_sequence),
+                    };
+                    if let Some(target) = targets.get_mut(&id) {
+                        target.default_branch_id = default_branch_id;
+                        target.as_of = as_of;
+                    }
+                }
+            }
+        }
+
+        Ok(targets)
+    })();
+    #[cfg(any(test, feature = "testing"))]
+    if trace.is_some() {
+        let _ = connection.authorizer(
+            None::<fn(rusqlite::hooks::AuthContext<'_>) -> rusqlite::hooks::Authorization>,
+        );
+    }
+    outcome
 }
 
 pub(super) struct ValidatedBranches {
@@ -1774,7 +1825,10 @@ mod tests {
                 for (id, branches) in [
                     ("s-single", vec![("main", 7i64)]),
                     ("s-multi-main", vec![("main", 5), ("side", 12)]),
-                    ("s-multi-switched", vec![("main", 5), ("side", 19)]),
+                    (
+                        "s-multi-switched",
+                        vec![("main", 12), ("side-old", 14), ("side", 19)],
+                    ),
                     ("s-multi-forked", vec![("main", 6), ("side", 19)]),
                 ] {
                     tx.execute(
@@ -1801,9 +1855,31 @@ mod tests {
                         .map_err(error)?;
                     }
                 }
+                for (id, hash_byte) in [("s-single", 1u8), ("s-multi-switched", 2u8)] {
+                    let hash = vec![hash_byte; 32];
+                    tx.execute(
+                        "INSERT INTO timeline_content (session_id, hash, kind, body) VALUES (?1, ?2, 'messages', '{\"text\":\"secret conversation payload\"}')",
+                        params![id, hash],
+                    )
+                    .map_err(error)?;
+                }
                 tx.execute(
                     "INSERT INTO timeline_events (session_id, branch_id, sequence, last_sequence, batch_end, kind, body, uuid_id) \
-                     VALUES ('s-multi-switched', 'main', 3, 3, 3, 'branch/default', '{\"record\":{\"event\":{\"data\":{\"branch\":\"side\"}}}}', 0)",
+                     VALUES ('s-single', 'main', 1, 1, 1, 'input/message', '{\"text\":\"single conversation\"}', 0), \
+                            ('s-single', 'main', 2, 2, 2, 'text', '{\"delta\":\"single reply\"}', 0)",
+                    [],
+                )
+                .map_err(error)?;
+                tx.execute(
+                    "INSERT INTO timeline_events (session_id, branch_id, sequence, last_sequence, batch_end, kind, body, uuid_id) \
+                     VALUES ('s-multi-switched', 'main', 1, 1, 1, 'input/message', '{\"text\":\"first user prompt\"}', 0), \
+                            ('s-multi-switched', 'main', 2, 2, 2, 'text', '{\"delta\":\"first reply\"}', 0), \
+                            ('s-multi-switched', 'main', 3, 3, 3, 'branch/default', '{\"record\":{\"event\":{\"data\":{\"branch\":\"side-old\"}}}}', 0), \
+                            ('s-multi-switched', 'main', 4, 4, 4, 'input/message', '{\"text\":\"mid conversation\"}', 0), \
+                            ('s-multi-switched', 'main', 5, 5, 5, 'compaction/summary', '{\"summary\":\"older summary\"}', 0), \
+                            ('s-multi-switched', 'main', 8, 8, 8, 'branch/default', '{\"record\":{\"event\":{\"data\":{\"branch\":\"side\"}}}}', 0), \
+                            ('s-multi-switched', 'main', 11, 11, 11, 'input/message', '{\"record\":{\"event\":{\"data\":{\"branch\":\"side-old\"}}}}', 0), \
+                            ('s-multi-switched', 'side', 19, 19, 19, 'text', '{\"delta\":\"latest side reply\"}', 0)",
                     [],
                 )
                 .map_err(error)?;
@@ -1822,77 +1898,149 @@ mod tests {
 
         let record_reads = |ids: &[String], live_ids: &HashSet<String>| {
             let mut conn = Connection::open(&db_path).unwrap();
-            let reads = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
-            let log = reads.clone();
-            let _ = conn.authorizer(Some(move |ctx: rusqlite::hooks::AuthContext<'_>| {
-                if let rusqlite::hooks::AuthAction::Read {
-                    table_name,
-                    column_name,
-                } = ctx.action
-                {
-                    log.lock()
-                        .unwrap()
-                        .push((table_name.to_owned(), column_name.to_owned()));
-                }
-                rusqlite::hooks::Authorization::Allow
-            }));
+            let trace = Arc::new(std::sync::Mutex::new(ThreadLookupReadTrace::default()));
             let result = read_thread_reference_targets_sqlite(
                 &mut conn,
                 ids,
                 4,
                 &["default".to_owned()],
                 live_ids,
+                Some(&trace),
             )
             .unwrap();
-            let _ = conn.authorizer(
-                None::<fn(rusqlite::hooks::AuthContext<'_>) -> rusqlite::hooks::Authorization>,
-            );
-            let cols = reads.lock().unwrap().clone();
-            (result, cols)
+            let snapshot = trace.lock().unwrap().clone();
+            (result, snapshot)
         };
 
         let live_set = HashSet::from(["s-multi-switched".to_owned()]);
-        let (live_res, live_cols) = record_reads(&["s-multi-switched".to_owned()], &live_set);
+        let (live_res, live_trace) = record_reads(&["s-multi-switched".to_owned()], &live_set);
         assert!(live_res.contains_key("s-multi-switched"));
         assert!(
-            !live_cols
-                .iter()
-                .any(|(t, _)| t == "timeline_events" || t == "timeline_branches"),
-            "live target must read zero timeline tables: {live_cols:?}"
+            !live_trace.reads.iter().any(|(t, _)| t == "timeline_events"
+                || t == "timeline_branches"
+                || t == "timeline_content"),
+            "live target must read zero timeline tables: {:?}",
+            live_trace.reads
         );
+        assert!(live_trace.body_lookups.is_empty());
 
         let empty = HashSet::new();
-        let (single_res, single_cols) = record_reads(&["s-single".to_owned()], &empty);
+        let (single_res, single_trace) = record_reads(&["s-single".to_owned()], &empty);
         assert_eq!(single_res["s-single"].default_branch_id, "main");
         assert_eq!(single_res["s-single"].as_of, 7);
         assert!(
-            !single_cols.iter().any(|(t, _)| t == "timeline_events"),
-            "unloaded single-branch target must read zero timeline_events: {single_cols:?}"
+            !single_trace
+                .reads
+                .iter()
+                .any(|(t, _)| t == "timeline_events" || t == "timeline_content"),
+            "unloaded single-branch target must read zero timeline_events or timeline_content: {:?}",
+            single_trace.reads
         );
+        assert!(single_trace.body_lookups.is_empty());
 
-        let (multi_main_res, multi_main_cols) = record_reads(&["s-multi-main".to_owned()], &empty);
+        let (multi_main_res, multi_main_trace) = record_reads(&["s-multi-main".to_owned()], &empty);
         assert_eq!(multi_main_res["s-multi-main"].default_branch_id, "main");
         assert_eq!(multi_main_res["s-multi-main"].as_of, 5);
         assert!(
-            !multi_main_cols
+            !multi_main_trace
+                .reads
                 .iter()
-                .any(|(t, c)| t == "timeline_events" && c == "body"),
-            "unloaded multi-branch without branch/default must not read timeline_events.body: {multi_main_cols:?}"
+                .any(|(t, c)| (t == "timeline_events" && c == "body") || t == "timeline_content"),
+            "unloaded multi-branch without branch/default must not read timeline_events.body or timeline_content: {:?}",
+            multi_main_trace.reads
         );
+        assert!(multi_main_trace.body_lookups.is_empty());
 
-        let (switched_res, _) = record_reads(&["s-multi-switched".to_owned()], &empty);
+        let (switched_res, switched_trace) = record_reads(&["s-multi-switched".to_owned()], &empty);
+        let switched_cols = &switched_trace.reads;
         assert_eq!(switched_res["s-multi-switched"].default_branch_id, "side");
         assert_eq!(switched_res["s-multi-switched"].as_of, 19);
+        assert!(
+            !switched_cols.iter().any(|(t, _)| t == "timeline_content"),
+            "unloaded switched multi-branch target must read zero timeline_content: {switched_cols:?}"
+        );
+        assert!(
+            switched_cols
+                .iter()
+                .filter(|(t, _)| t == "timeline_events")
+                .all(|(_, c)| matches!(
+                    c.as_str(),
+                    "session_id" | "branch_id" | "kind" | "sequence" | "body"
+                )),
+            "unloaded switched multi-branch target must only touch covering-index and PK body columns: {switched_cols:?}"
+        );
+        assert_eq!(
+            switched_trace.body_lookups,
+            vec![("s-multi-switched".to_owned(), "main".to_owned(), 8)],
+            "only the latest branch/default row must be point-looked-up"
+        );
 
-        let (forked_res, forked_cols) = record_reads(&["s-multi-forked".to_owned()], &empty);
+        let explain_conn = Connection::open(&db_path).unwrap();
+        let probe_plan: Vec<String> = explain_conn
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN {SQLITE_THREAD_DEFAULT_PROBE_SQL}"
+            ))
+            .unwrap()
+            .query_map(["s-multi-switched"], |row| row.get(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(
+            probe_plan
+                .iter()
+                .filter(|line| line.contains("timeline_events"))
+                .count()
+                == 2
+                && probe_plan
+                    .iter()
+                    .filter(|line| line.contains("timeline_events"))
+                    .all(|line| line.contains("USING COVERING INDEX timeline_events_by_kind")),
+            "default probe must use covering index timeline_events_by_kind for both seeks: {probe_plan:?}"
+        );
+        assert!(
+            !probe_plan.iter().any(
+                |line| (line.contains("SCAN") && line != "SCAN CONSTANT ROW")
+                    || line.contains("TEMP B-TREE")
+                    || line.contains("timeline_content")
+            ),
+            "default probe must not scan tables or sort: {probe_plan:?}"
+        );
+
+        let body_plan: Vec<String> = explain_conn
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN {SQLITE_THREAD_DEFAULT_BODY_SQL}"
+            ))
+            .unwrap()
+            .query_map(params!["s-multi-switched", 8i64], |row| row.get(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(
+            body_plan.iter().any(|line| line.contains(
+                "SEARCH timeline_events USING INDEX sqlite_autoindex_timeline_events_1 (session_id=? AND branch_id=? AND sequence=?)"
+            )),
+            "branch/default body lookup must be a primary-key point search: {body_plan:?}"
+        );
+        assert!(
+            !body_plan.iter().any(|line| line.contains("SCAN")
+                || line.contains("TEMP B-TREE")
+                || line.contains("timeline_content")),
+            "branch/default body lookup must not scan or touch timeline_content: {body_plan:?}"
+        );
+        drop(explain_conn);
+
+        let (forked_res, forked_trace) = record_reads(&["s-multi-forked".to_owned()], &empty);
         assert_eq!(forked_res["s-multi-forked"].default_branch_id, "main");
         assert_eq!(forked_res["s-multi-forked"].as_of, 6);
         assert!(
-            !forked_cols
+            !forked_trace
+                .reads
                 .iter()
-                .any(|(t, c)| t == "timeline_events" && c == "body"),
-            "forked session with older branch/default must not read timeline_events.body: {forked_cols:?}"
+                .any(|(t, c)| (t == "timeline_events" && c == "body") || t == "timeline_content"),
+            "forked session with older branch/default must not read timeline_events.body or timeline_content: {:?}",
+            forked_trace.reads
         );
+        assert!(forked_trace.body_lookups.is_empty());
 
         std::fs::remove_dir_all(directory).unwrap();
     }

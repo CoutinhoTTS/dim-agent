@@ -19,6 +19,8 @@ mod request;
 pub(crate) mod session;
 mod timeline;
 mod writer;
+#[cfg(feature = "testing")]
+pub use catalog::THREAD_TARGET_DEFAULT_SQL;
 pub use timeline::PostgresTimelineStore;
 pub(crate) use timeline::{append_batch, fork_timeline, insert_root, save_snapshot};
 

@@ -15,6 +15,12 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use tokio_postgres::{Row, Transaction, types::ToSql};
 use tokio_util::sync::CancellationToken;
 
+pub const THREAD_TARGET_DEFAULT_SQL: &str = "SELECT DISTINCT ON (session_id) session_id, kind, default_branch \
+     FROM timeline_events \
+     WHERE session_id = ANY($1) AND branch_id = 'main' \
+       AND kind IN ('branch/default', 'session/forked') \
+     ORDER BY session_id, sequence DESC";
+
 pub(crate) async fn create(
     tx: &Transaction<'_>,
     session: &str,
@@ -276,6 +282,50 @@ impl PostgresStorage {
         live_ids: &HashSet<String>,
         cancel: CancellationToken,
     ) -> Result<HashMap<String, ThreadReferenceTarget>> {
+        self.thread_reference_targets_inner(
+            session_ids,
+            version,
+            hosts,
+            live_ids,
+            cancel,
+            #[cfg(feature = "testing")]
+            None,
+        )
+        .await
+    }
+
+    #[cfg(feature = "testing")]
+    pub async fn thread_reference_targets_with_sql_log(
+        &self,
+        session_ids: &[String],
+        version: u32,
+        hosts: &[String],
+        live_ids: &HashSet<String>,
+        cancel: CancellationToken,
+    ) -> Result<(HashMap<String, ThreadReferenceTarget>, Vec<String>)> {
+        let mut sql_log = Vec::new();
+        let targets = self
+            .thread_reference_targets_inner(
+                session_ids,
+                version,
+                hosts,
+                live_ids,
+                cancel,
+                Some(&mut sql_log),
+            )
+            .await?;
+        Ok((targets, sql_log))
+    }
+
+    async fn thread_reference_targets_inner(
+        &self,
+        session_ids: &[String],
+        version: u32,
+        hosts: &[String],
+        live_ids: &HashSet<String>,
+        cancel: CancellationToken,
+        #[cfg(feature = "testing")] mut sql_log: Option<&mut Vec<String>>,
+    ) -> Result<HashMap<String, ThreadReferenceTarget>> {
         if session_ids.is_empty() {
             return Ok(HashMap::new());
         }
@@ -304,6 +354,10 @@ impl PostgresStorage {
                  WHERE c.session_id=ANY($1) AND {DECODABLE} \
                    AND o.protocol_version<=$2 AND o.agent_id=ANY($3)"
             );
+            #[cfg(feature = "testing")]
+            if let Some(log) = sql_log.as_deref_mut() {
+                log.push(sql.clone());
+            }
             let rows = tx
                 .query(&sql, &[&session_ids, &(version as i32), &hosts])
                 .await
@@ -343,13 +397,15 @@ impl PostgresStorage {
                 .cloned()
                 .collect();
             if !unloaded_ids.is_empty() {
+                let branches_sql = "SELECT session_id, branch_id, sequence \
+                     FROM timeline_branches \
+                     WHERE session_id=ANY($1)";
+                #[cfg(feature = "testing")]
+                if let Some(log) = sql_log.as_deref_mut() {
+                    log.push(branches_sql.to_owned());
+                }
                 let branch_rows = tx
-                    .query(
-                        "SELECT session_id, branch_id, sequence \
-                         FROM timeline_branches \
-                         WHERE session_id=ANY($1)",
-                        &[&unloaded_ids],
-                    )
+                    .query(branches_sql, &[&unloaded_ids])
                     .await
                     .map_err(db_error)?;
                 let mut branches_by_session: HashMap<String, HashMap<String, u64>> =
@@ -366,30 +422,28 @@ impl PostgresStorage {
 
                 let mut multi_ids = Vec::new();
                 for id in &unloaded_ids {
-                    if branches_by_session
-                        .get(id)
-                        .is_some_and(|branches| branches.len() > 1)
-                    {
+                    if branches_by_session.get(id).is_some_and(|branches| {
+                        branches.len() > 1 && branches.contains_key(ROOT_BRANCH_ID)
+                    }) {
                         multi_ids.push(id.clone());
                     }
                 }
                 let mut default_by_session: HashMap<String, String> = HashMap::new();
                 if !multi_ids.is_empty() {
+                    #[cfg(feature = "testing")]
+                    if let Some(log) = sql_log.as_deref_mut() {
+                        log.push(THREAD_TARGET_DEFAULT_SQL.to_owned());
+                    }
                     let default_rows = tx
-                        .query(
-                            "SELECT DISTINCT ON (session_id) session_id, default_branch \
-                             FROM timeline_events \
-                             WHERE session_id=ANY($1) AND branch_id='main' \
-                               AND default_branch IS NOT NULL \
-                             ORDER BY session_id, sequence DESC",
-                            &[&multi_ids],
-                        )
+                        .query(THREAD_TARGET_DEFAULT_SQL, &[&multi_ids])
                         .await
                         .map_err(db_error)?;
                     for row in default_rows {
                         let session_id: String = row.try_get(0).map_err(db_error)?;
-                        if let Some(branch) =
-                            row.try_get::<_, Option<String>>(1).map_err(db_error)?
+                        let kind: String = row.try_get(1).map_err(db_error)?;
+                        if kind == "branch/default"
+                            && let Some(branch) =
+                                row.try_get::<_, Option<String>>(2).map_err(db_error)?
                         {
                             default_by_session.insert(session_id, branch);
                         }

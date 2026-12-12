@@ -7,12 +7,13 @@ use dim_agent_runtime::{
 };
 use dim_agent_types::{
     AgentEvent, ApprovalCallData, ApprovalDecision, ApprovalRequestData, ApprovalRespondData,
-    BranchSource, DeltaData, EventKind, ExtensionEvent, FinishReason, InputConsumedData,
-    InputMessageData, InputMode, ModelOutputEndData, ModelOutputOutcome, ModelStartData,
-    RecoverySnapshot,
+    BranchDefaultData, BranchSource, DeltaData, EventKind, ExtensionEvent, FinishReason,
+    InputConsumedData, InputMessageData, InputMode, ModelOutputEndData, ModelOutputOutcome,
+    ModelStartData, RecoverySnapshot, SessionForkedData,
 };
 use dim_app_server::storage::{
     PostgresStorage, PostgresTimelineStore, SqliteStorage, SqliteTimelineStore,
+    THREAD_TARGET_DEFAULT_SQL,
 };
 use serde_json::{Value, json};
 use std::{num::NonZeroU64, path::PathBuf, sync::Arc};
@@ -1987,7 +1988,7 @@ async fn postgres_upgrades_format_4_to_5_as_pure_marker_and_persists_input_refer
         .get(0);
     assert_eq!(after, 5);
 
-    let pg = PostgresTimelineStore::new(upgraded);
+    let pg = PostgresTimelineStore::new(upgraded.clone());
     pg.create_session("s1", &SessionConfig::default())
         .await
         .unwrap();
@@ -2043,6 +2044,312 @@ async fn postgres_upgrades_format_4_to_5_as_pure_marker_and_persists_input_refer
     };
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].event.kind, EventKind::InputMessage(with_ref));
+
+    observer
+        .execute(
+            &format!(
+                "INSERT INTO {schema}.agents (agent_id, profile, is_default) \
+                 VALUES ('default', '{{}}', TRUE)"
+            ),
+            &[],
+        )
+        .await
+        .unwrap();
+    for id in ["pg-single", "pg-multi", "pg-forked"] {
+        pg.create_session(id, &SessionConfig::default())
+            .await
+            .unwrap();
+        observer
+            .execute(
+                &format!(
+                    "UPDATE {schema}.agent_sessions SET origin = 'client' WHERE session_id = $1"
+                ),
+                &[&id],
+            )
+            .await
+            .unwrap();
+        observer
+            .execute(
+                &format!(
+                    "INSERT INTO {schema}.session_owners (session_id, agent_id, protocol_version) \
+                     VALUES ($1, 'default', 4)"
+                ),
+                &[&id],
+            )
+            .await
+            .unwrap();
+    }
+    publish(
+        pg.as_ref(),
+        &TimelineKey {
+            session_id: "pg-single".into(),
+            branch_id: "main".into(),
+        },
+        &[
+            StoredEvent {
+                event: Arc::new(AgentEvent {
+                    id: "pg-single-in-1".into(),
+                    sequence: 1,
+                    create_at: 1001,
+                    tags: None,
+                    parent_call_id: None,
+                    kind: EventKind::InputMessage(InputMessageData::text(
+                        "single prompt",
+                        Some(InputMode::Queue),
+                    )),
+                }),
+                batch_end: 2,
+                trace: None,
+            },
+            event(2, 2, "pg-single-txt-2".into(), "single body"),
+        ],
+    )
+    .await
+    .unwrap();
+
+    for (session_id, branch_id) in [
+        ("pg-multi", "side-old"),
+        ("pg-multi", "side"),
+        ("pg-forked", "side"),
+    ] {
+        observer
+            .execute(
+                &format!(
+                    "INSERT INTO {schema}.timeline_branches \
+                     (session_id, branch_id, parent, branch_point, create_anchor, sequence) \
+                     VALUES ($1, $2, 'main', 1, 1, 0)"
+                ),
+                &[&session_id, &branch_id],
+            )
+            .await
+            .unwrap();
+    }
+    publish(
+        pg.as_ref(),
+        &TimelineKey {
+            session_id: "pg-multi".into(),
+            branch_id: "main".into(),
+        },
+        &[
+            StoredEvent {
+                event: Arc::new(AgentEvent {
+                    id: "pg-multi-in-1".into(),
+                    sequence: 1,
+                    create_at: 1001,
+                    tags: None,
+                    parent_call_id: None,
+                    kind: EventKind::InputMessage(InputMessageData::text(
+                        "multi root prompt",
+                        Some(InputMode::Queue),
+                    )),
+                }),
+                batch_end: 5,
+                trace: None,
+            },
+            StoredEvent {
+                event: Arc::new(AgentEvent {
+                    id: "pg-multi-def-2".into(),
+                    sequence: 2,
+                    create_at: 1002,
+                    tags: None,
+                    parent_call_id: None,
+                    kind: EventKind::BranchDefault(BranchDefaultData {
+                        branch: "side-old".into(),
+                        from: Some("main".into()),
+                        source: BranchSource::User {
+                            operation_id: "op-default".into(),
+                        },
+                    }),
+                }),
+                batch_end: 5,
+                trace: None,
+            },
+            event(3, 5, "pg-multi-txt-3".into(), "mid conversation"),
+            StoredEvent {
+                event: Arc::new(AgentEvent {
+                    id: "pg-multi-def-4".into(),
+                    sequence: 4,
+                    create_at: 1004,
+                    tags: None,
+                    parent_call_id: None,
+                    kind: EventKind::BranchDefault(BranchDefaultData {
+                        branch: "side".into(),
+                        from: Some("side-old".into()),
+                        source: BranchSource::User {
+                            operation_id: "op-default".into(),
+                        },
+                    }),
+                }),
+                batch_end: 5,
+                trace: None,
+            },
+            event(5, 5, "pg-multi-txt-5".into(), "post switch conversation"),
+        ],
+    )
+    .await
+    .unwrap();
+    publish(
+        pg.as_ref(),
+        &TimelineKey {
+            session_id: "pg-multi".into(),
+            branch_id: "side".into(),
+        },
+        &[event(1, 1, "pg-multi-side-1".into(), "side secret body")],
+    )
+    .await
+    .unwrap();
+
+    publish(
+        pg.as_ref(),
+        &TimelineKey {
+            session_id: "pg-forked".into(),
+            branch_id: "main".into(),
+        },
+        &[
+            StoredEvent {
+                event: Arc::new(AgentEvent {
+                    id: "pg-forked-def-1".into(),
+                    sequence: 1,
+                    create_at: 1001,
+                    tags: None,
+                    parent_call_id: None,
+                    kind: EventKind::BranchDefault(BranchDefaultData {
+                        branch: "side".into(),
+                        from: Some("main".into()),
+                        source: BranchSource::User {
+                            operation_id: "op-default".into(),
+                        },
+                    }),
+                }),
+                batch_end: 2,
+                trace: None,
+            },
+            StoredEvent {
+                event: Arc::new(AgentEvent {
+                    id: "pg-forked-2".into(),
+                    sequence: 2,
+                    create_at: 1002,
+                    tags: None,
+                    parent_call_id: None,
+                    kind: EventKind::SessionForked(SessionForkedData {}),
+                }),
+                batch_end: 2,
+                trace: None,
+            },
+        ],
+    )
+    .await
+    .unwrap();
+    publish(
+        pg.as_ref(),
+        &TimelineKey {
+            session_id: "pg-forked".into(),
+            branch_id: "side".into(),
+        },
+        &[event(1, 1, "pg-forked-side-1".into(), "side body")],
+    )
+    .await
+    .unwrap();
+
+    let hosts = vec!["default".to_owned()];
+    let empty_live = std::collections::HashSet::new();
+    let (single_targets, single_sql) = upgraded
+        .thread_reference_targets_with_sql_log(
+            &["pg-single".to_owned()],
+            4,
+            &hosts,
+            &empty_live,
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(single_targets["pg-single"].default_branch_id, "main");
+    assert_eq!(single_targets["pg-single"].as_of, 2);
+    assert!(
+        !single_sql
+            .iter()
+            .any(|sql| sql.contains("timeline_events") || sql.contains("timeline_payloads")),
+        "unloaded single-branch PG lookup must read zero timeline_events or timeline_payloads: {single_sql:?}"
+    );
+
+    let (multi_targets, multi_sql) = upgraded
+        .thread_reference_targets_with_sql_log(
+            &["pg-multi".to_owned(), "pg-forked".to_owned()],
+            4,
+            &hosts,
+            &empty_live,
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(multi_targets["pg-multi"].default_branch_id, "side");
+    assert_eq!(multi_targets["pg-multi"].as_of, 1);
+    assert_eq!(multi_targets["pg-forked"].default_branch_id, "main");
+    assert_eq!(multi_targets["pg-forked"].as_of, 2);
+    assert!(
+        !multi_sql.iter().any(|sql| sql.contains("timeline_payloads")
+            || sql.contains("timeline_inputs")
+            || sql.contains("timeline_outputs")
+            || sql.contains("timeline_tool_results")
+            || sql.contains("timeline_facts")
+            || sql.contains("body")),
+        "unloaded multi-branch PG lookup must never touch timeline_payloads or conversation bodies: {multi_sql:?}"
+    );
+
+    observer
+        .batch_execute(&format!(
+            "SET search_path TO {schema}; BEGIN READ ONLY; SET LOCAL enable_seqscan = off;"
+        ))
+        .await
+        .unwrap();
+    let explain_rows = observer
+        .query(
+            &format!("EXPLAIN (COSTS OFF) {THREAD_TARGET_DEFAULT_SQL}"),
+            &[&vec!["pg-multi".to_owned()]],
+        )
+        .await
+        .unwrap();
+    observer.batch_execute("COMMIT;").await.unwrap();
+    let plan: Vec<String> = explain_rows.into_iter().map(|row| row.get(0)).collect();
+    assert!(
+        plan.iter()
+            .any(|line| line.contains("timeline_event_kinds")),
+        "PG multi-branch default lookup must use timeline_event_kinds index: {plan:?}"
+    );
+    assert!(
+        !plan.iter().any(|line| line.contains("timeline_payloads")
+            || line.contains("timeline_inputs")
+            || line.contains("timeline_outputs")
+            || line.contains("timeline_tool_results")
+            || line.contains("timeline_facts")),
+        "PG multi-branch default lookup plan must not touch timeline_payloads: {plan:?}"
+    );
+
+    observer
+        .execute(&format!("DELETE FROM {schema}.timeline_payloads"), &[])
+        .await
+        .unwrap();
+    let (after_wipe, _) = upgraded
+        .thread_reference_targets_with_sql_log(
+            &[
+                "pg-single".to_owned(),
+                "pg-multi".to_owned(),
+                "pg-forked".to_owned(),
+            ],
+            4,
+            &hosts,
+            &empty_live,
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(after_wipe["pg-single"].default_branch_id, "main");
+    assert_eq!(after_wipe["pg-single"].as_of, 2);
+    assert_eq!(after_wipe["pg-multi"].default_branch_id, "side");
+    assert_eq!(after_wipe["pg-multi"].as_of, 1);
+    assert_eq!(after_wipe["pg-forked"].default_branch_id, "main");
+    assert_eq!(after_wipe["pg-forked"].as_of, 2);
+
     pg.shutdown().await.unwrap();
 
     observer

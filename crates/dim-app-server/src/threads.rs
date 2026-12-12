@@ -59,6 +59,9 @@ pub(crate) struct Threads {
     lookup_hold: std::sync::Mutex<Option<Arc<crate::ThreadTestHold>>>,
     #[cfg(feature = "testing")]
     read_hold: std::sync::Mutex<Option<Arc<crate::ThreadTestHold>>>,
+    #[cfg(feature = "testing")]
+    lookup_read_trace:
+        std::sync::Mutex<Option<Arc<std::sync::Mutex<crate::storage::ThreadLookupReadTrace>>>>,
 }
 
 #[cfg(feature = "testing")]
@@ -75,12 +78,28 @@ impl Threads {
         hold
     }
 
+    pub(crate) fn record_next_lookup_reads(
+        &self,
+    ) -> Arc<std::sync::Mutex<crate::storage::ThreadLookupReadTrace>> {
+        let trace = Arc::new(std::sync::Mutex::new(
+            crate::storage::ThreadLookupReadTrace::default(),
+        ));
+        *self.lookup_read_trace.lock().unwrap() = Some(trace.clone());
+        trace
+    }
+
     fn take_lookup_hold(&self) -> Option<Arc<crate::ThreadTestHold>> {
         self.lookup_hold.lock().unwrap().take()
     }
 
     fn take_read_hold(&self) -> Option<Arc<crate::ThreadTestHold>> {
         self.read_hold.lock().unwrap().take()
+    }
+
+    fn take_lookup_read_trace(
+        &self,
+    ) -> Option<Arc<std::sync::Mutex<crate::storage::ThreadLookupReadTrace>>> {
+        self.lookup_read_trace.lock().unwrap().take()
     }
 }
 
@@ -121,6 +140,8 @@ impl DynPlugin for ThreadsPlugin {
                 lookup_hold: std::sync::Mutex::new(None),
                 #[cfg(feature = "testing")]
                 read_hold: std::sync::Mutex::new(None),
+                #[cfg(feature = "testing")]
+                lookup_read_trace: std::sync::Mutex::new(None),
             });
             ctx.provide_as::<Threads>(service)?;
             parts.register(ctx, PartScope::Session, SESSION_PART, |mount| {
@@ -334,6 +355,8 @@ impl ThreadsSession {
             hosts,
             live_ids,
             token.clone(),
+            #[cfg(feature = "testing")]
+            self.threads.take_lookup_read_trace(),
         )
         .await
         .map_err(host_error_from_agent)?;

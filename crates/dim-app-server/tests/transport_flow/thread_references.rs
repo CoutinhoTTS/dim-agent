@@ -2673,6 +2673,9 @@ async fn submit_on_live_and_unloaded_multi_branch_targets_skips_full_catalog_and
 
     let caller = create_session(&server, &mut client, &work, json!({})).await;
     assert!(agent.get_session(&target).is_some());
+    let live_trace = server
+        .record_next_thread_lookup_reads()
+        .expect("Threads installed");
     let hold_live = server
         .hold_next_worktree_source()
         .expect("ManagedWorktrees installed");
@@ -2697,6 +2700,17 @@ async fn submit_on_live_and_unloaded_multi_branch_targets_skips_full_catalog_and
     let live_reply = live_submit
         .expect("submit must not invoke full session_catalog or ManagedWorktrees::session_sources");
     assert_ok(&live_reply);
+    {
+        let trace = live_trace.lock().unwrap();
+        assert!(
+            !trace.reads.iter().any(|(t, _)| t == "timeline_events"
+                || t == "timeline_branches"
+                || t == "timeline_content"),
+            "live target submit must read zero timeline tables: {:?}",
+            trace.reads
+        );
+        assert!(trace.body_lookups.is_empty());
+    }
     let live_blocks = thread_blocks(&live_reply["result"]["event"]);
     assert_eq!(live_blocks.len(), 1);
     assert!(
@@ -2704,6 +2718,68 @@ async fn submit_on_live_and_unloaded_multi_branch_targets_skips_full_catalog_and
             && live_blocks[0].contains(&format!("as-of=\"{side_head}\"")),
         "expected switched default branch {side_id} with head {side_head}: {}",
         live_blocks[0]
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({"sessionId": caller, "branchId": "main"}),
+            )
+            .await,
+    );
+
+    let single_target = create_session(
+        &server,
+        &mut client,
+        &work,
+        json!({"title": "SingleBranch"}),
+    )
+    .await;
+    submit_idle(&mut client, &single_target, "single branch conversation").await;
+    if let Some(single_session) = agent.get_session(&single_target) {
+        let _ = settled("single target idle-unloaded", single_session.closed()).await;
+    }
+    assert!(
+        agent.get_session(&single_target).is_none(),
+        "single target did not idle-unload"
+    );
+    let single_trace = server
+        .record_next_thread_lookup_reads()
+        .expect("Threads installed");
+    let single_reply = client
+        .rpc(
+            "session.submit",
+            json!({
+                "sessionId": caller,
+                "branchId": "main",
+                "text": "ref unloaded single branch",
+                "references": [{"kind": "session", "sessionId": single_target}]
+            }),
+        )
+        .await;
+    assert_ok(&single_reply);
+    assert!(
+        agent.get_session(&single_target).is_none(),
+        "unloaded single-branch target must stay unloaded without acquire"
+    );
+    {
+        let trace = single_trace.lock().unwrap();
+        assert!(
+            !trace
+                .reads
+                .iter()
+                .any(|(t, _)| t == "timeline_events" || t == "timeline_content"),
+            "unloaded single-branch submit must read zero timeline_events or timeline_content: {:?}",
+            trace.reads
+        );
+        assert!(trace.body_lookups.is_empty());
+    }
+    let single_blocks = thread_blocks(&single_reply["result"]["event"]);
+    assert_eq!(single_blocks.len(), 1);
+    assert!(
+        single_blocks[0].contains("branch=\"main\""),
+        "unloaded single-branch target must use main branch: {}",
+        single_blocks[0]
     );
     assert_ok(
         &client
@@ -2723,6 +2799,9 @@ async fn submit_on_live_and_unloaded_multi_branch_targets_skips_full_catalog_and
         "target session did not idle-unload"
     );
 
+    let unloaded_trace = server
+        .record_next_thread_lookup_reads()
+        .expect("Threads installed");
     let hold_unloaded = server
         .hold_next_worktree_source()
         .expect("ManagedWorktrees installed");
@@ -2767,6 +2846,45 @@ async fn submit_on_live_and_unloaded_multi_branch_targets_skips_full_catalog_and
             |row| row.get::<_, i64>(0),
         )
         .unwrap() as u64;
+    let conversation_rows: i64 = db_conn
+        .query_row(
+            "SELECT COUNT(*) FROM timeline_events \
+             WHERE session_id = ?1 AND kind IN ('input/message', 'text')",
+            rusqlite::params![&target],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(
+        conversation_rows > 0,
+        "fixture multi-branch target must have stored conversation rows"
+    );
+    {
+        let trace = unloaded_trace.lock().unwrap();
+        assert!(
+            !trace.reads.iter().any(|(t, _)| t == "timeline_content"),
+            "unloaded multi-branch submit must read zero timeline_content: {:?}",
+            trace.reads
+        );
+        assert_eq!(
+            trace.body_lookups.len(),
+            1,
+            "unloaded switched multi-branch submit must point-read only one branch/default row: {:?}",
+            trace.body_lookups
+        );
+        let (lookup_session, lookup_branch, lookup_seq) = &trace.body_lookups[0];
+        let looked_up_kind: String = db_conn
+            .query_row(
+                "SELECT kind FROM timeline_events \
+                 WHERE session_id = ?1 AND branch_id = ?2 AND sequence = ?3",
+                rusqlite::params![lookup_session, lookup_branch, lookup_seq],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            looked_up_kind, "branch/default",
+            "unloaded multi-branch submit must not read conversation event bodies"
+        );
+    }
     drop(db_conn);
     assert!(db_side_head >= side_head && db_side_head != db_main_head);
     let unloaded_blocks = thread_blocks(&unloaded_reply["result"]["event"]);

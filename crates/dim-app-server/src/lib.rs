@@ -457,6 +457,14 @@ impl RunningServer {
             .map(|threads| threads.hold_next_read())
     }
     #[cfg(feature = "testing")]
+    pub fn record_next_thread_lookup_reads(
+        &self,
+    ) -> Option<Arc<std::sync::Mutex<storage::ThreadLookupReadTrace>>> {
+        self.root
+            .get::<threads::Threads>()
+            .map(|threads| threads.record_next_lookup_reads())
+    }
+    #[cfg(feature = "testing")]
     pub fn hold_next_follow(&self) -> Option<Arc<FollowHold>> {
         self.root
             .get::<ConnectionHub>()
