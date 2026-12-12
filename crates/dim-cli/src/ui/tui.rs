@@ -31726,9 +31726,7 @@ mod tests {
 
         for fullscreen in [false, true] {
             let (mut app, sent, _home) = isolated_line_app(fullscreen);
-            app.apply(Update::Snapshot(Box::new(running_with_queue(&[(
-                "q1", "queued",
-            )]))));
+            app.apply(Update::Snapshot(Box::new(running_with_queue(&[]))));
 
             type_text(&mut app, "original");
             app.handle(key(KeyCode::Enter, Modifiers::CTRL));
@@ -31741,14 +31739,6 @@ mod tests {
             app.handle(plain(KeyCode::Tab));
             type_text(&mut app, "New title");
             assert!(app.line_title_focused());
-
-            app.apply(Update::Withdrawn(dim_agent_types::UserInput {
-                content: vec![dim_agent_types::ContentBlock::Text {
-                    text: "queued".into(),
-                }],
-            }));
-            assert_eq!(app.composer.text(), "/branch temporary");
-            assert_eq!(app.line_title.text(), "New title");
 
             let before_stop = sent.borrow().len();
             app.apply(Update::Stopped { error: None });
@@ -31768,9 +31758,9 @@ mod tests {
                             text,
                             mode: SubmitMode::Queue,
                             ..
-                        } if text == "queued\noriginal"
+                        } if text == "original"
                     ),
-                    "fullscreen={fullscreen}: stop must submit recalled + original draft, not temporary /branch: {}",
+                    "fullscreen={fullscreen}: stop must submit original draft, not temporary /branch: {}",
                     describe_commands(emitted).join(", ")
                 );
             }
@@ -31797,6 +31787,47 @@ mod tests {
                         && title.as_deref() == Some("New title")
                 ));
             }
+
+            app.apply(Update::Snapshot(Box::new(running_with_queue(&[(
+                "q1", "queued",
+            )]))));
+            type_text(&mut app, "origin queued");
+            app.handle(key(KeyCode::Enter, Modifiers::CTRL));
+            app.handle(key(KeyCode::Char('p'), Modifiers::CTRL));
+            type_text(&mut app, "branch");
+            app.handle(plain(KeyCode::Tab));
+            type_text(&mut app, "queued temp");
+            app.handle(plain(KeyCode::Tab));
+            type_text(&mut app, "Queued title");
+            app.apply(Update::Withdrawn(dim_agent_types::UserInput {
+                content: vec![dim_agent_types::ContentBlock::Text {
+                    text: "queued".into(),
+                }],
+            }));
+            assert_eq!(app.composer.text(), "/branch queued temp");
+            assert_eq!(app.line_title.text(), "Queued title");
+            let before_queued_stop = sent.borrow().len();
+            app.apply(Update::Stopped { error: None });
+            {
+                let after = sent.borrow();
+                let emitted = &after[before_queued_stop..];
+                assert_eq!(emitted.len(), 1);
+                assert!(
+                    matches!(
+                        &emitted[0],
+                        Command::Submit {
+                            text,
+                            mode: SubmitMode::Queue,
+                            ..
+                        } if text == "queued\norigin queued"
+                    ),
+                    "fullscreen={fullscreen}: stop must submit recalled + original draft, not temporary /branch: {}",
+                    describe_commands(emitted).join(", ")
+                );
+            }
+            assert_eq!(app.composer.text(), "/branch queued temp");
+            assert_eq!(app.line_title.text(), "Queued title");
+            app.handle(plain(KeyCode::Esc));
 
             app.apply(Update::Snapshot(Box::new(running_with_queue(&[(
                 "q2",
