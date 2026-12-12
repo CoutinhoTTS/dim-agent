@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import {readdirSync, readFileSync} from 'node:fs';
 import test from 'node:test';
 import {replyFrames} from './tui-tmux/model.mjs';
-import {reflowComplete, resolveRunRoot, socketRoot} from './tui-tmux/harness.mjs';
+import {reflowComplete} from './tui-tmux/harness.mjs';
+import {resolveRunRoot, socketRoot} from './tui-tmux/harness.mjs';
 import {scenarios} from './tui-tmux/scenarios.mjs';
 
 const workflowsDirectory = new URL('../.github/workflows/', import.meta.url);
