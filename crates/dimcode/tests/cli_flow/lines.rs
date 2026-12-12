@@ -3098,22 +3098,30 @@ fn real_server_branch_create_title_wire_roundtrip() {
             )
             .await
             .unwrap();
-        let create_titles: Vec<(String, Option<String>)> = after_create
+        let create_events: Vec<(String, Option<String>, String)> = after_create
             .events
             .into_iter()
             .filter_map(|raw| serde_json::from_value::<Event>(raw).ok())
             .filter_map(|event| match event.content {
-                EventContent::BranchCreate(data) => Some((data.branch, data.title)),
+                EventContent::BranchCreate(data) => Some((data.branch, data.title, data.prompt)),
                 _ => None,
             })
             .collect();
         assert!(
-            create_titles.contains(&(titled_id.clone(), Some("Parser regression".into()))),
-            "branch/create envelope decodes explicit title: {create_titles:?}"
+            create_events.contains(&(
+                titled_id.clone(),
+                Some("Parser regression".into()),
+                "Compare the two parser versions.\nReport the first differing token.".into(),
+            )),
+            "branch/create envelope decodes explicit title: {create_events:?}"
         );
         assert!(
-            create_titles.contains(&(untitled_id, Some("Verify the existing fixtures".into()))),
-            "branch/create envelope decodes derived title: {create_titles:?}"
+            create_events.contains(&(
+                untitled_id,
+                None,
+                "Verify the existing fixtures\nwith details".into(),
+            )),
+            "untitled branch/create envelope omits title while preserving prompt: {create_events:?}"
         );
 
         let child_history: HistoryWindow = client
