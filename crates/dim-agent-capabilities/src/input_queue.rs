@@ -1335,7 +1335,23 @@ impl DynPlugin for InputMethodsPlugin {
                                 };
                                 (original.user, original.web_search, original.references)
                             }
-                            (user, None) => (user, None, p.references),
+                            (user, None) => {
+                                if let Some(user) = &user
+                                    && user.content.iter().enumerate().any(|(index, block)| {
+                                        matches!(
+                                            block,
+                                            ContentBlock::Text { text }
+                                                if markup::runtime_element(index, text)
+                                                    == Some("dim-thread")
+                                        )
+                                    })
+                                {
+                                    return Err(RpcError::invalid(
+                                        "client steer input must not supply runtime <dim-thread> blocks",
+                                    ));
+                                }
+                                (user, None, p.references)
+                            }
                         };
                         if let Some(user) = &user {
                             SessionFiles::validate_uploads(

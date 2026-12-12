@@ -496,9 +496,13 @@ pub(crate) struct DirectConnection {
 }
 impl DirectConnection {
     fn new(connection: &Arc<Connection>, unloading: &CancellationToken) -> Arc<Self> {
+        let mut features = connection.features.get().cloned().unwrap_or_default();
+        if connection.version.get().copied().unwrap_or(0) < 3 {
+            features.retain(|feature| feature != dim_agent_types::THREAD_REF_FEATURE);
+        }
         Arc::new(Self {
             id: connection.id.clone(),
-            features: connection.features.get().cloned().unwrap_or_default(),
+            features,
             connection: Arc::downgrade(connection),
             closed: connection.closed.clone(),
             unloading: unloading.clone(),
@@ -885,6 +889,8 @@ impl Connection {
                                                 features.push("session.fork.expectedConfig");
                                                 features.push("session.history.latestTurn");
                                                 if params.protocol_version >= 3 {
+                                                    features
+                                                        .push(dim_agent_types::THREAD_REF_FEATURE);
                                                     features.push("session.history.display.tail");
                                                     features
                                                         .push("session.history.display.transcript");
@@ -1358,6 +1364,9 @@ impl Connection {
     }
     pub(crate) fn web_search_input(&self) -> bool {
         self.offers(dim_agent_types::WEB_SEARCH_FEATURE)
+    }
+    pub(crate) fn thread_ref_input(&self) -> bool {
+        self.protocol_version() >= 3 && self.offers(dim_agent_types::THREAD_REF_FEATURE)
     }
     fn unnamed_branch(&self, session: &Session) -> Result<String, AgentError> {
         if self.projection_carries_the_root_alone() {

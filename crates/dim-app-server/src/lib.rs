@@ -49,6 +49,7 @@ pub mod settings_methods;
 mod skills_management;
 pub mod storage;
 mod storage_methods;
+mod threads;
 mod transport;
 mod tree_protocol;
 pub mod ui_extensions;
@@ -971,6 +972,12 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
                 Ok(Box::new(plugin))
             },
         )?);
+        if config.session_execution {
+            builder.require_part(threads::SESSION_PART);
+            rows.push(register_part(&mut builtins, builder.catalog(), |names| {
+                Ok(Box::new(threads::ThreadsPlugin::new(names)?))
+            })?);
+        }
     }
     if let Some(home) = config
         .product_home

@@ -92,6 +92,7 @@ pub struct ProductEvent {
     identities: Option<Arc<ToolIdentities>>,
     mcp_identity: bool,
     web_search: bool,
+    thread_ref: bool,
 }
 const PRODUCT_EVENT_KINDS: &[&str] = &[
     "input/message",
@@ -144,7 +145,12 @@ impl ProductEvent {
         Self::with_identities(event, version, None, false, false)
     }
 
-    pub fn input_message(event: Arc<AgentEvent>, version: u32, web_search: bool) -> Self {
+    pub fn input_message(
+        event: Arc<AgentEvent>,
+        version: u32,
+        web_search: bool,
+        thread_ref: bool,
+    ) -> Self {
         Self {
             event,
             title: None,
@@ -152,7 +158,13 @@ impl ProductEvent {
             identities: None,
             mcp_identity: false,
             web_search,
+            thread_ref,
         }
+    }
+
+    pub fn with_thread_ref(mut self, thread_ref: bool) -> Self {
+        self.thread_ref = thread_ref;
+        self
     }
 
     pub fn with_identities(
@@ -193,6 +205,7 @@ impl ProductEvent {
             identities,
             mcp_identity,
             web_search,
+            thread_ref: false,
         })
     }
 
@@ -301,17 +314,36 @@ impl Serialize for ProductEvent {
                 },
                 serializer,
             ),
-            EventKind::InputMessage(_) if self.version >= 3 && self.web_search => {
-                self.event.serialize(serializer)
-            }
             EventKind::InputMessage(_) => {
+                let keep_web_search = self.version >= 3 && self.web_search;
+                let keep_thread_ref = self.version >= 3 && self.thread_ref;
+                if keep_web_search && keep_thread_ref {
+                    return self.event.serialize(serializer);
+                }
                 let mut value =
                     serde_json::to_value(&self.event).map_err(serde::ser::Error::custom)?;
                 if let Some(data) = value
                     .get_mut("data")
                     .and_then(serde_json::Value::as_object_mut)
                 {
-                    data.remove("web_search");
+                    if !keep_web_search {
+                        data.remove("web_search");
+                    }
+                    if !keep_thread_ref {
+                        data.remove("references");
+                    }
+                }
+                value.serialize(serializer)
+            }
+            EventKind::InputWithdraw(_) if !(self.version >= 3 && self.thread_ref) => {
+                let mut value =
+                    serde_json::to_value(&self.event).map_err(serde::ser::Error::custom)?;
+                if let Some(steer) = value
+                    .get_mut("data")
+                    .and_then(|data| data.get_mut("steer"))
+                    .and_then(serde_json::Value::as_object_mut)
+                {
+                    steer.remove("references");
                 }
                 value.serialize(serializer)
             }
@@ -1075,6 +1107,73 @@ mod tests {
         }));
         assert!(ProductEvent::new(source.clone(), 2).is_none());
         assert!(ProductEvent::new(source, 3).is_some());
+    }
+
+    #[test]
+    fn thread_references_project_only_to_declaring_v3_and_v4_connections() {
+        let reference = dim_agent_types::InputReference::Session {
+            session_id: "target".into(),
+        };
+        let input_event = event(EventKind::InputMessage(dim_agent_types::InputMessageData {
+            references: vec![reference.clone()],
+            ..dim_agent_types::InputMessageData::text("q", None)
+        }));
+        let view = |ev: &Arc<AgentEvent>, version, thread_ref| {
+            serde_json::to_value(
+                ProductEvent::with_identities(ev.clone(), version, None, false, false)
+                    .unwrap()
+                    .with_thread_ref(thread_ref),
+            )
+            .unwrap()
+        };
+        for version in [3u32, 4] {
+            assert_eq!(
+                view(&input_event, version, true)["data"]["references"],
+                serde_json::json!([{"kind": "session", "sessionId": "target"}])
+            );
+            assert!(
+                view(&input_event, version, false)["data"]
+                    .as_object()
+                    .unwrap()
+                    .get("references")
+                    .is_none()
+            );
+        }
+        assert!(
+            view(&input_event, 2, true)["data"]
+                .as_object()
+                .unwrap()
+                .get("references")
+                .is_none()
+        );
+
+        let withdraw_event = event(EventKind::InputWithdraw(
+            dim_agent_types::InputWithdrawData {
+                input_id: "i1".into(),
+                reason: None,
+                steer: Some(dim_agent_types::InputMessageData {
+                    references: vec![reference],
+                    ..dim_agent_types::InputMessageData::text("steer", None)
+                }),
+            },
+        ));
+        for version in [3u32, 4] {
+            assert_eq!(
+                view(&withdraw_event, version, true)["data"]["steer"]["references"],
+                serde_json::json!([{"kind": "session", "sessionId": "target"}])
+            );
+            assert!(
+                view(&withdraw_event, version, false)["data"]["steer"]
+                    .as_object()
+                    .unwrap()
+                    .get("references")
+                    .is_none()
+            );
+        }
+        assert!(
+            ProductEvent::with_identities(withdraw_event, 2, None, false, false).is_none(),
+            "v2 does not project input/withdraw"
+        );
     }
 
     #[test]

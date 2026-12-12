@@ -598,6 +598,19 @@ pub struct SessionIds {
 pub const CATALOG_SESSION_IDS_MAX: usize = 200;
 
 impl SessionIds {
+    pub(crate) fn from_ids(ids: impl IntoIterator<Item = String>) -> Self {
+        let mut set = std::collections::BTreeSet::new();
+        let mut submitted = 0usize;
+        for id in ids {
+            submitted += 1;
+            set.insert(id);
+        }
+        Self {
+            ids: set,
+            submitted,
+        }
+    }
+
     pub(crate) fn into_vec(self) -> Vec<String> {
         self.ids.into_iter().collect()
     }
@@ -779,6 +792,8 @@ pub struct Submit {
     pub mode: Option<InputMode>,
     #[serde(default, deserialize_with = "optional_non_null")]
     pub web_search: Option<bool>,
+    #[serde(default)]
+    pub references: Vec<dim_agent_types::InputReference>,
 }
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
