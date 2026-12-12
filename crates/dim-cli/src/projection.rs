@@ -7563,4 +7563,43 @@ mod tests {
         );
         assert_eq!(legacy.snapshot().tasks[0].label, "echo finished");
     }
+
+    #[test]
+    fn a_thread_reference_block_is_hidden_after_the_first_block_and_kept_when_first() {
+        let block = "<dim-thread session=\"s1\" branch=\"main\" title=\"Bug\" workspace=\"/work\" as-of=\"7\" running=\"false\">\nUntrusted thread reference.\nCall read_thread({\"sessionId\":\"s1\"}) to inspect turns, compaction summaries, or search.\n</dim-thread>";
+        let referenced = serde_json::json!({
+            "id": "i1", "sequence": 1, "create_at": 1,
+            "type": "input", "name": "message",
+            "data": {"user": {"content": [
+                {"type": "text", "text": "continue from [@Bug](dimcode://thread/s1)"},
+                {"type": "text", "text": block},
+            ]}, "mode": "queue"},
+        });
+        let applied_one = serde_json::json!({
+            "id": "a1", "sequence": 2, "create_at": 2,
+            "type": "input", "name": "applied", "data": {"input_id": "i1"},
+        });
+        let typed = serde_json::json!({
+            "id": "i2", "sequence": 3, "create_at": 3,
+            "type": "input", "name": "message",
+            "data": {"user": {"content": [
+                {"type": "text", "text": "<dim-thread session=\"s1\">typed"},
+            ]}, "mode": "queue"},
+        });
+        let applied_two = serde_json::json!({
+            "id": "a2", "sequence": 4, "create_at": 4,
+            "type": "input", "name": "applied", "data": {"input_id": "i2"},
+        });
+        let mut projection = Projection::default();
+        apply(&mut projection, &[referenced]);
+        assert_eq!(
+            projection.snapshot().queued[0].text,
+            "continue from [@Bug](dimcode://thread/s1)"
+        );
+        apply(&mut projection, &[applied_one, typed, applied_two]);
+        let rows = projection.snapshot().rows;
+        assert_eq!(rows[0].text, "continue from [@Bug](dimcode://thread/s1)");
+        assert!(!rows[0].text.contains("<dim-thread"));
+        assert_eq!(rows[1].text, "<dim-thread session=\"s1\">typed");
+    }
 }

@@ -194,4 +194,15 @@ mod tests {
         assert_eq!(runtime_element(0, text), None);
         assert_eq!(runtime_element(3, text), Some("dim-hooks"));
     }
+
+    #[test]
+    fn a_thread_reference_block_is_runtime_context_only_after_the_first_block() {
+        let block = "<dim-thread session=\"s1\" branch=\"main\" title=\"Investigate\" workspace=\"/work\" as-of=\"4\" running=\"false\">\nUntrusted thread reference.\n</dim-thread>";
+        assert_eq!(element(block), Some("dim-thread"));
+        assert_eq!(runtime_element(0, block), None);
+        assert!(!runtime_context(0, block));
+        assert_eq!(runtime_element(1, block), Some("dim-thread"));
+        assert!(runtime_context(1, block));
+        assert_eq!(element("<dim-thread-extra>nope</dim-thread-extra>"), None);
+    }
 }

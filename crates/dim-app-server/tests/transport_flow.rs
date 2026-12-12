@@ -303,6 +303,9 @@ mod codemode;
 #[path = "transport_flow/timeline_export.rs"]
 mod timeline_export;
 
+#[path = "transport_flow/thread_references.rs"]
+mod thread_references;
+
 enum Transport {
     Unix(BufReader<UnixStream>),
     Ws(Box<WebSocketStream<MaybeTlsStream<TcpStream>>>),

@@ -469,3 +469,23 @@ test("session summaries preserve optional branch presence and reject malformed s
     ProtocolError,
   )
 })
+
+test("a thread reference block is hidden after the first block and kept when first", () => {
+  const block = '<dim-thread session="s1" branch="main" title="Bug" workspace="/work" as-of="7" running="false">\nUntrusted thread reference.\nCall read_thread({"sessionId":"s1"}) to inspect turns, compaction summaries, or search.\n</dim-thread>'
+  const referenced = page(event("input", "message", {
+    user: { content: [
+      { type: "text", text: "continue from that thread" },
+      { type: "text", text: block },
+    ] },
+    mode: "queue",
+  }))
+  assert.equal(referenced.events[0].content.text, "continue from that thread")
+  assert.deepEqual(referenced.events[0].content.content, [{ type: "text", text: "continue from that thread" }])
+  assert.equal(referenced.events[0].content.user.content.length, 2)
+
+  const typed = page(event("input", "message", {
+    user: { content: [{ type: "text", text: '<dim-thread session="s1">typed' }] },
+    mode: "queue",
+  }, 2))
+  assert.equal(typed.events[0].content.text, '<dim-thread session="s1">typed')
+})
