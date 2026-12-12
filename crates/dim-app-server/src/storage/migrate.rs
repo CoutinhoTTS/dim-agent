@@ -83,9 +83,11 @@ impl MigrationCancel {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct MigrationProgress {
     external: Option<ExternalProgress>,
     cancel: MigrationCancel,
+    cutover_pending: Arc<AtomicBool>,
 }
 
 pub(crate) struct LeaseGuard<'a> {
@@ -101,11 +103,20 @@ impl MigrationProgress {
         Self {
             external: progress,
             cancel,
+            cutover_pending: Arc::new(AtomicBool::new(false)),
         }
     }
 
     pub(crate) fn cancel(&self) -> &MigrationCancel {
         &self.cancel
+    }
+
+    pub(crate) fn is_cutover_pending(&self) -> bool {
+        self.cutover_pending.load(Ordering::SeqCst)
+    }
+
+    fn set_cutover_pending(&self, pending: bool) {
+        self.cutover_pending.store(pending, Ordering::SeqCst);
     }
 
     pub(crate) fn report(&self) {
@@ -337,6 +348,7 @@ fn write_pending_cutover(
         return Err(failure);
     }
     *active_cutover = Some(cutover.clone());
+    progress.set_cutover_pending(true);
     sync_parent_dir(&target, progress)
 }
 
@@ -502,6 +514,7 @@ fn finish_cutover_with_replace_mode(
     {
         return Err(error(failure));
     }
+    progress.set_cutover_pending(false);
     sync_parent_dir(path, progress)?;
     progress.report();
 
@@ -1035,6 +1048,7 @@ fn migrate_store_run(
 
     if let Some(pending) = read_pending_cutover(path)? {
         *active_cutover = Some(pending.clone());
+        progress.set_cutover_pending(true);
         return finish_cutover(path, &pending, fault, progress);
     }
     if !path.is_file() {

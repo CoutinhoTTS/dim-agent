@@ -2811,7 +2811,7 @@ async fn close_storage_within_budget(
         )),
         Err(_) => {
             let message = format!(
-                "the store close kept the database locked past the {budget:?} cancellation budget; the next startup recovers through the cutover journal",
+                "the store close kept the database locked past the {budget:?} cancellation budget",
             );
             tracing::error!(db_path = %db_path.display(), "{message}");
             Err(open_failed(message))
@@ -2889,8 +2889,8 @@ impl SqliteStoragePlugin {
         let startup_progress = self.startup_progress.clone();
         let migration_fault = self.migration_fault;
         let runtime = tokio::runtime::Handle::current();
-        let migration_cancel = super::migrate::MigrationCancel::default();
-        let cancelling = migration_cancel.clone();
+        let migration_progress = super::migrate::MigrationProgress::new(startup_progress);
+        let thread_progress = migration_progress.clone();
         let (opened, mut rx) = tokio::sync::oneshot::channel();
         std::thread::spawn(move || {
             let pg = session_postgres_store.as_deref();
@@ -2910,13 +2910,10 @@ impl SqliteStoragePlugin {
                     }
                 },
                 migration_fault,
-                super::migrate::MigrationProgress::with_cancel(
-                    startup_progress,
-                    migration_cancel.clone(),
-                ),
+                thread_progress.clone(),
             );
             let result = match result {
-                Ok(db) if migration_cancel.is_cancelled() => {
+                Ok(db) if thread_progress.cancel().is_cancelled() => {
                     let _ = db.close_blocking();
                     Err(storage("the store open was cancelled during shutdown"))
                 }
@@ -2938,14 +2935,14 @@ impl SqliteStoragePlugin {
             }
         }
         let mut cancel_guard = CancelOnDrop {
-            cancel: cancelling.clone(),
+            cancel: migration_progress.cancel().clone(),
             armed: true,
         };
         let db = tokio::select! {
             biased;
             () = shutdown_observed(ctx) => {
                 cancel_guard.armed = false;
-                cancelling.cancel();
+                migration_progress.cancel().cancel();
                 let cancel_deadline = tokio::time::Instant::now() + close_budget;
                 match tokio::time::timeout_at(cancel_deadline, &mut rx).await {
                     Ok(Ok(Ok(db))) => {
@@ -2965,8 +2962,13 @@ impl SqliteStoragePlugin {
                         ));
                     }
                     Err(_) => {
+                        let cutover_note = if migration_progress.is_cutover_pending() {
+                            "; the next startup recovers through the cutover journal"
+                        } else {
+                            ""
+                        };
                         let message = format!(
-                            "the store open kept the database locked past the {close_budget:?} cancellation budget; the next startup recovers through the cutover journal",
+                            "the store open kept the database locked past the {close_budget:?} cancellation budget{cutover_note}",
                         );
                         tracing::error!(db_path = %self.path.display(), "{message}");
                         return Err(open_failed(message));
