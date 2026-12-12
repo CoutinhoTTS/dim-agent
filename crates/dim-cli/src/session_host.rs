@@ -2030,12 +2030,15 @@ impl Worker {
                 if let Ok(opened) = &opened {
                     self.report_warnings(&opened.warnings);
                     let purpose = prompt.lines().next().unwrap_or_default().trim().to_owned();
+                    let reply_title = opened
+                        .branch
+                        .title
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .map(str::to_owned);
                     self.projection.directory(&dim_client::wire::BranchEntry {
-                        title: opened
-                            .branch
-                            .title
-                            .clone()
-                            .or_else(|| title.map(str::to_owned)),
+                        title: reply_title.or_else(|| title.map(str::to_owned)),
                         purpose: (!purpose.is_empty()).then_some(purpose),
                         cut_messages: None,
                         end: None,

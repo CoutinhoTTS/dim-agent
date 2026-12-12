@@ -16,6 +16,10 @@ export function socketRoot() {
   return fs.existsSync('/tmp') ? '/tmp' : fs.realpathSync(os.tmpdir());
 }
 
+export function resolveRunRoot(root, run) {
+  return root ? path.join(path.resolve(root), `dt-${run}`) : path.join(socketRoot(), `dimtui-${run}`);
+}
+
 function quote(value) {
   return `'${String(value).replace(/'/g, "'\\''")}'`;
 }

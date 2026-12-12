@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {DEFAULT_STEP_TIMEOUT_MS, TmuxCase, socketRoot, tmuxVersion} from './harness.mjs';
+import {DEFAULT_STEP_TIMEOUT_MS, TmuxCase, resolveRunRoot, tmuxVersion} from './harness.mjs';
 import {scenarios} from './scenarios.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -18,6 +18,7 @@ Options:
   --list               List the scenarios and exit
   --keep               Keep each case's home, socket and raw output
   --artifacts DIR      Where failed cases are copied (default target/tui-tmux/<run>)
+  --root DIR           Directory for disposable run homes and sockets (default /tmp)
   --binary PATH        The dimcode binary (default target/debug/dimcode)
   --tmux PATH          The tmux program (default tmux)
   --timeout MS         A scenario's budget (default ${DEFAULT_STEP_TIMEOUT_MS * 4})
@@ -58,6 +59,9 @@ function parse(argv) {
         break;
       case '--artifacts':
         options.artifacts = path.resolve(value());
+        break;
+      case '--root':
+        options.root = value();
         break;
       case '--binary':
         options.binary = path.resolve(value());
@@ -146,7 +150,7 @@ async function main() {
   if (!chosen.length) throw new Error('no scenario selected');
   const run = runId();
   const artifactsRoot = options.artifacts ?? path.join(repository, 'target', 'tui-tmux', run);
-  const root = path.join(socketRoot(), `dimtui-${run}`);
+  const root = resolveRunRoot(options.root, run);
   process.stderr.write(`tui-tmux: ${version.printed}, ${chosen.length} scenario(s), binary ${options.binary}\n`);
   process.stderr.write(`tui-tmux: failure artifacts under ${artifactsRoot}\n\n`);
 

@@ -503,6 +503,10 @@ impl Composer {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> Outcome {
+        self.handle_key_with_triggers(key, true)
+    }
+
+    pub(super) fn handle_key_with_triggers(&mut self, key: KeyEvent, triggers: bool) -> Outcome {
         let plain = key.mods.0 & !Modifiers::SHIFT.0 == 0;
         let ctrl_only = key.mods.contains(Modifiers::CTRL) && key.mods.0 == Modifiers::CTRL.0;
 
@@ -527,7 +531,7 @@ impl Composer {
                 return Outcome::Handled;
             }
         }
-        if self.area.text().is_empty() {
+        if triggers && self.area.text().is_empty() {
             match key.code {
                 KeyCode::Char('/') if plain && self.shell.is_none() => {
                     self.area
@@ -564,7 +568,7 @@ impl Composer {
             KeyCode::Up | KeyCode::Down
                 if plain
                     && !key.mods.contains(Modifiers::SHIFT)
-                    && self.browse_history(key.code == KeyCode::Up) =>
+                    && self.browse_history(key.code == KeyCode::Up, triggers) =>
             {
                 return Outcome::Handled;
             }
@@ -890,7 +894,8 @@ impl Composer {
         if self.mention_open()
             && key.mods.0 == 0
             && let Some(trigger) = self.mention()
-            && !self.mention_candidates(&trigger.query).is_empty()
+            && (!self.mention_candidates(&trigger.query).is_empty()
+                || self.remote.as_ref().is_some_and(mentions::Remote::searching))
         {
             return false;
         }
@@ -1175,7 +1180,7 @@ impl Composer {
         }
     }
 
-    fn browse_history(&mut self, up: bool) -> bool {
+    fn browse_history(&mut self, up: bool, triggers: bool) -> bool {
         if self.history.is_empty() && (up || self.history_index.is_none()) {
             return false;
         }
@@ -1194,7 +1199,7 @@ impl Composer {
             } else if let Some(index) = self.history_index.filter(|i| *i > 0) {
                 self.history_index = Some(index - 1);
             }
-            self.load_history(0);
+            self.load_history(0, triggers);
             return true;
         }
         if !browsing || !(cursor == len || (cursor == 0 && single_line)) {
@@ -1203,7 +1208,7 @@ impl Composer {
         match self.history_index {
             Some(index) if index + 1 < self.history.len() => {
                 self.history_index = Some(index + 1);
-                self.load_history(0);
+                self.load_history(0, triggers);
             }
             _ => {
                 self.history_index = None;
@@ -1217,13 +1222,17 @@ impl Composer {
         true
     }
 
-    fn load_history(&mut self, cursor: usize) {
+    fn load_history(&mut self, cursor: usize, triggers: bool) {
         if let Some(entry) = self
             .history_index
             .and_then(|i| self.history.get(i))
             .cloned()
         {
-            let (shell, entry) = Shell::split(&entry);
+            let (shell, entry) = if triggers {
+                Shell::split(&entry)
+            } else {
+                (None, entry.as_str())
+            };
             self.shell = shell;
             self.skill_query_start = None;
             self.area.set_text(entry);
