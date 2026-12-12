@@ -519,6 +519,10 @@ impl Query {
             .map(|about| about.split_whitespace().map(str::to_lowercase).collect())
             .unwrap_or_default()
     }
+
+    fn tool_lower(&self) -> Option<String> {
+        self.tool.as_deref().map(str::to_lowercase)
+    }
 }
 
 struct Narrative<'a> {
@@ -970,14 +974,15 @@ impl<'a> Narrative<'a> {
         words: &'s [String],
         before: Option<usize>,
     ) -> impl Iterator<Item = usize> + 's {
+        let tool = tool.map(str::to_lowercase);
         (0..self.things.len())
             .rev()
             .filter(move |index| self.owners[*index].is_some())
             .filter(move |index| self.things[*index].anchor >= self.floor)
             .filter(move |index| before.is_none_or(|before| self.things[*index].anchor < before))
-            .filter(move |index| match tool {
+            .filter(move |index| match tool.as_deref() {
                 Some(tool) => match &self.things[*index].kind {
-                    Kind::Call(call) => call.name == *tool,
+                    Kind::Call(call) => call.name.to_lowercase() == tool,
                     _ => false,
                 },
                 None => true,

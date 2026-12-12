@@ -80,7 +80,11 @@ impl Search<'_> {
         &self,
         query: TimelineQuery,
     ) -> Result<dim_agent_runtime::TimelineQueryReply, HostError> {
-        self.branch.query(query).await
+        tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => Err(HostError::Cancelled(self.reader.into())),
+            reply = self.branch.query(query) => reply,
+        }
     }
     fn request(&self, filter: QueryFilter, select: QuerySelect) -> TimelineQuery {
         TimelineQuery {
@@ -117,10 +121,7 @@ impl Search<'_> {
         let mut query = self.request(filter, QuerySelect::Events);
         let mut joined = Vec::new();
         loop {
-            let reply = tokio::select! {
-                _ = self.cancel.cancelled() => return Err(HostError::Cancelled(self.reader.into())),
-                reply = self.read(query.clone()) => reply?,
-            };
+            let reply = self.read(query.clone()).await?;
             let QueryOutput::Events { events } = reply.result else {
                 unreachable!("Recall joins select events")
             };
@@ -154,7 +155,7 @@ impl Search<'_> {
                     kinds(&["input/consumed"]),
                     one_of("data.input_id", [json!(id)]),
                 ]));
-                let reply = self.branch.query(query).await?;
+                let reply = self.read(query).await?;
                 let QueryOutput::Rows { rows } = reply.result else {
                     unreachable!("consumption anchor")
                 };
@@ -219,7 +220,7 @@ impl Search<'_> {
         let mut current = HashMap::new();
         loop {
             check_cancel(self.cancel)?;
-            let reply = self.branch.query(query.clone()).await?;
+            let reply = self.read(query.clone()).await?;
             let QueryOutput::Rows { rows } = reply.result else {
                 unreachable!("key consumption identities")
             };
@@ -231,7 +232,7 @@ impl Search<'_> {
                         fields: vec!["id".into(), "data.blocks[].key".into()],
                     },
                 );
-                let reply = self.branch.query(origins).await?;
+                let reply = self.read(origins).await?;
                 let QueryOutput::Rows { rows } = reply.result else {
                     unreachable!("key fields")
                 };
@@ -282,7 +283,7 @@ impl Search<'_> {
         );
         end_query.query.pick = Some(QueryPick::First);
         end_query.query.order_by.clear();
-        let reply = self.branch.query(end_query).await?;
+        let reply = self.read(end_query).await?;
         let QueryOutput::Rows { rows } = reply.result else {
             unreachable!("turn end")
         };
@@ -323,7 +324,7 @@ impl Search<'_> {
         let mut lines = Vec::new();
         loop {
             check_cancel(self.cancel)?;
-            let reply = self.branch.query(query.clone()).await?;
+            let reply = self.read(query.clone()).await?;
             let QueryOutput::Rows { rows } = reply.result else {
                 unreachable!("turn candidates")
             };
@@ -435,7 +436,7 @@ impl Search<'_> {
         compaction.query.pick = Some(QueryPick::Last);
         compaction.query.order_by.clear();
         compaction.page.as_mut().unwrap().limit = NonZeroU64::MIN;
-        let reply = self.branch.query(compaction).await?;
+        let reply = self.read(compaction).await?;
         let QueryOutput::Rows { rows } = reply.result else {
             unreachable!("compaction identity")
         };
@@ -569,7 +570,7 @@ impl Search<'_> {
             boundary.query.pick = Some(QueryPick::Last);
             boundary.query.order_by.clear();
             boundary.page.as_mut().unwrap().limit = NonZeroU64::MIN;
-            let reply = self.branch.query(boundary).await?;
+            let reply = self.read(boundary).await?;
             let QueryOutput::Rows { rows } = reply.result else {
                 unreachable!("turn boundary")
             };
@@ -695,11 +696,8 @@ pub(super) async fn run(
     if let Some(filter) = text_candidates(&arguments.words()) {
         conditions.push(filter);
     }
-    if let Some(tool) = &arguments.tool {
-        conditions.extend([
-            kinds(&["step/tool-use-start"]),
-            one_of("data.name", [json!(tool)]),
-        ]);
+    if arguments.tool.is_some() {
+        conditions.push(kinds(&["step/tool-use-start"]));
     }
     if let Some(id) = &arguments.before {
         let Some(anchor) = search.anchor(id).await? else {
@@ -727,6 +725,7 @@ pub(super) async fn run(
                 "data.input_id",
                 "data.request_id",
                 "data.call_id",
+                "data.name",
             ]
             .map(String::from)
             .to_vec(),
@@ -735,6 +734,7 @@ pub(super) async fn run(
     query.query.order_by[0].direction = TimelineQueryDirection::Descending;
     let current_compaction = search.current_compaction().await?;
     let words = arguments.words();
+    let tool_lower = arguments.tool_lower();
     let mut hits: Vec<(u64, String, String)> = Vec::new();
     loop {
         check_cancel(cancel)?;
@@ -749,7 +749,21 @@ pub(super) async fn run(
             }
             break;
         }
-        for batch in rows.chunks(8) {
+        let matching: Vec<_> = match &tool_lower {
+            Some(tool_lower) => rows
+                .into_iter()
+                .filter(|row| {
+                    matches!(
+                        &row.values[6],
+                        QueryValue::Value {
+                            value: Value::String(name)
+                        } if name.to_lowercase() == *tool_lower
+                    )
+                })
+                .collect(),
+            None => rows,
+        };
+        for batch in matching.chunks(8) {
             let anchors: HashSet<&str> = batch
                 .iter()
                 .map(|row| value(row, 0).as_str().unwrap())
@@ -1012,7 +1026,7 @@ impl Search<'_> {
                 fields: vec!["data".into()],
             },
         );
-        let reply = self.branch.query(query).await?;
+        let reply = self.read(query).await?;
         let QueryOutput::Rows { rows } = reply.result else {
             unreachable!("input properties")
         };
