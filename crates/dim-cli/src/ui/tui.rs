@@ -31914,4 +31914,515 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn send_now_snapshot_stays_bound_across_history_and_stashed_drafts() {
+        let key = |code, mods| InputEvent::Key(crate::ui::terminal::KeyEvent::new(code, mods));
+        let plain = |code| key(code, Modifiers::NONE);
+        let type_text = |app: &mut App, text: &str| {
+            for c in text.chars() {
+                app.handle(plain(KeyCode::Char(c)));
+            }
+        };
+        let open_temp_branch_with_invalid_title = |app: &mut App| {
+            app.handle(key(KeyCode::Char('p'), Modifiers::CTRL));
+            type_text(app, "branch");
+            app.handle(plain(KeyCode::Tab));
+            type_text(app, "temporary");
+            app.handle(plain(KeyCode::Tab));
+            app.handle(InputEvent::Paste("Wrong\nTitle".into()));
+            assert_eq!(app.composer.text(), "/branch temporary");
+            assert_eq!(app.line_title.text(), "Wrong\nTitle");
+            assert!(app.line_title_focused());
+        };
+        let setup = |fullscreen: bool| {
+            let (mut app, sent, home) = isolated_line_app(fullscreen);
+            app.apply(Update::Snapshot(Box::new(line_title_snapshot(true, true))));
+            app.composer.push_history("baseline");
+            app.composer.push_history("run");
+            (app, sent, home)
+        };
+        let assert_only_submit = |sent: &[Command], expected: &str, label: &str| {
+            assert_eq!(
+                sent.len(),
+                1,
+                "{label}: expected exactly one command, got {}",
+                describe(sent).join(", ")
+            );
+            assert!(
+                matches!(
+                    &sent[0],
+                    Command::Submit {
+                        text,
+                        mode: SubmitMode::Queue,
+                        ..
+                    } if text == expected
+                ),
+                "{label}: expected Submit({expected:?}), got {}",
+                describe(sent).join(", ")
+            );
+        };
+
+        for fullscreen in [false, true] {
+            {
+                let (mut app, sent, _home) = setup(fullscreen);
+                type_text(&mut app, "original");
+                app.handle(key(KeyCode::Enter, Modifiers::CTRL));
+                app.handle(plain(KeyCode::Home));
+                app.handle(plain(KeyCode::Up));
+                app.handle(plain(KeyCode::Up));
+                assert_eq!(app.composer.text(), "baseline");
+                open_temp_branch_with_invalid_title(&mut app);
+
+                let before = sent.borrow().len();
+                app.apply(Update::Stopped { error: None });
+                assert_only_submit(
+                    &sent.borrow()[before..],
+                    "original",
+                    &format!("late fullscreen={fullscreen}"),
+                );
+                assert_eq!(app.composer.text(), "/branch temporary");
+                assert_eq!(app.line_title.text(), "Wrong\nTitle");
+
+                app.handle(plain(KeyCode::Esc));
+                assert_eq!(app.composer.text(), "baseline");
+                app.handle(plain(KeyCode::Down));
+                app.handle(plain(KeyCode::Down));
+                assert!(
+                    app.composer.is_empty(),
+                    "late fullscreen={fullscreen}: exiting history must not resurrect sent draft"
+                );
+            }
+
+            {
+                let (mut app, sent, _home) = setup(fullscreen);
+                type_text(&mut app, "original");
+                app.handle(key(KeyCode::Enter, Modifiers::CTRL));
+                open_temp_branch_with_invalid_title(&mut app);
+                app.handle(plain(KeyCode::Esc));
+                assert_eq!(app.composer.text(), "original");
+                app.handle(plain(KeyCode::Home));
+                app.handle(plain(KeyCode::Up));
+                app.handle(plain(KeyCode::Up));
+                assert_eq!(app.composer.text(), "baseline");
+
+                let before = sent.borrow().len();
+                app.apply(Update::Stopped { error: None });
+                assert_only_submit(
+                    &sent.borrow()[before..],
+                    "original",
+                    &format!("history fullscreen={fullscreen}"),
+                );
+                assert_eq!(app.composer.text(), "baseline");
+                app.handle(plain(KeyCode::Down));
+                app.handle(plain(KeyCode::Down));
+                assert!(
+                    app.composer.is_empty(),
+                    "history fullscreen={fullscreen}: exiting history must not resurrect sent draft"
+                );
+            }
+
+            {
+                let (mut app, sent, _home) = setup(fullscreen);
+                type_text(&mut app, "private-draft");
+                app.handle(key(KeyCode::Char('p'), Modifiers::CTRL));
+                type_text(&mut app, "branch");
+                app.handle(plain(KeyCode::Tab));
+                type_text(&mut app, "original");
+                assert_eq!(app.composer.text(), "/branch original");
+                app.handle(plain(KeyCode::Home));
+                for _ in 0..8 {
+                    app.handle(plain(KeyCode::Delete));
+                }
+                assert_eq!(app.composer.text(), "original");
+                app.handle(key(KeyCode::Enter, Modifiers::CTRL));
+                app.handle(plain(KeyCode::End));
+                for _ in 0..8 {
+                    app.handle(plain(KeyCode::Backspace));
+                }
+                assert_eq!(app.composer.text(), "private-draft");
+
+                let before = sent.borrow().len();
+                app.apply(Update::Stopped { error: None });
+                assert_only_submit(
+                    &sent.borrow()[before..],
+                    "original",
+                    &format!("other fullscreen={fullscreen}"),
+                );
+                assert_eq!(app.composer.text(), "private-draft");
+            }
+
+            {
+                let (mut app, sent, _home) = setup(fullscreen);
+                type_text(&mut app, "original");
+                app.handle(key(KeyCode::Enter, Modifiers::CTRL));
+                open_temp_branch_with_invalid_title(&mut app);
+
+                let before = sent.borrow().len();
+                app.apply(Update::Stopped { error: None });
+                assert_only_submit(
+                    &sent.borrow()[before..],
+                    "original",
+                    &format!("invalid fullscreen={fullscreen}"),
+                );
+                assert_eq!(app.composer.text(), "/branch temporary");
+                assert_eq!(app.line_title.text(), "Wrong\nTitle");
+
+                let before_enter = sent.borrow().len();
+                app.handle(plain(KeyCode::Enter));
+                assert_eq!(sent.borrow().len(), before_enter);
+                assert_eq!(
+                    app.notice.as_ref().map(|(msg, _)| msg.as_str()),
+                    Some(t("Line title must be a single line"))
+                );
+                assert_eq!(app.composer.text(), "/branch temporary");
+                assert_eq!(app.line_title.text(), "Wrong\nTitle");
+            }
+
+            {
+                let (mut app, sent, _home) = setup(fullscreen);
+                type_text(&mut app, "original");
+                app.handle(key(KeyCode::Enter, Modifiers::CTRL));
+                open_temp_branch_with_invalid_title(&mut app);
+                app.handle(plain(KeyCode::Esc));
+                assert_eq!(app.composer.text(), "original");
+
+                let before = sent.borrow().len();
+                app.apply(Update::Stopped { error: None });
+                assert_only_submit(
+                    &sent.borrow()[before..],
+                    "original",
+                    &format!("back fullscreen={fullscreen}"),
+                );
+                assert!(app.composer.is_empty());
+            }
+
+            {
+                let (mut app, sent, _home) = setup(fullscreen);
+                type_text(&mut app, "original");
+                app.handle(key(KeyCode::Enter, Modifiers::CTRL));
+                open_temp_branch_with_invalid_title(&mut app);
+                app.handle(plain(KeyCode::Tab));
+                assert!(!app.line_title_focused());
+                app.handle(plain(KeyCode::Esc));
+                assert_eq!(app.composer.text(), "original");
+
+                let before = sent.borrow().len();
+                app.apply(Update::Stopped { error: None });
+                assert_only_submit(
+                    &sent.borrow()[before..],
+                    "original",
+                    &format!("body fullscreen={fullscreen}"),
+                );
+                assert!(app.composer.is_empty());
+            }
+
+            {
+                let (mut app, sent, home) = setup(fullscreen);
+                app.composer.set_accepts_images(true);
+                type_text(&mut app, "with img");
+                let path = home.0.path().join("snap.png");
+                wide_png(&path, 32);
+                let image =
+                    crate::ui::composer::read_planned(&app.composer.plan_files(&[path]).unwrap())
+                        .unwrap()
+                        .remove(0)
+                        .unwrap();
+                app.composer.attach_image(image).unwrap();
+                app.handle(key(KeyCode::Enter, Modifiers::CTRL));
+                open_temp_branch_with_invalid_title(&mut app);
+                app.handle(plain(KeyCode::Esc));
+                assert_eq!(app.composer.text(), "with img [Image]");
+                app.handle(plain(KeyCode::Home));
+                app.handle(plain(KeyCode::Up));
+                assert_eq!(app.composer.text(), "run");
+
+                let before = sent.borrow().len();
+                app.apply(Update::Stopped { error: None });
+                let after = sent.borrow();
+                let emitted = &after[before..];
+                assert!(
+                    matches!(
+                        emitted,
+                        [Command::SubmitDraft {
+                            parts,
+                            mode: SubmitMode::Queue,
+                            ..
+                        }] if matches!(
+                            parts.as_slice(),
+                            [
+                                DraftPart::Text(text),
+                                DraftPart::Block(dim_agent_types::ContentBlock::Image { .. })
+                            ] if text == "with img "
+                        )
+                    ),
+                    "image snapshot clone fullscreen={fullscreen}: {}",
+                    describe(emitted).join(", ")
+                );
+                assert_eq!(app.composer.text(), "run");
+            }
+        }
+    }
+
+    #[test]
+    fn send_now_detached_handles_cancel_reject_device_and_session_switch() {
+        let key = |code, mods| InputEvent::Key(crate::ui::terminal::KeyEvent::new(code, mods));
+        let plain = |code| key(code, Modifiers::NONE);
+        let type_text = |app: &mut App, text: &str| {
+            for c in text.chars() {
+                app.handle(plain(KeyCode::Char(c)));
+            }
+        };
+        let setup = |fullscreen: bool| {
+            let (mut app, sent, home) = isolated_line_app(fullscreen);
+            app.apply(Update::Snapshot(Box::new(line_title_snapshot(true, true))));
+            app.composer.push_history("baseline");
+            app.composer.push_history("run");
+            (app, sent, home)
+        };
+
+        for fullscreen in [false, true] {
+            {
+                let (mut app, sent, _home) = setup(fullscreen);
+                type_text(&mut app, "original");
+                app.handle(key(KeyCode::Enter, Modifiers::CTRL));
+                app.handle(plain(KeyCode::Home));
+                app.handle(plain(KeyCode::Up));
+                app.handle(plain(KeyCode::Up));
+                assert_eq!(app.composer.text(), "baseline");
+
+                app.handle(plain(KeyCode::Esc));
+                assert!(
+                    app.notice
+                        .as_ref()
+                        .is_some_and(|(msg, _)| msg.contains("Send now cancelled")),
+                    "cancel detached fullscreen={fullscreen}: {:?}",
+                    app.notice
+                );
+                app.apply(Update::Withdrawn(dim_agent_types::UserInput {
+                    content: vec![dim_agent_types::ContentBlock::Text {
+                        text: "recalled".into(),
+                    }],
+                }));
+                assert_eq!(
+                    app.composer.text(),
+                    "baseline",
+                    "cancel detached fullscreen={fullscreen}: withdrawn must not overwrite browsed draft"
+                );
+                let before = sent.borrow().len();
+                app.apply(Update::Stopped { error: None });
+                assert_eq!(sent.borrow().len(), before);
+                assert_eq!(app.composer.text(), "baseline");
+
+                app.handle(plain(KeyCode::Down));
+                app.handle(plain(KeyCode::Down));
+                assert_eq!(
+                    app.composer.text(),
+                    "recalled\noriginal",
+                    "cancel detached fullscreen={fullscreen}: clearing active draft restores cancelled snapshot"
+                );
+            }
+
+            {
+                let (mut app, sent, _home) = setup(fullscreen);
+                type_text(&mut app, "first");
+                app.handle(key(KeyCode::Enter, Modifiers::CTRL));
+                app.handle(plain(KeyCode::Esc));
+                for _ in 0..5 {
+                    app.handle(plain(KeyCode::Backspace));
+                }
+                type_text(&mut app, "revised");
+                app.handle(key(KeyCode::Enter, Modifiers::CTRL));
+                app.handle(plain(KeyCode::Home));
+                app.handle(plain(KeyCode::Up));
+                assert_eq!(app.composer.text(), "run");
+
+                let before = sent.borrow().len();
+                app.apply(Update::Stopped { error: None });
+                let after = sent.borrow();
+                assert!(
+                    matches!(
+                        &after[before..],
+                        [Command::Submit {
+                            text,
+                            mode: SubmitMode::Queue,
+                            ..
+                        }] if text == "revised"
+                    ),
+                    "rearm detached fullscreen={fullscreen}: {}",
+                    describe(&after[before..]).join(", ")
+                );
+                assert_eq!(app.composer.text(), "run");
+            }
+
+            {
+                let (mut app, sent, home) = setup(fullscreen);
+                app.composer.set_accepts_images(true);
+                type_text(&mut app, "img draft");
+                let path = home.0.path().join("reject.png");
+                wide_png(&path, 32);
+                let image =
+                    crate::ui::composer::read_planned(&app.composer.plan_files(&[path]).unwrap())
+                        .unwrap()
+                        .remove(0)
+                        .unwrap();
+                app.composer.attach_image(image).unwrap();
+                app.handle(key(KeyCode::Enter, Modifiers::CTRL));
+                app.handle(key(KeyCode::Char('p'), Modifiers::CTRL));
+                type_text(&mut app, "branch");
+                app.handle(plain(KeyCode::Tab));
+                type_text(&mut app, "temp");
+                assert_eq!(app.composer.text(), "/branch temp");
+
+                app.composer.set_accepts_images(false);
+                let before = sent.borrow().len();
+                app.apply(Update::Stopped { error: None });
+                assert_eq!(sent.borrow().len(), before);
+                assert!(
+                    app.notice
+                        .as_ref()
+                        .is_some_and(|(msg, _)| msg.contains("does not accept images")),
+                    "rejected detached fullscreen={fullscreen}: {:?}",
+                    app.notice
+                );
+                assert_eq!(app.composer.text(), "/branch temp");
+                app.handle(plain(KeyCode::Esc));
+                assert_eq!(
+                    app.composer.text(),
+                    "img draft [Image]",
+                    "rejected detached fullscreen={fullscreen}: cancelling temp /branch restores rejected snapshot"
+                );
+            }
+
+            {
+                let (mut app, sent, _home) = setup(fullscreen);
+                type_text(&mut app, "original");
+                app.handle(key(KeyCode::Enter, Modifiers::CTRL));
+                app.handle(plain(KeyCode::Home));
+                app.handle(plain(KeyCode::Up));
+                app.handle(plain(KeyCode::Up));
+                assert_eq!(app.composer.text(), "baseline");
+                app.preparing_draft = Some(PreparingDraft {
+                    original: vec![DraftPart::Text("upload".into())],
+                    session: Origin::Session("s1".into()),
+                    line: "main".into(),
+                    cancel: tokio_util::sync::CancellationToken::new(),
+                });
+
+                let before = sent.borrow().len();
+                app.apply(Update::Stopped { error: None });
+                assert_eq!(sent.borrow().len(), before);
+                assert!(
+                    app.notice.as_ref().is_some_and(|(msg, _)| {
+                        msg.contains("The previous attachment submission is pending")
+                    }),
+                    "pending upload detached fullscreen={fullscreen}: {:?}",
+                    app.notice
+                );
+                assert_eq!(app.composer.text(), "baseline");
+                app.handle(plain(KeyCode::Down));
+                app.handle(plain(KeyCode::Down));
+                assert_eq!(app.composer.text(), "original");
+            }
+
+            {
+                let (mut app, _sent, _home) = setup(fullscreen);
+                type_text(&mut app, "original");
+                app.handle(key(KeyCode::Enter, Modifiers::CTRL));
+                app.handle(key(KeyCode::Char('p'), Modifiers::CTRL));
+                type_text(&mut app, "timeline");
+                app.handle(plain(KeyCode::Enter));
+                assert!(matches!(app.prompt, Some(Prompt::Timeline(_))));
+                assert!(!app.switch_would_strand_drafts());
+                let saved = app
+                    .save_device_draft()
+                    .expect("detached send-now draft must be saved for device switch");
+                let (mut next, _next_sent, _next_home) = isolated_line_app(fullscreen);
+                next.restore_device_draft(saved);
+                assert_eq!(next.composer.text(), "original");
+            }
+
+            {
+                let (mut app, _sent, _home) = setup(fullscreen);
+                type_text(&mut app, "original");
+                app.handle(key(KeyCode::Enter, Modifiers::CTRL));
+                app.handle(plain(KeyCode::Home));
+                app.handle(plain(KeyCode::Up));
+                app.handle(plain(KeyCode::Up));
+                assert_eq!(app.composer.text(), "baseline");
+                app.handle(key(KeyCode::Char('p'), Modifiers::CTRL));
+                type_text(&mut app, "timeline");
+                app.handle(plain(KeyCode::Enter));
+                assert!(
+                    app.switch_would_strand_drafts(),
+                    "device switch fullscreen={fullscreen}: palette_stash + detached send_now must block"
+                );
+            }
+
+            {
+                let (mut app, _sent, _home) = setup(fullscreen);
+                type_text(&mut app, "original");
+                app.handle(key(KeyCode::Enter, Modifiers::CTRL));
+                app.handle(key(KeyCode::Char('p'), Modifiers::CTRL));
+                type_text(&mut app, "branch");
+                app.handle(plain(KeyCode::Tab));
+                type_text(&mut app, "temp");
+                assert!(
+                    app.switch_would_strand_drafts(),
+                    "device switch fullscreen={fullscreen}: active draft + detached send_now must block"
+                );
+            }
+
+            {
+                let (mut app, sent, _home) = setup(fullscreen);
+                type_text(&mut app, "original");
+                app.handle(key(KeyCode::Enter, Modifiers::CTRL));
+                app.handle(plain(KeyCode::Home));
+                app.handle(plain(KeyCode::Up));
+                app.handle(plain(KeyCode::Up));
+                app.switch_session("s2".into(), SwitchKind::Resumed);
+                type_text(&mut app, "new session");
+                app.apply(Update::Withdrawn(dim_agent_types::UserInput {
+                    content: vec![dim_agent_types::ContentBlock::Text {
+                        text: "old queued".into(),
+                    }],
+                }));
+                assert_eq!(app.composer.text(), "new session");
+                let before = sent.borrow().len();
+                app.apply(Update::Stopped { error: None });
+                assert_eq!(
+                    sent.borrow().len(),
+                    before,
+                    "session switch detached fullscreen={fullscreen}: stale stop must not submit"
+                );
+                assert_eq!(app.composer.text(), "new session");
+            }
+
+            {
+                let (mut app, sent, _home) = setup(fullscreen);
+                type_text(&mut app, "original");
+                app.handle(key(KeyCode::Enter, Modifiers::CTRL));
+                app.handle(key(KeyCode::Char('p'), Modifiers::CTRL));
+                type_text(&mut app, "branch");
+                app.handle(plain(KeyCode::Tab));
+                type_text(&mut app, "temp");
+                app.switch_session("s2".into(), SwitchKind::Resumed);
+                type_text(&mut app, "new session");
+                let before = sent.borrow().len();
+                app.apply(Update::Stopped {
+                    error: Some("stop failed".into()),
+                });
+                assert_eq!(sent.borrow().len(), before);
+                assert_eq!(app.composer.text(), "new session");
+                assert!(
+                    app.notices.iter().any(|notice| {
+                        notice.contains("Send now failed: stop failed")
+                            && !notice.contains("the draft was kept")
+                    }),
+                    "session switch stop failure fullscreen={fullscreen}: {:?}",
+                    app.notices
+                );
+            }
+        }
+    }
 }
