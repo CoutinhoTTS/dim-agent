@@ -31605,7 +31605,7 @@ mod tests {
                     .into_iter(),
                 )
                 .unwrap();
-                let link = crate::client::connect_inner(&options, true, "en")
+                let link = crate::client::connect_inner(&options, true, crate::locale::Locale::En)
                     .await
                     .unwrap()
                     .unwrap();
