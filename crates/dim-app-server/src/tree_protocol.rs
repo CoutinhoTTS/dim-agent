@@ -1177,6 +1177,53 @@ mod tests {
     }
 
     #[test]
+    fn web_search_and_thread_references_project_independently_on_the_same_input() {
+        let reference = dim_agent_types::InputReference::Session {
+            session_id: "target".into(),
+        };
+        let input_event = event(EventKind::InputMessage(dim_agent_types::InputMessageData {
+            web_search: Some(true),
+            references: vec![reference],
+            ..dim_agent_types::InputMessageData::text("both", None)
+        }));
+        let view = |version, web_search, thread_ref| {
+            serde_json::to_value(
+                ProductEvent::with_identities(
+                    input_event.clone(),
+                    version,
+                    None,
+                    false,
+                    web_search,
+                )
+                .unwrap()
+                .with_thread_ref(thread_ref),
+            )
+            .unwrap()
+        };
+        for version in [3u32, 4] {
+            for (web_search, thread_ref) in
+                [(true, true), (true, false), (false, true), (false, false)]
+            {
+                let projected = view(version, web_search, thread_ref);
+                assert_eq!(
+                    projected["data"].get("web_search") == Some(&serde_json::json!(true)),
+                    web_search,
+                    "v{version} web_search={web_search} thread_ref={thread_ref}: {projected}"
+                );
+                assert_eq!(
+                    projected["data"].get("references")
+                        == Some(&serde_json::json!([{"kind": "session", "sessionId": "target"}])),
+                    thread_ref,
+                    "v{version} web_search={web_search} thread_ref={thread_ref}: {projected}"
+                );
+            }
+        }
+        let v2 = view(2, true, true);
+        assert!(v2["data"].get("web_search").is_none(), "{v2}");
+        assert!(v2["data"].get("references").is_none(), "{v2}");
+    }
+
+    #[test]
     fn progress_tools_carry_the_identity() {
         let mut map = ToolIdentities::new();
         map.insert("mcp_github_abc".into(), identity());
