@@ -4470,7 +4470,7 @@ async fn catalog_and_summaries_keep_single_sample_closed_flag_under_concurrent_c
         let (sum, closed) = tokio::join!(sum_fut, close_fut);
         assert_ok(&sum);
         assert_ok(&closed);
-        for row in sum["result"]["sessions"].as_array().unwrap() {
+        for row in sum["result"].as_array().unwrap() {
             assert_eq!(
                 row["closed"], false,
                 "default session.summaries must never return closed=true: {sum}"
@@ -4488,6 +4488,18 @@ async fn catalog_and_summaries_keep_single_sample_closed_flag_under_concurrent_c
             .iter()
             .find(|row| row["sessionId"] == id.as_str())
             .expect("closed session must appear when includeClosed=true");
+        assert_eq!(row["closed"], true, "{row}");
+    }
+    let including_summaries = reader
+        .rpc("session.summaries", json!({"includeClosed": true}))
+        .await;
+    assert_ok(&including_summaries);
+    let summary_rows = including_summaries["result"].as_array().unwrap();
+    for id in &sessions {
+        let row = summary_rows
+            .iter()
+            .find(|row| row["sessionId"] == id.as_str())
+            .expect("closed session must appear in summaries when includeClosed=true");
         assert_eq!(row["closed"], true, "{row}");
     }
 

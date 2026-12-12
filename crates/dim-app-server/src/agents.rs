@@ -1441,16 +1441,8 @@ impl AgentIndex {
                 }),
             )
             .await?;
-        let closed_after: HashSet<String> = {
-            let inner = self.directory.inner.lock().expect("agent index");
-            page.sessions
-                .iter()
-                .filter(|summary| inner.closed(&summary.session.session_id))
-                .map(|summary| summary.session.session_id.clone())
-                .collect()
-        };
         for summary in &mut page.sessions {
-            summary.closed = closed_after.contains(&summary.session.session_id);
+            summary.closed = closed.contains(&summary.session.session_id);
             let Some((_, session)) = self.session(&summary.session.session_id) else {
                 summary.attention = Some(SessionAttention::default());
                 continue;

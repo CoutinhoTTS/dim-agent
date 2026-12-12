@@ -9,7 +9,7 @@ use crate::{
 };
 use dim_agent_runtime::{
     AgentError, Dispatcher, InputSnapshot, LineCall, Names, Registrations, Result, SessionScope,
-    StateCell, Timeline,
+    StateCell, Timeline, line_owner,
 };
 use dim_agent_types::*;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, ErrorKind, Key, TypeKey};
@@ -17,7 +17,7 @@ use rutis::{Ctx, Error};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Mutex},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -338,10 +338,16 @@ impl Drop for WithdrawalWaiter<'_> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SteerOrigin {
+    Client,
+    Promoted,
+}
+
 #[rutis::service]
 impl InputQueue {
     pub async fn withdraw(&self, command: InputWithdrawData) -> Result<WithdrawalOutcome> {
-        self.withdraw_outcome(command, false).await
+        self.withdraw_outcome(command, SteerOrigin::Client).await
     }
 
     pub async fn update(&self, request: InputUpdateRequest) -> Result<InputUpdateOutcome> {
@@ -657,11 +663,11 @@ impl InputQueue {
     async fn withdraw_outcome(
         &self,
         mut request: InputWithdrawData,
-        trusted_promotion: bool,
+        origin: SteerOrigin,
     ) -> Result<WithdrawalOutcome> {
         let mut warnings = Vec::new();
         if let Some(steer) = request.steer.as_mut() {
-            if !trusted_promotion
+            if origin == SteerOrigin::Client
                 && steer
                     .user
                     .as_ref()
@@ -680,7 +686,7 @@ impl InputQueue {
                     InputMode::Steer,
                     &mut steer.user,
                     &mut steer.references,
-                    !trusted_promotion,
+                    origin == SteerOrigin::Client,
                 )
                 .await?;
         }
@@ -800,15 +806,14 @@ impl DynPlugin for InputQueuePlugin {
                 state: Mutex::new(QueueState::default()),
                 observable: Arc::new(StateCell::new(InputSnapshot::default())),
                 pending_snapshot: Mutex::new(None),
-                checks: checks.clone(),
-                timeline: timeline.clone(),
+                checks,
+                timeline,
                 dispatcher: dispatcher.clone(),
                 answers: Mutex::new(HashMap::new()),
                 answered: tokio::sync::Notify::new(),
                 update_gate: tokio::sync::Mutex::new(()),
                 lifecycle: ctx.cancellation_token(),
             });
-            checks.register_branch_queue(ctx, timeline.branch_id(), &queue)?;
             let owner = queue.clone();
             let read = queue.clone();
             let context = ctx.clone();
@@ -993,17 +998,10 @@ struct ReferenceResolverSlot {
     active: Option<(u64, String, ReferenceResolver)>,
 }
 
-#[derive(Default)]
-struct BranchQueues {
-    next_id: u64,
-    entries: HashMap<String, (u64, Weak<InputQueue>)>,
-}
-
 #[derive(Clone, Default)]
 pub struct SubmitChecks {
     checks: Arc<Registrations<CheckCallback>>,
     reference_resolver: Arc<Mutex<ReferenceResolverSlot>>,
-    branch_queues: Arc<Mutex<BranchQueues>>,
     closed: CancellationToken,
 }
 
@@ -1012,58 +1010,8 @@ impl SubmitChecks {
         Self {
             checks: Arc::default(),
             reference_resolver: Arc::default(),
-            branch_queues: Arc::default(),
             closed,
         }
-    }
-
-    fn register_branch_queue(
-        &self,
-        ctx: &Ctx,
-        branch_id: String,
-        queue: &Arc<InputQueue>,
-    ) -> rutis::Result<()> {
-        let id = {
-            let mut queues = self.branch_queues.lock().unwrap();
-            queues.next_id += 1;
-            let id = queues.next_id;
-            queues
-                .entries
-                .insert(branch_id.clone(), (id, Arc::downgrade(queue)));
-            id
-        };
-        let table = Arc::downgrade(&self.branch_queues);
-        let key = branch_id.clone();
-        let registered = ctx.effect(move || async move {
-            if let Some(table) = table.upgrade() {
-                let mut queues = table.lock().unwrap();
-                if queues.entries.get(&key).is_some_and(|(at, _)| *at == id) {
-                    queues.entries.remove(&key);
-                }
-            }
-            Ok(())
-        });
-        if let Err(error) = registered {
-            let mut queues = self.branch_queues.lock().unwrap();
-            if queues
-                .entries
-                .get(&branch_id)
-                .is_some_and(|(at, _)| *at == id)
-            {
-                queues.entries.remove(&branch_id);
-            }
-            return Err(error);
-        }
-        Ok(())
-    }
-
-    fn branch_queue(&self, branch_id: &str) -> Option<Arc<InputQueue>> {
-        self.branch_queues
-            .lock()
-            .unwrap()
-            .entries
-            .get(branch_id)
-            .and_then(|(_, queue)| queue.upgrade())
     }
 
     pub fn register_reference_resolver(
@@ -1442,7 +1390,7 @@ impl DynPlugin for InputMethodsPlugin {
             let methods = ctx.require_at(&self.methods)?;
             let files = self.files.as_ref().and_then(|key| ctx.get_at(key));
             let checks = Arc::new(SubmitChecks::with_closing(ctx.cancellation_token()));
-            ctx.provide_at(self.checks.clone(), checks.clone())?;
+            ctx.provide_at(self.checks.clone(), checks)?;
             SessionMethods::register_handler(
                 &methods,
                 ctx,
@@ -1465,7 +1413,6 @@ impl DynPlugin for InputMethodsPlugin {
                     let tree = tree.clone();
                     let scope = scope.clone();
                     let files = files.clone();
-                    let checks = checks.clone();
                     Box::pin(async move {
                         if method == "session.input.pending" {
                             return pending::read(&tree, value, thread_ref, &cancel).await;
@@ -1526,7 +1473,7 @@ impl DynPlugin for InputMethodsPlugin {
                         if !p.references.is_empty() && p.steer.is_none() {
                             return Err(RpcError::invalid("references require explicit steer"));
                         }
-                        let (user, web_search, references, trusted_promotion) = match (
+                        let (user, web_search, references, steer_origin) = match (
                             p.steer,
                             p.steer_sequence,
                         ) {
@@ -1547,7 +1494,7 @@ impl DynPlugin for InputMethodsPlugin {
                                     original.user,
                                     original.web_search,
                                     original.references,
-                                    true,
+                                    SteerOrigin::Promoted,
                                 )
                             }
                             (user, None) => {
@@ -1559,7 +1506,7 @@ impl DynPlugin for InputMethodsPlugin {
                                         "client input must not supply runtime <dim-thread> blocks",
                                     ));
                                 }
-                                (user, None, p.references, false)
+                                (user, None, p.references, SteerOrigin::Client)
                             }
                         };
                         if let Some(user) = &user {
@@ -1583,38 +1530,13 @@ impl DynPlugin for InputMethodsPlugin {
                             reason: p.reason,
                             steer,
                         };
-                        let outcome: WithdrawalOutcome = if trusted_promotion {
-                            let queue = checks.branch_queue(&p.branch_id).ok_or_else(|| {
-                                RpcError::from(AgentError::UnknownBranch(p.branch_id.clone()))
-                            })?;
-                            tokio::select! {
-                                biased;
-                                _ = cancel.cancelled() => return Err(RpcError::interrupted()),
-                                reply = queue.withdraw_outcome(withdraw_data, true) => {
-                                    reply.map_err(RpcError::from)?
-                                }
+                        let queue = line_owner::<InputQueue>(&scope, &p.branch_id)?;
+                        let outcome = tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => return Err(RpcError::interrupted()),
+                            reply = queue.withdraw_outcome(withdraw_data, steer_origin) => {
+                                reply.map_err(RpcError::from)?
                             }
-                        } else {
-                            let withdrawal = scope.line_call(LineCall::new(
-                                p.branch_id.clone(),
-                                "inputQueue",
-                                "withdraw",
-                                vec![
-                                    serde_json::to_value(withdraw_data)
-                                        .expect("a withdrawal is data"),
-                                ],
-                            ));
-                            serde_json::from_value(
-                                tokio::select! {
-                                    biased;
-                                    _ = cancel.cancelled() => return Err(RpcError::interrupted()),
-                                    reply = withdrawal => reply?,
-                                }
-                                .unwrap_or_default(),
-                            )
-                            .map_err(|error| {
-                                RpcError::app(-32603, "withdrawal", error.to_string())
-                            })?
                         };
                         let replacement = outcome.replacement;
                         let mut result = match outcome.withdrawal {

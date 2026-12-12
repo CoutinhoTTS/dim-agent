@@ -587,7 +587,7 @@ function runtimeElement(index: number, text: string): (typeof RUNTIME_MARKERS)[n
   return RUNTIME_MARKERS.find((name) => {
     if (!text.startsWith(`<${name}`)) return false
     const rest = text.slice(name.length + 1)
-    return rest.startsWith(">") || /^\s/.test(rest)
+    return rest.startsWith(">") || /^\p{White_Space}/u.test(rest)
   })
 }
 
