@@ -434,11 +434,8 @@ impl PostgresStorage {
             let settled = client.batch_execute("");
             tokio::pin!(settled);
             let deadline = tokio::time::Instant::now() + THREAD_TARGET_CANCEL_SETTLE_BUDGET;
-            loop {
-                let Some(remaining) = deadline.checked_duration_since(tokio::time::Instant::now())
-                else {
-                    break;
-                };
+            while let Some(remaining) = deadline.checked_duration_since(tokio::time::Instant::now())
+            {
                 if remaining.is_zero() {
                     break;
                 }
