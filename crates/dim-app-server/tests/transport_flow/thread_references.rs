@@ -4333,7 +4333,10 @@ async fn runtime_marker_boundaries_and_empty_operator_inputs_stay_consistent() {
     );
 
     let hold = Arc::new(HoldGate::new());
-    model.push(ModelAction::Hold(hold.clone()));
+    model.push(ModelAction::Hold {
+        gate: hold.clone(),
+        reply: "held".into(),
+    });
     model.push(ModelAction::EndTurn("done".into()));
     assert_ok(
         &client
