@@ -895,7 +895,10 @@ impl Composer {
             && key.mods.0 == 0
             && let Some(trigger) = self.mention()
             && (!self.mention_candidates(&trigger.query).is_empty()
-                || self.remote.as_ref().is_some_and(mentions::Remote::searching))
+                || self
+                    .remote
+                    .as_ref()
+                    .is_some_and(mentions::Remote::searching))
         {
             return false;
         }

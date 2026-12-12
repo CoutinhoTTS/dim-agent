@@ -2499,30 +2499,37 @@ const scenarios = [
         terminal.send('/lines');
         terminal.key('Enter');
         await terminal.waitFor('Enter show');
-        const rows = await waitUntil(
+        const panelRows = await waitUntil(
           () => {
             const lines = terminal.capture({join: false}).split('\n');
-            const hasTitled = lines.some(
+            const start = lines.findIndex((row) => row.includes('╭─ Lines '));
+            const end = lines.findIndex((row, index) => index > start && row.includes('Enter show'));
+            if (start < 0 || end < 0) return false;
+            const panel = lines.slice(start, end + 1);
+            const hasTitled = panel.some(
               (row) => row.includes('Parser regression') && row.includes(titledShort),
             );
-            const hasUntitled = lines.some(
+            const hasUntitled = panel.some(
               (row) => row.includes('Verify the existing fixtures') && row.includes(untitledShort),
             );
-            return hasTitled && hasUntitled ? lines : false;
+            return hasTitled && hasUntitled ? panel : false;
           },
-          {describe: `${mode} /lines screen pairing titles and short IDs`},
+          {describe: `${mode} /lines panel pairing titles and short IDs`},
         );
-        const titledRow = rows.find((row) => row.includes(titledShort));
+        const titledRow = panelRows.find((row) => row.includes(titledShort));
         assert(
           titledRow && !titledRow.includes('Compare the two parser versions.'),
           `${mode} titled row prefers title over prompt: ${titledRow}`,
         );
         assert(
-          !rows.some((row) => row.includes('Should not create') || row.includes('Cancelled line')),
-          `${mode} /lines screen omits cancelled drafts:\n${rows.join('\n')}`,
+          !panelRows.some((row) => row.includes('Should not create') || row.includes('Cancelled line')),
+          `${mode} /lines panel omits cancelled drafts:\n${panelRows.join('\n')}`,
         );
         terminal.key('Escape');
         await terminal.waitForAbsent('Enter show');
+        terminal.key('Escape');
+        terminal.key('Escape');
+        await terminal.waitFor('Ask anything...');
       };
 
       await assertLinesScreen(scrollback, 'scrollback');

@@ -2946,7 +2946,7 @@ fn real_server_branch_create_title_wire_roundtrip() {
     let dir = tempfile::tempdir().unwrap();
     let project = dir.path().join("work");
     fs::create_dir(&project).unwrap();
-    let socket = dir.path().join("d.sock");
+    let socket = dir.path().join("r/d.sock");
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()

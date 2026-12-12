@@ -8251,9 +8251,7 @@ mod tests {
                     })
                     .collect::<Vec<_>>()
             };
-            let initial = drain_snapshots()
-                .pop()
-                .expect("attach publishes snapshot");
+            let initial = drain_snapshots().pop().expect("attach publishes snapshot");
             assert_eq!(initial.branch_create_title, offers_title);
 
             worker

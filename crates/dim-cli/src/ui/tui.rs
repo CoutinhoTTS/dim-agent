@@ -375,22 +375,25 @@ fn run_terminal(
                 }
                 let mut old = std::mem::replace(&mut app, next);
                 old.retain_preparing_draft();
-                let (stashed_opening, stashed_title) = old
-                    .palette_line_stash
-                    .take()
-                    .unwrap_or((None, LineTitleDraft::new()));
+                let (opening, line_title, composer) =
+                    if old.palette_stash.is_some() || old.palette_line_stash.is_some() {
+                        let (opening, line_title) = old
+                            .palette_line_stash
+                            .take()
+                            .unwrap_or((None, LineTitleDraft::new()));
+                        (opening, line_title, old.palette_stash.take())
+                    } else {
+                        (
+                            old.line_draft.take(),
+                            std::mem::replace(&mut old.line_title, LineTitleDraft::new()),
+                            old.composer.take_draft(),
+                        )
+                    };
                 let saved = DeviceDraft {
                     line: old.snapshot.as_ref().map(|s| s.focus.clone()),
-                    opening: stashed_opening.or_else(|| old.line_draft.take()),
-                    line_title: if !stashed_title.is_empty() {
-                        stashed_title
-                    } else {
-                        std::mem::replace(&mut old.line_title, LineTitleDraft::new())
-                    },
-                    composer: old
-                        .palette_stash
-                        .take()
-                        .or_else(|| old.composer.take_draft()),
+                    opening,
+                    line_title,
+                    composer,
                     question: old.question_stash.take(),
                 };
                 if saved.composer.is_some()
@@ -4854,7 +4857,10 @@ impl App {
     }
 
     fn cancel_line_title_clipboard(&mut self) {
-        if matches!(self.clipboard_target, Some(ClipboardTarget::LineTitle { .. })) {
+        if matches!(
+            self.clipboard_target,
+            Some(ClipboardTarget::LineTitle { .. })
+        ) {
             self.invalidate_draft();
         }
     }
@@ -4947,10 +4953,8 @@ impl App {
                             "A line opens from text; images and files were not included",
                         ));
                     }
-                    Err(error) => self.set_notice(tf(
-                        "Clipboard: {reason}",
-                        &[("reason", &error.to_string())],
-                    )),
+                    Err(error) => self
+                        .set_notice(tf("Clipboard: {reason}", &[("reason", &error.to_string())])),
                 }
             }
             Some(ClipboardTarget::Composer { generation }) => {
@@ -31111,7 +31115,9 @@ mod tests {
         app.handle(plain(KeyCode::Tab));
         let (send, receive) = std::sync::mpsc::channel();
         app.start_clipboard(ClipboardRead::Native(receive));
-        app.apply(Update::Snapshot(Box::new(line_title_snapshot(false, false))));
+        app.apply(Update::Snapshot(Box::new(line_title_snapshot(
+            false, false,
+        ))));
         let _ = send.send(Ok(crate::clipboard::Source::Text("After drop".into())));
         app.tick();
         assert_eq!(app.composer.text(), "/branch Drop feature");
