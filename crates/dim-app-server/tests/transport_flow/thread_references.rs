@@ -2520,15 +2520,34 @@ async fn submit_on_live_and_unloaded_multi_branch_targets_skips_full_catalog_and
     let work = dir.path().join("work");
     std::fs::create_dir_all(&home).unwrap();
     std::fs::create_dir_all(&work).unwrap();
+    let model_cfg = json!({
+        "defaultModel": {"providerId": "local", "modelId": "scripted"},
+        "providers": [{
+            "id": "local",
+            "kind": "openai-compatible",
+            "baseUrl": "http://127.0.0.1:1/v1",
+            "models": [{
+                "id": "scripted",
+                "contextWindow": 128000,
+                "maxOutputTokens": 4096,
+                "config": {"maxTokens": 64}
+            }]
+        }]
+    });
+    let catalog = Arc::new(
+        dim_agent_aimux::AimuxModels::from_config(serde_json::from_value(model_cfg).unwrap())
+            .unwrap(),
+    );
 
     let model = Arc::new(ScriptedModel::default());
     let (server, agent) = serve_ws(
         Some(db.clone()),
         model.clone(),
-        |cfg| {
+        move |cfg| {
             cfg.unix_path = Some(sock);
             cfg.websocket_address = None;
             cfg.product_home = Some(home.clone());
+            cfg.model_catalog = Some(catalog);
             cfg.idle_unload_after = Duration::from_millis(80);
         },
         |_| {},
