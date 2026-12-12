@@ -31681,4 +31681,318 @@ mod tests {
             assert_eq!(app.line_title.text(), "Bad\nTitle");
         }
     }
+
+    #[test]
+    fn send_now_stop_submits_origin_draft_without_consuming_temp_branch() {
+        let key = |code, mods| InputEvent::Key(crate::ui::terminal::KeyEvent::new(code, mods));
+        let plain = |code| key(code, Modifiers::NONE);
+        let type_text = |app: &mut App, text: &str| {
+            for c in text.chars() {
+                app.handle(plain(KeyCode::Char(c)));
+            }
+        };
+        let running_with_queue = |queued: &[(&str, &str)]| {
+            let mut snapshot = line_title_snapshot(true, true);
+            snapshot.queued = queued
+                .iter()
+                .map(|(id, text)| crate::model::view::QueuedInput {
+                    id: (*id).into(),
+                    text: (*text).into(),
+                    display: None,
+                    held: true,
+                    recallable: true,
+                })
+                .collect();
+            snapshot
+        };
+
+        for fullscreen in [false, true] {
+            let (mut app, sent, _home) = isolated_line_app(fullscreen);
+            app.apply(Update::Snapshot(Box::new(running_with_queue(&[(
+                "q1", "queued",
+            )]))));
+
+            type_text(&mut app, "original");
+            app.handle(key(KeyCode::Enter, Modifiers::CTRL));
+            assert!(app.send_now.is_some());
+
+            app.handle(key(KeyCode::Char('p'), Modifiers::CTRL));
+            type_text(&mut app, "branch");
+            app.handle(plain(KeyCode::Tab));
+            type_text(&mut app, "temporary");
+            app.handle(plain(KeyCode::Tab));
+            type_text(&mut app, "New title");
+            assert!(app.line_title_focused());
+
+            let before_title_enter = sent.borrow().len();
+            app.handle(plain(KeyCode::Enter));
+            assert_eq!(
+                sent.borrow().len(),
+                before_title_enter,
+                "fullscreen={fullscreen}: title Enter must be refused while send-now is stopping"
+            );
+            assert!(
+                app.notice
+                    .as_ref()
+                    .is_some_and(|(msg, _)| msg.contains("still stopping the run")),
+                "fullscreen={fullscreen}: refused title Enter explains why: {:?}",
+                app.notice
+            );
+            assert_eq!(app.composer.text(), "/branch temporary");
+            assert_eq!(app.line_title.text(), "New title");
+
+            app.apply(Update::Withdrawn(dim_agent_types::UserInput {
+                content: vec![dim_agent_types::ContentBlock::Text {
+                    text: "queued".into(),
+                }],
+            }));
+            assert_eq!(app.composer.text(), "/branch temporary");
+            assert_eq!(app.line_title.text(), "New title");
+
+            let before_stop = sent.borrow().len();
+            app.apply(Update::Stopped { error: None });
+            {
+                let after = sent.borrow();
+                let emitted = &after[before_stop..];
+                assert_eq!(
+                    emitted.len(),
+                    1,
+                    "fullscreen={fullscreen}: stop must emit exactly one command for the origin draft: {}",
+                    describe(emitted).join(", ")
+                );
+                assert!(
+                    matches!(
+                        &emitted[0],
+                        Command::Submit {
+                            text,
+                            mode: SubmitMode::Queue,
+                            ..
+                        } if text == "queued\noriginal"
+                    ),
+                    "fullscreen={fullscreen}: stop must submit recalled + original draft, not temporary /branch: {}",
+                    describe(emitted).join(", ")
+                );
+            }
+            assert_eq!(app.composer.text(), "/branch temporary");
+            assert_eq!(app.line_title.text(), "New title");
+            assert!(app.line_title_focused());
+
+            let before_branch = sent.borrow().len();
+            app.handle(plain(KeyCode::Enter));
+            {
+                let after = sent.borrow();
+                let emitted = &after[before_branch..];
+                assert_eq!(emitted.len(), 1);
+                assert!(matches!(
+                    &emitted[0],
+                    Command::OpenLine {
+                        parent,
+                        at: 9,
+                        prompt,
+                        title,
+                        ..
+                    } if parent == "main"
+                        && prompt == "temporary"
+                        && title.as_deref() == Some("New title")
+                ));
+            }
+
+            app.apply(Update::Snapshot(Box::new(running_with_queue(&[(
+                "q2",
+                "recalled b",
+            )]))));
+            type_text(&mut app, "origin b");
+            app.handle(key(KeyCode::Enter, Modifiers::CTRL));
+            app.draft_line(4, "cut task");
+            app.handle(plain(KeyCode::Tab));
+            type_text(&mut app, "Cut title");
+            app.apply(Update::Withdrawn(dim_agent_types::UserInput {
+                content: vec![dim_agent_types::ContentBlock::Text {
+                    text: "recalled b".into(),
+                }],
+            }));
+            let before_b_stop = sent.borrow().len();
+            app.apply(Update::Stopped { error: None });
+            {
+                let after = sent.borrow();
+                let emitted = &after[before_b_stop..];
+                assert_eq!(emitted.len(), 1);
+                assert!(
+                    matches!(
+                        &emitted[0],
+                        Command::Submit {
+                            text,
+                            mode: SubmitMode::Queue,
+                            ..
+                        } if text == "recalled b\norigin b"
+                    ),
+                    "fullscreen={fullscreen}: stop must not open temporary b draft: {}",
+                    describe(emitted).join(", ")
+                );
+            }
+            assert_eq!(app.line_draft.as_ref().map(|d| d.at), Some(4));
+            assert_eq!(app.composer.text(), "cut task");
+            assert_eq!(app.line_title.text(), "Cut title");
+            app.handle(plain(KeyCode::Enter));
+            assert!(matches!(
+                sent.borrow().last(),
+                Some(Command::OpenLine {
+                    at: 4,
+                    prompt,
+                    title,
+                    ..
+                }) if prompt == "cut task" && title.as_deref() == Some("Cut title")
+            ));
+
+            app.apply(Update::Snapshot(Box::new(running_with_queue(&[]))));
+            type_text(&mut app, "keep on stop error");
+            app.handle(key(KeyCode::Enter, Modifiers::CTRL));
+            app.handle(key(KeyCode::Char('p'), Modifiers::CTRL));
+            type_text(&mut app, "branch");
+            app.handle(plain(KeyCode::Tab));
+            type_text(&mut app, "temp err");
+            let before_err_stop = sent.borrow().len();
+            app.apply(Update::Stopped {
+                error: Some("stop failed".into()),
+            });
+            assert_eq!(sent.borrow().len(), before_err_stop);
+            assert_eq!(app.composer.text(), "/branch temp err");
+            app.handle(plain(KeyCode::Esc));
+            assert_eq!(
+                app.composer.text(),
+                "keep on stop error",
+                "fullscreen={fullscreen}: cancelling temp /branch after failed stop restores origin draft"
+            );
+            app.composer.clear();
+
+            app.apply(Update::Snapshot(Box::new(running_with_queue(&[(
+                "q3",
+                "queued only",
+            )]))));
+            app.handle(key(KeyCode::Enter, Modifiers::CTRL));
+            type_text(&mut app, "/branch");
+            app.handle(plain(KeyCode::Tab));
+            type_text(&mut app, "after slash");
+            app.handle(plain(KeyCode::Tab));
+            type_text(&mut app, "Empty origin");
+            app.apply(Update::Withdrawn(dim_agent_types::UserInput {
+                content: vec![dim_agent_types::ContentBlock::Text {
+                    text: "queued only".into(),
+                }],
+            }));
+            let before_empty_stop = sent.borrow().len();
+            app.apply(Update::Stopped { error: None });
+            {
+                let after = sent.borrow();
+                let emitted = &after[before_empty_stop..];
+                assert_eq!(emitted.len(), 1);
+                assert!(matches!(
+                    &emitted[0],
+                    Command::Submit {
+                        text,
+                        mode: SubmitMode::Queue,
+                        ..
+                    } if text == "queued only"
+                ));
+            }
+            assert_eq!(app.composer.text(), "/branch after slash");
+            assert_eq!(app.line_title.text(), "Empty origin");
+        }
+    }
+
+    #[test]
+    fn send_now_stop_does_not_bypass_multiline_line_title_validation() {
+        let key = |code, mods| InputEvent::Key(crate::ui::terminal::KeyEvent::new(code, mods));
+        let plain = |code| key(code, Modifiers::NONE);
+        let type_text = |app: &mut App, text: &str| {
+            for c in text.chars() {
+                app.handle(plain(KeyCode::Char(c)));
+            }
+        };
+
+        for fullscreen in [false, true] {
+            let (mut app, sent, _home) = isolated_line_app(fullscreen);
+            app.apply(Update::Snapshot(Box::new(line_title_snapshot(true, true))));
+
+            type_text(&mut app, "original");
+            app.handle(key(KeyCode::Enter, Modifiers::CTRL));
+            app.handle(key(KeyCode::Char('p'), Modifiers::CTRL));
+            type_text(&mut app, "branch");
+            app.handle(plain(KeyCode::Tab));
+            type_text(&mut app, "temporary");
+            app.handle(plain(KeyCode::Tab));
+            app.handle(InputEvent::Paste("Wrong\nTitle".into()));
+            assert_eq!(app.line_title.text(), "Wrong\nTitle");
+
+            let before_stop = sent.borrow().len();
+            app.apply(Update::Stopped { error: None });
+            {
+                let after = sent.borrow();
+                let emitted = &after[before_stop..];
+                assert_eq!(
+                    emitted.len(),
+                    1,
+                    "fullscreen={fullscreen}: stop must submit only the origin draft: {}",
+                    describe(emitted).join(", ")
+                );
+                assert!(
+                    matches!(
+                        &emitted[0],
+                        Command::Submit {
+                            text,
+                            mode: SubmitMode::Queue,
+                            ..
+                        } if text == "original"
+                    ),
+                    "fullscreen={fullscreen}: stop must not bypass title validation or open /branch: {}",
+                    describe(emitted).join(", ")
+                );
+            }
+            assert_eq!(app.composer.text(), "/branch temporary");
+            assert_eq!(app.line_title.text(), "Wrong\nTitle");
+
+            let before_invalid_enter = sent.borrow().len();
+            app.handle(plain(KeyCode::Enter));
+            assert_eq!(sent.borrow().len(), before_invalid_enter);
+            assert_eq!(
+                app.notice.as_ref().map(|(msg, _)| msg.as_str()),
+                Some(t("Line title must be a single line"))
+            );
+            assert_eq!(app.composer.text(), "/branch temporary");
+            assert_eq!(app.line_title.text(), "Wrong\nTitle");
+
+            app.handle(plain(KeyCode::Tab));
+            app.notice = None;
+            app.handle(plain(KeyCode::Enter));
+            assert_eq!(sent.borrow().len(), before_invalid_enter);
+            assert_eq!(
+                app.notice.as_ref().map(|(msg, _)| msg.as_str()),
+                Some(t("Line title must be a single line"))
+            );
+            assert_eq!(app.composer.text(), "/branch temporary");
+            assert_eq!(app.line_title.text(), "Wrong\nTitle");
+
+            app.line_title.clear();
+            app.line_title.toggle();
+            type_text(&mut app, "Fixed title");
+            app.handle(plain(KeyCode::Enter));
+            {
+                let after = sent.borrow();
+                let emitted = &after[before_invalid_enter..];
+                assert_eq!(emitted.len(), 1);
+                assert!(matches!(
+                    &emitted[0],
+                    Command::OpenLine {
+                        parent,
+                        at: 9,
+                        prompt,
+                        title,
+                        ..
+                    } if parent == "main"
+                        && prompt == "temporary"
+                        && title.as_deref() == Some("Fixed title")
+                ));
+            }
+        }
+    }
 }
