@@ -164,18 +164,22 @@ async fn open_tui(
         update: std::sync::Mutex::new(Some(update)),
     });
     (&tui).await.map_err(plugin_error)?;
-    let ended: std::result::Result<i32, ui::tui::UpdateRequest> = tokio::select! {
+    let ended: std::result::Result<i32, Box<ui::tui::UpdateRequest>> = tokio::select! {
         biased;
-        Ok(request) = &mut updated => Err(request),
+        Ok(request) = &mut updated => Err(Box::new(request)),
         code = &mut left => Ok(code.map_err(|_| "the terminal interface ended without a result")?),
     }
-    .and_then(|code| updated.try_recv().map_or(Ok(code), Err));
+    .and_then(|code| {
+        updated
+            .try_recv()
+            .map_or(Ok(code), |req| Err(Box::new(req)))
+    });
     tui.dispose().await?;
     link.dispose().await?;
     match ended {
         Ok(code) => Ok(code),
         Err(request) => {
-            let code = update_after_tui(options, locale, request).await;
+            let code = update_after_tui(options, locale, *request).await;
             flush_history_for_update();
             code
         }
@@ -232,7 +236,7 @@ async fn update_after_tui(
                     &options.home,
                     request.fullscreen,
                     request.session_id.as_deref(),
-                    request.draft.as_deref(),
+                    request.draft.as_ref(),
                 ) {
                     Ok(code) => Ok(code),
                     Err(error) => {
@@ -323,7 +327,10 @@ fn unlink_candidate_inside_home(canonical_home: &std::path::Path, path: &std::pa
     }
 }
 
-fn take_update_draft_path(home: &std::path::Path, raw: &std::ffi::OsStr) -> Option<String> {
+fn take_update_draft_path(
+    home: &std::path::Path,
+    raw: &std::ffi::OsStr,
+) -> Option<ui::update_drafts::UpdateDrafts> {
     let path = std::path::PathBuf::from(raw);
     let home = std::fs::canonicalize(home).ok()?;
     let Ok(canonical) = std::fs::canonicalize(&path) else {
@@ -336,27 +343,34 @@ fn take_update_draft_path(home: &std::path::Path, raw: &std::ffi::OsStr) -> Opti
     }
     let content = std::fs::read_to_string(&canonical).ok();
     let _ = std::fs::remove_file(&canonical);
-    content.filter(|text| !text.is_empty())
+    content.and_then(|text| ui::update_drafts::UpdateDrafts::decode(&text))
 }
 
-fn take_update_draft(home: &std::path::Path) -> Option<String> {
+fn take_update_draft(home: &std::path::Path) -> Option<ui::update_drafts::UpdateDrafts> {
     let raw = std::env::var_os(UPDATE_DRAFT_ENV)?;
     take_update_draft_path(home, &raw)
 }
 
 #[cfg(unix)]
-fn write_update_draft(home: &std::path::Path, draft: &str) -> Option<std::path::PathBuf> {
+fn write_update_draft(
+    home: &std::path::Path,
+    draft: &ui::update_drafts::UpdateDrafts,
+) -> Option<std::path::PathBuf> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
+    if draft.is_empty() {
+        return None;
+    }
+    let encoded = draft.encode().ok()?;
     let _ = std::fs::create_dir_all(home);
-    let path = home.join(format!("update-draft-{}.txt", uuid::Uuid::new_v4()));
+    let path = home.join(format!("update-draft-{}.json", uuid::Uuid::new_v4()));
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(&path)
         .ok()?;
-    if file.write_all(draft.as_bytes()).is_err() {
+    if file.write_all(encoded.as_bytes()).is_err() {
         let _ = std::fs::remove_file(&path);
         return None;
     }
@@ -369,7 +383,7 @@ fn restart(
     home: &std::path::Path,
     fullscreen: bool,
     session: Option<&str>,
-    draft: Option<&str>,
+    draft: Option<&ui::update_drafts::UpdateDrafts>,
 ) -> Result<i32> {
     use std::os::unix::process::CommandExt;
     flush_history_for_update();
@@ -379,7 +393,7 @@ fn restart(
         fullscreen,
         session,
     ));
-    let draft_file = draft.and_then(|text| write_update_draft(home, text));
+    let draft_file = draft.and_then(|drafts| write_update_draft(home, drafts));
     if let Some(path) = &draft_file {
         command.env(UPDATE_DRAFT_ENV, path);
     } else {
@@ -398,7 +412,7 @@ fn restart(
     _: &std::path::Path,
     _: bool,
     _: Option<&str>,
-    _: Option<&str>,
+    _: Option<&ui::update_drafts::UpdateDrafts>,
 ) -> Result<i32> {
     unreachable!("only a staged unix installation names a restart launcher")
 }
@@ -1443,6 +1457,9 @@ mod upgrade_line_tests {
 #[cfg(test)]
 mod update_draft_tests {
     use super::take_update_draft_path;
+    #[cfg(unix)]
+    use super::write_update_draft;
+    use crate::ui::update_drafts::{DraftSnapshot, UpdateDrafts};
 
     #[test]
     fn consumes_valid_draft_inside_home_and_unlinks_it() {
@@ -1452,10 +1469,53 @@ mod update_draft_tests {
         let draft = home.join("update-draft.txt");
         std::fs::write(&draft, "hello draft").unwrap();
         assert_eq!(
-            take_update_draft_path(&home, draft.as_os_str()).as_deref(),
-            Some("hello draft")
+            take_update_draft_path(&home, draft.as_os_str()),
+            Some(UpdateDrafts::from_plain_text("hello draft".into()))
         );
         assert!(!draft.exists());
+    }
+
+    #[test]
+    fn round_trips_structured_update_drafts_and_falls_back_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+
+        #[cfg(unix)]
+        {
+            let mut drafts = UpdateDrafts::from_plain_text("active composer".into());
+            drafts.palette_stash = Some(DraftSnapshot::plain_text("stashed".into()));
+            drafts.unsent_send_now = vec![DraftSnapshot::plain_text("queued send-now".into())];
+            let path = write_update_draft(&home, &drafts).expect("draft file written");
+            assert_eq!(
+                take_update_draft_path(&home, path.as_os_str()),
+                Some(drafts)
+            );
+            assert!(!path.exists());
+            assert_eq!(write_update_draft(&home, &UpdateDrafts::default()), None);
+        }
+
+        let unknown_version = home.join("future-version.json");
+        std::fs::write(
+            &unknown_version,
+            r#"{"kind":"dimcode.updateDrafts","version":99,"drafts":{}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            take_update_draft_path(&home, unknown_version.as_os_str()),
+            None
+        );
+        assert!(!unknown_version.exists());
+
+        let non_envelope_json = home.join("plain-json.txt");
+        std::fs::write(&non_envelope_json, r#"{"kind":"other","text":"keep"}"#).unwrap();
+        assert_eq!(
+            take_update_draft_path(&home, non_envelope_json.as_os_str()),
+            Some(UpdateDrafts::from_plain_text(
+                r#"{"kind":"other","text":"keep"}"#.into()
+            ))
+        );
+        assert!(!non_envelope_json.exists());
     }
 
     #[cfg(unix)]

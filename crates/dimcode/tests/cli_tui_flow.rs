@@ -9290,6 +9290,243 @@ fn tui_update_draft_handoff_file_restores_composer_and_unlinks_itself() {
 }
 
 #[test]
+fn tui_update_draft_handoff_restores_multiple_drafts_in_sequence() {
+    let home = Home::new();
+    let draft_path = home.0.join("update-draft-multi.json");
+    let envelope = json!({
+        "kind": "dimcode.updateDrafts",
+        "version": 1,
+        "drafts": {
+            "composer": {"text": "first active draft", "cursor": 18},
+            "paletteStash": {"text": "second palette draft", "cursor": 20},
+            "unsentSendNow": [
+                {"text": "third send-now draft", "cursor": 20}
+            ]
+        }
+    });
+    fs::write(&draft_path, envelope.to_string()).unwrap();
+    fs::set_permissions(&draft_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let (submit_tx, submit_rx) = std::sync::mpsc::channel::<String>();
+    let daemon = home.daemon(move |wire| {
+        wire.2 = true;
+        let mut line = String::new();
+        while wire.0.read_line(&mut line).is_ok_and(|read| read > 0) {
+            let request: Value = serde_json::from_str(&line).unwrap();
+            line.clear();
+            if wire.empty_state(&request) {
+                continue;
+            }
+            match request["method"].as_str().unwrap() {
+                "hello" => wire.reply(
+                    &request,
+                    json!({
+                        "instanceId": "server",
+                        "serverVersion": env!("CARGO_PKG_VERSION"),
+                        "protocolVersion": 4,
+                        "daemonProfile": {"kind": "product"},
+                        "features": [
+                            "session.create",
+                            "session.history",
+                            "session.history.latestTurn",
+                            "session.input.pending.blockPresence",
+                            "session.methods",
+                            "provider.list"
+                        ]
+                    }),
+                ),
+                "session.attach" => wire.reply(&request, attach_record(&request)),
+                "session.history" => wire.reply(
+                    &request,
+                    json!({"events": [], "through": 8, "nextAfter": 8, "done": true}),
+                ),
+                "session.submit" => {
+                    if let Some(text) = request["params"]["text"].as_str() {
+                        let _ = submit_tx.send(text.to_owned());
+                    }
+                    wire.reply(&request, json!({"event": {}}));
+                }
+                "session.context.usage" => wire.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": request["id"],
+                    "error": {
+                        "code": -32601,
+                        "message": "Unknown method: session.context.usage",
+                        "data": {"appError": "unknown_method"}
+                    }
+                })),
+                "account.providers" => wire.reply(&request, json!([])),
+                "session.detach" => {
+                    wire.reply(&request, json!({}));
+                    break;
+                }
+                _ => wire.reply(&request, json!({})),
+            }
+        }
+    });
+    let mut command = home.command();
+    command.env("DIMCODE_UPDATE_DRAFT", &draft_path);
+    sized(&mut command, 100, 36);
+    let mut terminal = Terminal::resume_tui(command);
+    terminal.until("first active draft");
+    assert!(
+        !draft_path.exists(),
+        "handoff file must be deleted after the restarted TUI consumes it"
+    );
+
+    terminal.write(b"\r");
+    assert_eq!(
+        submit_rx.recv_timeout(HANG_GUARD).unwrap(),
+        "first active draft"
+    );
+    terminal.until("second palette draft");
+
+    terminal.write(b"\r");
+    assert_eq!(
+        submit_rx.recv_timeout(HANG_GUARD).unwrap(),
+        "second palette draft"
+    );
+    terminal.until("third send-now draft");
+
+    terminal.write(b"\r");
+    assert_eq!(
+        submit_rx.recv_timeout(HANG_GUARD).unwrap(),
+        "third send-now draft"
+    );
+
+    home.kill(&terminal);
+    terminal.wait();
+    daemon.join().unwrap();
+}
+
+#[test]
+fn tui_update_draft_handoff_restores_branch_line_and_title() {
+    let home = Home::new();
+    let draft_path = home.0.join("update-draft-line.json");
+    let envelope = json!({
+        "kind": "dimcode.updateDrafts",
+        "version": 1,
+        "drafts": {
+            "composer": {"text": "branch task body", "cursor": 16},
+            "lineDraft": {
+                "sessionId": "session",
+                "projectionId": 999,
+                "parent": "main",
+                "at": 8,
+                "messageNumber": 1
+            },
+            "lineTitle": {"text": "Recovered Title", "cursor": 15, "focus": "title"},
+            "unsentSendNow": [
+                {"text": "queued after line", "cursor": 17}
+            ]
+        }
+    });
+    fs::write(&draft_path, envelope.to_string()).unwrap();
+    fs::set_permissions(&draft_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let (branch_tx, branch_rx) = std::sync::mpsc::channel::<Value>();
+    let daemon = home.daemon(move |wire| {
+        wire.2 = true;
+        let mut line = String::new();
+        while wire.0.read_line(&mut line).is_ok_and(|read| read > 0) {
+            let request: Value = serde_json::from_str(&line).unwrap();
+            line.clear();
+            if wire.empty_state(&request) {
+                continue;
+            }
+            match request["method"].as_str().unwrap() {
+                "hello" => wire.reply(
+                    &request,
+                    json!({
+                        "instanceId": "server",
+                        "serverVersion": env!("CARGO_PKG_VERSION"),
+                        "protocolVersion": 4,
+                        "daemonProfile": {"kind": "product"},
+                        "features": [
+                            "session.create",
+                            "session.attach",
+                            "session.branches",
+                            "session.branch_create",
+                            "session.branch_create.title",
+                            "session.history",
+                            "session.history.latestTurn",
+                            "session.input.pending.blockPresence",
+                            "session.methods",
+                            "provider.list"
+                        ]
+                    }),
+                ),
+                "session.attach" => wire.reply(&request, attach_record(&request)),
+                "session.branches" => wire.reply(
+                    &request,
+                    json!({
+                        "defaultBranchId": "main",
+                        "branches": [{"branchId": "main", "state": "open", "head": 8}]
+                    }),
+                ),
+                "session.history" => wire.reply(
+                    &request,
+                    json!({"events": [], "through": 8, "nextAfter": 8, "done": true}),
+                ),
+                "session.branch_create" => {
+                    let params = request["params"].clone();
+                    let _ = branch_tx.send(params.clone());
+                    wire.reply(
+                        &request,
+                        json!({
+                            "branch": {
+                                "branchId": "b-1",
+                                "parentBranchId": params["parentBranchId"],
+                                "branchPoint": params["at"],
+                                "title": params["title"],
+                            },
+                            "warnings": []
+                        }),
+                    );
+                }
+                "session.context.usage" => wire.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": request["id"],
+                    "error": {
+                        "code": -32601,
+                        "message": "Unknown method: session.context.usage",
+                        "data": {"appError": "unknown_method"}
+                    }
+                })),
+                "account.providers" => wire.reply(&request, json!([])),
+                "session.detach" => {
+                    wire.reply(&request, json!({}));
+                    break;
+                }
+                _ => wire.reply(&request, json!({})),
+            }
+        }
+    });
+    let mut command = home.command();
+    command.env("DIMCODE_UPDATE_DRAFT", &draft_path);
+    sized(&mut command, 100, 36);
+    let mut terminal = Terminal::resume_tui(command);
+    terminal.until("Recovered Title");
+    terminal.until("branch task body");
+    assert!(
+        !draft_path.exists(),
+        "handoff file must be deleted after the restarted TUI consumes it"
+    );
+
+    terminal.write(b"!\r");
+    let created = branch_rx.recv_timeout(HANG_GUARD).unwrap();
+    assert_eq!(created["parentBranchId"], "main");
+    assert_eq!(created["at"], 8);
+    assert_eq!(created["prompt"], "branch task body");
+    assert_eq!(created["title"], "Recovered Title!");
+    terminal.until("queued after line");
+
+    home.kill(&terminal);
+    terminal.wait();
+    daemon.join().unwrap();
+}
+
+#[test]
 fn exec_does_not_auto_reconnect_on_transport_disconnect() {
     let home = Home::new();
     let path = home.0.join("rust/daemon.sock");

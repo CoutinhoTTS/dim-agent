@@ -15,6 +15,8 @@ use crate::ui::i18n::{t, tf};
 use crate::ui::render::markdown::{Cell, cells_to_ansi};
 use crate::ui::terminal::{KeyCode, KeyEvent, Modifiers, to_crossterm};
 use crate::ui::theme::Palette;
+pub use crate::ui::update_drafts::Shell;
+use crate::ui::update_drafts::{DraftElementSnapshot, DraftSnapshot, DraftTokenSnapshot};
 use palette::PaletteState;
 
 pub const MAX_INPUT_ROWS: usize = 7;
@@ -34,31 +36,6 @@ struct Token {
     file: Option<std::path::PathBuf>,
     target_image: Option<bool>,
     details: String,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Shell {
-    Recorded,
-    Private,
-}
-
-impl Shell {
-    pub fn prefix(self) -> &'static str {
-        match self {
-            Self::Recorded => "!",
-            Self::Private => "!!",
-        }
-    }
-
-    pub fn split(entry: &str) -> (Option<Self>, &str) {
-        if let Some(rest) = entry.strip_prefix("!!") {
-            (Some(Self::Private), rest)
-        } else if let Some(rest) = entry.strip_prefix('!') {
-            (Some(Self::Recorded), rest)
-        } else {
-            (None, entry)
-        }
-    }
 }
 
 fn newline_key(key: &KeyEvent) -> bool {
@@ -88,9 +65,128 @@ pub(super) struct SavedDraft {
     saved_shell: Option<Shell>,
 }
 
+fn clamp_char_boundary(text: &str, offset: usize) -> usize {
+    let mut at = offset.min(text.len());
+    while at > 0 && !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    at
+}
+
+fn is_command_entry(area: &TextArea, shell: Option<Shell>) -> bool {
+    let text = area.text();
+    shell.is_none()
+        && area.elements().first().is_some_and(|element| {
+            element.kind == COMMAND_TRIGGER
+                && element.range.start == text.len() - text.trim_start().len()
+        })
+}
+
+pub(super) fn is_branch_command_text(text: &str) -> bool {
+    text.trim_start()
+        .strip_prefix("/branch")
+        .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+}
+
 impl SavedDraft {
+    #[cfg(test)]
     pub(super) fn text(&self) -> &str {
         self.area.text()
+    }
+
+    pub(super) fn is_branch_command(&self) -> bool {
+        is_command_entry(&self.area, self.shell) && is_branch_command_text(self.area.text())
+    }
+
+    pub(super) fn snapshot(&self) -> DraftSnapshot {
+        let elements = self
+            .area
+            .elements()
+            .iter()
+            .map(|element| {
+                let token = self
+                    .tokens
+                    .iter()
+                    .find(|token| token.id == element.id)
+                    .map(|token| DraftTokenSnapshot {
+                        label: token.label.clone(),
+                        buffer: token.buffer.clone(),
+                        content: token.content.clone(),
+                        block: token.block.clone(),
+                        file: token.file.clone(),
+                        target_image: token.target_image,
+                        details: token.details.clone(),
+                    });
+                DraftElementSnapshot {
+                    start: element.range.start,
+                    end: element.range.end,
+                    kind: element.kind.0,
+                    token,
+                }
+            })
+            .collect();
+        DraftSnapshot {
+            text: self.area.text().to_owned(),
+            cursor: self.area.cursor(),
+            scroll: self.state.scroll,
+            elements,
+            shell: self.shell,
+            skill_draft: self.skill_draft,
+            recalled: self.recalled.clone(),
+            saved_draft: self.saved_draft.clone(),
+            saved_shell: self.saved_shell,
+        }
+    }
+
+    pub(super) fn from_snapshot(snapshot: DraftSnapshot) -> Self {
+        let mut area = TextArea::new();
+        area.set_text(&snapshot.text);
+        let mut tokens = Vec::new();
+        for element in snapshot.elements {
+            if element.kind != TOKEN_KIND.0 && element.kind != COMMAND_TRIGGER.0 {
+                continue;
+            }
+            let display = if element.kind == COMMAND_TRIGGER.0 {
+                Some(Line::raw("/"))
+            } else {
+                element.token.as_ref().map(|token| token_line(&token.label))
+            };
+            let Some(id) = area.restore_element(
+                element.start..element.end,
+                ElementKind(element.kind),
+                display,
+            ) else {
+                continue;
+            };
+            if element.kind == TOKEN_KIND.0
+                && let Some(token) = element.token
+            {
+                tokens.push(Token {
+                    id,
+                    label: token.label,
+                    buffer: token.buffer,
+                    content: token.content,
+                    block: token.block,
+                    file: token.file,
+                    target_image: token.target_image,
+                    details: token.details,
+                });
+            }
+        }
+        let cursor = clamp_char_boundary(area.text(), snapshot.cursor);
+        area.set_cursor(cursor);
+        Self {
+            area,
+            state: TextAreaState {
+                scroll: snapshot.scroll,
+            },
+            tokens,
+            shell: snapshot.shell,
+            skill_draft: snapshot.skill_draft,
+            recalled: snapshot.recalled,
+            saved_draft: snapshot.saved_draft,
+            saved_shell: snapshot.saved_shell,
+        }
     }
 }
 
@@ -299,6 +395,13 @@ impl Composer {
         self.shell = draft.shell;
         self.skill_draft = draft.skill_draft;
         self.renumber();
+    }
+
+    pub(super) fn put_draft_at_cursor(&mut self, draft: SavedDraft) {
+        let cursor = draft.area.cursor();
+        self.put_draft(draft);
+        let clamped = clamp_char_boundary(self.area.text(), cursor);
+        self.area.set_cursor(clamped);
     }
 
     pub(super) fn with_saved_draft<R>(
@@ -597,12 +700,7 @@ impl Composer {
     }
 
     pub(super) fn command_entry(&self) -> bool {
-        let text = self.area.text();
-        self.shell.is_none()
-            && self.area.elements().first().is_some_and(|element| {
-                element.kind == COMMAND_TRIGGER
-                    && element.range.start == text.len() - text.trim_start().len()
-            })
+        is_command_entry(&self.area, self.shell)
     }
 
     pub(super) fn slash_palette_open(&self) -> bool {

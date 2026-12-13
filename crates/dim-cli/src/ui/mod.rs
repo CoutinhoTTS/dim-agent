@@ -13,7 +13,7 @@ pub struct Env {
     pub fullscreen: bool,
     pub resume: Option<String>,
     pub initial: Option<Initial>,
-    pub draft: Option<String>,
+    pub draft: Option<update_drafts::UpdateDrafts>,
 }
 
 pub(crate) fn tilde(path: &str) -> String {
@@ -79,4 +79,5 @@ pub mod timeline_panel;
 pub mod title;
 pub mod transcript;
 pub mod tui;
+pub mod update_drafts;
 pub mod upgrade_dialog;

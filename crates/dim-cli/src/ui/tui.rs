@@ -26,7 +26,9 @@ use crate::ui::Env;
 use crate::ui::Initial;
 use crate::ui::approvals_panel::{ApprovalsPanel, preset_label};
 use crate::ui::commands::{COMMANDS, Context as CommandContext, Needs};
-use crate::ui::composer::{Composer, Outcome as ComposerOutcome, SavedDraft, Shell, history};
+use crate::ui::composer::{
+    Composer, Outcome as ComposerOutcome, SavedDraft, Shell, history, is_branch_command_text,
+};
 use crate::ui::i18n::{self, t, tf};
 use crate::ui::language_panel::LanguagePanel;
 use crate::ui::lines_panel::{LinesPanel, short_id};
@@ -79,6 +81,10 @@ use crate::ui::transcript::tool_group::{
     Detail, State as GroupState, ToolGroup, action_at, body_disclosure_at, card_actions, card_rows,
     disclosure_at, disclosure_rows, group_id, project_fullscreen_group, project_group,
     render_group,
+};
+use crate::ui::update_drafts::{
+    DraftSnapshot, LineDraftSnapshot, LineField, LineTitleSnapshot, PaletteLineStashSnapshot,
+    UpdateDrafts,
 };
 use crate::ui::upgrade_dialog::{Blocked, UpgradeDialog};
 use crate::usage::format_tokens;
@@ -157,7 +163,7 @@ pub fn is_interactive() -> bool {
 pub struct UpdateRequest {
     pub fullscreen: bool,
     pub session_id: Option<String>,
-    pub draft: Option<String>,
+    pub draft: Option<UpdateDrafts>,
 }
 
 pub fn run(
@@ -272,11 +278,11 @@ fn run_terminal(
     );
     app.fullscreen = full.is_some();
     app.initial = surroundings.initial;
-    if let Some(draft) = surroundings.draft {
+    if let Some(drafts) = surroundings.draft {
         if surroundings.resume.is_some() {
-            app.startup_draft = Some(draft);
+            app.startup_draft = Some(drafts);
         } else {
-            app.composer.set_draft(&draft);
+            app.restore_update_drafts(drafts);
         }
     }
     app.awaiting_window = surroundings.resume.is_some();
@@ -937,16 +943,18 @@ fn run_terminal(
         None => screen.leave(),
     };
     let resume =
-        (app.session_active() && !app.session_id.is_empty()).then_some(app.session_id.as_str());
+        (app.session_active() && !app.session_id.is_empty()).then(|| app.session_id.clone());
     let request = app.update_requested.then(|| UpdateRequest {
         fullscreen: app.fullscreen,
         session_id: (!app.session_id.is_empty()).then(|| app.session_id.clone()),
-        draft: app.update_request_draft(),
+        draft: app.capture_update_drafts(),
     });
     if request.is_some() {
         bytes.extend(b"\r\n");
     } else {
-        bytes.extend(format!("\r\n{}\r\n", goodbye_panel(resume).join("\r\n")).into_bytes());
+        bytes.extend(
+            format!("\r\n{}\r\n", goodbye_panel(resume.as_deref()).join("\r\n")).into_bytes(),
+        );
     }
     let _ = terminal.write(&bytes);
     terminal.leave();
@@ -1466,7 +1474,7 @@ struct App {
     line_draft: Option<LineDraft>,
     line_title: LineTitleDraft,
     fork_draft: Option<String>,
-    startup_draft: Option<String>,
+    startup_draft: Option<UpdateDrafts>,
     management_edits: Vec<ManagementDraft>,
     management_named: Option<(Area, ManagementAction, Option<String>)>,
     suggestion: Option<Suggestion>,
@@ -1608,13 +1616,6 @@ struct DeviceDraft {
     question: Option<AskUserPrompt>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum LineField {
-    #[default]
-    Task,
-    Title,
-}
-
 struct LineTitleDraft {
     input: crate::ui::line_input::LineInput,
     focus: LineField,
@@ -1625,6 +1626,21 @@ impl LineTitleDraft {
         Self {
             input: crate::ui::line_input::LineInput::new(""),
             focus: LineField::Task,
+        }
+    }
+
+    fn snapshot(&self) -> LineTitleSnapshot {
+        LineTitleSnapshot {
+            text: self.input.text().to_owned(),
+            cursor: self.input.cursor(),
+            focus: self.focus,
+        }
+    }
+
+    fn from_snapshot(snapshot: LineTitleSnapshot) -> Self {
+        Self {
+            input: crate::ui::line_input::LineInput::with_cursor(&snapshot.text, snapshot.cursor),
+            focus: snapshot.focus,
         }
     }
 
@@ -1688,6 +1704,28 @@ struct LineDraft {
     parent: String,
     at: u64,
     message_number: Option<usize>,
+}
+
+impl LineDraft {
+    fn snapshot(&self) -> LineDraftSnapshot {
+        LineDraftSnapshot {
+            session_id: self.session_id.clone(),
+            projection_id: self.projection_id,
+            parent: self.parent.clone(),
+            at: self.at,
+            message_number: self.message_number,
+        }
+    }
+
+    fn from_snapshot(snapshot: LineDraftSnapshot) -> Self {
+        Self {
+            session_id: snapshot.session_id,
+            projection_id: snapshot.projection_id,
+            parent: snapshot.parent,
+            at: snapshot.at,
+            message_number: snapshot.message_number,
+        }
+    }
 }
 
 const OVERLAY_PALETTE_WIDTH: usize = 80;
@@ -2694,26 +2732,92 @@ impl App {
         waiting.then_some(Blocked::Session)
     }
 
-    fn update_request_draft(&self) -> Option<String> {
-        let non_empty = |draft: &SavedDraft| {
-            let text = draft.text();
-            (!text.is_empty()).then(|| text.to_owned())
-        };
-        if !self.composer.is_empty() {
-            Some(self.composer.text().to_owned())
-        } else {
-            self.palette_stash
+    fn capture_update_drafts(&mut self) -> Option<UpdateDrafts> {
+        self.retain_preparing_draft();
+        let composer = self.composer.clone_draft().map(|draft| draft.snapshot());
+        let line_draft = self.line_draft.as_ref().map(LineDraft::snapshot);
+        let line_title = (!self.line_title.is_empty() || self.line_title.focus == LineField::Title)
+            .then(|| self.line_title.snapshot());
+        let palette_stash = self.palette_stash.as_ref().map(SavedDraft::snapshot);
+        let palette_line_stash =
+            self.palette_line_stash
                 .as_ref()
-                .and_then(non_empty)
-                .or_else(|| {
-                    self.send_now
-                        .as_ref()
-                        .filter(|pending| !pending.in_composer)
-                        .and_then(|pending| pending.draft.as_deref())
-                        .and_then(non_empty)
-                })
-                .or_else(|| self.unsent_send_now.iter().find_map(non_empty))
+                .map(|(opening, title)| PaletteLineStashSnapshot {
+                    line_draft: opening.as_ref().map(LineDraft::snapshot),
+                    line_title: (!title.is_empty() || title.focus == LineField::Title)
+                        .then(|| title.snapshot()),
+                });
+        let mut unsent_send_now: Vec<DraftSnapshot> = self
+            .unsent_send_now
+            .iter()
+            .map(SavedDraft::snapshot)
+            .collect();
+        if let Some(pending) = &self.send_now
+            && !pending.in_composer
+            && let Some(draft) = pending.draft.as_deref()
+        {
+            if pending.restore_on_return {
+                unsent_send_now.insert(0, draft.snapshot());
+            } else {
+                unsent_send_now.push(draft.snapshot());
+            }
         }
+        let drafts = UpdateDrafts {
+            composer,
+            line_draft,
+            line_title,
+            palette_stash,
+            palette_line_stash,
+            unsent_send_now,
+        };
+        (!drafts.is_empty()).then_some(drafts)
+    }
+
+    fn restore_update_drafts(&mut self, drafts: UpdateDrafts) {
+        if let Some(composer) = drafts.composer {
+            self.composer
+                .put_draft_at_cursor(SavedDraft::from_snapshot(composer));
+        }
+        self.line_draft = drafts.line_draft.and_then(|opening| {
+            (!self.session_id.is_empty() && opening.session_id == self.session_id)
+                .then(|| LineDraft::from_snapshot(opening))
+        });
+        if let Some(title) = drafts.line_title
+            && (self.line_draft.is_some() || self.branch_command_active())
+        {
+            self.line_title = LineTitleDraft::from_snapshot(title);
+        }
+        if let Some(stashed) = drafts.palette_stash {
+            self.palette_stash = Some(SavedDraft::from_snapshot(stashed));
+        }
+        if let Some(stashed_line) = drafts.palette_line_stash {
+            let opening = stashed_line.line_draft.and_then(|opening| {
+                (!self.session_id.is_empty() && opening.session_id == self.session_id)
+                    .then(|| LineDraft::from_snapshot(opening))
+            });
+            let branch_cmd_stashed = self
+                .palette_stash
+                .as_ref()
+                .is_some_and(SavedDraft::is_branch_command);
+            let title = stashed_line
+                .line_title
+                .filter(|_| opening.is_some() || branch_cmd_stashed)
+                .map(LineTitleDraft::from_snapshot)
+                .unwrap_or_else(LineTitleDraft::new);
+            if opening.is_some() || !title.is_empty() || title.focus == LineField::Title {
+                self.palette_line_stash = Some((opening, title));
+            }
+        }
+        self.unsent_send_now.extend(
+            drafts
+                .unsent_send_now
+                .into_iter()
+                .map(SavedDraft::from_snapshot),
+        );
+        if !self.has_active_draft() {
+            self.restore_stashed_draft();
+        }
+        self.sync_line_title();
     }
 
     fn sync_prompt(&mut self) {
@@ -3226,6 +3330,18 @@ impl App {
                 }
                 let earlier = snapshot.earlier;
                 let previous = self.snapshot.replace(*snapshot);
+                if let Some(current) = self.snapshot.as_ref() {
+                    if let Some(opening) = &mut self.line_draft
+                        && opening.session_id == current.session_id
+                    {
+                        opening.projection_id = current.projection_id;
+                    }
+                    if let Some((Some(opening), _)) = &mut self.palette_line_stash
+                        && opening.session_id == current.session_id
+                    {
+                        opening.projection_id = current.projection_id;
+                    }
+                }
                 self.restore_retained_upload();
                 self.follow_floors(previous.as_ref());
                 if self.reveal_pending {
@@ -5317,12 +5433,7 @@ impl App {
     fn branch_command_active(&self) -> bool {
         self.composer.command_entry()
             && !self.composer.slash_palette_open()
-            && self
-                .composer
-                .text()
-                .trim_start()
-                .strip_prefix("/branch")
-                .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+            && is_branch_command_text(self.composer.text())
     }
 
     fn opening_line(&self) -> bool {
@@ -5360,7 +5471,7 @@ impl App {
     fn sync_line_title(&mut self) {
         if !self.opening_line() {
             self.line_title.clear();
-        } else if !self.branch_create_title_supported() {
+        } else if self.snapshot.is_some() && !self.branch_create_title_supported() {
             self.line_title.focus = LineField::Task;
         }
     }
@@ -9538,10 +9649,10 @@ impl App {
             && kind == SwitchKind::Forked
         {
             self.composer.set_draft(&text);
-        } else if let Some(text) = self.startup_draft.take()
+        } else if let Some(drafts) = self.startup_draft.take()
             && kind == SwitchKind::Resumed
         {
-            self.composer.set_draft(&text);
+            self.restore_update_drafts(drafts);
         }
         self.card_blocks.clear();
         self.message_blocks.clear();
@@ -33291,9 +33402,15 @@ mod tests {
             app.handle(key(KeyCode::Enter, Modifiers::CTRL));
             assert!(app.detach_send_now_for_overlay());
             app.composer.clear();
+            let drafts = app
+                .capture_update_drafts()
+                .expect("detached send-now draft captured");
+            assert!(drafts.composer.is_none());
+            assert_eq!(drafts.unsent_send_now.len(), 1);
             assert_eq!(
-                app.update_request_draft().as_deref(),
-                Some("detached send-now")
+                crate::ui::composer::SavedDraft::from_snapshot(drafts.unsent_send_now[0].clone())
+                    .text(),
+                "detached send-now"
             );
 
             app.apply(Update::Upgrade(crate::update::Offer {
@@ -33307,16 +33424,282 @@ mod tests {
             });
             assert!(app.composer.is_empty());
             assert_eq!(app.unsent_send_now.len(), 1);
+            let drafts = app
+                .capture_update_drafts()
+                .expect("queued send-now draft captured");
+            assert!(drafts.composer.is_none());
+            assert_eq!(drafts.unsent_send_now.len(), 1);
             assert_eq!(
-                app.update_request_draft().as_deref(),
-                Some("detached send-now")
+                crate::ui::composer::SavedDraft::from_snapshot(drafts.unsent_send_now[0].clone())
+                    .text(),
+                "detached send-now"
             );
 
             app.set_draft("active composer");
+            let drafts = app
+                .capture_update_drafts()
+                .expect("active and queued send-now drafts captured");
             assert_eq!(
-                app.update_request_draft().as_deref(),
-                Some("active composer")
+                drafts.composer.as_ref().map(|draft| {
+                    crate::ui::composer::SavedDraft::from_snapshot(draft.clone())
+                        .text()
+                        .to_owned()
+                }),
+                Some("active composer".to_owned())
             );
+            assert_eq!(drafts.unsent_send_now.len(), 1);
+            assert_eq!(
+                crate::ui::composer::SavedDraft::from_snapshot(drafts.unsent_send_now[0].clone())
+                    .text(),
+                "detached send-now"
+            );
+        }
+    }
+
+    #[test]
+    fn update_drafts_preserve_multiple_simultaneous_drafts_across_restart() {
+        let key = |code, mods| InputEvent::Key(crate::ui::terminal::KeyEvent::new(code, mods));
+        let plain = |code| key(code, Modifiers::NONE);
+        let type_text = |app: &mut App, text: &str| {
+            for c in text.chars() {
+                app.handle(plain(KeyCode::Char(c)));
+            }
+        };
+
+        for fullscreen in [false, true] {
+            let (mut app, _sent, _home) = isolated_line_app(fullscreen);
+            app.apply(Update::Snapshot(Box::new(line_title_snapshot(true, true))));
+
+            // 1. Detached send-now + Stopped while another draft stays in composer -> queued in unsent_send_now.
+            type_text(&mut app, "queued oldest");
+            app.handle(key(KeyCode::Enter, Modifiers::CTRL));
+            assert!(app.detach_send_now_for_overlay());
+            app.composer.set_draft("holder");
+            app.apply(Update::Stopped {
+                error: Some("stopped".into()),
+            });
+            assert_eq!(app.unsent_send_now.len(), 1);
+            app.composer.clear();
+
+            // 2. Running again with a detached send-now draft (restore_on_return: true).
+            app.apply(Update::Snapshot(Box::new(line_title_snapshot(true, true))));
+            type_text(&mut app, "detached send-now");
+            app.handle(key(KeyCode::Enter, Modifiers::CTRL));
+            assert!(app.detach_send_now_for_overlay());
+            app.composer.clear();
+
+            // 3. Stashed palette draft + foreground composer draft with mid-string cursor.
+            app.palette_stash = Some(SavedDraft::from_snapshot(
+                crate::ui::update_drafts::DraftSnapshot::plain_text("palette stashed".into()),
+            ));
+            type_text(&mut app, "active draft");
+            app.handle(plain(KeyCode::Left));
+            app.handle(plain(KeyCode::Left));
+
+            let captured = app
+                .capture_update_drafts()
+                .expect("multiple update drafts captured");
+            let encoded = captured.encode().expect("encode update drafts");
+            let decoded = UpdateDrafts::decode(&encoded).expect("decode update drafts");
+
+            let (mut resumed, sent, _resumed_home) = isolated_line_app(fullscreen);
+            resumed.startup_draft = Some(decoded);
+            resumed.switches.begin(SwitchKind::Resumed);
+            resumed.apply(Update::Switched {
+                session_id: "s1".into(),
+                kind: SwitchKind::Resumed,
+                cwd: None,
+            });
+            let mut next_snap = line_title_snapshot(true, false);
+            next_snap.projection_id = 42;
+            resumed.apply(Update::Snapshot(Box::new(next_snap)));
+
+            // Cursor position was preserved inside active draft.
+            assert_eq!(resumed.composer.text(), "active draft");
+            type_text(&mut resumed, "X");
+            assert_eq!(resumed.composer.text(), "active draXft");
+
+            // Submit every restored draft in order: composer -> palette_stash -> detached -> queued.
+            let before = sent.borrow().len();
+            resumed.handle(plain(KeyCode::Enter));
+            assert_eq!(resumed.composer.text(), "palette stashed");
+            resumed.handle(plain(KeyCode::Enter));
+            assert_eq!(resumed.composer.text(), "detached send-now");
+            resumed.handle(plain(KeyCode::Enter));
+            assert_eq!(resumed.composer.text(), "queued oldest");
+            resumed.handle(plain(KeyCode::Enter));
+            assert!(resumed.composer.is_empty());
+
+            let submitted: Vec<String> = sent.borrow()[before..]
+                .iter()
+                .filter_map(|cmd| match cmd {
+                    Command::Submit { text, .. } => Some(text.clone()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                submitted,
+                vec![
+                    "active draXft",
+                    "palette stashed",
+                    "detached send-now",
+                    "queued oldest",
+                ],
+                "fullscreen={fullscreen}: every unsent draft must restore and submit in order"
+            );
+        }
+    }
+
+    #[test]
+    fn update_drafts_preserve_branch_line_draft_title_and_palette_line_stash_across_restart() {
+        let key = |code, mods| InputEvent::Key(crate::ui::terminal::KeyEvent::new(code, mods));
+        let plain = |code| key(code, Modifiers::NONE);
+        let type_text = |app: &mut App, text: &str| {
+            for c in text.chars() {
+                app.handle(plain(KeyCode::Char(c)));
+            }
+        };
+
+        for fullscreen in [false, true] {
+            // Case 1: Active line_draft + line_title focused on Title + queued send-now draft.
+            let (mut app, _sent, _home) = isolated_line_app(fullscreen);
+            app.apply(Update::Snapshot(Box::new(line_title_snapshot(true, true))));
+            type_text(&mut app, "queued follow-up");
+            app.handle(key(KeyCode::Enter, Modifiers::CTRL));
+            assert!(app.detach_send_now_for_overlay());
+            app.composer.clear();
+            app.draft_line(4, "branch task");
+            app.apply(Update::Stopped {
+                error: Some("stopped".into()),
+            });
+            assert_eq!(app.unsent_send_now.len(), 1);
+            app.handle(plain(KeyCode::Tab));
+            assert!(app.line_title_focused());
+            type_text(&mut app, "My Title");
+            app.handle(plain(KeyCode::Left));
+
+            let captured = app
+                .capture_update_drafts()
+                .expect("line draft and title captured");
+            let decoded = UpdateDrafts::decode(&captured.encode().unwrap()).unwrap();
+
+            let (mut resumed, sent, _resumed_home) = isolated_line_app(fullscreen);
+            resumed.startup_draft = Some(decoded);
+            resumed.switches.begin(SwitchKind::Resumed);
+            resumed.apply(Update::Switched {
+                session_id: "s1".into(),
+                kind: SwitchKind::Resumed,
+                cwd: None,
+            });
+            let mut snap = line_title_snapshot(true, false);
+            snap.projection_id = 99;
+            resumed.apply(Update::Snapshot(Box::new(snap)));
+
+            assert!(resumed.line_title_focused());
+            assert_eq!(resumed.line_title.text(), "My Title");
+            assert_eq!(resumed.composer.text(), "branch task");
+            assert_eq!(
+                resumed.line_draft.as_ref().map(|d| d.projection_id),
+                Some(99)
+            );
+            // Typing continues at restored cursor inside line_title.
+            type_text(&mut resumed, "X");
+            assert_eq!(resumed.line_title.text(), "My TitlXe");
+
+            // Submit via Enter sends OpenLine with rebound projection_id and pops queued draft.
+            let before = sent.borrow().len();
+            resumed.handle(plain(KeyCode::Enter));
+            assert!(matches!(
+                &sent.borrow()[before..],
+                [Command::OpenLine {
+                    projection_id: 99,
+                    prompt,
+                    title: Some(title),
+                    ..
+                }] if prompt == "branch task" && title == "My TitlXe"
+            ));
+            assert!(resumed.line_draft.is_none());
+            assert!(resumed.line_title.is_empty());
+            assert_eq!(resumed.composer.text(), "queued follow-up");
+
+            // Case 2: Ctrl+P -> /update while drafting a branch line with title.
+            let (mut app, _sent, _home) = isolated_line_app(fullscreen);
+            app.apply(Update::Snapshot(Box::new(line_title_snapshot(true, false))));
+            app.draft_line(4, "stashed line task");
+            app.handle(plain(KeyCode::Tab));
+            type_text(&mut app, "Palette Title");
+            app.handle(plain(KeyCode::Tab));
+            app.handle(key(KeyCode::Char('p'), Modifiers::CTRL));
+            assert!(app.composer.palette_open());
+            app.composer.clear();
+            app.prompt = None;
+
+            let captured = app
+                .capture_update_drafts()
+                .expect("palette line stash captured");
+            let decoded = UpdateDrafts::decode(&captured.encode().unwrap()).unwrap();
+
+            let (mut resumed, sent, _resumed_home) = isolated_line_app(fullscreen);
+            resumed.startup_draft = Some(decoded);
+            resumed.switches.begin(SwitchKind::Resumed);
+            resumed.apply(Update::Switched {
+                session_id: "s1".into(),
+                kind: SwitchKind::Resumed,
+                cwd: None,
+            });
+            let mut snap = line_title_snapshot(true, false);
+            snap.projection_id = 77;
+            resumed.apply(Update::Snapshot(Box::new(snap)));
+
+            assert_eq!(resumed.composer.text(), "stashed line task");
+            assert_eq!(resumed.line_title.text(), "Palette Title");
+            assert!(!resumed.line_title_focused());
+            assert_eq!(
+                resumed.line_draft.as_ref().map(|d| d.projection_id),
+                Some(77)
+            );
+            let before = sent.borrow().len();
+            resumed.handle(plain(KeyCode::Enter));
+            assert!(matches!(
+                &sent.borrow()[before..],
+                [Command::OpenLine {
+                    projection_id: 77,
+                    prompt,
+                    title: Some(title),
+                    ..
+                }] if prompt == "stashed line task" && title == "Palette Title"
+            ));
+
+            // Case 3: Unsupported title on restarted daemon resets focus to Task cleanly.
+            let mut decoded = UpdateDrafts::decode(&captured.encode().unwrap()).unwrap();
+            if let Some(stash) = &mut decoded.palette_line_stash
+                && let Some(title) = &mut stash.line_title
+            {
+                title.focus = LineField::Title;
+            }
+            let (mut unsupported, sent, _home) = isolated_line_app(fullscreen);
+            unsupported.startup_draft = Some(decoded);
+            unsupported.switches.begin(SwitchKind::Resumed);
+            unsupported.apply(Update::Switched {
+                session_id: "s1".into(),
+                kind: SwitchKind::Resumed,
+                cwd: None,
+            });
+            unsupported.apply(Update::Snapshot(Box::new(line_title_snapshot(
+                false, false,
+            ))));
+            assert!(!unsupported.line_title_focused());
+            assert_eq!(unsupported.composer.text(), "stashed line task");
+            let before = sent.borrow().len();
+            unsupported.handle(plain(KeyCode::Enter));
+            assert!(matches!(
+                &sent.borrow()[before..],
+                [Command::OpenLine {
+                    prompt,
+                    title: None,
+                    ..
+                }] if prompt == "stashed line task"
+            ));
         }
     }
 }

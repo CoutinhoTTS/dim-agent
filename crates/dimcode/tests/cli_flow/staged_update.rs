@@ -1870,11 +1870,18 @@ printf 'Updated launcher started\n'
         assert!(status.success(), "{output}");
         assert!(output.contains("Updated launcher started"), "{output}");
         assert_eq!(installed.installed(), version);
+        let seen_raw = fs::read_to_string(&draft_seen).unwrap_or_default();
+        let seen_json: serde_json::Value =
+            serde_json::from_str(&seen_raw).unwrap_or_else(|error| {
+                panic!("expected JSON update draft envelope ({error}): {seen_raw}")
+            });
+        assert_eq!(seen_json["kind"], "dimcode.updateDrafts");
+        assert_eq!(seen_json["version"], 1);
         assert_eq!(
-            fs::read_to_string(&draft_seen).unwrap_or_default(),
-            "draft across update",
-            "self-restart must hand the composer draft to the updated launcher"
+            seen_json["drafts"]["composer"]["text"], "draft across update",
+            "self-restart must hand the composer draft to the updated launcher: {seen_json}"
         );
+        assert_eq!(seen_json["drafts"]["composer"]["cursor"], 19);
     }
 
     #[test]
