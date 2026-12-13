@@ -197,28 +197,61 @@ async fn update_after_tui(
         Ok(code)
     };
     let mut signals = plugins::Signals::listen()?;
-    let launcher = update::restart_launcher();
-    let stopped = tokio::select! {
-        stopped = client::stop_idle_for_update(options, locale) => stopped,
-        () = signals.received() => {
-            eprintln!("Update cancelled. To update later, run: {command} update");
-            return resume(130);
+    let run = update::run_orchestrated(
+        options,
+        locale,
+        update::DEFAULT_DRAIN_TIMEOUT,
+        &command,
+        &mut signals,
+    )
+    .await;
+    let restore_daemon = async |stopped: bool, launcher: Option<&std::path::Path>| {
+        if !stopped {
+            return;
+        }
+        let started = match launcher {
+            Some(launcher) => client::start_replacement_daemon(options, launcher).await,
+            None => Err("the update produced no launcher to start the replacement server".into()),
+        };
+        if let Err(error) = started {
+            eprintln!(
+                "Could not start the App Server: {error}. Start it with: {command} daemon start"
+            );
         }
     };
-    if let Err(error) = stopped {
-        eprintln!("Could not update: {error}");
-        return resume(1);
+    match run.outcome {
+        update::OrchestratedOutcome::Updated => {
+            if let Some(launcher) = run.restart_launcher {
+                match restart(&launcher, request.fullscreen, request.session_id.as_deref()) {
+                    Ok(code) => Ok(code),
+                    Err(error) => {
+                        restore_daemon(run.stopped_daemon, Some(&launcher)).await;
+                        Err(error)
+                    }
+                }
+            } else {
+                restore_daemon(run.stopped_daemon, run.launcher.as_deref()).await;
+                eprintln!("Start {command} again to use the new version.");
+                resume(0)
+            }
+        }
+        update::OrchestratedOutcome::Cancelled(_) => {
+            restore_daemon(run.stopped_daemon, run.launcher.as_deref()).await;
+            eprintln!("Update cancelled. To update later, run: {command} update");
+            resume(130)
+        }
+        update::OrchestratedOutcome::FailedStop(error) => {
+            restore_daemon(run.stopped_daemon, run.launcher.as_deref()).await;
+            eprintln!("Could not update: {error}");
+            resume(1)
+        }
+        update::OrchestratedOutcome::FailedInstall(error) => {
+            restore_daemon(run.stopped_daemon, run.launcher.as_deref()).await;
+            eprintln!("Error: {error}");
+            eprintln!("To try again, run: {command} update");
+            resume(1)
+        }
     }
-    if let Err(error) = update::run(&command, &mut signals).await {
-        eprintln!("Error: {error}");
-        eprintln!("To try again, run: {command} update");
-        return resume(1);
-    }
-    let Some(launcher) = launcher else {
-        eprintln!("Start {command} again to use the new version.");
-        return resume(0);
-    };
-    restart(&launcher, request.fullscreen, request.session_id.as_deref())
 }
 
 fn flush_history_for_update() {
@@ -642,7 +675,7 @@ fn prepare() -> Result<Option<Options>> {
             Action::DaemonMigrate { .. } => Some("daemon migrate"),
             Action::Timeline { .. } => Some("export (offline Timeline)"),
             Action::Migration(_) => Some("migration"),
-            Action::Update => Some("update"),
+            Action::Update { .. } => Some("update"),
             Action::WebInstall => Some("web install"),
             Action::Web { off: false, .. } => Some("web"),
             Action::Share(_) => Some("share"),
@@ -772,37 +805,41 @@ async fn run_acp(
 }
 
 async fn act(root: &rutis::Ctx, mut options: Options) -> Result<i32> {
-    if matches!(options.action, Action::Update) {
+    if let Action::Update {
+        drain_timeout,
+        no_wait,
+    } = options.action
+    {
         let locale = crate::ui::i18n::interface_locale(&options.home);
         let mut signals = plugins::Signals::listen()?;
-        let stopped = if options.endpoint.is_none() {
-            client::stop_idle_for_update(&options, locale).await?
-        } else {
-            false
-        };
         let command = client::invocation(&options);
-        let replacement = if stopped {
-            update::restart_launcher().or_else(|| std::env::current_exe().ok())
+        let timeout = if no_wait {
+            std::time::Duration::ZERO
         } else {
-            None
+            drain_timeout.unwrap_or(update::DEFAULT_DRAIN_TIMEOUT)
         };
-        let updated = update::run(&command, &mut signals).await;
-        let started = match replacement {
-            Some(launcher) => client::start_replacement_daemon(&options, &launcher).await,
-            None if stopped => {
-                Err("the update produced no launcher to start the replacement server".to_owned())
+        let run = update::run_orchestrated(&options, locale, timeout, &command, &mut signals).await;
+        if run.stopped_daemon {
+            let started = match run.launcher {
+                Some(launcher) => client::start_replacement_daemon(&options, &launcher).await,
+                None => Err(
+                    "the update produced no launcher to start the replacement server".to_owned(),
+                ),
+            };
+            if let Err(error) = started {
+                eprintln!(
+                    "Could not start the App Server: {error}. Start it with: {command} daemon start"
+                );
             }
-            None => Ok(()),
-        };
-        if let Err(error) = started {
-            eprintln!(
-                "Could not start the App Server: {error}. Start it with: {command} daemon start"
-            );
         }
-        updated?;
-        return Ok(0);
+        return match run.outcome {
+            update::OrchestratedOutcome::Updated => Ok(0),
+            update::OrchestratedOutcome::Cancelled(error)
+            | update::OrchestratedOutcome::FailedStop(error)
+            | update::OrchestratedOutcome::FailedInstall(error) => Err(error),
+        };
     }
-    update::hold_installation()?;
+    update::hold_client_installation()?;
     let locale = crate::ui::i18n::interface_locale(&options.home);
     crate::ui::i18n::set(locale);
     if let Action::Share(arguments) = &options.action {
@@ -869,7 +906,7 @@ async fn act(root: &rutis::Ctx, mut options: Options) -> Result<i32> {
         if !dim_agent_capabilities::build::release() {
             return Err("A build from source has no published Web workspace; set DIMCODE_WEB_ASSETS to a frontend built from this source, or build the App Server with the embedded-web feature".into());
         }
-        let executable = std::env::current_exe().unwrap_or_default();
+        let executable = crate::update::launch_exe().unwrap_or_default();
         let assets = client::web_assets(&executable, &options.home);
         return web_install::install(
             &options.home,
@@ -1202,7 +1239,7 @@ async fn act(root: &rutis::Ctx, mut options: Options) -> Result<i32> {
         | Action::Migration(_)
         | Action::Help
         | Action::Version
-        | Action::Update
+        | Action::Update { .. }
         | Action::DaemonStart
         | Action::DaemonStop
         | Action::DaemonVacuum { .. }

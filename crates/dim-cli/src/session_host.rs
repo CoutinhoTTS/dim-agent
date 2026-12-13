@@ -522,7 +522,8 @@ async fn run(
     if update::enabled() && options.endpoint.is_none() {
         let offers = updates.clone();
         let home = options.home.clone();
-        let managed = options.server.is_none() && client.offers("daemon.shutdown.ifIdle");
+        let managed = options.server.is_none()
+            && (client.offers("daemon.shutdown.drain") || client.offers("daemon.shutdown.ifIdle"));
         tokio::spawn(async move {
             if let Some(mut offer) = update::available(&home, env!("CARGO_PKG_VERSION")).await {
                 offer.direct &= managed;
@@ -530,6 +531,10 @@ async fn run(
             }
         });
     }
+    let can_drain = options.endpoint.is_none()
+        && options.server.is_none()
+        && client.offers("daemon.shutdown.drain");
+    let _ = updates.send(Update::DaemonCapabilities { can_drain });
     let mut worker = Worker::new(options, client, updates.clone(), ctx, leaf_end);
     worker.send(Update::Permissions(Ok(dim_agent_types::PermissionPolicy {
         preset: worker
@@ -2392,8 +2397,9 @@ impl Worker {
             }
             Command::CheckUpdate => {
                 let updates = self.updates.clone();
-                let managed =
-                    self.options.server.is_none() && self.client.offers("daemon.shutdown.ifIdle");
+                let managed = self.options.server.is_none()
+                    && (self.client.offers("daemon.shutdown.drain")
+                        || self.client.offers("daemon.shutdown.ifIdle"));
                 tokio::spawn(async move {
                     let mut checked = update::check(env!("CARGO_PKG_VERSION")).await;
                     if let Ok(Some(offer)) = &mut checked {
@@ -2427,7 +2433,7 @@ impl Worker {
                         });
                     }
                     Err(error) => {
-                        let executable = std::env::current_exe().unwrap_or_default();
+                        let executable = crate::update::launch_exe().unwrap_or_default();
                         self.send(Update::Notice(
                             match client::web_hint(&error, &executable, &self.options.home) {
                                 Some((problem, fix)) => format!("{problem}. {fix}."),

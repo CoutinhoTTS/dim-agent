@@ -1084,6 +1084,9 @@ pub enum Update {
         format: crate::export::Format,
         path: std::path::PathBuf,
     },
+    DaemonCapabilities {
+        can_drain: bool,
+    },
     Ready(Configuration),
     NoModel,
     ModelFeatures {

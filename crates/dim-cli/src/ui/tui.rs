@@ -1472,6 +1472,7 @@ struct App {
         std::collections::BTreeSet<crate::model::view::CompactionTarget>,
     )>,
     upgrade: Option<UpgradeDialog>,
+    daemon_can_drain: bool,
     update_requested: bool,
     line_draft: Option<LineDraft>,
     fork_draft: Option<String>,
@@ -1870,6 +1871,7 @@ impl App {
             member_target: None,
             compaction_targets: None,
             upgrade: None,
+            daemon_can_drain: false,
             update_requested: false,
             line_draft: None,
             fork_draft: None,
@@ -2376,7 +2378,7 @@ impl App {
     }
 
     fn update_blocked(&self) -> Option<Blocked> {
-        if self.shell.is_some() || self.busy_reason().is_some() {
+        if !self.daemon_can_drain && (self.shell.is_some() || self.busy_reason().is_some()) {
             return Some(Blocked::Busy);
         }
         if self.switches.any() {
@@ -3607,6 +3609,9 @@ impl App {
             }
             Update::DimSubscriptionExpired(url) => {
                 self.expired_dim_plan_url = url;
+            }
+            Update::DaemonCapabilities { can_drain } => {
+                self.daemon_can_drain = can_drain;
             }
             Update::Upgrade(offer) => {
                 self.upgrade = Some(UpgradeDialog::new(offer));
@@ -11633,6 +11638,38 @@ mod tests {
                 !screen.contains("Finish or stop the current work"),
                 "{screen}"
             );
+            assert!(matches!(
+                drawn.app.handle(InputEvent::Key(KeyEvent::new(
+                    KeyCode::Enter,
+                    Modifiers::NONE
+                ))),
+                Outcome::Exit(0)
+            ));
+            assert!(drawn.app.update_requested);
+        }
+    }
+
+    #[test]
+    fn update_now_proceeds_during_a_running_turn_when_daemon_supports_drain() {
+        let offer = crate::update::Offer {
+            current: "0.1.0-alpha.27".into(),
+            version: "0.1.0-alpha.28".into(),
+            manual: "dima update".into(),
+            direct: true,
+        };
+        for fullscreen in [false, true] {
+            let mut drawn = Drawn::new((80, 24), None, true);
+            drawn.app.fullscreen = fullscreen;
+            drawn
+                .app
+                .apply(Update::DaemonCapabilities { can_drain: true });
+            drawn.app.apply(Update::Upgrade(offer.clone()));
+            drawn.app.snapshot = Some(ViewSnapshot {
+                session_id: "s1".into(),
+                running: true,
+                lines: vec![line_view("main", LineState::Main, Some(true))],
+                ..ViewSnapshot::default()
+            });
             assert!(matches!(
                 drawn.app.handle(InputEvent::Key(KeyEvent::new(
                     KeyCode::Enter,

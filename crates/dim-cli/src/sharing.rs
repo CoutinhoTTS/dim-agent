@@ -39,14 +39,14 @@ pub(crate) struct LinkConfig {
 }
 
 pub(crate) fn installed() -> bool {
-    std::env::current_exe().is_ok_and(|exe| {
+    crate::update::launch_exe().is_ok_and(|exe| {
         exe.with_file_name(format!("dim-sharing{}", std::env::consts::EXE_SUFFIX))
             .is_file()
     })
 }
 
 pub(crate) fn command(home: &Path) -> crate::Result<Command> {
-    let path = std::env::current_exe()?
+    let path = crate::update::launch_exe()?
         .with_file_name(format!("dim-sharing{}", std::env::consts::EXE_SUFFIX));
     let mut cmd = Command::new(path);
     cmd.arg("--home").arg(home.join("rust"));
@@ -144,7 +144,10 @@ pub(crate) fn setting<T: serde::de::DeserializeOwned>(
     home: &Path,
     args: &[String],
 ) -> crate::Result<T> {
-    let mut owner = Command::new(std::env::current_exe()?);
+    let executable = crate::update::restart_launcher()
+        .map(Ok)
+        .unwrap_or_else(crate::update::launch_exe)?;
+    let mut owner = Command::new(executable);
     let result = owner
         .env_remove("DIMCODE_TERMINAL_PROXY")
         .arg("--home")

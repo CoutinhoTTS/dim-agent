@@ -209,7 +209,7 @@ impl WebHold {
         let opened: Opened = match client.typed("web.open", params).await {
             Ok(opened) => opened,
             Err(error) => {
-                let executable = std::env::current_exe().unwrap_or_default();
+                let executable = crate::update::launch_exe().unwrap_or_default();
                 let Some((problem, fix)) = client::web_hint(&error, &executable, &self.home) else {
                     return Err(error);
                 };

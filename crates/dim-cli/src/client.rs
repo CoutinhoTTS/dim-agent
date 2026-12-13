@@ -13,6 +13,7 @@ use std::{
 };
 
 pub(crate) const STARTUP_RETRY: &str = "DIMCODE_STARTUP_RETRY";
+pub(crate) const SERVER_BINARY_ENV: &str = "DIMCODE_SERVER_BINARY";
 
 #[derive(Clone, Debug)]
 pub(crate) struct NewerStore {
@@ -35,7 +36,7 @@ pub use dim_client::{
 pub fn server(options: &Options) -> Result<Server> {
     let Some(path) = &options.server else {
         return Ok(Server {
-            program: std::env::current_exe()?,
+            program: crate::update::launch_exe()?,
             embedded: true,
         });
     };
@@ -54,10 +55,10 @@ pub fn server(options: &Options) -> Result<Server> {
 }
 
 fn is_this_executable(path: &Path) -> bool {
-    std::env::current_exe().is_ok_and(|executable| same_file(path, &executable))
+    crate::update::launch_exe().is_ok_and(|executable| same_file(path, &executable))
 }
 
-fn same_file(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -619,16 +620,92 @@ async fn shutdown_if_idle(client: &mut Client) -> Result<IdleShutdown> {
     .map_err(|_| "Daemon shutdown timed out; it is still settling and was not force-killed")?
 }
 
-pub async fn stop_idle_for_update(
+pub enum StopForUpdate {
+    NoDaemon,
+    Stopped,
+    Cancelled,
+}
+
+async fn shutdown_draining(client: &mut Client, drain_timeout: Duration) -> Result<()> {
+    let timeout_ms = u64::try_from(drain_timeout.as_millis()).unwrap_or(u64::MAX);
+    tokio::time::timeout(
+        drain_timeout.saturating_add(DAEMON_SHUTDOWN_TIMEOUT),
+        async {
+            client
+                .rpc(
+                    "daemon.shutdown",
+                    json!({"drain": true, "drainTimeoutMs": timeout_ms}),
+                )
+                .await?;
+            client.wait_closed().await?;
+            Ok::<_, crate::Error>(())
+        },
+    )
+    .await
+    .map_err(|_| "Daemon shutdown timed out; it is still settling and was not force-killed")?
+}
+
+pub async fn stop_for_update(
     options: &Options,
     locale: crate::locale::Locale,
-) -> Result<bool> {
+    drain_timeout: Duration,
+    signals: &mut crate::plugins::Signals,
+) -> Result<StopForUpdate> {
     let command = invocation(options);
-    let mut options = options.clone();
-    options.action = crate::args::Action::DaemonStop;
-    let Some(Link { mut client, .. }) = connect_inner(&options, false, locale).await? else {
-        return Ok(false);
+    let mut stop_options = options.clone();
+    stop_options.action = crate::args::Action::DaemonStop;
+    let linked = tokio::select! {
+        biased;
+        () = signals.received() => return Ok(StopForUpdate::Cancelled),
+        linked = connect_inner(&stop_options, false, locale) => linked?,
     };
+    let Some(Link { mut client, .. }) = linked else {
+        return Ok(StopForUpdate::NoDaemon);
+    };
+    if client.offers("daemon.shutdown.drain") {
+        let mut stderr = std::io::stderr();
+        let interactive = stderr.is_terminal() && !drain_timeout.is_zero();
+        let draining = shutdown_draining(&mut client, drain_timeout);
+        tokio::pin!(draining);
+        let started = tokio::time::Instant::now();
+        let mut progress = tokio::time::interval(Duration::from_millis(120));
+        let mut drew = false;
+        let outcome = loop {
+            tokio::select! {
+                biased;
+                () = signals.received() => break Ok(StopForUpdate::Cancelled),
+                result = &mut draining => break result.map(|()| StopForUpdate::Stopped),
+                _ = progress.tick(), if interactive => {
+                    let elapsed = started.elapsed();
+                    if elapsed < Duration::from_millis(250) {
+                        continue;
+                    }
+                    let frame = ['|', '/', '-', '\\'][(elapsed.as_millis() / 120 % 4) as usize];
+                    let text = format!(
+                        "{frame} Draining active work ({}s / {}s)",
+                        elapsed.as_secs(),
+                        drain_timeout.as_secs()
+                    );
+                    if crossterm::execute!(
+                        stderr,
+                        crossterm::cursor::MoveToColumn(0),
+                        crossterm::terminal::Clear(crossterm::terminal::ClearType::CurrentLine),
+                        crossterm::style::Print(text),
+                    ).is_ok() {
+                        drew = true;
+                    }
+                }
+            }
+        };
+        if drew {
+            let _ = crossterm::execute!(
+                stderr,
+                crossterm::cursor::MoveToColumn(0),
+                crossterm::terminal::Clear(crossterm::terminal::ClearType::CurrentLine),
+            );
+        }
+        return outcome;
+    }
     if !client.offers("daemon.shutdown.ifIdle") {
         return Err(format!(
             "The running server is too old to stop safely.\nClose all DimCode windows, run `{command} daemon stop`, then run: {command} update"
@@ -637,10 +714,19 @@ pub async fn stop_idle_for_update(
     }
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     loop {
-        match shutdown_if_idle(&mut client).await? {
-            IdleShutdown::Stopped => return Ok(true),
+        let step = tokio::select! {
+            biased;
+            () = signals.received() => return Ok(StopForUpdate::Cancelled),
+            step = shutdown_if_idle(&mut client) => step?,
+        };
+        match step {
+            IdleShutdown::Stopped => return Ok(StopForUpdate::Stopped),
             IdleShutdown::Busy(_) if tokio::time::Instant::now() < deadline => {
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                tokio::select! {
+                    biased;
+                    () = signals.received() => return Ok(StopForUpdate::Cancelled),
+                    () = tokio::time::sleep(Duration::from_millis(100)) => {}
+                }
             }
             IdleShutdown::Busy(counts) => {
                 let detail = counts.map_or_else(String::new, |counts| {
@@ -745,6 +831,13 @@ async fn adopt(
     let version = client.server_version().to_owned();
     let protocol = client.connection_config().protocol_version;
     if !(start && server.embedded) {
+        let _ = std::fs::remove_file(startup_note);
+        return Ok(Some(Link {
+            client,
+            notice: None,
+        }));
+    }
+    if crate::update::newer(env!("CARGO_PKG_VERSION"), &version) && protocol >= desired {
         let _ = std::fs::remove_file(startup_note);
         return Ok(Some(Link {
             client,
@@ -1098,6 +1191,7 @@ pub(crate) async fn connect_local_with_features(
     let mut command = Command::new(&program);
     command.args(server.subcommand());
     if server.embedded {
+        command.env(SERVER_BINARY_ENV, binary);
         command.args(["--offline-migration-from", "unconfirmed"]);
         let helper = binary.with_file_name(format!("dim-sharing{}", std::env::consts::EXE_SUFFIX));
         if helper.is_file() {

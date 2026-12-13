@@ -1684,8 +1684,33 @@ printf '%s\n' "$@" > "$UPDATE_RESTART"
         );
     }
 
+    fn fake_drain_daemon(home: &Path, expected_timeout_ms: u64) -> thread::JoinHandle<()> {
+        let rust = home.join("rust");
+        fs::create_dir_all(&rust).unwrap();
+        fs::set_permissions(&rust, fs::Permissions::from_mode(0o700)).unwrap();
+        let socket = rust.join("daemon.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
+        thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(HANG_GUARD)).unwrap();
+            let mut wire = Wire::new(stream);
+            wire.hello(&[
+                "daemon.shutdown.completed",
+                "daemon.shutdown.ifIdle",
+                "daemon.shutdown.drain",
+            ]);
+            let shutdown = wire.read("daemon.shutdown");
+            assert_eq!(
+                shutdown["params"],
+                json!({"drain": true, "drainTimeoutMs": expected_timeout_ms})
+            );
+            wire.reply(&shutdown, json!({}));
+        })
+    }
+
     #[test]
-    fn update_restarts_a_stopped_daemon_when_the_install_fails() {
+    fn update_leaves_daemon_untouched_when_staging_fails() {
         if platform().is_none() {
             return;
         }
@@ -1694,7 +1719,13 @@ printf '%s\n' "$@" > "$UPDATE_RESTART"
         installed.mock_npm();
         record_restarts(&installed, CURRENT);
         installed.release();
-        let daemon = fake_daemon(&installed.home.0, false);
+        let rust = installed.home.0.join("rust");
+        fs::create_dir_all(&rust).unwrap();
+        fs::set_permissions(&rust, fs::Permissions::from_mode(0o700)).unwrap();
+        let socket = rust.join("daemon.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
+        listener.set_nonblocking(true).unwrap();
         let marker = installed.home.0.join("replacement");
         let mut command = orchestration_command(&installed, &version, &launcher_script(&version));
         command
@@ -1707,13 +1738,192 @@ printf '%s\n' "$@" > "$UPDATE_RESTART"
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
+        assert!(
+            matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
+            "staging failure must not connect to or stop the running daemon"
+        );
+        assert_eq!(installed.installed(), CURRENT);
+        assert!(!marker.exists());
+    }
+
+    #[test]
+    fn update_restarts_a_stopped_daemon_when_post_drain_commit_fails() {
+        if platform().is_none() {
+            return;
+        }
+        let version = next_version();
+        let installed = Installed::new(CURRENT, &["dima"]);
+        installed.mock_npm();
+        record_restarts(&installed, CURRENT);
+        installed.release();
+        let daemon = fake_daemon(&installed.home.0, false);
+        let marker = installed.home.0.join("replacement");
+        let broken = "#!/bin/sh\necho broken >&2\nexit 1\n";
+        let mut command = orchestration_command(&installed, &version, broken);
+        command.env("UPDATE_RESTART", &marker);
+        let output = command.output().unwrap();
+        assert!(
+            !output.status.success(),
+            "stdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
         daemon.join().unwrap();
         assert_eq!(installed.installed(), CURRENT);
         assert_eq!(
             fs::read_to_string(&marker).unwrap(),
             format!("--home\n{}\ndaemon\nstart\n", installed.home.0.display()),
-            "a failed install must not leave the stopped App Server down"
+            "a post-drain commit failure must restore the stopped App Server"
         );
+    }
+
+    #[test]
+    fn update_drains_daemon_with_timeout_flags_and_starts_replacement() {
+        if platform().is_none() {
+            return;
+        }
+        for (flags, expected_ms) in [
+            (vec![], 30_000_u64),
+            (vec!["--drain-timeout", "7"], 7_000_u64),
+            (vec!["--no-wait"], 0_u64),
+        ] {
+            let version = next_version();
+            let installed = Installed::new(CURRENT, &["dima"]);
+            installed.mock_npm();
+            installed.release();
+            let daemon = fake_drain_daemon(&installed.home.0, expected_ms);
+            let marker = installed.home.0.join("replacement");
+            let mut command =
+                orchestration_command(&installed, &version, &launcher_script(&version));
+            command.args(&flags).env("UPDATE_RESTART", &marker);
+            let output = command.output().unwrap();
+            assert!(
+                output.status.success(),
+                "flags={flags:?}\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            daemon.join().unwrap();
+            assert_eq!(installed.installed(), version);
+            assert_eq!(
+                fs::read_to_string(&marker).unwrap(),
+                format!("--home\n{}\ndaemon\nstart\n", installed.home.0.display())
+            );
+        }
+    }
+
+    #[test]
+    fn staged_update_succeeds_while_another_cli_client_from_the_same_installation_is_running() {
+        if platform().is_none() {
+            return;
+        }
+        let version = next_version();
+        let installed = Installed::new(CURRENT, &["dima"]);
+        installed.mock_npm();
+        installed.release();
+        let other_home = Home::new();
+        let rust = other_home.0.join("rust");
+        fs::create_dir_all(&rust).unwrap();
+        fs::set_permissions(&rust, fs::Permissions::from_mode(0o700)).unwrap();
+        let socket = rust.join("daemon.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
+        let (connected_tx, connected_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let hold_server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(HANG_GUARD)).unwrap();
+            let mut wire = Wire::new(stream);
+            wire.hello(&["daemon.shutdown.completed", "daemon.shutdown.ifIdle"]);
+            let _ = connected_tx.send(());
+            let _ = release_rx.recv();
+        });
+        let mut sibling = Command::new(&installed.updater);
+        sibling
+            .args(["--home", other_home.0.to_str().unwrap(), "daemon", "stop"])
+            .env("DIMCODE_NPM_PACKAGE", "dimcode-alpha")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut sibling = sibling.spawn().unwrap();
+        connected_rx
+            .recv_timeout(HANG_GUARD)
+            .expect("sibling CLI should connect without blocking the installation lock");
+
+        let mut command = orchestration_command(&installed, &version, &launcher_script(&version));
+        let output = command.output().unwrap();
+        let _ = release_tx.send(());
+        let _ = sibling.kill();
+        let _ = sibling.wait();
+        hold_server.join().unwrap();
+
+        assert!(
+            output.status.success(),
+            "a live staged CLI client must not block dimcode update:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(installed.installed(), version);
+    }
+
+    #[test]
+    fn daemon_holds_the_installation_lock_through_server_link() {
+        if platform().is_none() {
+            return;
+        }
+        let installed = Installed::new(CURRENT, &["dima"]);
+        let started = Command::new(&installed.updater)
+            .args([
+                "--home",
+                installed.home.0.to_str().unwrap(),
+                "daemon",
+                "start",
+            ])
+            .env("DIMCODE_NPM_PACKAGE", "dimcode-alpha")
+            .output()
+            .unwrap();
+        assert!(
+            started.status.success(),
+            "stdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&started.stdout),
+            String::from_utf8_lossy(&started.stderr)
+        );
+        let lock_path = installed.prefix.join(".dimcode-update.lock");
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .unwrap();
+        assert!(
+            matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock)),
+            "running daemon must hold the shared installation lock even through server_link"
+        );
+        let stopped = Command::new(&installed.updater)
+            .args([
+                "--home",
+                installed.home.0.to_str().unwrap(),
+                "daemon",
+                "stop",
+            ])
+            .env("DIMCODE_NPM_PACKAGE", "dimcode-alpha")
+            .output()
+            .unwrap();
+        assert!(
+            stopped.status.success(),
+            "stdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&stopped.stdout),
+            String::from_utf8_lossy(&stopped.stderr)
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock)) {
+            assert!(
+                Instant::now() < deadline,
+                "stopped daemon did not release the installation lock"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
     }
 
     #[test]
