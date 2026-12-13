@@ -618,6 +618,9 @@ impl AgentIndex {
         self: &Arc<Self>,
         request: LaunchRequest,
     ) -> Result<LaunchReply, SessionsError> {
+        if self.is_draining() {
+            return Err(SessionsError::reloading("daemon draining"));
+        }
         let mut launch = None;
         if let Some(launch_id) = &request.launch_id {
             validate_launch_id(launch_id).map_err(SessionsError::rejected)?;

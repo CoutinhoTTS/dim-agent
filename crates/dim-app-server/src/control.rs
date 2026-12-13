@@ -140,6 +140,10 @@ pub(crate) fn closing_token(activity: &ProcessActivity) -> CancellationToken {
     activity.shutdown.clone()
 }
 
+pub(crate) fn is_shutdown_requested(activity: &ProcessActivity) -> bool {
+    activity.requested.load(Ordering::Acquire) || activity.shutdown.is_cancelled()
+}
+
 pub(crate) fn forced(activity: &ProcessActivity) -> bool {
     activity.force.load(Ordering::Acquire)
 }

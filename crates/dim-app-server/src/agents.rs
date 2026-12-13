@@ -415,6 +415,7 @@ pub(crate) struct AgentDirectory {
     inner: Mutex<Inner>,
     settings: Mutex<Weak<Settings>>,
     finished: AtomicBool,
+    draining: AtomicBool,
     pub(crate) paused: Mutex<Vec<dim_agent_runtime::SessionPause>>,
     ctx: Ctx,
     default_agent_id: OnceLock<String>,
@@ -534,6 +535,7 @@ impl Plugin for AgentDirectoryPlugin {
             inner: Mutex::new(Inner::default()),
             settings: Mutex::new(Weak::new()),
             finished: AtomicBool::new(false),
+            draining: AtomicBool::new(false),
             paused: Mutex::new(Vec::new()),
             ctx: ctx.clone(),
             default_agent_id: OnceLock::new(),
@@ -978,6 +980,15 @@ impl AgentIndex {
             .flat_map(|host| host.agent.sessions())
             .filter(|session| session.in_use().is_some())
             .count()
+    }
+
+    pub(crate) fn begin_drain(&self) {
+        self.directory.draining.store(true, Ordering::Release);
+        self.quiesce();
+    }
+
+    pub(crate) fn is_draining(&self) -> bool {
+        self.directory.draining.load(Ordering::Acquire)
     }
 
     pub(crate) fn quiesce(&self) {
@@ -2107,6 +2118,9 @@ impl AgentIndex {
         worktree: Option<PreparedWorktree>,
         launch: Option<LaunchKeyInput>,
     ) -> dim_agent_runtime::Result<Session> {
+        if self.is_draining() {
+            return Err(AgentError::Reloading("daemon draining".into()));
+        }
         ProcessActivity::keep_typed(&self.activity, self.admission_ctx(), || async {
             let mut config = config;
             config.exclude_codemode_below(version);
@@ -2495,6 +2509,13 @@ impl AgentIndex {
         expected: Option<&dim_agent_types::SessionConfigExpectation>,
         scope: Option<(&crate::provider::ProviderService, &str)>,
     ) -> Result<Session, RpcError> {
+        if self.is_draining() {
+            return Err(RpcError::app(
+                -32000,
+                "daemon_draining",
+                "Server is draining for shutdown",
+            ));
+        }
         let store = self
             .session_store
             .clone()
