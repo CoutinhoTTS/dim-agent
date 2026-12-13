@@ -627,7 +627,7 @@ async fn summary_reasoning_comes_from_factory_configuration() {
         let mut client = connect(&server).await;
         let capabilities = dim_agent_types::CatalogCapabilities {
             reasoning: true,
-            ..dim_agent_types::CatalogCapabilities::with_limits(4_000, 200)
+            ..dim_agent_types::CatalogCapabilities::with_limits(5_000, 200)
         };
         assert_ok(&client.rpc("provider.create", json!({"providerId":"018ec73f-0000-7000-8000-000000000005","displayName":"Reasoning","connection":{"driverKind":"openai-compatible","baseUrl":format!("http://{endpoint}/v1"),"auth":{"type":"anonymous"}},"models":[{"modelId":"thinking","displayName":"thinking","status":"active","capabilities":capabilities,"metadata":{"reasoning":{"supported":true,"effortOptions":["low","high"],"off":{"kind":"thinking_type","value":"disabled"}}}}],"enabled":true})).await);
         assert_ok(
@@ -736,7 +736,7 @@ async fn an_automatic_compaction_skips_a_cut_that_removes_no_more_than_its_repla
         .unwrap();
         let mut server = launch_binary(&directory).await;
         let mut client = connect(&server).await;
-        let (context_window, max_output_tokens) = (3_200, 200);
+        let (context_window, max_output_tokens) = (3_600, 200);
         let capabilities = dim_agent_types::CatalogCapabilities::with_limits(
             context_window,
             max_output_tokens,
