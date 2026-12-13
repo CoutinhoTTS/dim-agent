@@ -3629,7 +3629,6 @@ impl RpcService {
                         .unwrap_or(DEFAULT_DRAIN_TIMEOUT);
                     let deadline = tokio::time::Instant::now() + timeout;
                     loop {
-                        self.index.quiesce();
                         if self.index.running_sessions() == 0
                             || tokio::time::Instant::now() >= deadline
                             || drain_cancel.is_cancelled()

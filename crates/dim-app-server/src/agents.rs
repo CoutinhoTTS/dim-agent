@@ -984,7 +984,6 @@ impl AgentIndex {
 
     pub(crate) fn begin_drain(&self) {
         self.directory.draining.store(true, Ordering::Release);
-        self.quiesce();
     }
 
     pub(crate) fn is_draining(&self) -> bool {

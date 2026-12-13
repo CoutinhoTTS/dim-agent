@@ -1416,7 +1416,10 @@ printf 'Updated launcher started\n'
                 )),
                 "{output}"
             );
-            assert!(!installed.home.0.join("install-args").exists());
+            assert!(
+                !installed.staging().exists(),
+                "a failed or cancelled update must clear its staging directory"
+            );
             assert!(!marker.exists());
             assert_eq!(installed.installed(), CURRENT);
         } else {
