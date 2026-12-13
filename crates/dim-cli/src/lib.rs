@@ -153,6 +153,7 @@ async fn open_tui(
             .unwrap_or_else(|| ui::config::saved_fullscreen(&options.home)),
         initial,
         resume: options.resume.clone(),
+        draft: take_update_draft(&options.home),
     };
     let (leave, mut left) = tokio::sync::oneshot::channel();
     let (update, mut updated) = tokio::sync::oneshot::channel();
@@ -226,7 +227,13 @@ async fn update_after_tui(
     match run.outcome {
         update::OrchestratedOutcome::Updated => {
             if let Some(launcher) = run.restart_launcher {
-                match restart(&launcher, request.fullscreen, request.session_id.as_deref()) {
+                match restart(
+                    &launcher,
+                    &options.home,
+                    request.fullscreen,
+                    request.session_id.as_deref(),
+                    request.draft.as_deref(),
+                ) {
                     Ok(code) => Ok(code),
                     Err(error) => {
                         ensure_replacement_daemon(
@@ -294,22 +301,105 @@ fn flush_history_for_update() {
     }
 }
 
+const UPDATE_DRAFT_ENV: &str = "DIMCODE_UPDATE_DRAFT";
+
+fn unlink_candidate_inside_home(canonical_home: &std::path::Path, path: &std::path::Path) {
+    let Some(name) = path.file_name() else {
+        return;
+    };
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    let parent = if parent.as_os_str().is_empty() {
+        std::path::Path::new(".")
+    } else {
+        parent
+    };
+    let Ok(canonical_parent) = std::fs::canonicalize(parent) else {
+        return;
+    };
+    if canonical_parent.starts_with(canonical_home) {
+        let _ = std::fs::remove_file(canonical_parent.join(name));
+    }
+}
+
+fn take_update_draft_path(home: &std::path::Path, raw: &std::ffi::OsStr) -> Option<String> {
+    let path = std::path::PathBuf::from(raw);
+    let home = std::fs::canonicalize(home).ok()?;
+    let Ok(canonical) = std::fs::canonicalize(&path) else {
+        unlink_candidate_inside_home(&home, &path);
+        return None;
+    };
+    if canonical == home || !canonical.starts_with(&home) {
+        unlink_candidate_inside_home(&home, &path);
+        return None;
+    }
+    let content = std::fs::read_to_string(&canonical).ok();
+    let _ = std::fs::remove_file(&canonical);
+    content.filter(|text| !text.is_empty())
+}
+
+fn take_update_draft(home: &std::path::Path) -> Option<String> {
+    let raw = std::env::var_os(UPDATE_DRAFT_ENV)?;
+    take_update_draft_path(home, &raw)
+}
+
 #[cfg(unix)]
-fn restart(launcher: &std::path::Path, fullscreen: bool, session: Option<&str>) -> Result<i32> {
+fn write_update_draft(home: &std::path::Path, draft: &str) -> Option<std::path::PathBuf> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let _ = std::fs::create_dir_all(home);
+    let path = home.join(format!("update-draft-{}.txt", uuid::Uuid::new_v4()));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .ok()?;
+    if file.write_all(draft.as_bytes()).is_err() {
+        let _ = std::fs::remove_file(&path);
+        return None;
+    }
+    Some(path)
+}
+
+#[cfg(unix)]
+fn restart(
+    launcher: &std::path::Path,
+    home: &std::path::Path,
+    fullscreen: bool,
+    session: Option<&str>,
+    draft: Option<&str>,
+) -> Result<i32> {
     use std::os::unix::process::CommandExt;
     flush_history_for_update();
-    let error = std::process::Command::new(launcher)
-        .args(restart_args(
-            std::env::args_os().skip(1),
-            fullscreen,
-            session,
-        ))
-        .exec();
+    let mut command = std::process::Command::new(launcher);
+    command.args(restart_args(
+        std::env::args_os().skip(1),
+        fullscreen,
+        session,
+    ));
+    let draft_file = draft.and_then(|text| write_update_draft(home, text));
+    if let Some(path) = &draft_file {
+        command.env(UPDATE_DRAFT_ENV, path);
+    } else {
+        command.env_remove(UPDATE_DRAFT_ENV);
+    }
+    let error = command.exec();
+    if let Some(path) = draft_file {
+        let _ = std::fs::remove_file(path);
+    }
     Err(format!("Cannot start {}: {error}", launcher.display()).into())
 }
 
 #[cfg(not(unix))]
-fn restart(_: &std::path::Path, _: bool, _: Option<&str>) -> Result<i32> {
+fn restart(
+    _: &std::path::Path,
+    _: &std::path::Path,
+    _: bool,
+    _: Option<&str>,
+    _: Option<&str>,
+) -> Result<i32> {
     unreachable!("only a staged unix installation names a restart launcher")
 }
 
@@ -1347,5 +1437,53 @@ mod upgrade_line_tests {
             let line = store_upgrade_progress_line(Locale::En, stage, Default::default());
             assert!(!line.contains('{'), "{line}");
         }
+    }
+}
+
+#[cfg(test)]
+mod update_draft_tests {
+    use super::take_update_draft_path;
+
+    #[test]
+    fn consumes_valid_draft_inside_home_and_unlinks_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let draft = home.join("update-draft.txt");
+        std::fs::write(&draft, "hello draft").unwrap();
+        assert_eq!(
+            take_update_draft_path(&home, draft.as_os_str()).as_deref(),
+            Some("hello draft")
+        );
+        assert!(!draft.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unlinks_escaped_or_dangling_symlinks_in_home_without_deleting_outside_files() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let outside_dir = dir.path().join("outside");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let outside = outside_dir.join("secret.txt");
+        std::fs::write(&outside, "keep me").unwrap();
+
+        let escaped = home.join("escaped-draft.txt");
+        symlink(&outside, &escaped).unwrap();
+        assert_eq!(take_update_draft_path(&home, escaped.as_os_str()), None);
+        assert!(escaped.symlink_metadata().is_err());
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep me");
+
+        let dangling = home.join("dangling-draft.txt");
+        symlink(outside_dir.join("missing.txt"), &dangling).unwrap();
+        assert_eq!(take_update_draft_path(&home, dangling.as_os_str()), None);
+        assert!(dangling.symlink_metadata().is_err());
+
+        assert_eq!(take_update_draft_path(&home, outside.as_os_str()), None);
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep me");
     }
 }
