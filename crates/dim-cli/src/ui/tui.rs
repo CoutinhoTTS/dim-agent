@@ -2,7 +2,7 @@ use super::device_panel::DevicePanel;
 use crate::devices::{Devices, Target};
 use dim_agent_types::ROOT_BRANCH_ID;
 use ratatui::layout::Rect;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -1437,6 +1437,7 @@ struct App {
     git_checked: Instant,
     shell: Option<crate::ui::shell::Running>,
     send_now: Option<SendNow>,
+    unsent_send_now: VecDeque<SavedDraft>,
     clipboard: Option<ClipboardRead>,
     image_read: Option<ImageRead>,
     terminal_clipboard: bool,
@@ -1877,6 +1878,7 @@ impl App {
             initial: None,
             unsent: None,
             send_now: None,
+            unsent_send_now: VecDeque::new(),
             tool_mode: tool_mode.clone(),
             tool_mode_effective: tool_mode,
             tool_mode_available: Vec::new(),
@@ -2100,24 +2102,20 @@ impl App {
     }
 
     fn leave_send_now_composer(&mut self) {
-        if let Some(pending) = &mut self.send_now {
+        if let Some(pending) = &mut self.send_now
+            && pending.in_composer
+        {
             pending.in_composer = false;
+            self.composer.clear_saved_draft();
         }
     }
 
-    fn keep_send_now_draft(&mut self, draft: Option<Box<SavedDraft>>) -> bool {
+    fn keep_send_now_draft(&mut self, draft: Option<Box<SavedDraft>>) {
         let Some(draft) = draft else {
-            return true;
+            return;
         };
-        if !self.has_active_draft() && !self.composer.palette_open() {
-            self.composer.put_draft(*draft);
-            return true;
-        }
-        if !self.has_stashed_draft() {
-            self.palette_stash = Some(*draft);
-            return true;
-        }
-        false
+        self.unsent_send_now.push_back(*draft);
+        self.restore_stashed_draft();
     }
 
     fn take_stashed_draft(
@@ -2154,6 +2152,11 @@ impl App {
                             .take()
                             .map(|d| (Some(*d), None, LineTitleDraft::new()))
                     })
+            })
+            .or_else(|| {
+                self.unsent_send_now
+                    .pop_front()
+                    .map(|d| (Some(d), None, LineTitleDraft::new()))
             })
             .unwrap_or_else(|| {
                 if let Some(pending) = &mut self.send_now
@@ -2939,6 +2942,7 @@ impl App {
     fn switch_would_strand_drafts(&self) -> bool {
         let drafts = usize::from(self.has_stashed_draft())
             + usize::from(self.has_detached_send_now_draft())
+            + self.unsent_send_now.len()
             + usize::from(self.has_active_draft() || self.preparing_draft.is_some());
         drafts > 1
     }
@@ -3034,13 +3038,11 @@ impl App {
                     return;
                 }
                 if let Some(error) = error {
-                    let kept = if pending.in_composer {
-                        true
-                    } else {
-                        self.keep_send_now_draft(pending.draft)
-                    };
+                    if !pending.in_composer {
+                        self.keep_send_now_draft(pending.draft);
+                    }
                     let error = crate::sanitize::safe_line(&error);
-                    let text = if pending.draft_lost || !kept {
+                    let text = if pending.draft_lost {
                         tf("Send now failed: {error}", &[("error", &error)])
                     } else {
                         tf(
@@ -4170,6 +4172,9 @@ impl App {
                 }
                 pending.in_composer = true;
                 pending.restore_on_return = false;
+            } else if let Some(draft) = self.unsent_send_now.pop_front() {
+                self.leave_send_now_composer();
+                self.composer.put_draft(draft);
             }
         }
     }
@@ -4685,7 +4690,6 @@ impl App {
             && self.composer.draft_state() != before
         {
             self.leave_send_now_composer();
-            self.composer.clear_saved_draft();
         }
         let result = self.finish_composer(outcome, mode, line_title);
         self.sync_line_title();
@@ -4956,7 +4960,6 @@ impl App {
                     && self.composer.draft_state() != before
                 {
                     self.leave_send_now_composer();
-                    self.composer.clear_saved_draft();
                 }
             }
         }
@@ -9420,6 +9423,7 @@ impl App {
             pending.in_composer = false;
             pending.restore_on_return = false;
         }
+        self.unsent_send_now.clear();
         self.line_draft = None;
         self.line_title.clear();
         self.palette_line_stash = None;
