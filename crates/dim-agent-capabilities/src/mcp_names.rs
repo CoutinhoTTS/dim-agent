@@ -135,6 +135,18 @@ impl LegacyOrigins {
             records.insert(identity, origin);
         }
     }
+
+    /// Merge a suffix scan's first sightings without discarding the prefix
+    /// records: identities already present keep their earlier origin.
+    pub(crate) fn extend(
+        &self,
+        restored: impl IntoIterator<Item = ((String, String), LegacyOrigin)>,
+    ) {
+        let mut records = self.records.lock().unwrap();
+        for (identity, origin) in restored {
+            records.entry(identity).or_insert(origin);
+        }
+    }
 }
 
 impl LegacyOrigin {

@@ -3179,23 +3179,40 @@ impl RpcService {
             _ => None,
         };
         let usage = if let Some(session_id) = session_id {
-            let timing = match &call {
-                Call::Attach(_) => tracing::trace_span!(
-                    target: "dim_app_server::startup_timing", parent: None, "session.attach.acquire"
-                ),
-                Call::History(_) | Call::HistoryDisplay(..) => tracing::trace_span!(
-                    target: "dim_app_server::startup_timing", parent: None, "session.history.acquire"
-                ),
-                _ => tracing::Span::none(),
-            };
-            match self
-                .index
-                .acquire_checked(session_id, expected_cwd.as_deref())
-                .instrument(timing)
-                .await
-            {
-                Ok(usage) => Some(usage),
-                Err(error) => return Some(Err(admission_error(error.into()))),
+            // A pure history read of a settled, unloaded session is served
+            // straight from storage (`history()` falls back to the stored
+            // read); acquiring would restore the whole runtime just to
+            // read static events. Loaded sessions keep the acquire so the
+            // read stays pinned against a concurrent unload.
+            let read_history_without_restore = matches!(
+                &call,
+                Call::History(_) | Call::HistoryDisplay(..)
+            ) && self.index.session(session_id).is_none()
+                && matches!(
+                    self.index.stored_session_exists(session_id).await,
+                    Ok(true)
+                );
+            if read_history_without_restore {
+                None
+            } else {
+                let timing = match &call {
+                    Call::Attach(_) => tracing::trace_span!(
+                        target: "dim_app_server::startup_timing", parent: None, "session.attach.acquire"
+                    ),
+                    Call::History(_) | Call::HistoryDisplay(..) => tracing::trace_span!(
+                        target: "dim_app_server::startup_timing", parent: None, "session.history.acquire"
+                    ),
+                    _ => tracing::Span::none(),
+                };
+                match self
+                    .index
+                    .acquire_checked(session_id, expected_cwd.as_deref())
+                    .instrument(timing)
+                    .await
+                {
+                    Ok(usage) => Some(usage),
+                    Err(error) => return Some(Err(admission_error(error.into()))),
+                }
             }
         } else {
             None

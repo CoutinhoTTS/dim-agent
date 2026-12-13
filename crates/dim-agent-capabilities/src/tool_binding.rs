@@ -38,6 +38,17 @@ struct State {
     adopted: Option<ToolSetAdoption>,
     declares_tools: bool,
     snapshots: HashMap<String, Snapshot>,
+    /// The `through` the origins were last rebuilt at and the identities
+    /// that scan recorded. A cold build calls `restore_origins` several
+    /// times a few sequence numbers apart (initial reconcile, opening
+    /// reconcile, each adopt as the head advances by its own writes), and
+    /// every call used to re-scan the whole configuration history —
+    /// seconds per call on a long Session, all ahead of the first attach
+    /// reply. The scan's first sighting of an identity wins, so later calls
+    /// only need the suffix after `origins_through` and the identities
+    /// already recorded; an unchanged head needs nothing at all.
+    origins_through: Option<u64>,
+    origins_seen: HashSet<(String, String)>,
 }
 
 #[derive(Debug)]
@@ -554,14 +565,44 @@ impl ToolBinding {
 
     async fn restore_origins(&self, timeline: &Timeline) -> dim_agent_runtime::Result<()> {
         let through = timeline.sequence();
+        // An empty timeline has nothing to restore, and it must not leave a
+        // `Some(0)` watermark behind: 0 is not a sequence position, so the
+        // next reconcile (after the head advances past opening) would build
+        // `from.sequence = 0` and `Timeline::query` rejects it outright.
+        // Keep `origins_through` at `None` so the first real scan takes the
+        // full-prefix path.
+        if through == 0 {
+            return Ok(());
+        }
+        // Cold builds reconcile several times a few sequence numbers apart
+        // (initial, opening, then each adopt as the head advances by its own
+        // writes), and each full-prefix scan costs seconds on a long
+        // Session. The first sighting of an identity wins, so a later call
+        // only needs the suffix after the last scan — or nothing at all
+        // when the head has not moved. Only this branch's own ToolBinding
+        // writes those state fields, and one ToolBinding serves one branch,
+        // so the read-then-scan window cannot race a second scan.
+        let (from, mut recorded) = {
+            let state = self.state.lock().unwrap();
+            match state.origins_through {
+                Some(scanned) if scanned == through => return Ok(()),
+                Some(scanned) => (
+                    Some(dim_agent_types::TimelinePosition {
+                        branch_id: self.branch_id.clone(),
+                        sequence: scanned,
+                    }),
+                    state.origins_seen.clone(),
+                ),
+                None => (None, HashSet::new()),
+            }
+        };
         let mut after = None;
-        let mut origins = Vec::new();
-        let mut recorded: HashSet<(String, String)> = HashSet::new();
+        let mut origins: Vec<((String, String), crate::mcp_names::LegacyOrigin)> = Vec::new();
         loop {
             let reply = timeline
                 .query(TimelineQuery {
                     scope: TimelineQueryScope::Chain,
-                    from: None,
+                    from: from.clone(),
                     through: Some(through),
                     include_publishing: false,
                     query: QuerySpec {
@@ -571,16 +612,15 @@ impl ToolBinding {
                             },
                             values: vec!["context/configured".into()],
                         }),
-                        select: QuerySelect::Fields {
-                            fields: [
-                                "data.settings.tools[].name",
-                                "data.settings.tools[].metadata.mcpServerId",
-                                "data.settings.tools[].metadata.mcpOriginalToolName",
-                                "data.settings.toolSources[].key",
-                            ]
-                            .map(String::from)
-                            .to_vec(),
-                        },
+                        // Read the typed configured events instead of
+                        // projecting four `tools[]` array fields per row:
+                        // the field projection re-derives each array with a
+                        // `json_each` subquery over the whole settings body,
+                        // which costs seconds on a long Session's hundred
+                        // ~100K configuration rows. The event body is
+                        // decoded once either way and `settings` is already
+                        // the typed `ModelConfiguration` the scan needs.
+                        select: QuerySelect::Events,
                         group_by: vec![],
                         pick: None,
                         order_by: vec![],
@@ -592,53 +632,30 @@ impl ToolBinding {
                     }),
                 })
                 .await?;
-            let QueryOutput::Rows { rows } = reply.result else {
-                unreachable!("field selection returns rows")
+            let QueryOutput::Events { events } = reply.result else {
+                unreachable!("configured events")
             };
-            for row in rows {
-                let [names, servers, originals, sources]: [_; 4] =
-                    row.values.try_into().expect("configured identity fields");
-                let elements = |value: QueryValue| match value {
-                    QueryValue::Missing => Vec::new(),
-                    QueryValue::Elements { values } => values,
-                    _ => unreachable!("optional configured array"),
+            for row in &events {
+                let EventKind::ContextConfigured(configured) = &row.event.kind else {
+                    continue;
                 };
-                let names = elements(names);
-                let servers = elements(servers);
-                let originals = elements(originals);
-                let sources: Vec<String> = elements(sources)
-                    .into_iter()
-                    .map(|value| match value {
-                        QueryValue::Value {
-                            value: serde_json::Value::String(key),
-                        } => key,
-                        _ => unreachable!("a source key is a string"),
-                    })
+                let settings = &configured.settings;
+                let sources: Vec<String> = settings
+                    .tool_sources
+                    .iter()
+                    .map(|source| source.key.clone())
                     .collect();
-                let text = |value: &QueryValue| match value {
-                    QueryValue::Value {
-                        value: serde_json::Value::String(value),
-                    } => Some(value.clone()),
-                    QueryValue::Missing => None,
-                    _ => unreachable!("optional tool identity string"),
-                };
                 let mut owners: HashMap<(String, String), HashSet<&str>> = HashMap::new();
-                for (index, name) in names.iter().enumerate() {
-                    let QueryValue::Value {
-                        value: serde_json::Value::String(name),
-                    } = name
-                    else {
-                        unreachable!("tool name")
-                    };
-                    let server = servers.get(index).and_then(&text);
-                    let original = originals.get(index).and_then(&text);
-                    let Some((server, original)) = server.zip(original) else {
-                        continue;
-                    };
-                    owners
-                        .entry((server, original))
-                        .or_default()
-                        .insert(name.as_str());
+                if let Some(tools) = &settings.tools {
+                    for tool in tools {
+                        let Some((server, original)) = crate::mcp_names::identity(tool) else {
+                            continue;
+                        };
+                        owners
+                            .entry((server.to_owned(), original.to_owned()))
+                            .or_default()
+                            .insert(tool.name.as_str());
+                    }
                 }
                 for (identity, names) in owners {
                     if !recorded.insert(identity.clone()) {
@@ -662,7 +679,19 @@ impl ToolBinding {
                 break;
             }
         }
-        self.origins.restore(origins);
+        if from.is_none() {
+            // First scan: the records are the whole prefix.
+            self.origins.restore(origins);
+        } else {
+            // Suffix scan: merge the new first sightings into the records
+            // the prefix scan restored; earlier sightings keep winning.
+            self.origins.extend(origins);
+        }
+        {
+            let mut state = self.state.lock().unwrap();
+            state.origins_through = Some(through);
+            state.origins_seen = recorded;
+        }
         Ok(())
     }
 
@@ -1072,9 +1101,10 @@ mod tests {
             query: &'a QuerySpec,
             page: Option<&'a QueryPage>,
         ) -> BoxFuture<'a, TimelineResult<QueryResult>> {
+            // The scan reads configured events; hold its first page so the
+            // test can append past the scan's fixed `through` mid-flight.
             let first_configured_page = self.armed.load(Ordering::SeqCst)
-                && matches!(&query.select, QuerySelect::Fields { fields }
-                    if fields.iter().any(|field| field == "data.settings.tools[].name"))
+                && matches!(query.select, QuerySelect::Events)
                 && !self.fired.swap(true, Ordering::SeqCst);
             if !first_configured_page {
                 return self.memory.query(scope, query, page);
@@ -1230,6 +1260,266 @@ mod tests {
             binding.origins.get("rival", "lookup/item"),
             None,
             "a declaration after the fixed prefix is not part of the rebuild"
+        );
+    }
+
+    fn test_binding() -> Arc<ToolBinding> {
+        Arc::new(ToolBinding {
+            registry: Arc::new(ToolRegistry::empty_for_test()),
+            ctx: rutis::Ctx::root().unwrap(),
+            branch_id: ROOT_BRANCH_ID.into(),
+            origins: Arc::new(crate::mcp_names::LegacyOrigins::default()),
+            state: Mutex::default(),
+            changed: tokio::sync::Notify::new(),
+        })
+    }
+
+    async fn test_timeline(store: Arc<dyn TimelineStore>) -> Timeline {
+        store
+            .create_session("saved", &SessionConfig::default())
+            .await
+            .unwrap();
+        Timeline::new(
+            rutis::Ctx::root().unwrap(),
+            TimelineKey {
+                session_id: "saved".into(),
+                branch_id: ROOT_BRANCH_ID.into(),
+            },
+            vec![],
+            store,
+        )
+    }
+
+    fn source(key: &str) -> ToolSourceVersion {
+        ToolSourceVersion {
+            key: key.into(),
+            version: "1".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_suffix_scan_only_records_first_sightings_after_the_watermark() {
+        let timeline = test_timeline(Arc::new(MemoryTimelineStore::default())).await;
+        let minted = crate::mcp_names::mint("docs", "docs", "lookup/item");
+        timeline
+            .append(configured(
+                0,
+                Some(vec![declared(&minted, "docs", "lookup/item")]),
+                vec![source("mcp:docs")],
+            ))
+            .unwrap();
+        let binding = test_binding();
+        binding.restore_origins(&timeline).await.unwrap();
+        assert_eq!(
+            binding.origins.get("docs", "lookup/item"),
+            Some(crate::mcp_names::LegacyOrigin::Bound {
+                source_key: Some("mcp:docs".into()),
+                tool_name: minted.clone(),
+            })
+        );
+
+        // The same identity re-declared under a different tool name after the
+        // watermark must not overwrite the prefix record (first sighting
+        // wins), and a brand-new identity after the watermark is recorded.
+        timeline
+            .append(configured(
+                1,
+                Some(vec![
+                    declared("renamed_docs_tool", "docs", "lookup/item"),
+                    declared("fresh_tool", "fresh", "new/item"),
+                ]),
+                vec![source("mcp:docs"), source("mcp:fresh")],
+            ))
+            .unwrap();
+        binding.restore_origins(&timeline).await.unwrap();
+        assert_eq!(
+            binding.origins.get("docs", "lookup/item"),
+            Some(crate::mcp_names::LegacyOrigin::Bound {
+                source_key: Some("mcp:docs".into()),
+                tool_name: minted,
+            }),
+            "a suffix scan keeps the first sighting of an identity"
+        );
+        assert_eq!(
+            binding.origins.get("fresh", "new/item"),
+            Some(crate::mcp_names::LegacyOrigin::Bound {
+                source_key: Some("mcp:fresh".into()),
+                tool_name: "fresh_tool".into(),
+            }),
+            "a suffix scan records identities first seen after the watermark"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_scan_at_the_same_head_is_a_no_op() {
+        let timeline = test_timeline(Arc::new(MemoryTimelineStore::default())).await;
+        let minted = crate::mcp_names::mint("docs", "docs", "lookup/item");
+        timeline
+            .append(configured(
+                0,
+                Some(vec![declared(&minted, "docs", "lookup/item")]),
+                vec![source("mcp:docs")],
+            ))
+            .unwrap();
+        let binding = test_binding();
+        binding.restore_origins(&timeline).await.unwrap();
+        // A second call at the unchanged head must be a no-op (early return),
+        // not a re-scan that could resurrect or duplicate records.
+        binding.restore_origins(&timeline).await.unwrap();
+        assert_eq!(
+            binding.origins.get("docs", "lookup/item"),
+            Some(crate::mcp_names::LegacyOrigin::Bound {
+                source_key: Some("mcp:docs".into()),
+                tool_name: minted,
+            })
+        );
+        assert_eq!(
+            binding.state.lock().unwrap().origins_through,
+            Some(timeline.sequence())
+        );
+    }
+
+    #[derive(Default)]
+    struct FailingStore {
+        memory: MemoryTimelineStore,
+        fail: AtomicBool,
+    }
+
+    impl TimelineStore for FailingStore {
+        fn query<'a>(
+            &'a self,
+            scope: &'a TimelineReadScope,
+            query: &'a QuerySpec,
+            page: Option<&'a QueryPage>,
+        ) -> BoxFuture<'a, TimelineResult<QueryResult>> {
+            if self.fail.load(Ordering::SeqCst) {
+                return Box::pin(async move {
+                    Err(AgentError::Storage("forced query failure".into()))
+                });
+            }
+            self.memory.query(scope, query, page)
+        }
+        fn create_session<'a>(
+            &'a self,
+            session_id: &'a str,
+            config: &'a SessionConfig,
+        ) -> BoxFuture<'a, TimelineResult<()>> {
+            self.memory.create_session(session_id, config)
+        }
+        fn rollback_session<'a>(
+            &'a self,
+            session_id: &'a str,
+        ) -> BoxFuture<'a, TimelineResult<()>> {
+            self.memory.rollback_session(session_id)
+        }
+        fn release_session<'a>(
+            &'a self,
+            session_id: &'a str,
+        ) -> BoxFuture<'a, TimelineResult<()>> {
+            self.memory.release_session(session_id)
+        }
+        fn session_config<'a>(
+            &'a self,
+            session_id: &'a str,
+        ) -> BoxFuture<'a, TimelineResult<Option<SessionConfig>>> {
+            self.memory.session_config(session_id)
+        }
+        fn branches<'a>(
+            &'a self,
+            session_id: &'a str,
+        ) -> BoxFuture<'a, TimelineResult<Vec<StoredBranch>>> {
+            self.memory.branches(session_id)
+        }
+        fn head<'a>(
+            &'a self,
+            key: &'a TimelineKey,
+        ) -> BoxFuture<'a, TimelineResult<u64>> {
+            self.memory.head(key)
+        }
+        fn append(
+            &self,
+            key: TimelineKey,
+            events: Vec<StoredEvent>,
+            publish: PublishCallback,
+        ) -> TimelineResult<()> {
+            self.memory.append(key, events, publish)
+        }
+        fn batch_end<'a>(
+            &'a self,
+            key: &'a TimelineKey,
+            sequence: u64,
+        ) -> BoxFuture<'a, TimelineResult<()>> {
+            self.memory.batch_end(key, sequence)
+        }
+        fn trace<'a>(
+            &'a self,
+            key: &'a TimelineKey,
+            sequence: u64,
+        ) -> BoxFuture<'a, TimelineResult<Option<TimelineTrace>>> {
+            self.memory.trace(key, sequence)
+        }
+        fn save_snapshot<'a>(
+            &'a self,
+            key: &'a TimelineKey,
+            snapshot: RecoverySnapshot,
+        ) -> BoxFuture<'a, TimelineResult<()>> {
+            self.memory.save_snapshot(key, snapshot)
+        }
+        fn latest_snapshot<'a>(
+            &'a self,
+            key: &'a TimelineKey,
+            through: u64,
+            interpreter: &'a str,
+        ) -> BoxFuture<'a, TimelineResult<Option<RecoverySnapshot>>> {
+            self.memory.latest_snapshot(key, through, interpreter)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_scan_keeps_the_previous_watermark() {
+        let store = Arc::new(FailingStore::default());
+        let timeline = test_timeline(store.clone()).await;
+        let minted = crate::mcp_names::mint("docs", "docs", "lookup/item");
+        timeline
+            .append(configured(
+                0,
+                Some(vec![declared(&minted, "docs", "lookup/item")]),
+                vec![source("mcp:docs")],
+            ))
+            .unwrap();
+        let binding = test_binding();
+        binding.restore_origins(&timeline).await.unwrap();
+        let watermark = timeline.sequence();
+
+        timeline
+            .append(configured(
+                1,
+                Some(vec![declared("fresh_tool", "fresh", "new/item")]),
+                vec![source("mcp:fresh")],
+            ))
+            .unwrap();
+        store.fail.store(true, Ordering::SeqCst);
+        assert!(binding.restore_origins(&timeline).await.is_err());
+        assert_eq!(
+            binding.state.lock().unwrap().origins_through,
+            Some(watermark),
+            "a failed suffix scan must not advance the watermark"
+        );
+        assert_eq!(
+            binding.origins.get("fresh", "new/item"),
+            None,
+            "a failed suffix scan records nothing"
+        );
+
+        store.fail.store(false, Ordering::SeqCst);
+        binding.restore_origins(&timeline).await.unwrap();
+        assert_eq!(
+            binding.origins.get("fresh", "new/item"),
+            Some(crate::mcp_names::LegacyOrigin::Bound {
+                source_key: Some("mcp:fresh".into()),
+                tool_name: "fresh_tool".into(),
+            }),
+            "a retry from the kept watermark records the suffix"
         );
     }
 }

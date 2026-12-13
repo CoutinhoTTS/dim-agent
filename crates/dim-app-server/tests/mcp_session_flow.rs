@@ -7034,8 +7034,16 @@ impl FailScanStore {
 }
 
 fn is_origin_scan(query: &QuerySpec) -> bool {
-    matches!(&query.select, QuerySelect::Fields { fields }
-        if fields.iter().any(|field| field == "data.settings.tools[].name"))
+    // restore_origins now reads typed context/configured events instead
+    // of projecting `data.settings.tools[].name` fields per row.
+    matches!(&query.select, QuerySelect::Events)
+        && matches!(&query.filter, Some(QueryFilter::In {
+            value: QueryOperand::Field { path },
+            values,
+        }) if path == "kind"
+            && values
+                .iter()
+                .any(|value| value.as_str() == Some("context/configured")))
 }
 
 impl TimelineStore for FailScanStore {

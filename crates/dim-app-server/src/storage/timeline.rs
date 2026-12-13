@@ -4407,6 +4407,171 @@ async fn content_closure(
         .await
 }
 
+/// Narrow fast path for the heads walk's position query
+/// (`connection/tree.rs` `display_heads`): a single whole-branch segment
+/// selecting `position.sequence` and `kind` for a `kind IN (...)` filter,
+/// ordered by position descending with a fresh (cursor-less) page. The
+/// general builder returns candidate positions and then re-reads each
+/// row's fields with point-scope queries; positions and kinds are the only
+/// columns here, so one direct SQL round trip returns the same rows.
+///
+/// Returns `Ok(None)` when the shape does not match exactly, in which case
+/// the caller runs the general `super::query::execute` unchanged. Logical
+/// rows are the non-output physical rows plus, for packed
+/// `step/text`/`step/thinking` rows (`encoding = 'output'`), one row per
+/// record in `$.records` keyed by the record's own event sequence — the
+/// same expansion the general builder performs in `Compiler::base`.
+/// The tail guard keeps the path off segments whose newest events live
+/// only in memory (an open line read past the published head); the stored
+/// and ended reads that feed the walk always carry empty tails with
+/// `stored_through == through`.
+///
+/// `next` is always `None`: a cursor would need the general path's
+/// binding/keys, and the walk does not read `next` — it continues by
+/// issuing a fresh query with a lower `chunk_through`. Any other caller
+/// that matches this shape and needs continuation must not use this path;
+/// it will see the first page only.
+fn heads_positions(
+    connection: &Connection,
+    scope: &dim_agent_runtime::TimelineReadScope,
+    query: &dim_agent_runtime::QuerySpec,
+    page: Option<&dim_agent_runtime::QueryPage>,
+) -> Result<Option<dim_agent_runtime::QueryResult>> {
+    use dim_agent_runtime::{
+        QueryFilter, QueryOperand, QueryOrderKey, QueryOutput, QueryRow, QuerySelect, QueryValue,
+        TimelineQueryDirection,
+    };
+    let [segment] = scope.segments.as_slice() else {
+        return Ok(None);
+    };
+    if segment.from != 1
+        || !segment.tail.is_empty()
+        || segment.stored_through < segment.through
+        || !query.group_by.is_empty()
+        || query.pick.is_some()
+    {
+        return Ok(None);
+    }
+    let fields = match &query.select {
+        QuerySelect::Fields { fields } => fields.as_slice(),
+        _ => return Ok(None),
+    };
+    let sequence_first = match fields {
+        [field, kind] if field == "position.sequence" && kind == "kind" => true,
+        [kind, field] if field == "position.sequence" && kind == "kind" => false,
+        _ => return Ok(None),
+    };
+    let Some(QueryFilter::In {
+        value: QueryOperand::Field { path },
+        values,
+    }) = &query.filter
+    else {
+        return Ok(None);
+    };
+    if path != "kind" {
+        return Ok(None);
+    }
+    let mut kinds: Vec<&str> = Vec::with_capacity(values.len());
+    for value in values {
+        let Some(kind) = value.as_str() else {
+            return Ok(None);
+        };
+        kinds.push(kind);
+    }
+    if !kinds.contains(&"step/text") || !kinds.contains(&"step/thinking") {
+        return Ok(None);
+    }
+    let [order] = query.order_by.as_slice() else {
+        return Ok(None);
+    };
+    if order.key != QueryOrderKey::Position || order.direction != TimelineQueryDirection::Descending
+    {
+        return Ok(None);
+    }
+    let Some(page) = page.filter(|page| page.after.is_none()) else {
+        return Ok(None);
+    };
+    let packed: Vec<&str> = kinds
+        .iter()
+        .copied()
+        .filter(|kind| matches!(*kind, "step/text" | "step/thinking"))
+        .collect();
+    // Anonymous `?` bind strictly in appearance order, matching the
+    // parameter vector below; numbered `?NNN` would collide with the
+    // leading anonymous parameters.
+    let placeholders = |count: usize| {
+        (0..count).map(|_| "?").collect::<Vec<_>>().join(",")
+    };
+    let packed_placeholders = placeholders(packed.len());
+    let sql = format!(
+        "SELECT seq, kind FROM (\
+           SELECT sequence AS seq, kind AS kind FROM timeline_events \
+             WHERE session_id=? AND branch_id=? AND sequence>=? AND sequence<=? \
+               AND kind IN ({}) \
+               AND (kind NOT IN ('step/text','step/thinking') OR json_extract(body,'$.encoding')='event') \
+           UNION ALL \
+           SELECT CAST(json_extract(r.value,'$.event.sequence') AS INTEGER) AS seq, e.kind AS kind \
+             FROM timeline_events e, json_each(e.body,'$.records') r \
+             WHERE e.session_id=? AND e.branch_id=? AND e.kind IN ({packed_placeholders}) \
+               AND json_extract(e.body,'$.encoding')='output' \
+               AND CAST(json_extract(r.value,'$.event.sequence') AS INTEGER)>=? \
+               AND CAST(json_extract(r.value,'$.event.sequence') AS INTEGER)<=? \
+         ) ORDER BY seq DESC LIMIT ?",
+        placeholders(kinds.len()),
+    );
+    let through = sql_sequence(segment.through)?;
+    let from = sql_sequence(segment.from)?;
+    let limit = sql_sequence(page.limit.get().min(i64::MAX as u64))?;
+    let mut parameters: Vec<rusqlite::types::Value> = vec![
+        scope.key.session_id.clone().into(),
+        segment.branch_id.clone().into(),
+        from.into(),
+        through.into(),
+    ];
+    parameters.extend(
+        kinds
+            .iter()
+            .map(|kind| rusqlite::types::Value::Text((*kind).to_owned())),
+    );
+    parameters.push(scope.key.session_id.clone().into());
+    parameters.push(segment.branch_id.clone().into());
+    parameters.extend(
+        packed
+            .iter()
+            .map(|kind| rusqlite::types::Value::Text((*kind).to_owned())),
+    );
+    parameters.push(from.into());
+    parameters.push(through.into());
+    parameters.push(limit.into());
+    let mut statement = connection.prepare_cached(&sql).map_err(error)?;
+    let mut rows = statement
+        .query(rusqlite::params_from_iter(&parameters))
+        .map_err(error)?;
+    let mut result = Vec::new();
+    while let Some(row) = rows.next().map_err(error)? {
+        let sequence: i64 = row.get(0).map_err(error)?;
+        let kind: String = row.get(1).map_err(error)?;
+        let sequence = QueryValue::Value {
+            value: serde_json::json!(u64::try_from(sequence).map_err(error)?),
+        };
+        let kind = QueryValue::Value {
+            value: serde_json::json!(kind),
+        };
+        result.push(QueryRow {
+            group: Vec::new(),
+            values: if sequence_first {
+                vec![sequence, kind]
+            } else {
+                vec![kind, sequence]
+            },
+        });
+    }
+    Ok(Some(dim_agent_runtime::QueryResult {
+        result: QueryOutput::Rows { rows: result },
+        next: None,
+    }))
+}
+
 impl TimelineStore for SqliteTimelineStore {
     fn query<'a>(
         &'a self,
@@ -4436,16 +4601,24 @@ impl TimelineStore for SqliteTimelineStore {
             let (result, reader) = self
                 .db
                 .run_read_cancellable(cancel, move |connection| {
-                    let result = super::query::execute(
-                        connection,
-                        &scope,
-                        &query,
-                        page.as_ref(),
-                        &mut reader,
-                        &operation,
-                        #[cfg(feature = "testing")]
-                        &statistics,
-                    );
+                    // Narrow fast path for the heads walk (see
+                    // `heads_positions`): it tries first inside this same
+                    // cancellable read and falls back to the general
+                    // query builder whenever the shape does not match.
+                    let result = heads_positions(connection, &scope, &query, page.as_ref())
+                        .transpose()
+                        .unwrap_or_else(|| {
+                            super::query::execute(
+                                connection,
+                                &scope,
+                                &query,
+                                page.as_ref(),
+                                &mut reader,
+                                &operation,
+                                #[cfg(feature = "testing")]
+                                &statistics,
+                            )
+                        });
                     Ok((result, reader))
                 })
                 .await?;

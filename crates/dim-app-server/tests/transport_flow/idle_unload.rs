@@ -453,7 +453,7 @@ async fn calls_during_an_unload_wait_and_read_the_restored_session() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_client_history_read_acquires_an_unloaded_session() {
+async fn a_client_history_read_of_a_stored_session_skips_acquire() {
     let store = Store::new();
     let loads = Loads::default();
     let Served {
@@ -477,7 +477,9 @@ async fn a_client_history_read_acquires_an_unloaded_session() {
 
     let page = client.rpc("session.history", history).await;
     assert_ok(&page);
-    assert_eq!(loads.of(&id), (2, true), "the read acquired the Session");
+    // A pure history read of a stored session is served from storage
+    // without acquiring (rebuilding) the Session runtime.
+    assert_eq!(loads.of(&id), (1, false), "the stored read skipped acquiring");
     assert_eq!(
         page["result"]["events"], before["result"]["events"],
         "the restored Session pages the same facts"

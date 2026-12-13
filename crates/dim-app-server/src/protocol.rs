@@ -810,6 +810,7 @@ pub struct DisplayOptions {
     pub tail: bool,
     pub transcript: bool,
     pub entries: Option<u32>,
+    pub heads: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1032,12 +1033,25 @@ pub fn decode(bytes: &[u8]) -> Result<Request, (Option<RequestId>, RpcError)> {
                     .and_then(|object| object.remove("entries"))
                     .map(params::<u32>)
                     .transpose()?;
+                let heads = value
+                    .as_object_mut()
+                    .and_then(|object| object.remove("projection"))
+                    .map(|value| match value.as_str() {
+                        Some("heads") => Ok(true),
+                        Some("events") => Ok(false),
+                        _ => Err(RpcError::invalid(
+                            "projection must be \"heads\" or \"events\"",
+                        )),
+                    })
+                    .transpose()?
+                    .unwrap_or(false);
                 Call::HistoryDisplay(
                     params(value)?,
                     DisplayOptions {
                         tail,
                         transcript,
                         entries,
+                        heads,
                     },
                 )
             }

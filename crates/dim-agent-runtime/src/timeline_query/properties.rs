@@ -424,6 +424,22 @@ impl QuerySpec {
         }
         Ok(())
     }
+
+    /// The empty answer for a query whose window holds no events yet, shaped
+    /// to match `select` so callers never have to special-case an empty
+    /// branch. Used when a query starts exactly at an empty segment's next
+    /// position (`from == through + 1` with `through == 0`): the window is
+    /// legitimately empty, not out of range.
+    pub fn empty_output(&self) -> QueryOutput {
+        match self.select {
+            QuerySelect::Fields { .. } => QueryOutput::Rows { rows: vec![] },
+            QuerySelect::Events => QueryOutput::Events { events: vec![] },
+            QuerySelect::Count | QuerySelect::Characters { .. } => {
+                QueryOutput::Count { count: 0 }
+            }
+            QuerySelect::Exists => QueryOutput::Exists { exists: false },
+        }
+    }
 }
 
 impl QueryFilter {

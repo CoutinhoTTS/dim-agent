@@ -351,7 +351,7 @@ async fn display_tail_pages_inside_a_batch() {
     let oversized = client
         .rpc(
             "session.history.display",
-            json!({"sessionId":id,"branchId":"main","tail":true,"transcript":true,"limit":257}),
+            json!({"sessionId":id,"branchId":"main","tail":true,"transcript":true,"limit":4097}),
         )
         .await;
     assert_eq!(oversized["error"]["code"], -32602);
@@ -1440,7 +1440,7 @@ async fn display_entries_validates_parameters_and_preserves_complete_entry_bound
         ),
         (
             "session.history.display",
-            json!({"sessionId":id,"branchId":"main","tail":true,"transcript":true,"entries":16,"limit":257}),
+            json!({"sessionId":id,"branchId":"main","tail":true,"transcript":true,"entries":16,"limit":4097}),
         ),
         (
             "session.history",
@@ -2047,6 +2047,144 @@ async fn display_entries_reduces_multistep_tool_session_first_screen_rpcs() {
     let (all_transcript, _) =
         walk_display_sequences(&mut client, &id, "main", through, None, 64).await;
     assert_eq!(all_entries, all_transcript);
+
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn heads_projection_folds_process_runs_and_pages_without_overlap() {
+    use dim_agent_types::{EventKind, InputMode, ThinkingData};
+    let directory = new_directory("heads");
+    let model = Arc::new(StreamingModel::default());
+    let (server, probe) = serve_streaming(&directory, model.clone()).await;
+    let mut reader = Client::new_version(&server, false, 3).await;
+    let created = reader.rpc("session.create", create(json!([]))).await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    turn(&mut reader, &model, &id, "seed", Plan::Chunks(1)).await;
+
+    // A run of three process events appended after the turn, closed by
+    // one verbatim input: the heads projection must fold the run into a
+    // single summary and keep everything else whole.
+    let timeline = probe.timeline.lock().unwrap().clone().unwrap();
+    // Thinking is a process kind with no executor behind it: appending
+    // tool calls to a live timeline would fault the session instead.
+    let mut run_sequences = Vec::new();
+    for index in 0..3 {
+        let event = timeline
+            .append(
+                EventKind::Thinking(ThinkingData {
+                    turn_id: "heads-turn".into(),
+                    request_id: format!("heads-request-{index}"),
+                    delta: format!("thought {index}"),
+                })
+                .into(),
+            )
+            .unwrap();
+        run_sequences.push(event.sequence);
+    }
+    let closing = timeline
+        .append(
+            EventKind::InputMessage(dim_agent_types::InputMessageData::text(
+                "after",
+                Some(InputMode::Append),
+            ))
+            .into(),
+        )
+        .unwrap();
+    assert_ok(
+        &reader
+            .rpc("session.idle", json!({"sessionId":id,"branchId":"main"}))
+            .await,
+    );
+    assert_ok(
+        &reader
+            .rpc("session.attach", json!({"sessionId":id,"display":true}))
+            .await,
+    );
+
+    let _logs = crate::logs();
+    let page = reader
+        .rpc(
+            "session.history.display",
+            json!({"sessionId":id,"branchId":"main","tail":true,"transcript":true,"projection":"heads"}),
+        )
+        .await;
+    if page.get("error").is_some() { eprintln!("LOGS-BEGIN\n{}\nLOGS-END", String::from_utf8_lossy(&_logs.lock().unwrap())); }
+    assert_ok(&page);
+    let items = page["result"]["items"].as_array().unwrap();
+    assert!(
+        items
+            .iter()
+            .all(|event| !(event["type"] == "step" && event["name"] == "thinking")),
+        "process bodies must not ride the heads page: {items:?}"
+    );
+    // The seed turn's own thinking folds too; ours is the count-3 run.
+    let summaries: Vec<_> = items
+        .iter()
+        .filter(|event| {
+            event["type"] == "step"
+                && event["name"] == "work-summary"
+                && event["data"]["eventCount"] == 3
+        })
+        .collect();
+    assert_eq!(summaries.len(), 1, "items: {items:?}");
+    let summary = summaries[0];
+    assert_eq!(summary["sequence"], run_sequences[0]);
+    assert_eq!(summary["data"]["fromSequence"], run_sequences[0]);
+    assert_eq!(summary["data"]["toSequence"], run_sequences[2]);
+    assert_eq!(summary["data"]["eventCount"], 3);
+    assert!(
+        items.iter().any(|event| event["sequence"] == closing.sequence),
+        "the verbatim closing input must ride the page: {items:?}"
+    );
+
+    // Rejected combinations.
+    for params in [
+        json!({"sessionId":id,"branchId":"main","tail":true,"transcript":true,"projection":"heads","entries":16}),
+        json!({"sessionId":id,"branchId":"main","projection":"heads"}),
+        json!({"sessionId":id,"branchId":"main","tail":true,"transcript":true,"projection":"bogus"}),
+    ] {
+        let rejected = reader.rpc("session.history.display", params).await;
+        assert!(rejected["error"].is_object(), "expected rejection: {rejected:?}");
+    }
+
+    // Paging at limit=2 from the newest end: no sequence repeats, the
+    // summary appears exactly once, and the walk terminates.
+    let mut seen: Vec<u64> = Vec::new();
+    let mut summary_count = 0usize;
+    let mut before: Option<u64> = None;
+    loop {
+        let mut params = json!({
+            "sessionId": id, "branchId": "main", "tail": true, "transcript": true,
+            "projection": "heads", "limit": 2,
+        });
+        if let Some(before) = before {
+            params["before"] = json!(before);
+        }
+        let page = reader.rpc("session.history.display", params).await;
+        assert_ok(&page);
+        for event in page["result"]["items"].as_array().unwrap() {
+            let sequence = event["sequence"].as_u64().unwrap();
+            assert!(!seen.contains(&sequence), "duplicate sequence {sequence} in heads paging");
+            seen.push(sequence);
+            if event["type"] == "step"
+                && event["name"] == "work-summary"
+                && event["data"]["eventCount"] == 3
+            {
+                summary_count += 1;
+            }
+        }
+        if page["result"]["done"].as_bool().unwrap() {
+            break;
+        }
+        before = page["result"]["nextBefore"].as_u64();
+        assert!(before.is_some(), "unfinished heads page without a cursor: {page:?}");
+    }
+    assert_eq!(summary_count, 1, "summary must survive paging exactly once: {seen:?}");
+    assert!(seen.contains(&closing.sequence));
 
     server.shutdown();
     server.join().await.unwrap();

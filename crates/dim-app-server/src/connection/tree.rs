@@ -12,7 +12,8 @@ use dim_agent_capabilities::timeline_tree::TimelineTree;
 use dim_agent_runtime::{
     AgentError, BranchOptions, InputCommit, QueryComparison, QueryFilter, QueryOperand, QueryOrder,
     QueryOrderKey, QueryOutput, QueryPage, QueryPick, QueryRow, QuerySelect, QuerySpec, QueryValue,
-    TimelineQuery, TimelineQueryDirection, TimelineQueryScope,
+    TimelineKey, TimelineQuery, TimelineQueryDirection, TimelineQueryScope, TimelineReadScope,
+    TimelineReadSegment, TimelineStore, TimelineStoreBinding,
 };
 use dim_agent_types::{
     AgentEvent, BranchSource, EventKind, InputBlock, InputMode, McpToolIdentity, TimelinePosition,
@@ -324,6 +325,7 @@ impl Connection {
             tail,
             transcript,
             entries,
+            heads,
         } = options;
         if let Some(entries) = entries {
             if !tail || !transcript {
@@ -333,6 +335,14 @@ impl Connection {
                 return Err(RpcError::invalid(format!(
                     "entries must be between 1 and {HISTORY_ENTRY_LIMIT}"
                 )));
+            }
+        }
+        if heads {
+            if !tail || !transcript {
+                return Err(RpcError::invalid("heads requires tail and transcript"));
+            }
+            if entries.is_some() {
+                return Err(RpcError::invalid("heads cannot be combined with entries"));
             }
         }
         if transcript && !tail {
@@ -379,15 +389,40 @@ impl Connection {
                 "history windows require the native Session store",
             ));
         }
-        let session = self.session(rpc, &params.session_id)?;
         let branch = params.branch_id.as_deref().expect("validated branchId");
-        let line = self.line(&session, branch).ok();
+        // A settled session whose runtime was unloaded has no assembled
+        // `Session`; its history is still readable straight from storage.
+        // Fall back to the stored head only when no live line exists, so a
+        // running session keeps the open/read semantics below.
+        let session = rpc.index.session(&params.session_id).map(|(_, s)| s);
+        let stored = rpc.index.timeline_store();
+        let line = session
+            .as_ref()
+            .and_then(|session| self.line(session, branch).ok());
         let dispatched = line.as_ref().map(|line| line.dispatch());
         let head = match &line {
             Some(line) => line.sequence(),
-            None => ended_head(&session, branch)
-                .map_err(RpcError::from_session_read)?
-                .ok_or_else(RpcError::closed)?,
+            None => match &session {
+                Some(session) => match ended_head(session, branch)
+                    .map_err(RpcError::from_session_read)?
+                {
+                    Some(head) => head,
+                    None => match &stored {
+                        Some(store) => stored_branch_head(store, &params.session_id, branch)
+                            .await
+                            .map_err(history_error)?
+                            .ok_or_else(RpcError::closed)?,
+                        None => return Err(RpcError::closed()),
+                    },
+                },
+                None => match &stored {
+                    Some(store) => stored_branch_head(store, &params.session_id, branch)
+                        .await
+                        .map_err(history_error)?
+                        .ok_or_else(RpcError::closed)?,
+                    None => return Err(RpcError::closed()),
+                },
+            },
         };
         let position = dispatched
             .as_ref()
@@ -426,8 +461,11 @@ impl Connection {
                                     .for_failed_read(),
                             );
                         }
-                        let ended = ended_head(&session, branch)
-                            .map_err(RpcError::from_session_read)?;
+                        let ended = match &session {
+                            Some(session) => ended_head(session, branch)
+                                .map_err(RpcError::from_session_read)?,
+                            None => None,
+                        };
                         if ended.is_none() {
                             return Err(
                                 RpcError::from(dim_agent_runtime::AgentError::from(error))
@@ -439,11 +477,50 @@ impl Connection {
             }
         }
         if window {
-            let tree = session
-                .session_service::<TimelineTree>()
-                .map_err(history_error)?;
+            let ended = match &session {
+                Some(session) => {
+                    ended_head(session, branch).map_err(RpcError::from_session_read)?
+                }
+                None => None,
+            };
+            let tree = match (&session, ended) {
+                (Some(session), _) => Some(
+                    session
+                        .session_service::<TimelineTree>()
+                        .map_err(history_error)?,
+                ),
+                (None, _) => None,
+            };
+            let read = match (&line, &tree, &stored) {
+                (Some(line), _, _) => HistoryRead::Open(
+                    line,
+                    self.protocol_version(),
+                    self.mcp_identity(),
+                    self.web_search_input(),
+                ),
+                (None, Some(tree), _) if ended.is_some() => HistoryRead::Ended(
+                    tree,
+                    self.protocol_version(),
+                    self.mcp_identity(),
+                    self.web_search_input(),
+                ),
+                (None, _, Some(store)) => HistoryRead::Stored(
+                    store,
+                    params.session_id.clone(),
+                    self.protocol_version(),
+                    self.mcp_identity(),
+                    self.web_search_input(),
+                ),
+                (None, Some(tree), None) => HistoryRead::Ended(
+                    tree,
+                    self.protocol_version(),
+                    self.mcp_identity(),
+                    self.web_search_input(),
+                ),
+                (None, None, None) => return Err(RpcError::closed()),
+            };
             let turn = if params.latest_turn {
-                turn_window(&tree, branch, through).await?
+                turn_window(&read, branch, through).await?
             } else {
                 crate::storage::TurnWindow {
                     turn_start: None,
@@ -451,28 +528,9 @@ impl Connection {
                 }
             };
             let before = params.before.unwrap_or_else(|| through.saturating_add(1));
-            let open = match ended_head(&session, branch).map_err(RpcError::from_session_read)? {
-                Some(_) => None,
-                None => match &line {
-                    Some(line) => Some(line.clone()),
-                    None => Some(self.line(&session, branch)?),
-                },
-            };
-            let read = match &open {
-                Some(line) => HistoryRead::Open(
-                    line,
-                    self.protocol_version(),
-                    self.mcp_identity(),
-                    self.web_search_input(),
-                ),
-                None => HistoryRead::Ended(
-                    &tree,
-                    self.protocol_version(),
-                    self.mcp_identity(),
-                    self.web_search_input(),
-                ),
-            };
-            let reply = if transcript {
+            let reply = if heads {
+                display_heads(&read, branch, before, limit, through).await
+            } else if transcript {
                 display_transcript(&read, branch, before, limit, through, entries).await
             } else if tail {
                 display_tail(&read, branch, before, limit, through).await
@@ -486,18 +544,14 @@ impl Connection {
                         .as_ref()
                         .is_some_and(|data| data.app_error == "branch_ended") =>
                 {
-                    let ended = HistoryRead::Ended(
-                        &tree,
-                        self.protocol_version(),
-                        self.mcp_identity(),
-                        self.web_search_input(),
-                    );
-                    if transcript {
-                        display_transcript(&ended, branch, before, limit, through, entries).await
+                    if heads {
+                        display_heads(&read, branch, before, limit, through).await
+                    } else if transcript {
+                        display_transcript(&read, branch, before, limit, through, entries).await
                     } else if tail {
-                        display_tail(&ended, branch, before, limit, through).await
+                        display_tail(&read, branch, before, limit, through).await
                     } else {
-                        window_at(&ended, branch, before, limit, through, turn, display).await
+                        window_at(&read, branch, before, limit, through, turn, display).await
                     }
                 }
                 other => other,
@@ -510,52 +564,57 @@ impl Connection {
                 }
             });
         }
-        let tree = session
-            .session_service::<TimelineTree>()
-            .map_err(history_error)?;
-        let open = match ended_head(&session, branch).map_err(RpcError::from_session_read)? {
-            Some(_) => None,
-            None => match &line {
-                Some(line) => Some(line.clone()),
-                None => Some(self.line(&session, branch)?),
-            },
+        let ended = match &session {
+            Some(session) => {
+                ended_head(session, branch).map_err(RpcError::from_session_read)?
+            }
+            None => None,
         };
-        let read = match &open {
-            Some(line) => HistoryRead::Open(
+        let tree = match &session {
+            Some(session) => Some(
+                session
+                    .session_service::<TimelineTree>()
+                    .map_err(history_error)?,
+            ),
+            None => None,
+        };
+        let read = match (&line, &tree, &stored) {
+            (Some(line), _, _) => HistoryRead::Open(
                 line,
                 self.protocol_version(),
                 self.mcp_identity(),
                 self.web_search_input(),
             ),
-            None => HistoryRead::Ended(
-                &tree,
+            (None, Some(tree), _) if ended.is_some() => HistoryRead::Ended(
+                tree,
                 self.protocol_version(),
                 self.mcp_identity(),
                 self.web_search_input(),
             ),
+            (None, _, Some(store)) => HistoryRead::Stored(
+                store,
+                params.session_id.clone(),
+                self.protocol_version(),
+                self.mcp_identity(),
+                self.web_search_input(),
+            ),
+            (None, Some(tree), None) => HistoryRead::Ended(
+                tree,
+                self.protocol_version(),
+                self.mcp_identity(),
+                self.web_search_input(),
+            ),
+            (None, None, None) => return Err(RpcError::closed()),
         };
         let reply = forward_page(&read, branch, after, limit, through, display).await;
         let reply = match reply {
             Err(error)
                 if error
                     .data
-                    .as_ref()
-                    .is_some_and(|data| data.app_error == "branch_ended") =>
+                        .as_ref()
+                        .is_some_and(|data| data.app_error == "branch_ended") =>
             {
-                forward_page(
-                    &HistoryRead::Ended(
-                        &tree,
-                        self.protocol_version(),
-                        self.mcp_identity(),
-                        self.web_search_input(),
-                    ),
-                    branch,
-                    after,
-                    limit,
-                    through,
-                    display,
-                )
-                .await
+                forward_page(&read, branch, after, limit, through, display).await
             }
             other => other,
         };
@@ -1003,7 +1062,13 @@ impl Connection {
     }
 }
 
-const HISTORY_PAGE_LIMIT: usize = 256;
+/// Largest transcript-mode page a client may ask for. Heads pages are
+/// mostly text (process runs collapse to one-line summaries), so the
+/// cap is sized for them: 4096 heads entries still ride well under the
+/// reply frame (the 4 MiB turn budget truncates older entries first),
+/// and the open's twelve-turn walk lands in one round-trip instead of
+/// four serial ones — per-request fixed cost dominated at 1024.
+const HISTORY_PAGE_LIMIT: usize = 4096;
 const HISTORY_ENTRY_LIMIT: u32 = 64;
 const DISPLAY_ANCHOR_KINDS: [&str; 13] = [
     "input/message",
@@ -1033,6 +1098,21 @@ fn history_error(error: AgentError) -> RpcError {
     }
 }
 
+/// Stored head of one branch, or `None` when the branch is absent from
+/// storage. Membership in `branches()` is the existence test; the stored
+/// `head()` alone errors on a missing row.
+async fn stored_branch_head(
+    store: &TimelineStoreBinding,
+    session_id: &str,
+    branch: &str,
+) -> Result<Option<u64>, AgentError> {
+    let branches = store.branches(session_id).await?;
+    Ok(branches
+        .into_iter()
+        .find(|stored| stored.info.id == branch)
+        .map(|stored| stored.sequence))
+}
+
 fn keys_error(error: AgentError) -> RpcError {
     match error {
         AgentError::InvalidInput(message) => RpcError::invalid(message),
@@ -1059,7 +1139,7 @@ fn keys_too_large(bytes: usize) -> RpcError {
 }
 
 async fn turn_window(
-    tree: &TimelineTree,
+    read: &HistoryRead<'_>,
     branch: &str,
     through: u64,
 ) -> Result<crate::storage::TurnWindow, RpcError> {
@@ -1088,9 +1168,9 @@ async fn turn_window(
             after: None,
         }),
     };
-    let turned = tree
+    let turned = read
         .read(
-            branch.to_owned(),
+            branch,
             query(
                 QueryFilter::In {
                     value: QueryOperand::Field {
@@ -1130,8 +1210,8 @@ async fn turn_window(
         sequence: turn_start + 1,
     });
     let rows = if turn_start < through {
-        let step = tree
-            .read(branch.to_owned(), first_model)
+        let step = read
+            .read(branch, first_model)
             .await
             .map_err(history_error)?;
         let QueryOutput::Rows { rows } = step.result else {
@@ -1167,8 +1247,8 @@ async fn turn_window(
         };
         adopted.page.as_mut().unwrap().limit = std::num::NonZeroU64::new(128).unwrap();
         while adopted.from.as_ref().unwrap().sequence <= adopted.through.unwrap() {
-            let reply = tree
-                .read(branch.to_owned(), adopted.clone())
+            let reply = read
+                .read(branch, adopted.clone())
                 .await
                 .map_err(history_error)?;
             let QueryOutput::Rows { rows } = reply.result else {
@@ -1185,9 +1265,9 @@ async fn turn_window(
                 })
                 .collect::<Vec<_>>();
             if !ids.is_empty() {
-                let inputs = tree
+                let inputs = read
                     .read(
-                        branch.to_owned(),
+                        branch,
                         query(
                             QueryFilter::In {
                                 value: QueryOperand::Field { path: "id".into() },
@@ -1215,9 +1295,9 @@ async fn turn_window(
         }
     }
     if !consumed {
-        let newest = tree
+        let newest = read
             .read(
-                branch.to_owned(),
+                branch,
                 query(
                     QueryFilter::And {
                         conditions: vec![
@@ -1262,6 +1342,10 @@ async fn turn_window(
 enum HistoryRead<'a> {
     Open(&'a dim_agent_runtime::Line, u32, bool, bool),
     Ended(&'a TimelineTree, u32, bool, bool),
+    /// A settled branch read straight from storage while its runtime is
+    /// unloaded. Carries the session id so queries can build their scope
+    /// without an assembled `Session` or `TimelineTree`.
+    Stored(&'a TimelineStoreBinding, String, u32, bool, bool),
 }
 
 impl HistoryRead<'_> {
@@ -1273,6 +1357,9 @@ impl HistoryRead<'_> {
         match self {
             Self::Open(line, _, _, _) => line.query(query).await,
             Self::Ended(tree, _, _, _) => tree.read(branch.to_owned(), query).await,
+            Self::Stored(store, session_id, _, _, _) => {
+                stored_history_read(store, session_id, branch, query).await
+            }
         }
     }
 
@@ -1280,20 +1367,262 @@ impl HistoryRead<'_> {
         match self {
             Self::Open(line, _, _, _) => line.batch_end(sequence).await,
             Self::Ended(tree, _, _, _) => tree.batch_end(branch.to_owned(), sequence).await,
+            Self::Stored(store, session_id, _, _, _) => {
+                let key = TimelineKey {
+                    session_id: session_id.clone(),
+                    branch_id: branch.to_owned(),
+                };
+                store.batch_end(&key, sequence).await
+            }
         }
     }
 
     fn mcp_identity(&self) -> bool {
         match self {
-            Self::Open(_, _, mcp, _) | Self::Ended(_, _, mcp, _) => *mcp,
+            Self::Open(_, _, mcp, _) | Self::Ended(_, _, mcp, _) | Self::Stored(_, _, _, mcp, _) => {
+                *mcp
+            }
         }
     }
 
     fn web_search_input(&self) -> bool {
         match self {
-            Self::Open(_, _, _, web_search) | Self::Ended(_, _, _, web_search) => *web_search,
+            Self::Open(_, _, _, web_search)
+            | Self::Ended(_, _, _, web_search)
+            | Self::Stored(_, _, _, _, web_search) => *web_search,
         }
     }
+}
+
+fn stored_scope(session_id: &str, branch: &str, from: u64, through: u64) -> TimelineReadScope {
+    TimelineReadScope {
+        key: TimelineKey {
+            session_id: session_id.to_owned(),
+            branch_id: branch.to_owned(),
+        },
+        through,
+        segments: vec![TimelineReadSegment {
+            branch_id: branch.to_owned(),
+            from,
+            through,
+            stored_through: through,
+            tail: vec![],
+        }],
+    }
+}
+
+async fn stored_history_read(
+    store: &TimelineStoreBinding,
+    session_id: &str,
+    branch: &str,
+    query: TimelineQuery,
+) -> Result<dim_agent_runtime::TimelineQueryReply, AgentError> {
+    if query.include_publishing {
+        return Err(AgentError::InvalidInput(
+            "a stored read stops at the published head".into(),
+        ));
+    }
+    let key = TimelineKey {
+        session_id: session_id.to_owned(),
+        branch_id: branch.to_owned(),
+    };
+    let stored_head = store.head(&key).await?;
+    if let Some(through) = query.through {
+        if through > stored_head {
+            return Err(AgentError::InvalidInput(format!(
+                "future timeline sequence {through}"
+            )));
+        }
+    }
+    let plain = matches!(query.query.select, QuerySelect::Events)
+        && query.scope != TimelineQueryScope::Chain
+        && query.query.filter.is_none()
+        && query.query.group_by.is_empty()
+        && query.query.pick.is_none()
+        && query.query.order_by.is_empty()
+        && query
+            .page
+            .as_ref()
+            .is_none_or(|page| page.after.is_none());
+    if plain {
+        let through = query.through.unwrap_or(stored_head);
+        let limit = match &query.page {
+            Some(page) => usize::try_from(page.limit.get()).unwrap_or(usize::MAX),
+            None => {
+                return Err(AgentError::InvalidInput(
+                    "an event read names its page size".into(),
+                ));
+            }
+        };
+        let after = match &query.from {
+            Some(from) if from.branch_id == branch => from.sequence.saturating_sub(1),
+            Some(_) => {
+                return Err(AgentError::InvalidInput(
+                    "an event read starts in the line it reads".into(),
+                ));
+            }
+            None => 0,
+        };
+        if through <= after {
+            return Ok(dim_agent_runtime::TimelineQueryReply {
+                through,
+                result: QueryOutput::Events { events: vec![] },
+                next: None,
+            });
+        }
+        store.batch_end(&key, through).await?;
+        if after > 0 {
+            store.batch_end(&key, after).await?;
+        }
+        let target = after
+            .saturating_add(u64::try_from(limit).unwrap_or(u64::MAX))
+            .min(through);
+        let end = store.batch_end_at(&key, target).await?;
+        if end < target || end > through {
+            return Err(AgentError::Storage(
+                "invalid Timeline batch boundary".into(),
+            ));
+        }
+        let count = end
+            .checked_sub(after)
+            .and_then(std::num::NonZeroU64::new)
+            .expect("a page keeps one fact");
+        let scope = stored_scope(session_id, branch, after + 1, end);
+        let reply = store
+            .query(
+                &scope,
+                &QuerySpec {
+                    filter: None,
+                    select: QuerySelect::Events,
+                    group_by: vec![],
+                    pick: None,
+                    order_by: vec![],
+                },
+                Some(&QueryPage {
+                    limit: count,
+                    after: None,
+                }),
+            )
+            .await?;
+        let QueryOutput::Events { events } = reply.result else {
+            unreachable!("event selection returns events")
+        };
+        let reached = events
+            .last()
+            .map(|event| event.position.sequence)
+            .unwrap_or(after);
+        let next = (reached < through).then(|| dim_agent_runtime::QueryCursor {
+            binding: format!("plain:{branch}"),
+            keys: vec![
+                QueryValue::Value {
+                    value: serde_json::json!(reached),
+                },
+                QueryValue::Value {
+                    value: serde_json::json!(through),
+                },
+            ],
+        });
+        return Ok(dim_agent_runtime::TimelineQueryReply {
+            through,
+            result: QueryOutput::Events { events },
+            next,
+        });
+    }
+    let through = query.through.unwrap_or(stored_head);
+    let mut scope = match query.scope {
+        TimelineQueryScope::Chain => {
+            let branches = store.branches(session_id).await?;
+            let mut by_id: std::collections::BTreeMap<String, dim_agent_runtime::StoredBranch> =
+                branches
+                    .into_iter()
+                    .map(|branch| (branch.info.id.clone(), branch))
+                    .collect();
+            let mut current = by_id
+                .remove(branch)
+                .ok_or_else(|| AgentError::UnknownBranch(branch.to_owned()))?;
+            let mut chain = vec![current.clone()];
+            while let Some(parent) = current.info.parent.clone() {
+                let parent_branch = by_id
+                    .remove(&parent)
+                    .ok_or_else(|| AgentError::UnknownBranch(parent.clone()))?;
+                chain.push(parent_branch.clone());
+                current = parent_branch;
+            }
+            chain.reverse();
+            let mut segments = Vec::new();
+            for ancestor in &chain[..chain.len().saturating_sub(1)] {
+                let cut = ancestor.info.branch_point.unwrap_or(0);
+                if cut > 0 {
+                    segments.push(TimelineReadSegment {
+                        branch_id: ancestor.info.id.clone(),
+                        from: 1,
+                        through: cut,
+                        stored_through: cut,
+                        tail: vec![],
+                    });
+                }
+            }
+            segments.push(TimelineReadSegment {
+                branch_id: branch.to_owned(),
+                from: 1,
+                through,
+                stored_through: through,
+                tail: vec![],
+            });
+            TimelineReadScope {
+                key: TimelineKey {
+                    session_id: session_id.to_owned(),
+                    branch_id: branch.to_owned(),
+                },
+                through,
+                segments,
+            }
+        }
+        TimelineQueryScope::Branch => stored_scope(session_id, branch, 1, through),
+    };
+    if let Some(from) = query.from {
+        let index = scope
+            .segments
+            .iter()
+            .position(|segment| segment.branch_id == from.branch_id)
+            .ok_or_else(|| {
+                AgentError::InvalidInput("query start is outside its branch scope".into())
+            })?;
+        if from.sequence == 0 {
+            return Err(AgentError::InvalidInput(
+                "query start is outside its sequence range".into(),
+            ));
+        }
+        if from.sequence > scope.segments[index].through {
+            // A fresh branch has no events yet (`through == 0`): starting at
+            // its next position is an empty window, not an error. Anything
+            // further out is a genuine out-of-range start.
+            if scope.segments[index].through == 0 && from.sequence == 1 {
+                return Ok(dim_agent_runtime::TimelineQueryReply {
+                    through,
+                    result: query.query.empty_output(),
+                    next: None,
+                });
+            }
+            return Err(AgentError::InvalidInput(
+                "query start is outside its sequence range".into(),
+            ));
+        }
+        scope.segments.drain(..index);
+        scope.segments[0].from = from.sequence;
+    }
+    query.query.validate(query.page.as_ref())?;
+    if query.through.is_none() && query.page.as_ref().is_some_and(|page| page.after.is_some()) {
+        return Err(AgentError::InvalidInput(
+            "continued queries require the original through".into(),
+        ));
+    }
+    let result = store.query(&scope, &query.query, query.page.as_ref()).await?;
+    Ok(dim_agent_runtime::TimelineQueryReply {
+        through,
+        result: result.result,
+        next: result.next,
+    })
 }
 
 async fn scan_keys(
@@ -1646,7 +1975,9 @@ async fn display_transcript(
         });
     };
     let version = match read {
-        HistoryRead::Open(_, v, _, _) | HistoryRead::Ended(_, v, _, _) => *v,
+        HistoryRead::Open(_, v, _, _)
+        | HistoryRead::Ended(_, v, _, _)
+        | HistoryRead::Stored(_, _, v, _, _) => *v,
     };
     let mut kept = Vec::new();
     let mut bytes = 0;
@@ -1736,6 +2067,353 @@ async fn display_transcript(
         through,
         next_after: through,
         done: !more,
+        next_before,
+        turn_start: None,
+    })
+}
+
+/// Kinds whose events a reader sees as transcript rows: returned verbatim
+/// by the heads projection. The classification mirrors the display filter
+/// lists in [`display_transcript`] so the two projections never disagree
+/// about what an event is.
+const HEADS_VERBATIM_KINDS: [&str; 17] = [
+    "input/message",
+    "input/applied",
+    "input/consumed",
+    "input/withdraw",
+    "input/deleted",
+    "step/text",
+    "step/model-output-end",
+    "turn/start",
+    "turn/end",
+    "exec/ended",
+    "collaboration/request",
+    "collaboration/delivered",
+    "collaboration/result",
+    "branch/create",
+    "branch/create-failed",
+    "branch/ended",
+    "branch/end",
+];
+
+/// Kinds a reader only ever sees folded into one worked row: the heads
+/// projection collapses each maximal run of these into a single
+/// `work-summary` event carrying the run's sequence range, so paging
+/// back over a giant turn costs positions, not process bodies.
+const HEADS_PROCESS_KINDS: [&str; 9] = [
+    "step/thinking",
+    "step/tool-use",
+    "step/tool-use-start",
+    "step/tool-call",
+    "step/tool-start",
+    "step/tool-completed",
+    "step/tool-result",
+    "exec/started",
+    "context/compaction-start",
+];
+
+const HEADS_WALK_CHUNK: u64 = 32768;
+
+/// One entry of a heads page, collected newest-first while walking down.
+enum HeadsOut {
+    Verbatim { sequence: u64, compaction: bool },
+    Summary { from: u64, to: u64, count: u64 },
+}
+
+/// The heads projection: the same window as [`display_transcript`], but
+/// only the events a transcript renders as text come back whole. Runs of
+/// process events collapse into one `step/work-summary` item whose data
+/// carries the run's `[fromSequence, toSequence]` range and event count,
+/// so the client can fetch that range's bodies later, on expand.
+/// `limit` bounds the number of heads entries returned (verbatim and
+/// summaries alike); a run cut by the limit or the byte budget is not
+/// emitted at all, and `next_before` lands above it so the next page
+/// re-walks and re-collapses it whole.
+async fn display_heads(
+    read: &HistoryRead<'_>,
+    branch: &str,
+    before: u64,
+    limit: usize,
+    through: u64,
+) -> Result<wire::HistoryResult, RpcError> {
+    let top = before.saturating_sub(1).min(through);
+    if top == 0 {
+        return Ok(wire::HistoryResult {
+            events: Vec::new(),
+            through,
+            next_after: through,
+            done: true,
+            next_before: None,
+            turn_start: None,
+        });
+    }
+    let kinds = |values: &[&str]| QueryFilter::In {
+        value: QueryOperand::Field {
+            path: "kind".into(),
+        },
+        values: values.iter().map(|value| (*value).into()).collect(),
+    };
+    let mut walked_kinds: Vec<&str> = HEADS_VERBATIM_KINDS.to_vec();
+    walked_kinds.extend(HEADS_PROCESS_KINDS);
+    walked_kinds.push("context/compaction");
+
+    // Entries are collected newest-first. The open process run is
+    // (highest, lowest, count) as the walk descends through it.
+    let mut emitted: Vec<HeadsOut> = Vec::new();
+    let mut open_run: Option<(u64, u64, u64)> = None;
+    let mut exhausted = false;
+    let mut stopped = false;
+    let mut chunk_through = top;
+    'walk: loop {
+        let template = TimelineQuery {
+            scope: TimelineQueryScope::Branch,
+            from: None,
+            through: Some(chunk_through),
+            include_publishing: false,
+            query: QuerySpec {
+                filter: Some(kinds(&walked_kinds)),
+                select: QuerySelect::Fields {
+                    fields: vec!["position.sequence".into(), "kind".into()],
+                },
+                group_by: Vec::new(),
+                pick: None,
+                order_by: vec![QueryOrder {
+                    key: QueryOrderKey::Position,
+                    direction: TimelineQueryDirection::Descending,
+                }],
+            },
+            page: Some(QueryPage {
+                limit: std::num::NonZeroU64::new(HEADS_WALK_CHUNK).unwrap(),
+                after: None,
+            }),
+        };
+        let page = read.read(branch, template).await.map_err(history_error)?;
+        let QueryOutput::Rows { rows } = page.result else {
+            unreachable!("heads walk positions")
+        };
+        if rows.is_empty() {
+            exhausted = true;
+            break;
+        }
+        let mut last_sequence = 0u64;
+        for row in rows {
+            let [QueryValue::Value { value: sequence }, QueryValue::Value { value: kind }] =
+                <[_; 2]>::try_from(row.values).expect("heads walk fields")
+            else {
+                unreachable!("heads walk fields")
+            };
+            let sequence = sequence.as_u64().expect("event position");
+            let kind = kind.as_str().unwrap_or_default();
+            last_sequence = sequence;
+            if HEADS_PROCESS_KINDS.contains(&kind) {
+                match &mut open_run {
+                    Some((_, to, count)) => {
+                        *to = sequence;
+                        *count += 1;
+                    }
+                    None => open_run = Some((sequence, sequence, 1)),
+                }
+                continue;
+            }
+            // A verbatim event closes the run above it: the summary is
+            // emitted first because the walk meets it first.
+            if let Some((high, low, count)) = open_run.take() {
+                // The walk met the run newest-first, so `high` was seen
+                // first; the range reads oldest-first.
+                emitted.push(HeadsOut::Summary {
+                    from: low,
+                    to: high,
+                    count,
+                });
+                if emitted.len() >= limit {
+                    stopped = true;
+                    break 'walk;
+                }
+            }
+            emitted.push(HeadsOut::Verbatim {
+                sequence,
+                compaction: kind == "context/compaction",
+            });
+            if emitted.len() >= limit {
+                stopped = true;
+                break 'walk;
+            }
+        }
+        if last_sequence <= 1 {
+            exhausted = true;
+            break;
+        }
+        chunk_through = last_sequence - 1;
+    }
+    if !stopped {
+        if let Some((high, low, count)) = open_run.take() {
+            if emitted.len() < limit {
+                emitted.push(HeadsOut::Summary {
+                    from: low,
+                    to: high,
+                    count,
+                });
+            } else {
+                stopped = true;
+            }
+        }
+    }
+    let emitted_count = emitted.len();
+    let (verbatim_outs, summaries): (Vec<HeadsOut>, Vec<HeadsOut>) =
+        emitted.into_iter().partition(|out| matches!(out, HeadsOut::Verbatim { .. }));
+    let verbatim: Vec<(u64, bool)> = verbatim_outs
+        .into_iter()
+        .map(|out| match out {
+            HeadsOut::Verbatim { sequence, compaction } => (sequence, compaction),
+            HeadsOut::Summary { .. } => unreachable!("partitioned verbatim"),
+        })
+        .collect();
+
+    let version = match read {
+        HistoryRead::Open(_, v, _, _)
+        | HistoryRead::Ended(_, v, _, _)
+        | HistoryRead::Stored(_, _, v, _, _) => *v,
+    };
+    // Bodies are fetched only for verbatim positions, in the same
+    // sixty-four-at-a-time batches as the full display read. Process
+    // positions never leave the daemon.
+    let mut items: Vec<HistoryItem> = Vec::new();
+    let mut resolver = IdentityResolver::new(verbatim.last().map_or(top, |(sequence, _)| *sequence));
+    let body_template = TimelineQuery {
+        scope: TimelineQueryScope::Branch,
+        from: None,
+        through: Some(top),
+        include_publishing: false,
+        query: QuerySpec {
+            filter: None,
+            select: QuerySelect::Events,
+            group_by: Vec::new(),
+            pick: None,
+            order_by: Vec::new(),
+        },
+        // Row queries require a page (the full display read reuses its
+        // positions template the same way); a batch holds at most sixty-four.
+        page: Some(QueryPage {
+            limit: std::num::NonZeroU64::new(64).unwrap(),
+            after: None,
+        }),
+    };
+    for batch in verbatim.chunks(64) {
+        let ordinary: Vec<_> = batch
+            .iter()
+            .filter(|(_, compaction)| !compaction)
+            .map(|(sequence, _)| serde_json::Value::from(*sequence))
+            .collect();
+        let mut batch_items = Vec::new();
+        if !ordinary.is_empty() {
+            let mut query = body_template.clone();
+            query.query.filter = Some(QueryFilter::In {
+                value: QueryOperand::Field {
+                    path: "position.sequence".into(),
+                },
+                values: ordinary,
+            });
+            let page = read.read(branch, query).await.map_err(history_error)?;
+            let QueryOutput::Events { events } = page.result else {
+                unreachable!("selected heads events")
+            };
+            let events: Vec<_> = events.into_iter().map(|row| row.event).collect();
+            let identities = resolver.resolve(read, branch, &events, version).await?;
+            batch_items.extend(history_items(
+                events,
+                version,
+                &identities,
+                read.mcp_identity(),
+                read.web_search_input(),
+            )?);
+        }
+        let summary_positions: Vec<_> = batch
+            .iter()
+            .filter(|(_, compaction)| *compaction)
+            .map(|(sequence, _)| serde_json::Value::from(*sequence))
+            .collect();
+        if !summary_positions.is_empty() {
+            let low = batch.last().unwrap().0;
+            let high = batch.first().unwrap().0;
+            batch_items.extend(compaction_items(
+                read,
+                branch,
+                low,
+                high,
+                batch.len() as u64,
+                QueryFilter::And {
+                    conditions: vec![
+                        kinds(&["context/compaction"]),
+                        QueryFilter::In {
+                            value: QueryOperand::Field {
+                                path: "position.sequence".into(),
+                            },
+                            values: summary_positions,
+                        },
+                    ],
+                },
+            ).await?);
+        }
+        items.extend(batch_items);
+    }
+    for summary in summaries {
+        let HeadsOut::Summary { from, to, count } = summary else {
+            unreachable!("heads summaries")
+        };
+        // `id`/`create_at` ride along so the envelope deserializes
+        // everywhere a real event does (dim-client's `Event` requires
+        // `create_at`); the range itself is the identity.
+        let raw = serde_json::value::to_raw_value(&serde_json::json!({
+            "id": format!("work-summary-{from}-{to}"),
+            "sequence": from,
+            "create_at": 0,
+            "type": "step",
+            "name": "work-summary",
+            "data": {
+                "fromSequence": from,
+                "toSequence": to,
+                "eventCount": count,
+            },
+        }))
+        .map_err(|error| RpcError::wire(-32603, error.to_string()))?;
+        let bytes = raw.get().len();
+        items.push(HistoryItem {
+            sequence: from,
+            bytes,
+            event: Some(raw),
+        });
+    }
+    items.sort_by_key(|item| std::cmp::Reverse(item.sequence));
+
+    // The cumulative byte budget cuts the oldest end of the page; a
+    // summary below the cut is dropped whole and re-collapses on the
+    // next page, exactly like a limit-stopped run.
+    let mut kept: Vec<HistoryItem> = Vec::new();
+    let mut bytes = 0usize;
+    let mut truncated = false;
+    for item in items {
+        if item.bytes > REPLY_FRAME_BYTES {
+            return Err(RpcError::app(
+                -32000,
+                "history_too_large",
+                "A display event exceeds the reply frame budget",
+            ));
+        }
+        if bytes > 0 && bytes + item.bytes > HISTORY_TURN_BYTES {
+            truncated = true;
+            break;
+        }
+        bytes += item.bytes;
+        kept.push(item);
+    }
+    let done = exhausted && !stopped && !truncated && kept.len() == emitted_count;
+    let next_before = kept.last().map(|item| item.sequence);
+    kept.sort_by_key(|item| item.sequence);
+    Ok(wire::HistoryResult {
+        events: kept.into_iter().filter_map(|item| item.event).collect(),
+        through,
+        next_after: through,
+        done,
         next_before,
         turn_start: None,
     })
@@ -1911,7 +2589,9 @@ async fn window_items(
         unreachable!("event selection returns events")
     };
     let version = match read {
-        HistoryRead::Open(_, version, _, _) | HistoryRead::Ended(_, version, _, _) => *version,
+        HistoryRead::Open(_, version, _, _)
+        | HistoryRead::Ended(_, version, _, _)
+        | HistoryRead::Stored(_, _, version, _, _) => *version,
     };
     let events: Vec<_> = events.into_iter().map(|row| row.event).collect();
     let identities = resolver.resolve(read, branch, &events, version).await?;
@@ -1978,7 +2658,9 @@ async fn compaction_items(
     filter: QueryFilter,
 ) -> Result<Vec<HistoryItem>, RpcError> {
     let version = match read {
-        HistoryRead::Open(_, v, _, _) | HistoryRead::Ended(_, v, _, _) => *v,
+        HistoryRead::Open(_, v, _, _)
+        | HistoryRead::Ended(_, v, _, _)
+        | HistoryRead::Stored(_, _, v, _, _) => *v,
     };
     let mut visible = Vec::new();
     let reply = read
@@ -2612,4 +3294,50 @@ async fn batch_begin(
         }
     }
     Ok(begin)
+}
+
+#[cfg(test)]
+mod heads_classification_tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    /// The heads families partition the transcript kinds `display_heads`
+    /// walks: overlap or a duplicated entry would double-count or strand
+    /// a kind, and the tables are maintained by hand against the display
+    /// filters, so the partition is pinned here.
+    #[test]
+    fn heads_families_partition_the_walked_kinds() {
+        let verbatim: BTreeSet<_> = HEADS_VERBATIM_KINDS.iter().copied().collect();
+        let process: BTreeSet<_> = HEADS_PROCESS_KINDS.iter().copied().collect();
+        assert_eq!(
+            verbatim.len(),
+            HEADS_VERBATIM_KINDS.len(),
+            "verbatim kinds are unique"
+        );
+        assert_eq!(
+            process.len(),
+            HEADS_PROCESS_KINDS.len(),
+            "process kinds are unique"
+        );
+        assert!(
+            verbatim.is_disjoint(&process),
+            "a kind is verbatim or process, never both: {:?}",
+            verbatim.intersection(&process).collect::<Vec<_>>()
+        );
+        // Compaction joins the walk separately (`walked_kinds.push` in
+        // `display_heads`); listing it in a family would walk it twice.
+        assert!(!verbatim.contains("context/compaction"));
+        assert!(!process.contains("context/compaction"));
+        // Every display anchor but compaction itself is classified by
+        // heads, so a new anchor kind must be added to a family too.
+        for anchor in DISPLAY_ANCHOR_KINDS {
+            if anchor == "context/compaction" {
+                continue;
+            }
+            assert!(
+                verbatim.contains(anchor) || process.contains(anchor),
+                "anchor kind {anchor} is unclassified by heads"
+            );
+        }
+    }
 }

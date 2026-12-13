@@ -892,7 +892,22 @@ impl Timeline {
                 .ok_or_else(|| {
                     AgentError::InvalidInput("query start is outside its branch scope".into())
                 })?;
-            if from.sequence == 0 || from.sequence > scope.segments[index].through {
+            if from.sequence == 0 {
+                return Err(AgentError::InvalidInput(
+                    "query start is outside its sequence range".into(),
+                ));
+            }
+            if from.sequence > scope.segments[index].through {
+                // A fresh branch has no events yet (`through == 0`): starting
+                // at its next position is an empty window, not an error.
+                // Anything further out is a genuine out-of-range start.
+                if scope.segments[index].through == 0 && from.sequence == 1 {
+                    return Ok(crate::TimelineQueryReply {
+                        through: scope.through,
+                        result: query.query.empty_output(),
+                        next: None,
+                    });
+                }
                 return Err(AgentError::InvalidInput(
                     "query start is outside its sequence range".into(),
                 ));

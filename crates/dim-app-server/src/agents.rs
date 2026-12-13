@@ -16,7 +16,7 @@ use dim_agent_runtime::{
     Modules, Names, NoConfig, QueryFilter, QueryOperand, QueryOutput, QueryPage, QueryPick,
     QueryRow, QuerySelect, QuerySpec, QueryValue, RestoreSessionOptions, RouteError, Session,
     SessionConfig, TimelineKey, TimelineQuery, TimelineQueryScope, TimelineReadScope,
-    TimelineReadSegment,
+    TimelineReadSegment, TimelineStore,
 };
 pub use dim_agent_types::AgentProfile;
 use dim_agent_types::{ROOT_BRANCH_ID, TimelinePosition};
@@ -1154,6 +1154,25 @@ impl AgentIndex {
     }
     pub(crate) fn has_session_store(&self) -> bool {
         self.session_store.is_some()
+    }
+    pub(crate) fn timeline_store(
+        &self,
+    ) -> Option<Arc<dim_agent_runtime::TimelineStoreBinding>> {
+        self.session_store
+            .as_ref()
+            .map(|store| store.timeline_store())
+    }
+    /// Whether storage holds any branch for this session. Used only to
+    /// decide that a pure history read may skip restoring the session;
+    /// the per-branch check still happens in the read itself.
+    pub(crate) async fn stored_session_exists(
+        &self,
+        session_id: &str,
+    ) -> dim_agent_runtime::Result<bool> {
+        match &self.session_store {
+            Some(store) => Ok(!store.timeline_store().branches(session_id).await?.is_empty()),
+            None => Ok(false),
+        }
     }
     pub(crate) async fn catalog_updated_at(
         &self,

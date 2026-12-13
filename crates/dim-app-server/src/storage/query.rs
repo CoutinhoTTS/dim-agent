@@ -3730,7 +3730,7 @@ pub(super) fn execute(
             })
             .map(|&(ordinal, sequence, _, _)| (ordinal, sequence))
             .collect();
-        for batch in stored.chunks(128) {
+        for batch in stored.chunks(384) {
             cancelled(cancel)?;
             let values = selected_properties(
                 connection,

@@ -430,7 +430,13 @@ impl TimelineTree {
                 "a line read stops at the published head".into(),
             ));
         }
-        self.line(line.clone())?;
+        // A settled branch whose runtime was unloaded has no in-memory
+        // directory entry; `readable_head` below confirms it from storage.
+        // Only reject here when the branch is neither in the directory nor
+        // stored, so the plain-read head check stays the single gate.
+        if self.line(line.clone()).is_err() && self.readable_head(&line).await?.is_none() {
+            return Err(AgentError::UnknownBranch(line.clone()));
+        }
         let continuation = query
             .page
             .as_ref()
@@ -455,7 +461,8 @@ impl TimelineTree {
             return self.query(&line, query).await;
         }
         let head = self
-            .head(&line)
+            .readable_head(&line)
+            .await?
             .ok_or_else(|| AgentError::UnknownBranch(line.clone()))?;
         let (after, carried) = match (&query.from, continuation) {
             (Some(from), None) if from.branch_id == line => (from.sequence.saturating_sub(1), None),
@@ -520,7 +527,8 @@ impl TimelineTree {
         through: u64,
     ) -> std::result::Result<u64, AgentError> {
         let head = self
-            .head(&id)
+            .readable_head(&id)
+            .await?
             .ok_or_else(|| AgentError::UnknownBranch(id.clone()))?;
         if limit == 0 {
             return Err(AgentError::InvalidInput(
@@ -1390,7 +1398,8 @@ impl TimelineTree {
         through: u64,
     ) -> Result<Vec<Arc<AgentEvent>>> {
         let head = self
-            .head(id)
+            .readable_head(id)
+            .await?
             .ok_or_else(|| AgentError::UnknownBranch(id.into()))?;
         if through > head {
             return Err(AgentError::InvalidInput(format!(
@@ -1468,7 +1477,8 @@ impl TimelineTree {
             return context.timeline().query(query).await;
         }
         let head = self
-            .ended_head(id)
+            .readable_head(id)
+            .await?
             .ok_or_else(|| AgentError::UnknownBranch(id.into()))?;
         query.query.validate(query.page.as_ref())?;
         if query.through.is_none() && query.page.as_ref().is_some_and(|page| page.after.is_some()) {
@@ -1484,22 +1494,33 @@ impl TimelineTree {
         }
         let mut scope = self.stored_scope(id, 1, through);
         if query.scope == TimelineQueryScope::Chain {
-            let state = self.state.lock().unwrap();
-            let mut info = &state.ended.get(id).expect("the line ended").info;
+            // Ancestor segments come from the stored directory when the
+            // in-memory directory does not carry this branch (a settled
+            // branch whose runtime was unloaded); the ended fast path
+            // keeps its existing in-memory walk.
+            let stored = self.store.branches(&self.session_id).await?;
+            let stored_info: BTreeMap<String, TimelineInfo> = stored
+                .into_iter()
+                .map(|branch| (branch.info.id.clone(), TimelineInfo::from(branch.info)))
+                .collect();
+            let mut current = self
+                .info(id)
+                .or_else(|| stored_info.get(id).cloned())
+                .ok_or_else(|| AgentError::UnknownBranch(id.into()))?;
             let mut ancestors = Vec::new();
-            while let Some(parent) = &info.parent {
-                let cut = info
+            while let Some(parent) = current.parent.clone() {
+                let cut = current
                     .branch_point
                     .expect("a child records its inherited cut");
                 if cut > 0 {
-                    ancestors.extend(self.stored_scope(parent, 1, cut).segments);
+                    ancestors.extend(self.stored_scope(&parent, 1, cut).segments);
                 }
-                info = state
-                    .nodes
-                    .get(parent)
-                    .map(|node| &node.info)
-                    .or_else(|| state.ended.get(parent).map(|line| &line.info))
-                    .expect("the directory retains each ancestor");
+                current = self
+                    .info(&parent)
+                    .or_else(|| stored_info.get(&parent).cloned())
+                    .ok_or_else(|| {
+                        AgentError::Storage("the directory retains each ancestor".into())
+                    })?;
             }
             ancestors.reverse();
             ancestors.extend(scope.segments);
@@ -1513,7 +1534,22 @@ impl TimelineTree {
                 .ok_or_else(|| {
                     AgentError::InvalidInput("query start is outside its branch scope".into())
                 })?;
-            if from.sequence == 0 || from.sequence > scope.segments[index].through {
+            if from.sequence == 0 {
+                return Err(AgentError::InvalidInput(
+                    "query start is outside its sequence range".into(),
+                ));
+            }
+            if from.sequence > scope.segments[index].through {
+                // A fresh branch has no events yet (`through == 0`): starting
+                // at its next position is an empty window, not an error.
+                // Anything further out is a genuine out-of-range start.
+                if scope.segments[index].through == 0 && from.sequence == 1 {
+                    return Ok(dim_agent_runtime::TimelineQueryReply {
+                        through,
+                        result: query.query.empty_output(),
+                        next: None,
+                    });
+                }
                 return Err(AgentError::InvalidInput(
                     "query start is outside its sequence range".into(),
                 ));
@@ -1535,7 +1571,7 @@ impl TimelineTree {
         if let Some(context) = self.owned_context(id) {
             return context.timeline().batch_end(sequence).await;
         }
-        if self.ended_head(id).is_none() {
+        if self.readable_head(id).await?.is_none() {
             return Err(AgentError::UnknownBranch(id.into()));
         }
         let key = TimelineKey {
@@ -1678,6 +1714,23 @@ impl TimelineTree {
         }
         self.owned_context(id)
             .map(|context| context.timeline().sequence())
+    }
+
+    /// Head a read may use: the assembled or ended head when available,
+    /// otherwise the stored head of a settled branch. A branch that exists
+    /// only in storage (its runtime was unloaded) is readable through the
+    /// store without assembling its plugins; a branch absent from storage
+    /// stays unknown. Membership in `branches()` is the existence test —
+    /// `store.head()` alone cannot distinguish a missing branch.
+    async fn readable_head(&self, id: &str) -> Result<Option<u64>> {
+        if let Some(head) = self.head(id) {
+            return Ok(Some(head));
+        }
+        let branches = self.store.branches(&self.session_id).await?;
+        Ok(branches
+            .into_iter()
+            .find(|branch| branch.info.id == id)
+            .map(|branch| branch.sequence))
     }
     fn turn_ends(&self, id: &str) -> Option<watch::Receiver<u64>> {
         self.state
