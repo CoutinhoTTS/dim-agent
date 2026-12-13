@@ -783,6 +783,8 @@ pub struct Submit {
     pub mode: Option<InputMode>,
     #[serde(default, deserialize_with = "optional_non_null")]
     pub web_search: Option<bool>,
+    #[serde(default)]
+    pub references: Vec<dim_agent_types::InputReference>,
 }
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

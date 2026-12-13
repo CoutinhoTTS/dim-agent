@@ -1,7 +1,13 @@
-use crate::{context_policy::check_cancel, host::HostError, timeline_tree::TimelineTree};
+use crate::{
+    context_policy::check_cancel,
+    host::{HostError, HostFuture},
+    timeline_tree::TimelineTree,
+};
 use dim_agent_runtime::{
-    QueryEvent, QueryFilter, QueryOperand, QueryOrder, QueryOrderKey, QueryOutput, QueryPage,
-    QuerySelect, QuerySpec, TimelineQuery, TimelineQueryDirection, TimelineQueryScope,
+    AgentError, QueryEvent, QueryFilter, QueryOperand, QueryOrder, QueryOrderKey, QueryOutput,
+    QueryPage, QuerySelect, QuerySpec, StoredBranch, TimelineKey, TimelineQuery,
+    TimelineQueryDirection, TimelineQueryReply, TimelineQueryScope, TimelineReadScope,
+    TimelineReadSegment, TimelineStore,
 };
 use dim_agent_types::*;
 use jiff::Timestamp;
@@ -78,6 +84,214 @@ impl Person {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NarrativeBranch {
+    pub head: u64,
+    pub chain: Vec<String>,
+}
+
+pub trait NarrativeSource: Send + Sync {
+    fn branch(&self, branch_id: &str) -> Result<NarrativeBranch, HostError>;
+    fn read<'a>(
+        &'a self,
+        branch_id: &'a str,
+        query: TimelineQuery,
+    ) -> HostFuture<'a, TimelineQueryReply>;
+}
+
+impl NarrativeSource for TimelineTree {
+    fn branch(&self, branch_id: &str) -> Result<NarrativeBranch, HostError> {
+        let first = self
+            .line(branch_id.to_owned())
+            .map_err(HostError::from_agent)?;
+        let head = first.head;
+        let mut chain = vec![branch_id.to_owned()];
+        let mut parent = first.info.parent;
+        while let Some(next) = parent {
+            let line = self.line(next.clone()).map_err(HostError::from_agent)?;
+            chain.push(next);
+            parent = line.info.parent;
+        }
+        chain.reverse();
+        Ok(NarrativeBranch { head, chain })
+    }
+
+    fn read<'a>(
+        &'a self,
+        branch_id: &'a str,
+        query: TimelineQuery,
+    ) -> HostFuture<'a, TimelineQueryReply> {
+        let branch_id = branch_id.to_owned();
+        Box::pin(async move {
+            TimelineTree::read(self, branch_id, query)
+                .await
+                .map_err(HostError::from_agent)
+        })
+    }
+}
+
+pub struct StoredNarrativeSource {
+    store: Arc<dyn TimelineStore>,
+    session_id: String,
+    branches: HashMap<String, StoredBranch>,
+}
+
+impl StoredNarrativeSource {
+    pub async fn load(
+        store: Arc<dyn TimelineStore>,
+        session_id: String,
+        cancel: &CancellationToken,
+    ) -> Result<Self, HostError> {
+        let rows = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(HostError::Cancelled("narrative".into())),
+            rows = store.branches(&session_id) => rows.map_err(HostError::from_agent)?,
+        };
+        let branches = rows
+            .into_iter()
+            .map(|branch| (branch.info.id.clone(), branch))
+            .collect();
+        Ok(Self {
+            store,
+            session_id,
+            branches,
+        })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.branches.is_empty()
+    }
+
+    fn stored_scope(&self, branch: &str, from: u64, through: u64) -> TimelineReadScope {
+        TimelineReadScope {
+            key: TimelineKey {
+                session_id: self.session_id.clone(),
+                branch_id: branch.into(),
+            },
+            through,
+            segments: vec![TimelineReadSegment {
+                branch_id: branch.into(),
+                from,
+                through,
+                stored_through: through,
+                tail: vec![],
+            }],
+        }
+    }
+}
+
+impl NarrativeSource for StoredNarrativeSource {
+    fn branch(&self, branch_id: &str) -> Result<NarrativeBranch, HostError> {
+        let first = self
+            .branches
+            .get(branch_id)
+            .ok_or_else(|| HostError::from_agent(AgentError::UnknownBranch(branch_id.into())))?;
+        let head = first.sequence;
+        let mut chain = vec![branch_id.to_owned()];
+        let mut parent = first.info.parent.as_deref();
+        while let Some(next) = parent {
+            if chain.len() > self.branches.len() {
+                return Err(HostError::from_agent(AgentError::Storage(
+                    "stored branch lineage contains a cycle".into(),
+                )));
+            }
+            let ancestor = self
+                .branches
+                .get(next)
+                .ok_or_else(|| HostError::from_agent(AgentError::UnknownBranch(next.into())))?;
+            chain.push(next.to_owned());
+            parent = ancestor.info.parent.as_deref();
+        }
+        chain.reverse();
+        Ok(NarrativeBranch { head, chain })
+    }
+
+    fn read<'a>(
+        &'a self,
+        branch_id: &'a str,
+        query: TimelineQuery,
+    ) -> HostFuture<'a, TimelineQueryReply> {
+        Box::pin(async move {
+            let stored = self.branches.get(branch_id).ok_or_else(|| {
+                HostError::from_agent(AgentError::UnknownBranch(branch_id.into()))
+            })?;
+            query
+                .query
+                .validate(query.page.as_ref())
+                .map_err(HostError::from_agent)?;
+            if query.through.is_none()
+                && query.page.as_ref().is_some_and(|page| page.after.is_some())
+            {
+                return Err(HostError::from_agent(AgentError::InvalidInput(
+                    "continued queries require the original through".into(),
+                )));
+            }
+            let through = query.through.unwrap_or(stored.sequence);
+            if through > stored.sequence {
+                return Err(HostError::from_agent(AgentError::InvalidInput(format!(
+                    "future timeline sequence {through}"
+                ))));
+            }
+            let mut scope = self.stored_scope(branch_id, 1, through);
+            if query.scope == TimelineQueryScope::Chain {
+                let mut info = &stored.info;
+                let mut ancestors = Vec::new();
+                let mut visited = 0usize;
+                while let Some(parent) = &info.parent {
+                    visited += 1;
+                    if visited > self.branches.len() {
+                        return Err(HostError::from_agent(AgentError::Storage(
+                            "stored branch lineage contains a cycle".into(),
+                        )));
+                    }
+                    let cut = info.branch_point.unwrap_or(0);
+                    if cut > 0 {
+                        ancestors.extend(self.stored_scope(parent, 1, cut).segments);
+                    }
+                    info = &self
+                        .branches
+                        .get(parent)
+                        .ok_or_else(|| {
+                            HostError::from_agent(AgentError::UnknownBranch(parent.clone()))
+                        })?
+                        .info;
+                }
+                ancestors.reverse();
+                ancestors.extend(scope.segments);
+                scope.segments = ancestors;
+            }
+            if let Some(from) = query.from {
+                let index = scope
+                    .segments
+                    .iter()
+                    .position(|segment| segment.branch_id == from.branch_id)
+                    .ok_or_else(|| {
+                        HostError::from_agent(AgentError::InvalidInput(
+                            "query start is outside its branch scope".into(),
+                        ))
+                    })?;
+                if from.sequence == 0 || from.sequence > scope.segments[index].through {
+                    return Err(HostError::from_agent(AgentError::InvalidInput(
+                        "query start is outside its sequence range".into(),
+                    )));
+                }
+                scope.segments.drain(..index);
+                scope.segments[0].from = from.sequence;
+            }
+            let result = self
+                .store
+                .query(&scope, &query.query, query.page.as_ref())
+                .await
+                .map_err(HostError::from_agent)?;
+            Ok(TimelineQueryReply {
+                through,
+                result: result.result,
+                next: result.next,
+            })
+        })
+    }
+}
+
 pub async fn read(
     tree: &TimelineTree,
     branch_id: &str,
@@ -86,29 +300,37 @@ pub async fn read(
     query: &Query,
     cancel: &CancellationToken,
 ) -> Result<ToolResult, HostError> {
-    let head = tree
-        .line(branch_id.to_owned())
-        .map_err(HostError::from_agent)?
-        .head;
+    read_from(tree, branch_id, turn, person, query, cancel).await
+}
+
+pub async fn read_from(
+    source: &dyn NarrativeSource,
+    branch_id: &str,
+    turn: Option<&str>,
+    person: Person,
+    query: &Query,
+    cancel: &CancellationToken,
+) -> Result<ToolResult, HostError> {
+    let branch = source.branch(branch_id)?;
     let cancelled = || HostError::Cancelled(query.reader.into());
     if query.open.is_none() && (query.about.is_some() || query.tool.is_some()) {
         return tokio::select! {
             _ = cancel.cancelled() => Err(cancelled()),
-            result = search::run(tree, branch_id, head, person, query, cancel) => result,
+            result = search::run(source, branch_id, branch, person, query, cancel) => result,
         };
     }
     if query.open.is_some() {
         return tokio::select! {
             _ = cancel.cancelled() => Err(cancelled()),
-            answer = search::open(tree, branch_id, head, person, query, cancel) => answer,
+            answer = search::open(source, branch_id, branch, person, query, cancel) => answer,
         };
     }
     tokio::select! {
         _ = cancel.cancelled() => Err(cancelled()),
         answer = search::index(
-            tree,
+            source,
             branch_id,
-            head,
+            branch,
             turn.unwrap_or_default(),
             person,
             query,
@@ -296,6 +518,10 @@ impl Query {
             .as_deref()
             .map(|about| about.split_whitespace().map(str::to_lowercase).collect())
             .unwrap_or_default()
+    }
+
+    fn tool_lower(&self) -> Option<String> {
+        self.tool.as_deref().map(str::to_lowercase)
     }
 }
 
@@ -748,14 +974,15 @@ impl<'a> Narrative<'a> {
         words: &'s [String],
         before: Option<usize>,
     ) -> impl Iterator<Item = usize> + 's {
+        let tool = tool.map(str::to_lowercase);
         (0..self.things.len())
             .rev()
             .filter(move |index| self.owners[*index].is_some())
             .filter(move |index| self.things[*index].anchor >= self.floor)
             .filter(move |index| before.is_none_or(|before| self.things[*index].anchor < before))
-            .filter(move |index| match tool {
+            .filter(move |index| match tool.as_deref() {
                 Some(tool) => match &self.things[*index].kind {
-                    Kind::Call(call) => call.name == *tool,
+                    Kind::Call(call) => call.name.to_lowercase() == tool,
                     _ => false,
                 },
                 None => true,
@@ -1686,5 +1913,252 @@ pub mod testing {
         pub fn tells(&self, event_id: &str) -> bool {
             self.0.told.contains(event_id)
         }
+    }
+}
+
+#[cfg(test)]
+mod stored_tests {
+    use super::*;
+    use dim_agent_runtime::{MemoryTimelineStore, SessionConfig, StoredEvent};
+
+    fn stored(id: &str, sequence: u64, kind: EventKind) -> StoredEvent {
+        StoredEvent {
+            event: Arc::new(AgentEvent {
+                id: id.into(),
+                sequence,
+                create_at: sequence * 1_000,
+                tags: None,
+                parent_call_id: None,
+                kind,
+            }),
+            trace: None,
+            batch_end: sequence,
+        }
+    }
+
+    async fn append(store: &MemoryTimelineStore, key: TimelineKey, events: Vec<StoredEvent>) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        store
+            .append(
+                key,
+                events,
+                Box::new(move |result| {
+                    let _ = tx.send(result);
+                }),
+            )
+            .unwrap();
+        rx.await.unwrap().unwrap();
+    }
+
+    fn text_of(result: ToolResult) -> String {
+        match result.content {
+            ToolContent::Text(text) => text,
+            ToolContent::Blocks(blocks) => blocks
+                .iter()
+                .filter_map(ToolContentBlock::text)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        }
+    }
+
+    #[tokio::test]
+    async fn stored_narrative_source_reads_inherited_chain_and_search_without_tree() {
+        let store = Arc::new(MemoryTimelineStore::default());
+        store
+            .create_session("s1", &SessionConfig::default())
+            .await
+            .unwrap();
+        let main_key = TimelineKey {
+            session_id: "s1".into(),
+            branch_id: "main".into(),
+        };
+        append(
+            &store,
+            main_key.clone(),
+            vec![
+                stored(
+                    "in-1",
+                    1,
+                    EventKind::InputMessage(InputMessageData::text(
+                        "parent prompt",
+                        Some(InputMode::Queue),
+                    )),
+                ),
+                stored(
+                    "c-1",
+                    2,
+                    EventKind::InputConsumed(InputConsumedData {
+                        input_id: "in-1".into(),
+                    }),
+                ),
+                stored(
+                    "ts-1",
+                    3,
+                    EventKind::TurnStart(TurnStartData {
+                        turn_id: "t1".into(),
+                    }),
+                ),
+                stored(
+                    "ms-1",
+                    4,
+                    EventKind::ModelStart(ModelStartData {
+                        turn_id: "t1".into(),
+                        request_id: "r1".into(),
+                    }),
+                ),
+                stored(
+                    "tx-1",
+                    5,
+                    EventKind::Text(DeltaData {
+                        turn_id: "t1".into(),
+                        request_id: "r1".into(),
+                        delta: "ParentMarker answer".into(),
+                    }),
+                ),
+                stored(
+                    "me-1",
+                    6,
+                    EventKind::ModelOutputEnd(ModelOutputEndData {
+                        turn_id: "t1".into(),
+                        request_id: "r1".into(),
+                        outcome: ModelOutputOutcome::Completed {
+                            finish_reason: FinishReason::EndTurn,
+                        },
+                    }),
+                ),
+                stored(
+                    "te-1",
+                    7,
+                    EventKind::TurnEnd(TurnEndData {
+                        turn_id: "t1".into(),
+                        outcome: TurnOutcome::Completed {
+                            reason: "end_turn".into(),
+                        },
+                    }),
+                ),
+                stored(
+                    "bc-1",
+                    8,
+                    EventKind::BranchCreate(BranchCreateData {
+                        branch: "child".into(),
+                        at: BranchCreateAt::Sequence { sequence: 7 },
+                        source: BranchSource::Host {
+                            operation_id: "op".into(),
+                        },
+                        prompt: "branch work".into(),
+                        title: None,
+                    }),
+                ),
+            ],
+        )
+        .await;
+        let child_key = TimelineKey {
+            session_id: "s1".into(),
+            branch_id: "child".into(),
+        };
+        append(
+            &store,
+            child_key,
+            vec![
+                stored(
+                    "bs-1",
+                    1,
+                    EventKind::BranchStart(BranchStartData {
+                        parent: Some("main".into()),
+                        create_event: Some(8),
+                    }),
+                ),
+                stored(
+                    "in-2",
+                    2,
+                    EventKind::InputMessage(InputMessageData::text(
+                        "child prompt",
+                        Some(InputMode::Queue),
+                    )),
+                ),
+                stored(
+                    "c-2",
+                    3,
+                    EventKind::InputConsumed(InputConsumedData {
+                        input_id: "in-2".into(),
+                    }),
+                ),
+                stored(
+                    "ts-2",
+                    4,
+                    EventKind::TurnStart(TurnStartData {
+                        turn_id: "t2".into(),
+                    }),
+                ),
+                stored(
+                    "ms-2",
+                    5,
+                    EventKind::ModelStart(ModelStartData {
+                        turn_id: "t2".into(),
+                        request_id: "r2".into(),
+                    }),
+                ),
+                stored(
+                    "tx-2",
+                    6,
+                    EventKind::Text(DeltaData {
+                        turn_id: "t2".into(),
+                        request_id: "r2".into(),
+                        delta: "ChildMarker answer".into(),
+                    }),
+                ),
+                stored(
+                    "me-2",
+                    7,
+                    EventKind::ModelOutputEnd(ModelOutputEndData {
+                        turn_id: "t2".into(),
+                        request_id: "r2".into(),
+                        outcome: ModelOutputOutcome::Completed {
+                            finish_reason: FinishReason::EndTurn,
+                        },
+                    }),
+                ),
+                stored(
+                    "te-2",
+                    8,
+                    EventKind::TurnEnd(TurnEndData {
+                        turn_id: "t2".into(),
+                        outcome: TurnOutcome::Completed {
+                            reason: "end_turn".into(),
+                        },
+                    }),
+                ),
+            ],
+        )
+        .await;
+
+        let cancel = CancellationToken::new();
+        let source = StoredNarrativeSource::load(store, "s1".into(), &cancel)
+            .await
+            .unwrap();
+        let branch = source.branch("child").unwrap();
+        assert_eq!(branch.head, 8);
+        assert_eq!(branch.chain, vec!["main", "child"]);
+
+        let idx_query = Query::parse("read_thread", &JsonObject::new()).unwrap();
+        let idx = text_of(
+            read_from(&source, "child", None, Person::Third, &idx_query, &cancel)
+                .await
+                .unwrap(),
+        );
+        assert!(idx.contains("parent prompt"), "{idx}");
+        assert!(idx.contains("child prompt"), "{idx}");
+
+        let about_input = json!({"about": "parentmarker"})
+            .as_object()
+            .unwrap()
+            .clone();
+        let about_query = Query::parse("read_thread", &about_input).unwrap();
+        let found = text_of(
+            read_from(&source, "child", None, Person::Third, &about_query, &cancel)
+                .await
+                .unwrap(),
+        );
+        assert!(found.contains("ParentMarker answer"), "{found}");
     }
 }

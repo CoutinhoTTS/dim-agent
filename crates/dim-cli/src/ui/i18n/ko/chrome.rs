@@ -211,6 +211,14 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Fork the session before “{message}”?" => "“{message}” 앞에서 세션을 포크할까요?",
         "Fork the session after the last turn?" => "마지막 턴 뒤에서 세션을 포크할까요?",
         "⑂ new line from {id} · Esc cancel" => "⑂ {id}에서 새 라인 · Esc 취소",
+        "⑂ new line from {id}" => "⑂ {id}에서 새 라인",
+        "Title (optional)" => "제목 (선택)",
+        "Task" => "작업",
+        "Tab switch field · Enter open · Esc cancel" => "Tab 항목 전환 · Enter 열기 · Esc 취소",
+        "Line title must be a single line" => "라인 제목은 한 줄이어야 합니다",
+        "Line title must be at most {limit} characters" => {
+            "라인 제목은 최대 {limit}자까지 입력할 수 있습니다"
+        }
         "A fork copies main; b opens a line here" => {
             "포크는 main만 복사합니다. b로 여기서 라인을 여세요"
         }

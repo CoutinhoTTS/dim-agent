@@ -195,6 +195,12 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Fork the session before “{message}”?" => "在「{message}」之前派生會話？",
         "Fork the session after the last turn?" => "在最近一個回合之後派生會話？",
         "⑂ new line from {id} · Esc cancel" => "⑂ 從 {id} 開新線 · Esc 取消",
+        "⑂ new line from {id}" => "⑂ 從 {id} 開新線",
+        "Title (optional)" => "標題（可選）",
+        "Task" => "任務",
+        "Tab switch field · Enter open · Esc cancel" => "Tab 切換欄位 · Enter 開啟 · Esc 取消",
+        "Line title must be a single line" => "工作線標題必須為單行",
+        "Line title must be at most {limit} characters" => "工作線標題最多 {limit} 個字元",
         "A fork copies main; b opens a line here" => "派生只複製 main；按 b 在這裡開線",
         "A line opens from text; images and files were not included" => {
             "線只用文字開場；圖片和檔案未包含在內"

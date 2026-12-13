@@ -217,6 +217,16 @@ pub fn lookup(english: &str) -> Option<&'static str> {
             "最後のターンの後でセッションをフォークしますか？"
         }
         "⑂ new line from {id} · Esc cancel" => "⑂ {id} から新しいライン · Esc キャンセル",
+        "⑂ new line from {id}" => "⑂ {id} から新しいライン",
+        "Title (optional)" => "タイトル（任意）",
+        "Task" => "タスク",
+        "Tab switch field · Enter open · Esc cancel" => {
+            "Tab 項目切替 · Enter 作成 · Esc キャンセル"
+        }
+        "Line title must be a single line" => "ラインのタイトルは1行にしてください",
+        "Line title must be at most {limit} characters" => {
+            "ラインのタイトルは最大 {limit} 文字です"
+        }
         "A fork copies main; b opens a line here" => {
             "フォークは main のみ複製します。b でここにラインを開けます"
         }

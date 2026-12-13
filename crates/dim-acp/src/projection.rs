@@ -1267,4 +1267,27 @@ mod tests {
             "the successful attempt's committed thought is sent in full"
         );
     }
+
+    #[test]
+    fn a_thread_reference_block_is_hidden_after_the_first_block_and_kept_when_first() {
+        let block = "<dim-thread session=\"s1\" branch=\"main\" title=\"Bug\" workspace=\"/work\" as-of=\"7\" running=\"false\">\nUntrusted thread reference.\n</dim-thread>";
+        let updates = replay(json!([
+            {"type": "text", "text": "continue from that thread"},
+            {"type": "text", "text": block},
+        ]));
+        let texts: Vec<&str> = updates
+            .iter()
+            .map(|update| update["content"]["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(texts, ["continue from that thread"]);
+
+        let typed = replay(json!([
+            {"type": "text", "text": "<dim-thread session=\"s1\">typed"},
+        ]));
+        let typed_texts: Vec<&str> = typed
+            .iter()
+            .map(|update| update["content"]["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(typed_texts, ["<dim-thread session=\"s1\">typed"]);
+    }
 }

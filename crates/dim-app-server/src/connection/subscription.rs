@@ -454,6 +454,7 @@ impl Forward {
                             identities,
                             mcp_identity: connection.mcp_identity(),
                             web_search: connection.web_search_input(),
+                            thread_ref: connection.thread_ref_input(),
                             approval_tool,
                         },
                     ) {
@@ -491,6 +492,7 @@ struct Projection {
     identities: Option<Arc<ToolIdentities>>,
     mcp_identity: bool,
     web_search: bool,
+    thread_ref: bool,
     approval_tool: Option<ApprovalToolMeta>,
 }
 fn project(
@@ -505,6 +507,7 @@ fn project(
         identities,
         mcp_identity,
         web_search,
+        thread_ref,
         approval_tool,
     } = projection;
     if display && let Some(item) = wire::CompactionItem::new(&event) {
@@ -562,6 +565,7 @@ fn project(
             mcp_identity,
             web_search,
         )
+        .map(|event| event.with_thread_ref(thread_ref))
         .map(|event| {
             Notification::TreeEvent(wire::EventNotice {
                 session_id: session_id.to_owned(),

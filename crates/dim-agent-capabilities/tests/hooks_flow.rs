@@ -3265,6 +3265,7 @@ async fn a_reloaded_entry_serves_the_current_check_table() {
             }],
         }),
         mode: InputMode::Steer,
+        references: Vec::new(),
     };
     let old_checks = session
         .session_service::<SubmitChecks>()

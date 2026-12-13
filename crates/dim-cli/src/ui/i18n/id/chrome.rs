@@ -211,6 +211,14 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Fork the session before “{message}”?" => "Fork sesi sebelum “{message}”?",
         "Fork the session after the last turn?" => "Fork sesi setelah giliran terakhir?",
         "⑂ new line from {id} · Esc cancel" => "⑂ jalur baru dari {id} · Esc batal",
+        "⑂ new line from {id}" => "⑂ jalur baru dari {id}",
+        "Title (optional)" => "Judul (opsional)",
+        "Task" => "Tugas",
+        "Tab switch field · Enter open · Esc cancel" => {
+            "Tab pindah kolom · Enter buka · Esc batal"
+        }
+        "Line title must be a single line" => "Judul jalur harus satu baris",
+        "Line title must be at most {limit} characters" => "Judul jalur maksimal {limit} karakter",
         "A fork copies main; b opens a line here" => {
             "Fork hanya menyalin main; b membuka jalur di sini"
         }

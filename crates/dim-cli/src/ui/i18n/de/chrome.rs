@@ -221,6 +221,16 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Fork the session before “{message}”?" => "Sitzung vor „{message}“ forken?",
         "Fork the session after the last turn?" => "Sitzung nach dem letzten Zug forken?",
         "⑂ new line from {id} · Esc cancel" => "⑂ neuer Zweig von {id} · Esc abbrechen",
+        "⑂ new line from {id}" => "⑂ neuer Zweig von {id}",
+        "Title (optional)" => "Titel (optional)",
+        "Task" => "Aufgabe",
+        "Tab switch field · Enter open · Esc cancel" => {
+            "Tab Feld wechseln · Enter öffnen · Esc abbrechen"
+        }
+        "Line title must be a single line" => "Der Zweigtitel muss einzeilig sein",
+        "Line title must be at most {limit} characters" => {
+            "Der Zweigtitel darf höchstens {limit} Zeichen lang sein"
+        }
         "A fork copies main; b opens a line here" => {
             "Ein Fork kopiert main; b öffnet hier einen Zweig"
         }

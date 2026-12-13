@@ -2934,3 +2934,217 @@ fn tui_a_launch_home_shell_command_does_not_run_in_the_resumed_session() {
         daemon.join().unwrap();
     }
 }
+
+#[test]
+fn real_server_branch_create_title_wire_roundtrip() {
+    use dim_agent_capabilities::defaults;
+    use dim_agent_runtime::{AgentBuilder, AgentConfig, SessionLines};
+    use dim_agent_types::{InputMode, ROOT_BRANCH_ID};
+    use dim_app_server::{ServerConfig, serve};
+    use dim_client::wire::{BranchDirectory, BranchEntry, Event, EventContent, HistoryWindow};
+
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("work");
+    fs::create_dir(&project).unwrap();
+    let socket = dir.path().join("r/d.sock");
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let mut builder = AgentBuilder::new(AgentConfig::default());
+        defaults::mock_hosts(&mut builder);
+        defaults::install(&mut builder);
+        let server = serve(
+            builder,
+            ServerConfig {
+                unix_path: Some(socket.clone()),
+                database_path: Some(dir.path().join("dimcode.sqlite")),
+                daemon_profile: dim_app_server::protocol::DaemonProfile::Product,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let mut client = dim_client::Client::connect(&dim_client::ConnectionConfig {
+            endpoint: socket.clone(),
+            server: dim_client::Server {
+                program: std::env::current_exe().unwrap(),
+                embedded: false,
+            },
+            profile: None,
+            client_kind: "cli",
+            client_name: "dim-cli-test",
+            protocol_version: 4,
+        })
+        .await
+        .unwrap();
+        assert!(
+            client.offers("session.branch_create.title"),
+            "real app server advertises session.branch_create.title"
+        );
+        let created: Value = client
+            .typed("session.create", json!({"cwd": project}))
+            .await
+            .unwrap();
+        let session_id = created["sessionId"].as_str().unwrap().to_owned();
+        let session = server
+            .agent()
+            .unwrap()
+            .get_session(&session_id)
+            .expect("created session");
+        session
+            .submit("Initial prompt".into(), InputMode::Queue, ROOT_BRANCH_ID)
+            .await
+            .unwrap();
+        session.idle(ROOT_BRANCH_ID).await.unwrap();
+        session
+            .submit(
+                "Compare the two parser versions.".into(),
+                InputMode::Queue,
+                ROOT_BRANCH_ID,
+            )
+            .await
+            .unwrap();
+        session.idle(ROOT_BRANCH_ID).await.unwrap();
+        let main_history: HistoryWindow = client
+            .typed(
+                "session.history",
+                json!({"sessionId": session_id, "branchId": ROOT_BRANCH_ID}),
+            )
+            .await
+            .unwrap();
+        let at = main_history.through;
+
+        let titled_reply: Value = client
+            .typed(
+                "session.branch_create",
+                json!({
+                    "sessionId": session_id,
+                    "parentBranchId": ROOT_BRANCH_ID,
+                    "at": at,
+                    "prompt": "Compare the two parser versions.\nReport the first differing token.",
+                    "title": "Parser regression",
+                }),
+            )
+            .await
+            .unwrap();
+        let titled_id = titled_reply["branch"]["branchId"]
+            .as_str()
+            .expect("titled branchId")
+            .to_owned();
+        assert_eq!(
+            titled_reply["branch"]["title"],
+            json!("Parser regression"),
+            "create reply echoes explicit title: {titled_reply}"
+        );
+
+        let untitled_reply: Value = client
+            .typed(
+                "session.branch_create",
+                json!({
+                    "sessionId": session_id,
+                    "parentBranchId": ROOT_BRANCH_ID,
+                    "at": at,
+                    "prompt": "Verify the existing fixtures\nwith details",
+                }),
+            )
+            .await
+            .unwrap();
+        let untitled_id = untitled_reply["branch"]["branchId"]
+            .as_str()
+            .expect("untitled branchId")
+            .to_owned();
+        assert_eq!(
+            untitled_reply["branch"]["title"],
+            json!("Verify the existing fixtures"),
+            "untitled create reply carries derived title: {untitled_reply}"
+        );
+
+        let branches: BranchDirectory = client
+            .typed("session.branches", json!({"sessionId": session_id}))
+            .await
+            .unwrap();
+        let titled = branches
+            .branches
+            .iter()
+            .find(|b| b.branch_id == titled_id)
+            .expect("titled line in directory");
+        assert_eq!(titled.title.as_deref(), Some("Parser regression"));
+        let untitled = branches
+            .branches
+            .iter()
+            .find(|b| b.branch_id == untitled_id)
+            .expect("untitled line in directory");
+        assert_eq!(
+            untitled.title.as_deref(),
+            Some("Verify the existing fixtures")
+        );
+
+        let detail: BranchEntry = client
+            .typed(
+                "session.branch.get",
+                json!({"sessionId": session_id, "branchId": titled_id}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(detail.title.as_deref(), Some("Parser regression"));
+
+        let after_create: HistoryWindow = client
+            .typed(
+                "session.history",
+                json!({"sessionId": session_id, "branchId": ROOT_BRANCH_ID}),
+            )
+            .await
+            .unwrap();
+        let create_events: Vec<(String, Option<String>, String)> = after_create
+            .events
+            .into_iter()
+            .filter_map(|raw| serde_json::from_value::<Event>(raw).ok())
+            .filter_map(|event| match event.content {
+                EventContent::BranchCreate(data) => Some((data.branch, data.title, data.prompt)),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            create_events.contains(&(
+                titled_id.clone(),
+                Some("Parser regression".into()),
+                "Compare the two parser versions.\nReport the first differing token.".into(),
+            )),
+            "branch/create envelope decodes explicit title: {create_events:?}"
+        );
+        assert!(
+            create_events.contains(&(
+                untitled_id,
+                None,
+                "Verify the existing fixtures\nwith details".into(),
+            )),
+            "untitled branch/create envelope omits title while preserving prompt: {create_events:?}"
+        );
+
+        let child_history: HistoryWindow = client
+            .typed(
+                "session.history",
+                json!({"sessionId": session_id, "branchId": titled_id}),
+            )
+            .await
+            .unwrap();
+        let first_prompt = child_history.events.iter().find_map(|event| {
+            (event["type"] == "input" && event["name"] == "message")
+                .then(|| event["data"]["user"]["content"][0]["text"].as_str())
+                .flatten()
+        });
+        assert_eq!(
+            first_prompt,
+            Some("Compare the two parser versions.\nReport the first differing token."),
+            "multiline task body stays intact as the child line's first input"
+        );
+
+        drop(client);
+        drop(session);
+        server.shutdown();
+        server.join().await.unwrap();
+    });
+}

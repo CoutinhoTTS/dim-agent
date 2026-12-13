@@ -49,6 +49,7 @@ pub mod settings_methods;
 mod skills_management;
 pub mod storage;
 mod storage_methods;
+mod threads;
 mod transport;
 mod tree_protocol;
 pub mod ui_extensions;
@@ -265,6 +266,41 @@ pub struct AttachPublishHold {
 }
 
 #[cfg(feature = "testing")]
+pub struct ThreadTestHold {
+    entered_tx: tokio::sync::watch::Sender<bool>,
+    entered_rx: tokio::sync::watch::Receiver<bool>,
+    release_tx: tokio::sync::watch::Sender<bool>,
+    release_rx: tokio::sync::watch::Receiver<bool>,
+}
+#[cfg(feature = "testing")]
+impl ThreadTestHold {
+    pub(crate) fn new() -> Self {
+        let (entered_tx, entered_rx) = tokio::sync::watch::channel(false);
+        let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+        Self {
+            entered_tx,
+            entered_rx,
+            release_tx,
+            release_rx,
+        }
+    }
+    pub(crate) fn mark_entered(&self) {
+        let _ = self.entered_tx.send(true);
+    }
+    pub async fn wait_entered(&self) {
+        let mut rx = self.entered_rx.clone();
+        let _ = rx.wait_for(|&entered| entered).await;
+    }
+    pub fn release(&self) {
+        let _ = self.release_tx.send(true);
+    }
+    pub(crate) async fn wait_released(&self) {
+        let mut rx = self.release_rx.clone();
+        let _ = rx.wait_for(|&released| released).await;
+    }
+}
+
+#[cfg(feature = "testing")]
 #[derive(Default)]
 pub struct CloseHold {
     pub admission: tokio::sync::Notify,
@@ -413,6 +449,26 @@ impl RunningServer {
             .map(|managed| managed.hold_next_source())
     }
     #[cfg(feature = "testing")]
+    pub fn hold_next_thread_lookup(&self) -> Option<Arc<ThreadTestHold>> {
+        self.root
+            .get::<threads::Threads>()
+            .map(|threads| threads.hold_next_lookup())
+    }
+    #[cfg(feature = "testing")]
+    pub fn hold_next_thread_read(&self) -> Option<Arc<ThreadTestHold>> {
+        self.root
+            .get::<threads::Threads>()
+            .map(|threads| threads.hold_next_read())
+    }
+    #[cfg(feature = "testing")]
+    pub fn record_next_thread_lookup_reads(
+        &self,
+    ) -> Option<Arc<std::sync::Mutex<storage::ThreadLookupReadTrace>>> {
+        self.root
+            .get::<threads::Threads>()
+            .map(|threads| threads.record_next_lookup_reads())
+    }
+    #[cfg(feature = "testing")]
     pub fn hold_next_follow(&self) -> Option<Arc<FollowHold>> {
         self.root
             .get::<ConnectionHub>()
@@ -453,6 +509,30 @@ impl RunningServer {
         self.root
             .get::<AgentIndex>()
             .map(|index| index.hold_next_close())
+    }
+    #[cfg(feature = "testing")]
+    pub fn hold_next_catalog_read(&self) -> Option<Arc<ThreadTestHold>> {
+        self.root
+            .get::<AgentIndex>()
+            .map(|index| index.hold_next_catalog_read())
+    }
+    #[cfg(feature = "testing")]
+    pub fn session_slot_counts(&self) -> Option<(usize, usize)> {
+        self.root
+            .get::<AgentIndex>()
+            .map(|index| index.session_slot_counts())
+    }
+    #[cfg(feature = "testing")]
+    pub fn has_session_slot(&self, session_id: &str) -> bool {
+        self.root
+            .get::<AgentIndex>()
+            .is_some_and(|index| index.has_session_slot(session_id))
+    }
+    #[cfg(feature = "testing")]
+    pub async fn unload_idle_sessions(&self) {
+        if let Some(index) = self.root.get::<AgentIndex>() {
+            index.unload_idle_now().await;
+        }
     }
     #[cfg(feature = "testing")]
     pub async fn close_session(&self, session_id: &str) -> dim_agent_runtime::Result<()> {
@@ -985,6 +1065,12 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
                 Ok(Box::new(plugin))
             },
         )?);
+        if config.session_execution {
+            builder.require_part(threads::SESSION_PART);
+            rows.push(register_part(&mut builtins, builder.catalog(), |names| {
+                Ok(Box::new(threads::ThreadsPlugin::new(names)?))
+            })?);
+        }
     }
     if let Some(home) = config
         .product_home

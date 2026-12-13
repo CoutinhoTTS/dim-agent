@@ -16180,6 +16180,7 @@ async fn branch_read_excludes_deleted_pre_edit_inputs_across_pages_and_fresh_rea
                     text: "post-edit final".into(),
                 }],
             },
+            references: Vec::new(),
         })
         .await
         .unwrap();

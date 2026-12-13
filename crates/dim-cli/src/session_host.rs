@@ -6,7 +6,7 @@ use dim_agent_types::{
     ApprovalCallView, ApprovalDecision, DEFAULT_BRANCH_ID, ModelId, ModelPreferences,
     ROOT_BRANCH_ID,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::time::Instant;
@@ -1892,6 +1892,11 @@ impl Worker {
                         Command::Submit { .. } => {
                             self.send(Update::SubmitNotSent("Reconnecting to App Server".into()));
                         }
+                        Command::SubmitNow { .. } => {
+                            self.send(Update::Stopped {
+                                error: Some("Reconnecting to App Server".into()),
+                            });
+                        }
                         Command::ShellRun { run_id, .. } => {
                             self.send(Update::ShellDone {
                                 run_id,
@@ -2830,7 +2835,18 @@ impl Worker {
                 parent,
                 at,
                 prompt,
+                title,
             } => {
+                #[derive(Serialize)]
+                #[serde(rename_all = "camelCase")]
+                struct BranchCreateParams<'a> {
+                    session_id: &'a str,
+                    parent_branch_id: &'a str,
+                    at: u64,
+                    prompt: &'a str,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    title: Option<&'a str>,
+                }
                 #[derive(Deserialize)]
                 struct Opened {
                     branch: OpenedBranch,
@@ -2841,6 +2857,12 @@ impl Worker {
                 #[serde(rename_all = "camelCase")]
                 struct OpenedBranch {
                     branch_id: String,
+                    #[serde(default)]
+                    parent_branch_id: Option<String>,
+                    #[serde(default)]
+                    branch_point: Option<u64>,
+                    #[serde(default)]
+                    title: Option<String>,
                 }
                 if !self.attached(&session_id, projection_id) {
                     self.send(Update::Notice(
@@ -2848,18 +2870,46 @@ impl Worker {
                     ));
                     return Ok(());
                 }
+                let title = title.as_deref().filter(|_| {
+                    self.client
+                        .offers(crate::model::session::BRANCH_CREATE_TITLE_FEATURE)
+                });
+                let params = serde_json::to_value(BranchCreateParams {
+                    session_id: &self.session_id,
+                    parent_branch_id: &parent,
+                    at,
+                    prompt: &prompt,
+                    title,
+                })?;
                 let opened = self
                     .client
-                    .typed::<Opened>(
-                        "session.branch_create",
-                        json!({
-                            "sessionId": self.session_id, "parentBranchId": parent,
-                            "at": at, "prompt": prompt,
-                        }),
-                    )
+                    .typed::<Opened>("session.branch_create", params)
                     .await;
                 if let Ok(opened) = &opened {
                     self.report_warnings(&opened.warnings);
+                    let purpose = prompt.lines().next().unwrap_or_default().trim().to_owned();
+                    let reply_title = opened
+                        .branch
+                        .title
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .map(str::to_owned);
+                    self.projection.directory(&dim_client::wire::BranchEntry {
+                        title: reply_title.or_else(|| title.map(str::to_owned)),
+                        purpose: (!purpose.is_empty()).then_some(purpose),
+                        cut_messages: None,
+                        end: None,
+                        branch_id: opened.branch.branch_id.clone(),
+                        parent_branch_id: opened
+                            .branch
+                            .parent_branch_id
+                            .clone()
+                            .or_else(|| Some(parent.clone())),
+                        branch_point: opened.branch.branch_point.or(Some(at)),
+                        state: "open".into(),
+                        head: 0,
+                    });
                     self.discover_branch(&opened.branch.branch_id);
                     self.line_projection(&opened.branch.branch_id);
                     self.side = Some(opened.branch.branch_id.clone());
@@ -3398,6 +3448,7 @@ impl Worker {
                 expected_revision,
                 enabled,
                 max_chars,
+                max_unused,
             } => {
                 let result = self
                     .client
@@ -3407,7 +3458,7 @@ impl Worker {
                             "source": "prompt-suggestion",
                             "scope": "user",
                             "expectedRevision": expected_revision,
-                            "document": {"enabled": enabled, "maxChars": max_chars},
+                            "document": {"enabled": enabled, "maxChars": max_chars, "maxUnused": max_unused},
                         }),
                     )
                     .await
@@ -6890,6 +6941,7 @@ impl Worker {
         let mut lines = vec![LineView {
             id: ROOT_BRANCH_ID.into(),
             parent: None,
+            title: None,
             purpose: String::new(),
             state: LineState::Main,
             running: running(ROOT_BRANCH_ID),
@@ -7174,6 +7226,7 @@ impl Worker {
             let line = snapshot.lines.iter().find(|line| &line.id == id)?;
             Some(SideLine {
                 id: id.clone(),
+                title: line.title.clone(),
                 purpose: line.purpose.clone(),
                 state: line.state.clone(),
                 rows: self
@@ -7213,6 +7266,9 @@ impl Worker {
             .workflow
             .inventory(self.client.supports(&["workflow.status"]));
         snapshot.workflow_control = self.client.supports(&["workflow.control"]);
+        snapshot.branch_create_title = self
+            .client
+            .offers(crate::model::session::BRANCH_CREATE_TITLE_FEATURE);
         self.send(Update::Snapshot(Box::new(snapshot)));
         self.publish_member();
     }
@@ -7967,6 +8023,12 @@ mod tests {
         assert_eq!(setting.revision, "r1");
         assert!(setting.document.enabled);
         assert_eq!(setting.document.max_chars, 120);
+        assert_eq!(setting.document.max_unused, 20);
+        let with_limit = suggestion_setting(
+            json!({"revision":"r2","document":{"enabled":true,"maxChars":120,"maxUnused":30}}),
+        )
+        .unwrap();
+        assert_eq!(with_limit.document.max_unused, 30);
     }
 
     #[test]
@@ -9079,6 +9141,284 @@ mod tests {
             .await
             .expect("a replayed approval is applied");
         assert_eq!(worker.projection.approvals().len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn open_line_negotiates_title_feature_and_projects_reply_title() {
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        for offers_title in [true, false] {
+            let home = tempfile::tempdir().unwrap();
+            let endpoint = home.path().join("daemon.sock");
+            let listener = tokio::net::UnixListener::bind(&endpoint).unwrap();
+            std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let options = Options::parse(
+                ["--home".into(), home.path().to_str().unwrap().to_owned()].into_iter(),
+            )
+            .unwrap();
+            let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let recorded = std::sync::Arc::clone(&sent);
+            let server = tokio::spawn(async move {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let (reader, mut writer) = stream.into_split();
+                let mut lines = BufReader::new(reader).lines();
+                let mut next_id = 1u64;
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let Ok(request) = serde_json::from_str::<serde_json::Value>(&line) else {
+                        return;
+                    };
+                    let method = request["method"].as_str().unwrap_or("");
+                    let reply = match method {
+                        "hello" => {
+                            let mut features = TEST_FEATURES.to_vec();
+                            features.extend([
+                                "session.attach",
+                                "session.branches",
+                                "session.branch_create",
+                            ]);
+                            if offers_title {
+                                features.push(crate::model::session::BRANCH_CREATE_TITLE_FEATURE);
+                            }
+                            json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                                "instanceId":"title-test","serverVersion":"test","protocolVersion":4,
+                                "features":features,"daemonProfile":{"kind":"product"}
+                            }})
+                        }
+                        "session.attach" => json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                            "sequence":5,"model":{"providerId":"test","modelId":"test"}
+                        }}),
+                        "session.branches" => json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                            "defaultBranchId":"main",
+                            "branches":[{"branchId":"main","state":"open","head":5}]
+                        }}),
+                        "session.history" => json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                            "events":[],"through":5,"nextAfter":5,"done":true
+                        }}),
+                        "session.branch_create" => {
+                            recorded.lock().unwrap().push(request["params"].clone());
+                            let seq = next_id;
+                            let branch_id = format!("b-{seq}");
+                            next_id += 1;
+                            let branch = if offers_title {
+                                match seq {
+                                    1 => json!({
+                                        "branchId": branch_id,
+                                        "parentBranchId": request["params"]["parentBranchId"],
+                                        "branchPoint": request["params"]["at"],
+                                        "title": "Server canonical title",
+                                    }),
+                                    2 => json!({
+                                        "branchId": branch_id,
+                                        "parentBranchId": request["params"]["parentBranchId"],
+                                        "branchPoint": request["params"]["at"],
+                                        "title": "Server generated title",
+                                    }),
+                                    3 => json!({
+                                        "branchId": branch_id,
+                                    }),
+                                    _ => json!({
+                                        "branchId": branch_id,
+                                        "title": "   ",
+                                    }),
+                                }
+                            } else {
+                                json!({
+                                    "branchId": branch_id,
+                                })
+                            };
+                            json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                                "branch": branch,
+                                "warnings": []
+                            }})
+                        }
+                        _ => continue,
+                    };
+                    if writer
+                        .write_all(format!("{reply}\n").as_bytes())
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            });
+            let client = Client::connect(&dim_client::ConnectionConfig {
+                endpoint,
+                server: dim_client::Server {
+                    program: std::env::current_exe().unwrap(),
+                    embedded: false,
+                },
+                profile: None,
+                client_kind: "cli",
+                client_name: "dim-cli-test",
+                protocol_version: 4,
+            })
+            .await
+            .unwrap();
+            let (updates, receiver) = mpsc::channel();
+            let mut worker = Worker::new(options, client, updates, rutis::Ctx::root().unwrap());
+            worker
+                .attach("s1".into(), SwitchKind::Resumed, true)
+                .await
+                .unwrap();
+            let drain_snapshots = || {
+                receiver
+                    .try_iter()
+                    .filter_map(|update| match update {
+                        Update::Snapshot(view) => Some(*view),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let initial = drain_snapshots().pop().expect("attach publishes snapshot");
+            assert_eq!(initial.branch_create_title, offers_title);
+
+            worker
+                .command(Command::OpenLine {
+                    session_id: "s1".into(),
+                    projection_id: worker.projection_id,
+                    parent: "main".into(),
+                    at: 5,
+                    prompt: "Compare two parser versions.\nReport the first differing token."
+                        .into(),
+                    title: Some("Requested title".into()),
+                })
+                .await
+                .unwrap();
+            let first = drain_snapshots()
+                .into_iter()
+                .next()
+                .expect("first open publishes a snapshot immediately");
+            let first_side = first.side.as_ref().expect("first side panel");
+            assert_eq!(first_side.id, "b-1");
+            assert_eq!(first_side.purpose, "Compare two parser versions.");
+            let first_line = first
+                .lines
+                .iter()
+                .find(|line| line.id == "b-1")
+                .expect("first line in directory snapshot");
+            assert_eq!(first_line.parent.as_deref(), Some("main"));
+            assert_eq!(first_line.branch_point, Some(5));
+            if offers_title {
+                assert_eq!(first_side.title.as_deref(), Some("Server canonical title"));
+                assert_eq!(first_line.title.as_deref(), Some("Server canonical title"));
+            } else {
+                assert_eq!(first_side.title, None);
+                assert_eq!(first_side.label(), Some("Compare two parser versions."));
+                assert_eq!(first_line.title, None);
+                assert_eq!(first_line.label(), Some("Compare two parser versions."));
+            }
+
+            worker
+                .command(Command::OpenLine {
+                    session_id: "s1".into(),
+                    projection_id: worker.projection_id,
+                    parent: "main".into(),
+                    at: 5,
+                    prompt: "Verify fixtures\nsecond line".into(),
+                    title: None,
+                })
+                .await
+                .unwrap();
+            let second = drain_snapshots()
+                .into_iter()
+                .next()
+                .expect("second open publishes a snapshot immediately");
+            let second_side = second.side.as_ref().expect("second side panel");
+            assert_eq!(second_side.id, "b-2");
+            assert_eq!(second_side.purpose, "Verify fixtures");
+            let second_line = second
+                .lines
+                .iter()
+                .find(|line| line.id == "b-2")
+                .expect("second line in directory snapshot");
+            assert_eq!(second_line.parent.as_deref(), Some("main"));
+            assert_eq!(second_line.branch_point, Some(5));
+            if offers_title {
+                assert_eq!(second_side.title.as_deref(), Some("Server generated title"));
+                assert_eq!(second_line.title.as_deref(), Some("Server generated title"));
+            } else {
+                assert_eq!(second_side.title, None);
+                assert_eq!(second_side.label(), Some("Verify fixtures"));
+                assert_eq!(second_line.title, None);
+                assert_eq!(second_line.label(), Some("Verify fixtures"));
+            }
+
+            if offers_title {
+                worker
+                    .command(Command::OpenLine {
+                        session_id: "s1".into(),
+                        projection_id: worker.projection_id,
+                        parent: "main".into(),
+                        at: 5,
+                        prompt: "Missing reply fields".into(),
+                        title: Some("Client fallback title".into()),
+                    })
+                    .await
+                    .unwrap();
+                let third = drain_snapshots()
+                    .into_iter()
+                    .next()
+                    .expect("third open publishes a snapshot immediately");
+                let third_side = third.side.as_ref().expect("third side panel");
+                let third_line = third
+                    .lines
+                    .iter()
+                    .find(|line| line.id == "b-3")
+                    .expect("third line in directory snapshot");
+                assert_eq!(third_side.title.as_deref(), Some("Client fallback title"));
+                assert_eq!(third_line.title.as_deref(), Some("Client fallback title"));
+                assert_eq!(third_line.parent.as_deref(), Some("main"));
+                assert_eq!(third_line.branch_point, Some(5));
+
+                worker
+                    .command(Command::OpenLine {
+                        session_id: "s1".into(),
+                        projection_id: worker.projection_id,
+                        parent: "main".into(),
+                        at: 5,
+                        prompt: "Whitespace reply title".into(),
+                        title: Some("Blank reply fallback".into()),
+                    })
+                    .await
+                    .unwrap();
+                let fourth = drain_snapshots()
+                    .into_iter()
+                    .next()
+                    .expect("fourth open publishes a snapshot immediately");
+                let fourth_side = fourth.side.as_ref().expect("fourth side panel");
+                assert_eq!(fourth_side.title.as_deref(), Some("Blank reply fallback"));
+            }
+
+            let requests = sent.lock().unwrap().clone();
+            assert_eq!(requests.len(), if offers_title { 4 } else { 2 });
+            assert_eq!(
+                requests[0]["prompt"],
+                json!("Compare two parser versions.\nReport the first differing token.")
+            );
+            if offers_title {
+                assert_eq!(requests[0]["title"], json!("Requested title"));
+            } else {
+                assert!(
+                    requests[0].get("title").is_none(),
+                    "title must be omitted when server does not advertise the feature: {}",
+                    requests[0]
+                );
+            }
+            assert!(
+                requests[1].get("title").is_none(),
+                "None title must be omitted on the wire: {}",
+                requests[1]
+            );
+
+            drop(worker);
+            server.await.unwrap();
+            drop(home);
+        }
     }
 
     #[test]

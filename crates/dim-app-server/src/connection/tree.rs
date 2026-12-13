@@ -94,8 +94,18 @@ impl Connection {
             user,
             mode: params.mode,
             web_search: params.web_search,
+            references: params.references,
             ..InputMessageData::default()
         };
+        if data
+            .user
+            .as_ref()
+            .is_some_and(UserInput::contains_runtime_thread_block)
+        {
+            return Err(RpcError::invalid(
+                "client input must not supply runtime <dim-thread> blocks",
+            ));
+        }
         data.validate()
             .map_err(|reason| RpcError::from(AgentError::InvalidInput(reason.into())))?;
         if let Some(user) = &data.user {
@@ -214,6 +224,7 @@ impl Connection {
                             event,
                             self.protocol_version(),
                             self.web_search_input(),
+                            self.thread_ref_input(),
                         ),
                         warnings: Vec::new(),
                     }));
@@ -229,10 +240,12 @@ impl Connection {
                     branch_id: branch.clone(),
                     user: data.user.clone(),
                     mode: data.effective_mode(),
+                    references: data.references.clone(),
                 },
             )
             .await?;
         data.user = checked.user;
+        data.references = checked.references;
         let checked = checked.warnings;
         if rpc.index.is_draining() {
             return Err(RpcError::app(
@@ -255,12 +268,20 @@ impl Connection {
                 InputCommit::Existing
             },
         );
+        let thread_ref = self.thread_ref_input();
         let warnings = match commit {
             InputCommit::Written => checked,
             InputCommit::Existing => Vec::new(),
         }
         .into_iter()
         .filter(|_| self.protocol_version() >= 3)
+        .map(|warning| {
+            if thread_ref {
+                warning
+            } else {
+                warning.without_code()
+            }
+        })
         .collect();
         if self.protocol_version() >= 3 {
             let mut published = publication.watch();
@@ -287,6 +308,7 @@ impl Connection {
                 event,
                 self.protocol_version(),
                 self.web_search_input(),
+                self.thread_ref_input(),
             ),
             warnings,
         }))
@@ -312,6 +334,7 @@ impl Connection {
                         event,
                         self.protocol_version(),
                         self.web_search_input(),
+                        self.thread_ref_input(),
                     ),
                 },
                 None => InputLookupResult::Unknown,
@@ -471,12 +494,14 @@ impl Connection {
                     self.protocol_version(),
                     self.mcp_identity(),
                     self.web_search_input(),
+                    self.thread_ref_input(),
                 ),
                 None => HistoryRead::Ended(
                     &tree,
                     self.protocol_version(),
                     self.mcp_identity(),
                     self.web_search_input(),
+                    self.thread_ref_input(),
                 ),
             };
             let reply = if transcript {
@@ -498,6 +523,7 @@ impl Connection {
                         self.protocol_version(),
                         self.mcp_identity(),
                         self.web_search_input(),
+                        self.thread_ref_input(),
                     );
                     if transcript {
                         display_transcript(&ended, branch, before, limit, through, entries).await
@@ -533,12 +559,14 @@ impl Connection {
                 self.protocol_version(),
                 self.mcp_identity(),
                 self.web_search_input(),
+                self.thread_ref_input(),
             ),
             None => HistoryRead::Ended(
                 &tree,
                 self.protocol_version(),
                 self.mcp_identity(),
                 self.web_search_input(),
+                self.thread_ref_input(),
             ),
         };
         let reply = forward_page(&read, branch, after, limit, through, display).await;
@@ -555,6 +583,7 @@ impl Connection {
                         self.protocol_version(),
                         self.mcp_identity(),
                         self.web_search_input(),
+                        self.thread_ref_input(),
                     ),
                     branch,
                     after,
@@ -707,6 +736,7 @@ impl Connection {
                     self.protocol_version(),
                     self.mcp_identity(),
                     self.web_search_input(),
+                    self.thread_ref_input(),
                 ),
                 branch,
                 through,
@@ -728,6 +758,7 @@ impl Connection {
                             self.protocol_version(),
                             self.mcp_identity(),
                             self.web_search_input(),
+                            self.thread_ref_input(),
                         ),
                         branch,
                         through,
@@ -746,6 +777,7 @@ impl Connection {
                     self.protocol_version(),
                     self.mcp_identity(),
                     self.web_search_input(),
+                    self.thread_ref_input(),
                 ),
                 branch,
                 through,
@@ -971,13 +1003,22 @@ impl Connection {
                         }],
                     }),
                     mode: InputMode::Queue,
+                    references: Vec::new(),
                 },
             )
             .await?;
+        let thread_ref = self.thread_ref_input();
         let warnings = checked
             .warnings
             .into_iter()
             .filter(|_| self.protocol_version() >= 3)
+            .map(|warning| {
+                if thread_ref {
+                    warning
+                } else {
+                    warning.without_code()
+                }
+            })
             .collect();
         let tree = crate::session_tree::tree(&session)?;
         let id = tree
@@ -1267,8 +1308,8 @@ async fn turn_window(
 }
 
 enum HistoryRead<'a> {
-    Open(&'a dim_agent_runtime::Line, u32, bool, bool),
-    Ended(&'a TimelineTree, u32, bool, bool),
+    Open(&'a dim_agent_runtime::Line, u32, bool, bool, bool),
+    Ended(&'a TimelineTree, u32, bool, bool, bool),
 }
 
 impl HistoryRead<'_> {
@@ -1278,27 +1319,33 @@ impl HistoryRead<'_> {
         query: TimelineQuery,
     ) -> Result<dim_agent_runtime::TimelineQueryReply, AgentError> {
         match self {
-            Self::Open(line, _, _, _) => line.query(query).await,
-            Self::Ended(tree, _, _, _) => tree.read(branch.to_owned(), query).await,
+            Self::Open(line, _, _, _, _) => line.query(query).await,
+            Self::Ended(tree, _, _, _, _) => tree.read(branch.to_owned(), query).await,
         }
     }
 
     async fn batch_end(&self, branch: &str, sequence: u64) -> Result<(), AgentError> {
         match self {
-            Self::Open(line, _, _, _) => line.batch_end(sequence).await,
-            Self::Ended(tree, _, _, _) => tree.batch_end(branch.to_owned(), sequence).await,
+            Self::Open(line, _, _, _, _) => line.batch_end(sequence).await,
+            Self::Ended(tree, _, _, _, _) => tree.batch_end(branch.to_owned(), sequence).await,
         }
     }
 
     fn mcp_identity(&self) -> bool {
         match self {
-            Self::Open(_, _, mcp, _) | Self::Ended(_, _, mcp, _) => *mcp,
+            Self::Open(_, _, mcp, _, _) | Self::Ended(_, _, mcp, _, _) => *mcp,
         }
     }
 
     fn web_search_input(&self) -> bool {
         match self {
-            Self::Open(_, _, _, web_search) | Self::Ended(_, _, _, web_search) => *web_search,
+            Self::Open(_, _, _, web_search, _) | Self::Ended(_, _, _, web_search, _) => *web_search,
+        }
+    }
+
+    fn thread_ref_input(&self) -> bool {
+        match self {
+            Self::Open(_, _, _, _, thread_ref) | Self::Ended(_, _, _, _, thread_ref) => *thread_ref,
         }
     }
 }
@@ -1653,7 +1700,7 @@ async fn display_transcript(
         });
     };
     let version = match read {
-        HistoryRead::Open(_, v, _, _) | HistoryRead::Ended(_, v, _, _) => *v,
+        HistoryRead::Open(_, v, _, _, _) | HistoryRead::Ended(_, v, _, _, _) => *v,
     };
     let mut kept = Vec::new();
     let mut bytes = 0;
@@ -1687,6 +1734,7 @@ async fn display_transcript(
                 &identities,
                 read.mcp_identity(),
                 read.web_search_input(),
+                read.thread_ref_input(),
             )?);
         }
         let summaries: Vec<_> = batch
@@ -1918,7 +1966,9 @@ async fn window_items(
         unreachable!("event selection returns events")
     };
     let version = match read {
-        HistoryRead::Open(_, version, _, _) | HistoryRead::Ended(_, version, _, _) => *version,
+        HistoryRead::Open(_, version, _, _, _) | HistoryRead::Ended(_, version, _, _, _) => {
+            *version
+        }
     };
     let events: Vec<_> = events.into_iter().map(|row| row.event).collect();
     let identities = resolver.resolve(read, branch, &events, version).await?;
@@ -1928,6 +1978,7 @@ async fn window_items(
         &identities,
         read.mcp_identity(),
         read.web_search_input(),
+        read.thread_ref_input(),
     )?;
     if display {
         visible.extend(
@@ -1985,7 +2036,7 @@ async fn compaction_items(
     filter: QueryFilter,
 ) -> Result<Vec<HistoryItem>, RpcError> {
     let version = match read {
-        HistoryRead::Open(_, v, _, _) | HistoryRead::Ended(_, v, _, _) => *v,
+        HistoryRead::Open(_, v, _, _, _) | HistoryRead::Ended(_, v, _, _, _) => *v,
     };
     let mut visible = Vec::new();
     let reply = read
@@ -2112,6 +2163,7 @@ async fn compaction_items(
             &HashMap::new(),
             read.mcp_identity(),
             read.web_search_input(),
+            read.thread_ref_input(),
         )?);
     }
     visible.sort_unstable_by_key(|item| item.sequence);
@@ -2131,6 +2183,7 @@ fn history_items(
     identities: &HashMap<u64, Arc<ToolIdentities>>,
     mcp_identity: bool,
     web_search: bool,
+    thread_ref: bool,
 ) -> Result<Vec<HistoryItem>, RpcError> {
     let mut items = Vec::with_capacity(events.len());
     for event in events {
@@ -2141,7 +2194,9 @@ fn history_items(
             identities.get(&sequence).cloned(),
             mcp_identity,
             web_search,
-        ) {
+        )
+        .map(|product| product.with_thread_ref(thread_ref))
+        {
             Some(product) => Some(
                 serde_json::value::to_raw_value(&product)
                     .map_err(|error| RpcError::wire(-32603, error.to_string()))?,

@@ -685,6 +685,8 @@ export type InputHandover = {
   request_id: string
 }
 
+export type InputReference = { kind: "session"; sessionId: string }
+
 export type InputMessageData = {
   submission_id?: string | null
   user?: UserInput | null
@@ -692,6 +694,7 @@ export type InputMessageData = {
   mode?: InputMode | null
   web_search?: boolean
   handover?: InputHandover | null
+  references?: InputReference[]
 }
 
 export type InputWithdrawData = {
@@ -702,9 +705,22 @@ export type InputWithdrawData = {
 
 export type Withdrawal = { status: "deleted"; sequence: number | bigint } | { status: "notHeld" }
 
+export type ThreadRefWarningCode =
+  | "closed"
+  | "deleted"
+  | "self"
+  | "internal"
+  | "automation"
+  | "acp"
+  | "cross_workspace"
+  | "running"
+  | "truncated"
+  | "over_limit"
+
 export type SubmitWarning = {
   check: string
   message: string
+  code?: ThreadRefWarningCode | null
 }
 
 export type WithdrawalOutcome = {
@@ -715,6 +731,7 @@ export type WithdrawalOutcome = {
 export type InputUpdateRequest = {
   inputId: string
   user: UserInput
+  references?: InputReference[]
 }
 
 export type InputUpdate =
@@ -750,6 +767,7 @@ export type SubmitCheckRequest = {
   branchId: string
   user?: UserInput | null
   mode: InputMode
+  references?: InputReference[]
 }
 
 export type SubmitCheckReply =
@@ -764,6 +782,7 @@ export type SubmitCheckRegistrationError =
 export type SubmitCheckAnswer = {
   user?: UserInput | null
   warnings: SubmitWarning[]
+  references?: InputReference[]
 }
 
 export type SubmitCheckError =
@@ -1222,6 +1241,7 @@ export interface PromptSources {
 export type PromptSuggestionConfig = {
   enabled: boolean
   maxChars: number
+  maxUnused?: number
 }
 
 export type PromptSuggestionSettingsError = { code: "failed"; message: string } | { code: "cancelled"; message: string }
