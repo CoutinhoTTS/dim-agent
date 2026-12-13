@@ -627,6 +627,7 @@ async fn shutdown_if_idle(client: &mut Client, accepted: &mut bool) -> Result<Id
 
 pub enum StopOutcome {
     NoDaemon,
+    AlreadyCurrent,
     Stopped,
     Cancelled {
         needs_daemon: bool,
@@ -687,6 +688,7 @@ pub async fn stop_for_update(
     options: &Options,
     locale: crate::locale::Locale,
     drain_timeout: Duration,
+    target_version: Option<&str>,
     signals: &mut crate::plugins::Signals,
 ) -> StopOutcome {
     let command = invocation(options);
@@ -708,6 +710,12 @@ pub async fn stop_for_update(
     let Some(Link { mut client, .. }) = linked else {
         return StopOutcome::NoDaemon;
     };
+    if let Some(target) = target_version {
+        let daemon_version = client.server_version();
+        if daemon_version == target || crate::update::newer(target, daemon_version) {
+            return StopOutcome::AlreadyCurrent;
+        }
+    }
     if client.offers("daemon.shutdown.drain") {
         enum DrainWait {
             Stopped,
@@ -1030,12 +1038,27 @@ async fn connect_negotiating(
     connect_negotiating_with_features(config, starting, negotiate, false, wait, &[]).await
 }
 
-fn is_transient_closing_error(error: &crate::Error) -> bool {
+fn is_shutdown_rpc_error(error: &crate::Error) -> bool {
     app_error(error) == Some("daemon_draining")
         || error
             .downcast_ref::<RpcError>()
             .is_some_and(|rpc| rpc.code == -32603 && rpc.message == "Server is shutting down")
-        || error.downcast_ref::<io::Error>().is_some()
+}
+
+fn is_transient_disconnect_error(error: &crate::Error) -> bool {
+    error.downcast_ref::<io::Error>().is_some_and(|io| {
+        matches!(
+            io.kind(),
+            io::ErrorKind::UnexpectedEof
+                | io::ErrorKind::BrokenPipe
+                | io::ErrorKind::ConnectionReset
+                | io::ErrorKind::ConnectionAborted
+        )
+    })
+}
+
+fn is_transient_closing_error(error: &crate::Error, saw_shutdown: bool) -> bool {
+    is_shutdown_rpc_error(error) || (saw_shutdown && is_transient_disconnect_error(error))
 }
 
 async fn connect_negotiating_with_features(
@@ -1048,6 +1071,7 @@ async fn connect_negotiating_with_features(
 ) -> Result<Option<Client>> {
     let mut config = config.clone();
     let mut closing_extended = false;
+    let mut saw_shutdown = false;
     loop {
         let mut client = match Client::open(&config, starting).await {
             Ok(client) => client,
@@ -1086,7 +1110,8 @@ async fn connect_negotiating_with_features(
             {
                 config.protocol_version -= 1;
             }
-            Err(error) if wait_on_closing && is_transient_closing_error(&error) => {
+            Err(error) if wait_on_closing && is_transient_closing_error(&error, saw_shutdown) => {
+                saw_shutdown = true;
                 if !closing_extended && test_timeout("DIM_TEST_DAEMON_START_TIMEOUT_MS").is_none() {
                     wait.rebind(daemon_shutdown_timeout().saturating_add(DAEMON_START_TIMEOUT));
                     closing_extended = true;
@@ -1095,6 +1120,15 @@ async fn connect_negotiating_with_features(
                     return Err(error);
                 }
                 tokio::time::sleep(STARTUP_POLL).await;
+            }
+            Err(error)
+                if wait_on_closing
+                    && cfg!(unix)
+                    && is_transient_disconnect_error(&error)
+                    && std::fs::symlink_metadata(&config.endpoint)
+                        .is_err_and(|err| err.kind() == io::ErrorKind::NotFound) =>
+            {
+                return Ok(None);
             }
             Err(error) => return Err(error),
         }
@@ -1921,38 +1955,60 @@ mod closing_retry_tests {
             message: "Server is draining for shutdown".into(),
             data: Some(json!({"appError": "daemon_draining"})),
         });
-        assert!(is_transient_closing_error(&draining));
+        assert!(is_transient_closing_error(&draining, false));
+        assert!(is_transient_closing_error(&draining, true));
 
         let shutting_down: crate::Error = Box::new(RpcError {
             code: -32603,
             message: "Server is shutting down".into(),
             data: None,
         });
-        assert!(is_transient_closing_error(&shutting_down));
+        assert!(is_transient_closing_error(&shutting_down, false));
+        assert!(is_transient_closing_error(&shutting_down, true));
 
-        let eof: crate::Error = Box::new(io::Error::new(io::ErrorKind::UnexpectedEof, "eof"));
-        assert!(is_transient_closing_error(&eof));
+        for kind in [
+            io::ErrorKind::UnexpectedEof,
+            io::ErrorKind::BrokenPipe,
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::ConnectionAborted,
+        ] {
+            let err: crate::Error = Box::new(io::Error::new(kind, "disconnect"));
+            assert!(!is_transient_closing_error(&err, false));
+            assert!(is_transient_closing_error(&err, true));
+        }
+
+        for kind in [
+            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::InvalidData,
+            io::ErrorKind::TimedOut,
+            io::ErrorKind::Other,
+        ] {
+            let err: crate::Error = Box::new(io::Error::new(kind, "non-disconnect"));
+            assert!(!is_transient_closing_error(&err, false));
+            assert!(!is_transient_closing_error(&err, true));
+        }
 
         let reloading: crate::Error = Box::new(RpcError {
             code: -32000,
             message: "The App Server is reloading".into(),
             data: Some(json!({"appError": "service_reloading"})),
         });
-        assert!(!is_transient_closing_error(&reloading));
+        assert!(!is_transient_closing_error(&reloading, false));
+        assert!(!is_transient_closing_error(&reloading, true));
 
         let protocol: crate::Error = Box::new(RpcError {
             code: -32000,
             message: "Unsupported protocol version".into(),
             data: Some(json!({"appError": "protocol_version"})),
         });
-        assert!(!is_transient_closing_error(&protocol));
+        assert!(!is_transient_closing_error(&protocol, false));
 
         let internal: crate::Error = Box::new(RpcError {
             code: -32603,
             message: "Internal error".into(),
             data: None,
         });
-        assert!(!is_transient_closing_error(&internal));
+        assert!(!is_transient_closing_error(&internal, false));
     }
 
     #[tokio::test]
@@ -2101,6 +2157,43 @@ mod closing_retry_tests {
                 Err(error) => error,
             };
         assert_eq!(crate::client::app_error(&error), Some("service_reloading"));
+        let listener = server.await.unwrap().into_std().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        assert!(matches!(
+            listener.accept(),
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock
+        ));
+    }
+
+    #[tokio::test]
+    async fn hello_does_not_retry_mid_greeting_disconnect_without_shutdown() {
+        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let endpoint = home.path().join("daemon.sock");
+        let listener = UnixListener::bind(&endpoint).unwrap();
+        std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let config = test_config(endpoint);
+        let startup_note = home.path().join("dimcode.sqlite.startup");
+        let mut wait = StartupWait::new(&startup_note, Duration::from_secs(5), Locale::En);
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, write) = stream.into_split();
+            let mut read = BufReader::new(read).lines();
+            let _hello = read.next_line().await.unwrap().unwrap();
+            drop(write);
+            drop(read);
+            listener
+        });
+        let error =
+            match connect_negotiating_with_features(&config, false, true, true, &mut wait, &[])
+                .await
+            {
+                Ok(_) => panic!("mid-greeting EOF without shutdown must fail fast"),
+                Err(error) => error,
+            };
+        assert_eq!(
+            error.downcast_ref::<io::Error>().map(io::Error::kind),
+            Some(io::ErrorKind::UnexpectedEof)
+        );
         let listener = server.await.unwrap().into_std().unwrap();
         listener.set_nonblocking(true).unwrap();
         assert!(matches!(
