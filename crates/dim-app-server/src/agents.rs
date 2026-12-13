@@ -306,6 +306,52 @@ impl Drop for SessionUse {
     }
 }
 
+pub(crate) enum ThreadTargetLifecycle {
+    Live(Session),
+    Unloaded,
+    Closed,
+    Deleted,
+}
+
+pub(crate) struct ThreadTargetGuard {
+    index: Arc<AgentIndex>,
+    id: String,
+    slot: Option<Arc<SessionSlot>>,
+}
+
+impl ThreadTargetGuard {
+    pub(crate) fn lifecycle(&self) -> ThreadTargetLifecycle {
+        let slot = self.slot.as_ref().expect("thread target guard active");
+        if slot.deleted.load(Ordering::Acquire) {
+            return ThreadTargetLifecycle::Deleted;
+        }
+        if slot.closed.load(Ordering::Acquire) || slot.closing.load(Ordering::Acquire) {
+            return ThreadTargetLifecycle::Closed;
+        }
+        let inner = self.index.directory.inner.lock().expect("agent index");
+        for entry in inner.agents.values() {
+            if let Some(session) = entry.host.agent.get_session(&self.id)
+                && !session.is_unloading()
+            {
+                return ThreadTargetLifecycle::Live(session);
+            }
+        }
+        ThreadTargetLifecycle::Unloaded
+    }
+}
+
+impl Drop for ThreadTargetGuard {
+    fn drop(&mut self) {
+        drop(self.slot.take());
+        self.index
+            .directory
+            .inner
+            .lock()
+            .expect("agent index")
+            .sweep();
+    }
+}
+
 pub(crate) enum DeleteOutcome {
     Removed(bool),
     InUse(String),
@@ -561,6 +607,8 @@ pub struct AgentIndex {
     #[cfg(feature = "testing")]
     #[cfg(feature = "testing")]
     close_hold: Arc<Mutex<Option<Arc<crate::CloseHold>>>>,
+    #[cfg(feature = "testing")]
+    catalog_hold: Arc<Mutex<Option<Arc<crate::ThreadTestHold>>>>,
 }
 pub(crate) fn changes_nothing(request: &crate::agents::sessions::CallRequest) -> bool {
     matches!(
@@ -787,6 +835,37 @@ impl AgentIndex {
     #[cfg(feature = "testing")]
     pub(crate) fn uses(&self, id: &str) -> usize {
         self.directory.inner.lock().expect("agent index").uses(id)
+    }
+    #[cfg(feature = "testing")]
+    pub(crate) fn hold_next_catalog_read(&self) -> Arc<crate::ThreadTestHold> {
+        let hold = Arc::new(crate::ThreadTestHold::new());
+        *self.catalog_hold.lock().expect("catalog hold") = Some(hold.clone());
+        hold
+    }
+    #[cfg(feature = "testing")]
+    pub(crate) fn session_slot_counts(&self) -> (usize, usize) {
+        let inner = self.directory.inner.lock().expect("agent index");
+        let closed = inner
+            .sessions
+            .values()
+            .filter(|slot| slot.closed.load(Ordering::Acquire))
+            .count();
+        (inner.sessions.len(), closed)
+    }
+    #[cfg(feature = "testing")]
+    pub(crate) fn has_session_slot(&self, id: &str) -> bool {
+        self.directory
+            .inner
+            .lock()
+            .expect("agent index")
+            .sessions
+            .contains_key(id)
+    }
+    #[cfg(feature = "testing")]
+    pub(crate) async fn unload_idle_now(&self) {
+        let mut marks = HashMap::new();
+        self.unload_idle(&mut marks).await;
+        self.unload_idle(&mut marks).await;
     }
     pub fn default_host(&self) -> Option<Arc<AgentHost>> {
         self.host(Some(self.default_agent_id()))
@@ -1434,6 +1513,18 @@ impl AgentIndex {
                 }),
             )
             .await?;
+        #[cfg(feature = "testing")]
+        {
+            let catalog_hold = self.catalog_hold.lock().expect("catalog hold").take();
+            if let Some(hold) = catalog_hold {
+                hold.mark_entered();
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(AgentError::Cancelled("storage read".into())),
+                    _ = hold.wait_released() => {}
+                }
+            }
+        }
         for summary in &mut page.sessions {
             summary.closed = closed.contains(&summary.session.session_id);
             let Some((_, session)) = self.session(&summary.session.session_id) else {
@@ -1483,6 +1574,22 @@ impl AgentIndex {
             }
         }
         Ok(page)
+    }
+
+    pub(crate) fn visible_host_ids(&self) -> Vec<String> {
+        self.hosts()
+            .into_iter()
+            .map(|host| host.agent_id.clone())
+            .collect()
+    }
+
+    pub(crate) fn observe_thread_target(self: &Arc<Self>, id: &str) -> ThreadTargetGuard {
+        let slot = self.slot(id);
+        ThreadTargetGuard {
+            index: self.clone(),
+            id: id.to_owned(),
+            slot: Some(slot),
+        }
     }
 
     pub(crate) async fn session_workspace_summaries(
@@ -2964,6 +3071,8 @@ impl DynPlugin for AgentsPlugin {
                 #[cfg(feature = "testing")]
                 #[cfg(feature = "testing")]
                 close_hold: Arc::new(Mutex::new(None)),
+                #[cfg(feature = "testing")]
+                catalog_hold: Arc::new(Mutex::new(None)),
             };
             let index = Arc::new(index);
             let cleanup = index.clone();

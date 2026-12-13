@@ -1798,6 +1798,7 @@ pub fn input_message(blocks: Vec<InputBlock>, mode: InputMode) -> InputMessageDa
         blocks,
         mode: Some(mode),
         web_search: None,
+        references: Vec::new(),
     }
 }
 

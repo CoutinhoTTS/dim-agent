@@ -579,7 +579,7 @@ function loadedSkill(text: string): string | undefined {
  * vocabulary, and this is the one client that cannot link it. A name matches a
  * whole element, so a longer name that starts with one does not match.
  */
-const RUNTIME_MARKERS = ["dim-hooks", "dim-skill"] as const
+const RUNTIME_MARKERS = ["dim-hooks", "dim-skill", "dim-thread"] as const
 
 /** The element `text` opens, when it opens one of those after the first block. */
 function runtimeElement(index: number, text: string): (typeof RUNTIME_MARKERS)[number] | undefined {
@@ -587,7 +587,7 @@ function runtimeElement(index: number, text: string): (typeof RUNTIME_MARKERS)[n
   return RUNTIME_MARKERS.find((name) => {
     if (!text.startsWith(`<${name}`)) return false
     const rest = text.slice(name.length + 1)
-    return rest.startsWith(">") || /^\s/.test(rest)
+    return rest.startsWith(">") || /^\p{White_Space}/u.test(rest)
   })
 }
 
@@ -629,6 +629,9 @@ function operatorContent(user: UserInput, at: string) {
     }
     if (element === "dim-hooks") {
       hooks += 1
+      return
+    }
+    if (element === "dim-thread") {
       return
     }
     content.push({ type: "text", text: block.text })

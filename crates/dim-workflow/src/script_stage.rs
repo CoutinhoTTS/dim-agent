@@ -529,6 +529,7 @@ impl SessionStages {
             }),
             web_search: None,
             handover: None,
+            references: Vec::new(),
         };
         match deliver(
             self.sessions.as_ref(),

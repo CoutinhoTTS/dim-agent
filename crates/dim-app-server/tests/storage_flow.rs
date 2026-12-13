@@ -912,7 +912,7 @@ fn schema_of(version: u32) -> Vec<String> {
         .chain(["CREATE INDEX session_worktrees_origins ON session_worktrees(session_id, repository, root) WHERE source_cwd IS NOT NULL"].iter().filter(|_| version >= 55))
         .chain(V56_ADDITIONS.iter().filter(|_| version >= 56))
         .chain(V57_ADDITIONS.iter().filter(|_| version >= 57))
-        .chain(V64_ADDITIONS.iter().filter(|_| version >= STORE_FORMAT))
+        .chain(V64_ADDITIONS.iter().filter(|_| version >= 64))
         .chain(["CREATE INDEX timeline_events_branch_interrupts ON timeline_events(session_id, branch_id, sequence) WHERE kind = 'stop/interrupt' AND json_extract(body, '$.record.event.data.scope') = 'branch'"].iter().filter(|_| version >= 47))
         .filter(|sql| version <= 24 || !sql.starts_with("CREATE INDEX timeline_events_by_end "))
         .filter(|sql| {
@@ -11897,4 +11897,83 @@ async fn a_response_record_survives_fork_and_export() {
 
     store.close().await.unwrap();
     db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn sqlite_upgrades_format_64_to_65_as_pure_marker_and_persists_input_references() {
+    let dir = tempfile::Builder::new()
+        .prefix("dim-v64-v65-")
+        .tempdir()
+        .unwrap();
+    let db_path = dir.path().join("dimcode.sqlite");
+    let db = SqliteStorage::open(db_path.clone()).unwrap();
+    let store = SqliteTimelineStore::new(db.clone());
+    store
+        .create_session("s1", &SessionConfig::default())
+        .await
+        .unwrap();
+    append(
+        &store,
+        key("s1", "main"),
+        vec![record(
+            1,
+            EventKind::InputMessage(InputMessageData::text(
+                "existing prompt",
+                Some(InputMode::Queue),
+            )),
+        )],
+    )
+    .await
+    .unwrap();
+    store.close().await.unwrap();
+    db.close().await.unwrap();
+
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "DROP TABLE agent_store_format;
+             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 64));
+             INSERT INTO agent_store_format VALUES (64);",
+        )
+        .unwrap();
+    }
+
+    let mut exported = Vec::new();
+    dim_app_server::storage::export_timeline(db_path.clone(), "s1", &mut exported)
+        .await
+        .unwrap();
+    let exported_text = String::from_utf8(exported).unwrap();
+    assert!(exported_text.contains("existing prompt"), "{exported_text}");
+
+    let reopened = SqliteStorage::open(db_path.clone()).unwrap();
+    let version: u32 = Connection::open(&db_path)
+        .unwrap()
+        .query_row("SELECT version FROM agent_store_format", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(version, STORE_FORMAT);
+    let reopened_store = SqliteTimelineStore::new(reopened.clone());
+    let mut with_ref = InputMessageData::text("with ref", Some(InputMode::Queue));
+    with_ref.references = vec![dim_agent_types::InputReference::Session {
+        session_id: "target-1".into(),
+    }];
+    append(
+        &reopened_store,
+        key("s1", "main"),
+        vec![record(2, EventKind::InputMessage(with_ref.clone()))],
+    )
+    .await
+    .unwrap();
+    let rows = dim_agent_runtime::testing::store_records(
+        reopened_store.as_ref(),
+        &key("s1", "main"),
+        1..=2,
+    )
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1].event.kind, EventKind::InputMessage(with_ref));
+    reopened_store.close().await.unwrap();
+    reopened.close().await.unwrap();
 }

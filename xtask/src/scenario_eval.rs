@@ -137,6 +137,7 @@ const RUN_TOOLS: &[&str] = &[
     "member_approval_allow",
     "member_approval_reject",
     "modality",
+    "read_thread",
     "recall",
     "schedule",
     "settings",
