@@ -2396,6 +2396,171 @@ const scenarios = [
     },
   },
   {
+    name: 'branch_title_entry_and_lines_display',
+    area: 'commands',
+    title: 'Branch title input works via b and /branch, cancels cleanly, and /lines pairs titles with line IDs in both layouts',
+    async run(tui) {
+      await tui.setup({
+        respond: (request) => {
+          if ((request.tools ?? []).length === 0) return {text: 'Fixture'};
+          if (userText(request).includes('Compare')) return {text: 'Parser baseline ready.'};
+          return {text: ANSWER};
+        },
+      });
+      const scrollback = await tui.launch([], {cols: 120, rows: 36, waitForComposer: true});
+      await scrollback.sendPrompt('Initial baseline');
+      await scrollback.waitFor(ANSWER);
+      await scrollback.sendPrompt('Compare the two parser versions.');
+      await scrollback.waitFor('Parser baseline ready.');
+
+      scrollback.send('/timeline');
+      scrollback.key('Enter');
+      await scrollback.waitFor('Timeline');
+      scrollback.key('b');
+      await scrollback.waitFor('Title (optional)');
+      await scrollback.waitFor('Tab switch field · Enter open · Esc cancel');
+      scrollback.paste('\nReport the first differing token.');
+      await scrollback.waitFor('Report the first differing token.');
+      scrollback.key('Tab');
+      scrollback.send('Parser regression');
+      await scrollback.waitFor('Parser regression');
+      scrollback.key('Enter');
+      await scrollback.waitFor(/⑂ Parser regression · [0-9a-f]{8}/);
+      scrollback.key('Escape');
+      await scrollback.waitForAbsent('Esc close');
+
+      scrollback.send('/branch Verify the existing fixtures');
+      await scrollback.waitFor('Title (optional)');
+      scrollback.key('Enter');
+      await scrollback.waitFor(/⑂ Verify the existing fixtures · [0-9a-f]{8}/);
+      scrollback.key('Escape');
+      await scrollback.waitForAbsent('Esc close');
+
+      scrollback.send('/branch Cancelled line');
+      await scrollback.waitFor('Title (optional)');
+      scrollback.key('Tab');
+      scrollback.send('Should not create');
+      await scrollback.waitFor('Should not create');
+      scrollback.key('Escape');
+      await scrollback.waitForAbsent('Should not create');
+
+      const inspectServer = async () => {
+        const client = await rpc(path.join(tui.home, 'rust', 'daemon.sock'));
+        try {
+          assert(
+            client.hello.features.includes('session.branch_create.title'),
+            `daemon advertises session.branch_create.title: ${JSON.stringify(client.hello.features)}`,
+          );
+          const catalog = (await client.call('session.catalog', {limit: 5})).result;
+          const sessionId = catalog.sessions[0]?.sessionId;
+          assert(sessionId, `catalog lists the active session: ${JSON.stringify(catalog)}`);
+          const directory = (await client.call('session.branches', {sessionId})).result;
+          return {sessionId, directory, client};
+        } catch (error) {
+          client.stream.destroy();
+          throw error;
+        }
+      };
+
+      const {sessionId, directory, client} = await inspectServer();
+      let titled;
+      let untitled;
+      try {
+        assert.equal(
+          directory.branches.length,
+          3,
+          `Esc cancel created no extra line: ${JSON.stringify(directory.branches.map((b) => [b.branchId, b.title]))}`,
+        );
+        titled = directory.branches.find((branch) => branch.title === 'Parser regression');
+        untitled = directory.branches.find((branch) => branch.title === 'Verify the existing fixtures');
+        assert(titled, `titled line persisted: ${JSON.stringify(directory.branches)}`);
+        assert(untitled, `untitled line persisted: ${JSON.stringify(directory.branches)}`);
+        assert(
+          titled.branchPoint != null && untitled.branchPoint != null && titled.branchPoint < untitled.branchPoint,
+          `b cuts before /branch: titled=${titled.branchPoint} untitled=${untitled.branchPoint}`,
+        );
+        const detail = (await client.call('session.branch.get', {sessionId, branchId: titled.branchId})).result;
+        assert.equal(detail.title, 'Parser regression');
+        const history = (await client.call('session.history', {sessionId, branchId: titled.branchId})).result;
+        const firstPrompt = history.events.find((event) => event.type === 'input' && event.name === 'message')
+          ?.data?.user?.content?.[0]?.text;
+        assert.equal(
+          firstPrompt,
+          'Compare the two parser versions.\nReport the first differing token.',
+          'multiline task body stays intact as the child line first input',
+        );
+      } finally {
+        client.stream.destroy();
+      }
+
+      const titledShort = titled.branchId.slice(0, 8);
+      const untitledShort = untitled.branchId.slice(0, 8);
+      const assertLinesScreen = async (terminal, mode) => {
+        terminal.send('/lines');
+        terminal.key('Enter');
+        await terminal.waitFor('Enter show');
+        const panelRows = await waitUntil(
+          () => {
+            const lines = terminal.capture({join: false}).split('\n');
+            const start = lines.findIndex((row) => row.includes('╭─ Lines '));
+            const end = lines.findIndex((row, index) => index > start && row.includes('Enter show'));
+            if (start < 0 || end < 0) return false;
+            const panel = lines.slice(start, end + 1);
+            const hasTitled = panel.some(
+              (row) => row.includes('Parser regression') && row.includes(titledShort),
+            );
+            const hasUntitled = panel.some(
+              (row) => row.includes('Verify the existing fixtures') && row.includes(untitledShort),
+            );
+            return hasTitled && hasUntitled ? panel : false;
+          },
+          {describe: `${mode} /lines panel pairing titles and short IDs`},
+        );
+        const titledRow = panelRows.find((row) => row.includes(titledShort));
+        assert(
+          titledRow && !titledRow.includes('Compare the two parser versions.'),
+          `${mode} titled row prefers title over prompt: ${titledRow}`,
+        );
+        assert(
+          !panelRows.some((row) => row.includes('Should not create') || row.includes('Cancelled line')),
+          `${mode} /lines panel omits cancelled drafts:\n${panelRows.join('\n')}`,
+        );
+        terminal.key('Escape');
+        await terminal.waitForAbsent('Enter show');
+        terminal.key('Escape');
+        terminal.key('Escape');
+        await terminal.waitFor('Ask anything...');
+      };
+
+      await assertLinesScreen(scrollback, 'scrollback');
+      await exitWith(scrollback);
+
+      const fullscreen = await tui.launch(['--fullscreen', '--resume', sessionId], {
+        cols: 120,
+        rows: 36,
+        waitForComposer: true,
+      });
+      await fullscreen.waitFor('Compare the two parser versions.');
+      fullscreen.send('/branch Fullscreen check');
+      await fullscreen.waitFor('Title (optional)');
+      fullscreen.key('Tab');
+      fullscreen.send('Fullscreen title');
+      await fullscreen.waitFor('Fullscreen title');
+      fullscreen.key('Escape');
+      await fullscreen.waitForAbsent('Fullscreen title');
+
+      await assertLinesScreen(fullscreen, 'fullscreen');
+      const afterClient = await rpc(path.join(tui.home, 'rust', 'daemon.sock'));
+      try {
+        const afterDirectory = (await afterClient.call('session.branches', {sessionId})).result;
+        assert.equal(afterDirectory.branches.length, 3, 'fullscreen Esc cancel created no extra line');
+      } finally {
+        afterClient.stream.destroy();
+      }
+      await exitWith(fullscreen);
+    },
+  },
+  {
     name: 'streaming_status_reports_and_interrupts',
     area: 'runs',
     title: 'A streaming run reports its state and Escape interrupts it',

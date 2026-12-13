@@ -631,4 +631,40 @@ mod tests {
         assert_eq!(of("C"), None);
         assert_eq!(of("POSIX"), None);
     }
+
+    #[test]
+    fn every_locale_translates_the_branch_title_strings() {
+        let previous = active();
+        for (locale, code, _) in LOCALES {
+            if locale == Locale::En {
+                continue;
+            }
+            for key in [
+                "⑂ new line from {id}",
+                "Title (optional)",
+                "Task",
+                "Tab switch field · Enter open · Esc cancel",
+                "Line title must be a single line",
+                "Line title must be at most {limit} characters",
+            ] {
+                let translated = table(locale, key);
+                assert!(translated.is_some(), "{code} lacks {key:?}");
+                assert_ne!(translated.unwrap(), key, "{code} copies {key:?}");
+            }
+            set(locale);
+            assert!(
+                tf("⑂ new line from {id}", &[("id", "main")]).contains("main"),
+                "{code} drops id"
+            );
+            assert!(
+                tf(
+                    "Line title must be at most {limit} characters",
+                    &[("limit", "120")]
+                )
+                .contains("120"),
+                "{code} drops limit"
+            );
+        }
+        set(previous);
+    }
 }

@@ -2,7 +2,7 @@ use super::device_panel::DevicePanel;
 use crate::devices::{Devices, Target};
 use dim_agent_types::ROOT_BRANCH_ID;
 use ratatui::layout::Rect;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -374,35 +374,11 @@ fn run_terminal(
                     next.apply(update);
                 }
                 let mut old = std::mem::replace(&mut app, next);
-                old.retain_preparing_draft();
-                let saved = DeviceDraft {
-                    line: old.snapshot.as_ref().map(|s| s.focus.clone()),
-                    opening: old.line_draft.take(),
-                    composer: old
-                        .palette_stash
-                        .take()
-                        .or_else(|| old.composer.take_draft()),
-                    question: old.question_stash.take(),
-                };
-                if saved.composer.is_some() || saved.opening.is_some() || saved.question.is_some() {
+                if let Some(saved) = old.save_device_draft() {
                     drafts.insert(previous, saved);
                 }
                 if let Some(saved) = drafts.remove(&key) {
-                    if let Some(mut opening) = saved.opening
-                        && let Some(snapshot) = &app.snapshot
-                    {
-                        opening.projection_id = snapshot.projection_id;
-                        app.line_draft = Some(opening);
-                    }
-                    if let Some(draft) = saved.composer {
-                        app.composer.put_draft(draft);
-                    }
-                    if let Some(Prompt::Ask(current)) = &mut app.prompt
-                        && let Some(saved) = saved.question
-                        && current.call == saved.call
-                    {
-                        *current = saved;
-                    }
+                    app.restore_device_draft(saved);
                 }
                 app.deliveries = std::mem::take(&mut old.deliveries);
                 for pending in app.deliveries.values_mut() {
@@ -721,6 +697,7 @@ fn run_terminal(
                     MouseOutcome::Composer { cell, area } => {
                         if mouse && app.prompt.is_none() && !app.composer.palette_open() {
                             full.clear_focus();
+                            app.focus_line_task();
                             app.composer.click(cell, area);
                             dirty = true;
                         }
@@ -786,7 +763,9 @@ fn run_terminal(
             Wait::Event(InputEvent::Key(key))
                 if full.is_some()
                     && (app.keyboard_free() || app.shows_member())
-                    && ((key.code == KeyCode::Tab && key.mods.0 == 0)
+                    && ((key.code == KeyCode::Tab
+                        && key.mods.0 == 0
+                        && !app.line_title_visible())
                         || full.as_ref().is_some_and(FullScreen::focused)) =>
             {
                 let Some(full) = &mut full else { continue };
@@ -829,11 +808,8 @@ fn run_terminal(
                         full.follow();
                     }
                     KeyCode::Char('q') if key.mods.0 == 0 => {
-                        if let Some(text) = full.focused_text(&app)
-                            && !app.composer.quote(&text)
-                            && app.composer.shell().is_some()
-                        {
-                            app.set_notice(t("Leave shell mode to quote a message"));
+                        if let Some(text) = full.focused_text(&app) {
+                            app.quote_into_composer(&text);
                         }
                         full.clear_focus();
                         full.follow();
@@ -857,7 +833,8 @@ fn run_terminal(
                     && key.mods.0 == 0
                     && (matches!(key.code, KeyCode::PageUp | KeyCode::PageDown)
                         || (matches!(key.code, KeyCode::Home | KeyCode::End)
-                            && app.composer.is_empty())) =>
+                            && app.composer.is_empty()
+                            && !app.line_title_focused())) =>
             {
                 if let Some(full) = &mut full {
                     if key.code == KeyCode::PageUp && full.at_top() && !app.shows_member() {
@@ -1452,6 +1429,7 @@ struct App {
     notified_tasks: HashSet<String>,
     runs: Runs,
     palette_stash: Option<SavedDraft>,
+    palette_line_stash: Option<(Option<LineDraft>, LineTitleDraft)>,
     palette_return: Option<(String, usize)>,
     pending_menu_return: Option<(String, usize)>,
     branch: Option<String>,
@@ -1459,6 +1437,7 @@ struct App {
     git_checked: Instant,
     shell: Option<crate::ui::shell::Running>,
     send_now: Option<SendNow>,
+    unsent_send_now: VecDeque<SavedDraft>,
     clipboard: Option<ClipboardRead>,
     image_read: Option<ImageRead>,
     terminal_clipboard: bool,
@@ -1474,6 +1453,7 @@ struct App {
     upgrade: Option<UpgradeDialog>,
     update_requested: bool,
     line_draft: Option<LineDraft>,
+    line_title: LineTitleDraft,
     fork_draft: Option<String>,
     management_edits: Vec<ManagementDraft>,
     management_named: Option<(Area, ManagementAction, Option<String>)>,
@@ -1611,8 +1591,83 @@ struct PreparingDraft {
 struct DeviceDraft {
     line: Option<String>,
     opening: Option<LineDraft>,
+    line_title: LineTitleDraft,
     composer: Option<SavedDraft>,
     question: Option<AskUserPrompt>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum LineField {
+    #[default]
+    Task,
+    Title,
+}
+
+struct LineTitleDraft {
+    input: crate::ui::line_input::LineInput,
+    focus: LineField,
+}
+
+impl LineTitleDraft {
+    fn new() -> Self {
+        Self {
+            input: crate::ui::line_input::LineInput::new(""),
+            focus: LineField::Task,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.input.clear();
+        self.focus = LineField::Task;
+    }
+
+    fn is_empty(&self) -> bool {
+        self.input.is_empty()
+    }
+
+    fn text(&self) -> &str {
+        self.input.text()
+    }
+
+    fn toggle(&mut self) {
+        self.focus = match self.focus {
+            LineField::Task => LineField::Title,
+            LineField::Title => LineField::Task,
+        };
+    }
+
+    fn handle_key(&mut self, key: KeyEvent) -> bool {
+        self.input.handle_key(key)
+    }
+
+    fn paste(&mut self, text: &str) -> bool {
+        self.input.paste_raw_line_breaks(text)
+    }
+
+    fn view(&self, width: usize) -> (String, usize) {
+        self.input.view_showing_line_breaks(width)
+    }
+}
+
+fn validate_branch_title(raw: &str) -> Result<Option<String>, String> {
+    if raw
+        .chars()
+        .any(|c| matches!(c, '\r' | '\n' | '\u{0085}' | '\u{2028}' | '\u{2029}'))
+    {
+        return Err(t("Line title must be a single line").to_owned());
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.chars().count() > dim_agent_types::BRANCH_TITLE_LIMIT {
+        return Err(tf(
+            "Line title must be at most {limit} characters",
+            &[("limit", &dim_agent_types::BRANCH_TITLE_LIMIT.to_string())],
+        ));
+    }
+    debug_assert!(dim_agent_types::is_valid_branch_title(trimmed));
+    Ok(Some(trimmed.to_owned()))
 }
 
 struct LineDraft {
@@ -1620,6 +1675,7 @@ struct LineDraft {
     projection_id: u64,
     parent: String,
     at: u64,
+    message_number: Option<usize>,
 }
 
 const OVERLAY_PALETTE_WIDTH: usize = 80;
@@ -1664,6 +1720,14 @@ struct SendNow {
     submit_cancelled: bool,
     draft_lost: bool,
     at: usize,
+    draft: Option<Box<SavedDraft>>,
+    in_composer: bool,
+    restore_on_return: bool,
+}
+
+enum ComposerTarget {
+    Message,
+    Line(Option<String>),
 }
 
 struct ImageRead {
@@ -1814,6 +1878,7 @@ impl App {
             initial: None,
             unsent: None,
             send_now: None,
+            unsent_send_now: VecDeque::new(),
             tool_mode: tool_mode.clone(),
             tool_mode_effective: tool_mode,
             tool_mode_available: Vec::new(),
@@ -1854,6 +1919,7 @@ impl App {
             notified_tasks: HashSet::new(),
             runs: Runs::default(),
             palette_stash: None,
+            palette_line_stash: None,
             palette_return: None,
             pending_menu_return: None,
             branch: None,
@@ -1872,6 +1938,7 @@ impl App {
             upgrade: None,
             update_requested: false,
             line_draft: None,
+            line_title: LineTitleDraft::new(),
             fork_draft: None,
             management_edits: Vec::new(),
             management_named: None,
@@ -2008,8 +2075,138 @@ impl App {
             || matches!(&self.prompt, Some(Prompt::Ask(prompt)) if !prompt.typing)
     }
 
+    fn has_active_draft(&self) -> bool {
+        self.composer.has_draft() || self.line_draft.is_some() || !self.line_title.is_empty()
+    }
+
+    fn has_stashed_draft(&self) -> bool {
+        self.palette_stash.is_some() || self.palette_line_stash.is_some()
+    }
+
+    fn has_detached_send_now_draft(&self) -> bool {
+        self.send_now
+            .as_ref()
+            .is_some_and(|pending| !pending.in_composer && pending.draft.is_some())
+    }
+
+    fn detach_send_now_for_overlay(&mut self) -> bool {
+        let Some(pending) = &mut self.send_now else {
+            return false;
+        };
+        if !pending.in_composer {
+            return false;
+        }
+        pending.in_composer = false;
+        pending.restore_on_return = true;
+        true
+    }
+
+    fn leave_send_now_composer(&mut self) {
+        if let Some(pending) = &mut self.send_now
+            && pending.in_composer
+        {
+            pending.in_composer = false;
+            self.composer.clear_saved_draft();
+        }
+    }
+
+    fn keep_send_now_draft(&mut self, draft: Option<Box<SavedDraft>>) {
+        let Some(draft) = draft else {
+            return;
+        };
+        self.unsent_send_now.push_back(*draft);
+        self.restore_stashed_draft();
+    }
+
+    fn take_stashed_draft(
+        &mut self,
+    ) -> Option<(Option<SavedDraft>, Option<LineDraft>, LineTitleDraft)> {
+        if !self.has_stashed_draft() {
+            return None;
+        }
+        let composer = self.palette_stash.take();
+        let (opening, line_title) = self
+            .palette_line_stash
+            .take()
+            .unwrap_or((None, LineTitleDraft::new()));
+        Some((composer, opening, line_title))
+    }
+
+    fn clear_stashed_draft(&mut self) {
+        self.palette_stash = None;
+        self.palette_line_stash = None;
+    }
+
+    fn save_device_draft(&mut self) -> Option<DeviceDraft> {
+        self.retain_preparing_draft();
+        let (composer, opening, line_title) = self
+            .take_stashed_draft()
+            .or_else(|| {
+                self.send_now
+                    .as_mut()
+                    .filter(|pending| !pending.in_composer)
+                    .and_then(|pending| {
+                        pending.restore_on_return = false;
+                        pending
+                            .draft
+                            .take()
+                            .map(|d| (Some(*d), None, LineTitleDraft::new()))
+                    })
+            })
+            .or_else(|| {
+                self.unsent_send_now
+                    .pop_front()
+                    .map(|d| (Some(d), None, LineTitleDraft::new()))
+            })
+            .unwrap_or_else(|| {
+                if let Some(pending) = &mut self.send_now
+                    && pending.in_composer
+                {
+                    pending.in_composer = false;
+                    pending.draft = None;
+                }
+                (
+                    self.composer.take_draft(),
+                    self.line_draft.take(),
+                    std::mem::replace(&mut self.line_title, LineTitleDraft::new()),
+                )
+            });
+        let saved = DeviceDraft {
+            line: self.snapshot.as_ref().map(|s| s.focus.clone()),
+            opening,
+            line_title,
+            composer,
+            question: self.question_stash.take(),
+        };
+        (saved.composer.is_some()
+            || saved.opening.is_some()
+            || !saved.line_title.is_empty()
+            || saved.question.is_some())
+        .then_some(saved)
+    }
+
+    fn restore_device_draft(&mut self, saved: DeviceDraft) {
+        if let Some(mut opening) = saved.opening
+            && let Some(snapshot) = &self.snapshot
+        {
+            opening.projection_id = snapshot.projection_id;
+            self.line_draft = Some(opening);
+        }
+        if let Some(draft) = saved.composer {
+            self.composer.put_draft(draft);
+        }
+        self.line_title = saved.line_title;
+        self.sync_line_title();
+        if let Some(Prompt::Ask(current)) = &mut self.prompt
+            && let Some(saved) = saved.question
+            && current.call == saved.call
+        {
+            *current = saved;
+        }
+    }
+
     fn open_palette(&mut self) {
-        if self.palette_stash.is_some() && self.composer.has_draft() {
+        if self.has_stashed_draft() && self.has_active_draft() {
             self.set_notice(t(
                 "Two drafts are still here; clear one before opening the command palette.",
             ));
@@ -2017,8 +2214,17 @@ impl App {
         }
         self.palette_return = None;
         self.pending_menu_return = None;
-        if let Some(draft) = self.composer.take_draft() {
+        if self.detach_send_now_for_overlay() {
+            self.composer.clear();
+        }
+        let composer = self.composer.take_draft();
+        let opening = self.line_draft.take();
+        let line_title = std::mem::replace(&mut self.line_title, LineTitleDraft::new());
+        if let Some(draft) = composer {
             self.palette_stash = Some(draft);
+        }
+        if opening.is_some() || !line_title.is_empty() {
+            self.palette_line_stash = Some((opening, line_title));
         }
         self.dismiss_suggestion();
         self.composer.set_command_draft("/");
@@ -2053,7 +2259,7 @@ impl App {
     }
 
     fn restore_command_menu(&mut self) {
-        if self.composer.has_draft() {
+        if self.has_active_draft() {
             self.palette_return = None;
             return;
         }
@@ -2200,8 +2406,17 @@ impl App {
     }
 
     fn set_draft(&mut self, text: &str) {
+        self.leave_send_now_composer();
         self.dismiss_suggestion();
         self.composer.set_draft(text);
+    }
+
+    fn quote_into_composer(&mut self, text: &str) {
+        if self.composer.quote(text) {
+            self.leave_send_now_composer();
+        } else if self.composer.shell().is_some() {
+            self.set_notice(t("Leave shell mode to quote a message"));
+        }
     }
 
     fn save_suggestion_flip(&mut self) {
@@ -2268,9 +2483,57 @@ impl App {
         }
     }
 
-    fn submit_send_now(&mut self, line: String, session: Origin) {
-        let outcome = self.composer.submit();
-        self.dispatch_composer(outcome, SubmitMode::Queue, line, session);
+    fn attachment_submission_pending(&self, line: &str) -> bool {
+        self.preparing_draft.is_some()
+            || self
+                .deliveries
+                .contains_key(&self.upload_scope(&self.session_id, line))
+    }
+
+    fn submit_send_now(&mut self, mut pending: SendNow) {
+        let outcome = self
+            .composer
+            .with_saved_draft(&mut pending.draft, Composer::submit);
+        if self.attachment_submission_pending(&pending.line)
+            && matches!(
+                outcome,
+                ComposerOutcome::Submit(_) | ComposerOutcome::SubmitDraft { .. }
+            )
+        {
+            if !pending.in_composer {
+                self.composer
+                    .with_saved_draft(&mut pending.draft, |composer| {
+                        Self::restore_outcome_into(composer, outcome);
+                    });
+                self.keep_send_now_draft(pending.draft);
+            }
+            self.set_notice(t(
+                "The previous attachment submission is pending; draft retained",
+            ));
+            return;
+        }
+        if let ComposerOutcome::Rejected(reason) = outcome {
+            if !pending.in_composer {
+                self.keep_send_now_draft(pending.draft);
+            }
+            self.set_notice(reason);
+            return;
+        }
+        if pending.in_composer
+            && !matches!(outcome, ComposerOutcome::Handled | ComposerOutcome::Pass)
+        {
+            self.composer.clear();
+        }
+        self.dispatch_composer(
+            outcome,
+            SubmitMode::Queue,
+            pending.line,
+            pending.session,
+            ComposerTarget::Message,
+        );
+        if pending.in_composer {
+            self.restore_stashed_draft();
+        }
     }
 
     fn target_session(&self) -> Origin {
@@ -2304,23 +2567,41 @@ impl App {
     }
 
     fn send_now(&mut self) {
+        if let Some(pending) = &self.send_now
+            && !pending.submit_cancelled
+        {
+            self.notice = None;
+            return;
+        }
+        let line = self.target_line();
+        let session = self.target_session();
+        let draft = self.composer.clone_draft().map(Box::new);
         if let Some(pending) = &mut self.send_now {
+            pending.line = line;
+            pending.session = session;
             pending.submit_cancelled = false;
+            pending.draft_lost = false;
+            if !pending.in_composer {
+                pending.at = 0;
+            }
+            pending.draft = draft;
+            pending.in_composer = true;
+            pending.restore_on_return = false;
             self.notice = None;
             return;
         }
         self.send_now = Some(SendNow {
-            line: self.target_line(),
-            session: self.target_session(),
+            line: line.clone(),
+            session: session.clone(),
             submit_cancelled: false,
             draft_lost: false,
             at: 0,
+            draft,
+            in_composer: true,
+            restore_on_return: false,
         });
         self.recall_all_queued();
-        self.host.send(Command::SubmitNow {
-            line: self.target_line(),
-            session: self.target_session(),
-        });
+        self.host.send(Command::SubmitNow { line, session });
     }
 
     fn withdraw(&mut self, id: String) {
@@ -2653,13 +2934,17 @@ impl App {
         }
         let key = self.upload_scope(&self.session_id, &self.target_line());
         if let Some(parts) = self.retained_uploads.remove(&key) {
+            self.leave_send_now_composer();
             self.composer.restore_draft(parts);
         }
     }
 
     fn switch_would_strand_drafts(&self) -> bool {
-        self.palette_stash.is_some()
-            && (self.composer.has_draft() || self.preparing_draft.is_some())
+        let drafts = usize::from(self.has_stashed_draft())
+            + usize::from(self.has_detached_send_now_draft())
+            + self.unsent_send_now.len()
+            + usize::from(self.has_active_draft() || self.preparing_draft.is_some());
+        drafts > 1
     }
 
     fn retain_preparing_draft(&mut self) {
@@ -2670,6 +2955,7 @@ impl App {
             {
                 self.retain_upload(sid, pending.line, pending.original);
             } else {
+                self.leave_send_now_composer();
                 self.composer.restore_draft(pending.original);
             }
         }
@@ -2719,7 +3005,19 @@ impl App {
             Update::Withdrawn(input) => {
                 self.dismiss_suggestion();
                 match &mut self.send_now {
-                    Some(pending) => pending.at = self.composer.restore_at(pending.at, input),
+                    Some(pending) if !pending.draft_lost => {
+                        pending.at = self
+                            .composer
+                            .with_saved_draft(&mut pending.draft, |composer| {
+                                composer.restore_at(pending.at, input)
+                            });
+                        if pending.in_composer
+                            && let Some(draft) = pending.draft.as_deref()
+                        {
+                            self.composer.put_draft(draft.clone());
+                        }
+                    }
+                    Some(_) => {}
                     None => self.composer.restore(input),
                 }
             }
@@ -2731,12 +3029,18 @@ impl App {
                     return;
                 };
                 if pending.submit_cancelled {
+                    if !pending.in_composer {
+                        self.keep_send_now_draft(pending.draft);
+                    }
                     if let Some(error) = error {
                         self.notices.push(error);
                     }
                     return;
                 }
                 if let Some(error) = error {
+                    if !pending.in_composer {
+                        self.keep_send_now_draft(pending.draft);
+                    }
                     let error = crate::sanitize::safe_line(&error);
                     let text = if pending.draft_lost {
                         tf("Send now failed: {error}", &[("error", &error)])
@@ -2754,10 +3058,13 @@ impl App {
                     "a read started while a send-now was settling"
                 );
                 if self.insertion_pending() {
+                    if !pending.in_composer {
+                        self.keep_send_now_draft(pending.draft);
+                    }
                     self.set_notice(t("Send now is waiting for the insertion before sending"));
                     return;
                 }
-                self.submit_send_now(pending.line, pending.session);
+                self.submit_send_now(pending);
             }
             Update::CopyToTerminal(text) => {
                 self.terminal_requests.push(TerminalRequest::Copy(text))
@@ -2902,6 +3209,7 @@ impl App {
                     self.queue_rows = 0;
                 }
                 self.sync_prompt();
+                self.sync_line_title();
                 self.queue_notification(was_running && !switched);
                 self.queue_background_notifications();
             }
@@ -3710,12 +4018,14 @@ impl App {
                         "The session or line changed during upload; the draft was kept",
                     ));
                 } else if pending.cancel.is_cancelled() {
+                    self.leave_send_now_composer();
                     self.composer.restore_draft(parts);
                     self.set_notice(tf(
                         "{reason}; draft retained",
                         &[("reason", t("Attachment preparation cancelled"))],
                     ));
                 } else if let Some(message) = error {
+                    self.leave_send_now_composer();
                     self.composer.restore_draft(parts);
                     self.set_notice(tf("{reason}; draft retained", &[("reason", t(&message))]));
                 } else {
@@ -3779,6 +4089,7 @@ impl App {
             Update::DraftNotSent { parts, message } => {
                 self.preparing_draft = None;
                 self.notices.push(message);
+                self.leave_send_now_composer();
                 self.composer.restore_draft(parts);
             }
             Update::SubmitNotSent(message) => {
@@ -3843,20 +4154,38 @@ impl App {
             && !self.composer.palette_open()
             && self.palette_return.is_none()
             && self.pending_menu_return.is_none()
-            && self.composer.is_empty()
-            && let Some(draft) = self.palette_stash.take()
+            && !self.has_active_draft()
         {
-            self.composer.put_draft(draft);
+            if let Some((composer, opening, line_title)) = self.take_stashed_draft() {
+                self.leave_send_now_composer();
+                if let Some(draft) = composer {
+                    self.composer.put_draft(draft);
+                }
+                self.line_draft = opening;
+                self.line_title = line_title;
+                self.sync_line_title();
+            } else if let Some(pending) = &mut self.send_now
+                && pending.restore_on_return
+            {
+                if let Some(draft) = pending.draft.as_deref() {
+                    self.composer.put_draft(draft.clone());
+                }
+                pending.in_composer = true;
+                pending.restore_on_return = false;
+            } else if let Some(draft) = self.unsent_send_now.pop_front() {
+                self.leave_send_now_composer();
+                self.composer.put_draft(draft);
+            }
         }
     }
 
     fn abandon_pending_menu_return(&mut self) {
         self.pending_menu_return = None;
-        self.palette_stash = None;
+        self.clear_stashed_draft();
     }
 
     fn draft_started_during_update(&self) -> bool {
-        !self.composer.is_empty()
+        self.has_active_draft()
     }
 
     fn attachment_read_pending(&self) -> bool {
@@ -3867,7 +4196,7 @@ impl App {
         if self.pending_menu_return.is_none() {
             return;
         }
-        if !self.composer.is_empty() {
+        if self.has_active_draft() {
             self.abandon_pending_menu_return();
         } else if !self.attachment_read_pending() {
             self.pending_menu_return = None;
@@ -4004,6 +4333,7 @@ impl App {
                     && !self.composer.mention_open()
                 {
                     self.composer.clear();
+                    self.line_title.clear();
                     return Outcome::Continue;
                 }
                 return self.composer_key(key);
@@ -4078,9 +4408,69 @@ impl App {
 
     fn composer_key(&mut self, key: KeyEvent) -> Outcome {
         let ctrl = key.mods.contains(Modifiers::CTRL);
-        let ctrl_enter = key.code == KeyCode::Enter && ctrl;
         let picker = self.composer.palette_open() || self.composer.mention_open();
-        if ctrl_enter && !picker {
+        if self.line_title_focused() {
+            match key.code {
+                KeyCode::Esc => {
+                    self.cancel_line_entry();
+                }
+                KeyCode::Tab if key.mods == Modifiers::NONE => {
+                    self.line_title.toggle();
+                }
+                KeyCode::Char('v') if ctrl => {}
+                KeyCode::Enter
+                    if key.mods.contains(Modifiers::SHIFT) || key.mods.contains(Modifiers::ALT) =>
+                {
+                    self.set_notice(t("Line title must be a single line"));
+                }
+                KeyCode::Char('j') if ctrl && key.mods == Modifiers::CTRL => {
+                    self.set_notice(t("Line title must be a single line"));
+                }
+                KeyCode::Enter => {
+                    if self.send_now.is_some() {
+                        self.set_notice(t(
+                            "Send now is still stopping the run; the draft was kept",
+                        ));
+                        return Outcome::Continue;
+                    }
+                    if self.insertion_pending() {
+                        self.refuse_while_inserting();
+                        return Outcome::Continue;
+                    }
+                    let title = match self.validated_line_title() {
+                        Ok(title) => title,
+                        Err(reason) => {
+                            self.set_notice(reason);
+                            return Outcome::Continue;
+                        }
+                    };
+                    let outcome = self.composer.submit();
+                    if matches!(
+                        outcome,
+                        ComposerOutcome::Handled | ComposerOutcome::Rejected(_)
+                    ) {
+                        self.focus_line_task();
+                    }
+                    let result = self.finish_composer(outcome, SubmitMode::Queue, title);
+                    self.sync_line_title();
+                    return result;
+                }
+                _ => {
+                    self.line_title.handle_key(key);
+                }
+            }
+            return Outcome::Continue;
+        }
+        if self.line_title_visible()
+            && !picker
+            && key.code == KeyCode::Tab
+            && key.mods == Modifiers::NONE
+        {
+            self.line_title.toggle();
+            return Outcome::Continue;
+        }
+        let ctrl_enter = key.code == KeyCode::Enter && ctrl;
+        if ctrl_enter && !picker && !self.opening_line() {
             if self.shell.is_some()
                 && (self.composer.shell().is_some()
                     || self.composer.text().trim_start().starts_with('!'))
@@ -4123,6 +4513,7 @@ impl App {
         if self.suggestion.is_some()
             && self.composer.is_empty()
             && self.prompt.is_none()
+            && !self.line_title_visible()
             && key.mods.0 == 0
         {
             let accept = match key.code {
@@ -4188,13 +4579,18 @@ impl App {
                 return Outcome::Continue;
             }
             KeyCode::Esc if !self.composer.palette_open() && !self.composer.mention_open() => {
-                if let Some(pending) = &mut self.send_now {
+                if self
+                    .send_now
+                    .as_ref()
+                    .is_some_and(|pending| !pending.in_composer)
+                    && self.cancel_line_entry()
+                {
+                } else if let Some(pending) = &mut self.send_now {
                     pending.submit_cancelled = true;
                     self.set_notice(t("Send now cancelled; the draft was kept"));
                 } else if self.snapshot.as_mut().and_then(|s| s.side.take()).is_some() {
                     self.host.send(Command::CloseSide);
-                } else if self.line_draft.take().is_some() {
-                    self.composer.clear();
+                } else if self.cancel_line_entry() {
                 } else if self.shell.is_some() {
                     self.stop_shell();
                 } else if self.running() {
@@ -4209,6 +4605,7 @@ impl App {
             }
             KeyCode::Enter
                 if key.mods.0 == 0
+                    && !self.opening_line()
                     && self.shell.is_some()
                     && (self.composer.shell().is_some()
                         || self.composer.text().trim_start().starts_with('!')) =>
@@ -4233,13 +4630,17 @@ impl App {
                 return Outcome::Continue;
             }
             KeyCode::Enter
-                if key.mods.0 == 0 && self.composer.is_empty() && !self.queued().is_empty() =>
+                if key.mods.0 == 0
+                    && !self.opening_line()
+                    && self.composer.is_empty()
+                    && !self.queued().is_empty() =>
             {
                 self.steer();
                 return Outcome::Continue;
             }
             KeyCode::Enter
                 if key.mods.0 == 0
+                    && !self.opening_line()
                     && self.composer.is_empty()
                     && self.snapshot.as_ref().is_some_and(|snapshot| {
                         snapshot.tasks.iter().any(|task| task.finished.is_none())
@@ -4258,40 +4659,101 @@ impl App {
             }
             _ => {}
         }
-        match self.composer.handle_key(key) {
+        if key.code == KeyCode::Char('/')
+            && key.mods.0 & !Modifiers::SHIFT.0 == 0
+            && self.composer.is_empty()
+            && self.composer.shell().is_none()
+            && !self.opening_line()
+        {
+            self.detach_send_now_for_overlay();
+        }
+        let line_title = if self.opening_line() && self.composer.submits(&key) {
+            match self.validated_line_title() {
+                Ok(title) => title,
+                Err(reason) => {
+                    self.set_notice(reason);
+                    return Outcome::Continue;
+                }
+            }
+        } else {
+            None
+        };
+        let before = self
+            .send_now
+            .as_ref()
+            .filter(|pending| pending.in_composer)
+            .map(|_| self.composer.draft_state());
+        let outcome = self
+            .composer
+            .handle_key_with_triggers(key, self.line_draft.is_none());
+        if let Some(before) = before
+            && self.composer.draft_state() != before
+        {
+            self.leave_send_now_composer();
+        }
+        let result = self.finish_composer(outcome, mode, line_title);
+        self.sync_line_title();
+        result
+    }
+
+    fn finish_composer(
+        &mut self,
+        outcome: ComposerOutcome,
+        mode: SubmitMode,
+        line_title: Option<String>,
+    ) -> Outcome {
+        match outcome {
             ComposerOutcome::Command { name, args } => {
                 let menu = self.composer.take_palette_return();
-                let outcome = self.run_command(&name, &args);
+                let outcome = if name == "branch" && !args.is_empty() {
+                    self.open_branch_command(&args, line_title)
+                } else {
+                    self.run_command(&name, &args)
+                };
                 if self.prompt.as_ref().is_some_and(Self::command_panel) {
                     self.palette_return = menu;
                 } else if name == "update" {
                     self.pending_menu_return = menu;
                 }
-                return outcome;
+                outcome
             }
             outcome => {
-                self.dispatch_composer(outcome, mode, self.target_line(), self.target_session());
+                let target = if self.line_draft.is_some() {
+                    ComposerTarget::Line(line_title)
+                } else {
+                    ComposerTarget::Message
+                };
+                self.dispatch_composer(
+                    outcome,
+                    mode,
+                    self.target_line(),
+                    self.target_session(),
+                    target,
+                );
+                if self.suggestion.is_some() && !self.composer.is_empty() {
+                    self.dismiss_suggestion();
+                }
+                Outcome::Continue
             }
         }
-        if self.suggestion.is_some() && !self.composer.is_empty() {
-            self.dismiss_suggestion();
-        }
-        Outcome::Continue
     }
 
-    fn restore_outcome(&mut self, outcome: ComposerOutcome) {
+    fn restore_outcome_into(composer: &mut Composer, outcome: ComposerOutcome) {
         let content = match outcome {
             ComposerOutcome::Submit(text) => {
                 vec![dim_agent_types::ContentBlock::Text { text }]
             }
             ComposerOutcome::SubmitDraft { parts, .. } => {
-                self.composer.restore_draft(parts);
+                composer.restore_draft(parts);
                 return;
             }
             _ => return,
         };
-        self.composer
-            .restore(dim_agent_types::UserInput { content });
+        composer.restore(dim_agent_types::UserInput { content });
+    }
+
+    fn restore_outcome(&mut self, outcome: ComposerOutcome) {
+        Self::restore_outcome_into(&mut self.composer, outcome);
     }
 
     fn dispatch_composer(
@@ -4300,11 +4762,9 @@ impl App {
         mode: SubmitMode,
         line: String,
         session: Origin,
+        target: ComposerTarget,
     ) -> Outcome {
-        if (self.preparing_draft.is_some()
-            || self
-                .deliveries
-                .contains_key(&self.upload_scope(&self.session_id, &line)))
+        if self.attachment_submission_pending(&line)
             && matches!(
                 outcome,
                 ComposerOutcome::Submit(_) | ComposerOutcome::SubmitDraft { .. }
@@ -4331,11 +4791,11 @@ impl App {
             self.set_notice(t("Send now is still stopping the run; the draft was kept"));
             return Outcome::Continue;
         }
-        match outcome {
-            ComposerOutcome::Submit(text) if self.line_draft.is_some() => {
-                self.open_line(&text);
+        match (outcome, target) {
+            (ComposerOutcome::Submit(text), ComposerTarget::Line(line_title)) => {
+                self.open_line(&text, line_title);
             }
-            ComposerOutcome::SubmitDraft { text, parts } if self.line_draft.is_some() => {
+            (ComposerOutcome::SubmitDraft { text, parts }, ComposerTarget::Line(line_title)) => {
                 if parts
                     .iter()
                     .any(|part| matches!(part, DraftPart::File { .. }))
@@ -4351,9 +4811,9 @@ impl App {
                         "A line opens from text; images and files were not included",
                     ));
                 }
-                self.open_line(&text);
+                self.open_line(&text, line_title);
             }
-            ComposerOutcome::Submit(text) => {
+            (ComposerOutcome::Submit(text), ComposerTarget::Message) => {
                 let text = text.trim().to_owned();
                 history::append(&self.home, &self.history_key, &text);
                 self.composer.push_history(&text);
@@ -4363,7 +4823,7 @@ impl App {
                 }
                 self.host.submit(text, mode, line, session);
             }
-            ComposerOutcome::SubmitDraft { text, parts } => {
+            (ComposerOutcome::SubmitDraft { text, parts }, ComposerTarget::Message) => {
                 if self.target.as_ref().is_some_and(|t| t.address.is_some()) {
                     self.preparing_draft = Some(PreparingDraft {
                         original: parts.clone(),
@@ -4390,7 +4850,7 @@ impl App {
                     session,
                 });
             }
-            ComposerOutcome::Shell { command, shell } => {
+            (ComposerOutcome::Shell { command, shell }, _) => {
                 let entry = format!("{}{command}", shell.prefix());
                 history::append(&self.home, &self.history_key, &entry);
                 self.composer.push_history(&entry);
@@ -4405,9 +4865,9 @@ impl App {
                 });
                 self.shell = Some(running);
             }
-            ComposerOutcome::Command { name, args } => return self.run_command(&name, &args),
-            ComposerOutcome::Rejected(reason) => self.set_notice(reason),
-            ComposerOutcome::Handled | ComposerOutcome::Pass => {}
+            (ComposerOutcome::Command { name, args }, _) => return self.run_command(&name, &args),
+            (ComposerOutcome::Rejected(reason), _) => self.set_notice(reason),
+            (ComposerOutcome::Handled | ComposerOutcome::Pass, _) => {}
         }
         Outcome::Continue
     }
@@ -4439,14 +4899,20 @@ impl App {
         } else {
             Origin::Session(self.session_id.clone())
         };
-        self.dispatch_composer(outcome, SubmitMode::Queue, String::new(), session)
+        self.dispatch_composer(
+            outcome,
+            SubmitMode::Queue,
+            String::new(),
+            session,
+            ComposerTarget::Message,
+        )
     }
 
     fn restore_unsent(&mut self) {
         let Some(initial) = self.unsent.take() else {
             return;
         };
-        if !self.composer.is_empty() {
+        if self.has_active_draft() {
             self.notices
                 .push(t("The first message was not sent; your new draft was kept.").to_owned());
             return;
@@ -4458,6 +4924,17 @@ impl App {
     }
 
     fn paste(&mut self, text: String) {
+        self.dismiss_suggestion();
+        if self.line_title_focused() {
+            if self.line_title.paste(&text) {
+                self.set_notice(t("Line title must be a single line"));
+            }
+            return;
+        }
+        self.paste_into_composer(text);
+    }
+
+    fn paste_into_composer(&mut self, text: String) {
         self.dismiss_suggestion();
         let base = self
             .target
@@ -4472,7 +4949,19 @@ impl App {
         };
         match paths {
             Some(paths) => self.attach_paths(&paths),
-            None => self.composer.paste(&text),
+            None => {
+                let before = self
+                    .send_now
+                    .as_ref()
+                    .filter(|pending| pending.in_composer)
+                    .map(|_| self.composer.draft_state());
+                self.composer.paste(&text);
+                if let Some(before) = before
+                    && self.composer.draft_state() != before
+                {
+                    self.leave_send_now_composer();
+                }
+            }
         }
     }
 
@@ -4593,7 +5082,7 @@ impl App {
         match source {
             Ok(Source::Text(text)) => {
                 self.notice = None;
-                self.paste(text);
+                self.paste_into_composer(text);
             }
             Ok(Source::Files(paths)) => self.attach_paths(&paths),
             Ok(Source::Image(image)) => match self.composer.attach_image(image) {
@@ -4651,6 +5140,7 @@ impl App {
             && self.composer.shell().is_some()
             && !matches!(self.prompt, Some(Prompt::Ask(_)))
         {
+            self.leave_send_now_composer();
             self.composer.clear();
             return Outcome::Continue;
         }
@@ -4674,8 +5164,11 @@ impl App {
             }
             return Outcome::Continue;
         }
-        if !self.composer.is_empty() {
+        if self.has_active_draft() {
+            self.leave_send_now_composer();
             self.composer.clear();
+            self.line_title.clear();
+            self.line_draft = None;
             self.arm_exit();
             self.set_notice(t("Press Ctrl+C again to exit"));
             return Outcome::Continue;
@@ -4715,7 +5208,123 @@ impl App {
         format!("{}{place}", truncate_cells(&prefix, cells))
     }
 
+    fn branch_command_active(&self) -> bool {
+        self.composer.command_entry()
+            && !self.composer.slash_palette_open()
+            && self
+                .composer
+                .text()
+                .trim_start()
+                .strip_prefix("/branch")
+                .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+    }
+
+    fn opening_line(&self) -> bool {
+        self.line_draft.is_some() || self.branch_command_active()
+    }
+
+    fn branch_create_title_supported(&self) -> bool {
+        self.snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.branch_create_title)
+    }
+
+    fn line_title_visible(&self) -> bool {
+        self.opening_line() && self.branch_create_title_supported()
+    }
+
+    fn line_title_focused(&self) -> bool {
+        self.line_title_visible() && self.line_title.focus == LineField::Title
+    }
+
+    fn focus_line_task(&mut self) {
+        self.line_title.focus = LineField::Task;
+    }
+
+    fn cancel_line_entry(&mut self) -> bool {
+        if self.line_draft.take().is_some() || self.branch_command_active() {
+            self.line_title.clear();
+            self.composer.clear();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn sync_line_title(&mut self) {
+        if !self.opening_line() {
+            self.line_title.clear();
+        } else if !self.branch_create_title_supported() {
+            self.line_title.focus = LineField::Task;
+        }
+    }
+
+    fn validated_line_title(&self) -> Result<Option<String>, String> {
+        if !self.branch_create_title_supported() {
+            return Ok(None);
+        }
+        validate_branch_title(self.line_title.text())
+    }
+
+    fn cut_message_count(&self, at: u64) -> Option<usize> {
+        let snapshot = self.snapshot.as_ref()?;
+        if !snapshot.history_complete {
+            return None;
+        }
+        let inherited = if snapshot.focus == ROOT_BRANCH_ID {
+            0
+        } else {
+            snapshot
+                .lines
+                .iter()
+                .find(|line| line.id == snapshot.focus)?
+                .cut?
+                .messages
+        };
+        let own = snapshot
+            .rows
+            .iter()
+            .filter(|row| {
+                row.line.is_none()
+                    && row.kind == RowKind::UserMessage
+                    && row.cut.is_some_and(|cut| cut < at)
+            })
+            .count();
+        let total = inherited + own;
+        (total > 0).then_some(total)
+    }
+
+    fn line_box_title(&self) -> Option<String> {
+        if !self.line_title_visible() {
+            return None;
+        }
+        let snapshot = self.snapshot.as_ref()?;
+        let (parent, message_number) = match &self.line_draft {
+            Some(draft) => (draft.parent.as_str(), draft.message_number),
+            None => (
+                snapshot.focus.as_str(),
+                snapshot
+                    .ended
+                    .and_then(|(sequence, _)| self.cut_message_count(sequence)),
+            ),
+        };
+        let base = tf(
+            "⑂ new line from {id}",
+            &[("id", &line_name(&snapshot.lines, parent))],
+        );
+        Some(match message_number {
+            Some(count) => format!(
+                "{base} · {}",
+                tf("after message {count}", &[("count", &count.to_string())])
+            ),
+            None => base,
+        })
+    }
+
     fn workspace_place(&self, cells: usize) -> String {
+        if self.line_title_visible() {
+            return t("Tab switch field · Enter open · Esc cancel").to_owned();
+        }
         if let Some(draft) = &self.line_draft {
             let lines = self.snapshot.as_ref().map_or(&[][..], |s| &s.lines[..]);
             return tf(
@@ -4742,10 +5351,11 @@ impl App {
         whole
     }
 
-    fn open_line(&mut self, text: &str) {
+    fn open_line(&mut self, text: &str, title: Option<String>) {
         let Some(draft) = self.line_draft.take() else {
             return;
         };
+        self.line_title.clear();
         let text = text.trim().to_owned();
         history::append(&self.home, &self.history_key, &text);
         self.composer.push_history(&text);
@@ -4755,13 +5365,28 @@ impl App {
             parent: draft.parent,
             at: draft.at,
             prompt: text,
+            title,
         });
+    }
+
+    fn open_branch_command(&mut self, args: &str, title: Option<String>) -> Outcome {
+        match self.head_cut().and_then(|at| self.line_at(at)) {
+            Some(draft) => {
+                self.line_draft = Some(draft);
+                self.open_line(args, title);
+            }
+            None => self.composer.set_command_draft(&format!("/branch {args}")),
+        }
+        Outcome::Continue
     }
 
     fn draft_line(&mut self, at: u64, text: &str) {
         if let Some(draft) = self.line_at(at) {
+            self.detach_send_now_for_overlay();
+            self.line_title.clear();
             self.line_draft = Some(draft);
-            self.set_draft(text);
+            self.dismiss_suggestion();
+            self.composer.set_draft(text);
         }
     }
 
@@ -4779,11 +5404,15 @@ impl App {
             self.set_notice(format!("{} {}", t("Line has ended:"), line.id));
             return None;
         }
+        let session_id = snapshot.session_id.clone();
+        let projection_id = snapshot.projection_id;
+        let parent = snapshot.focus.clone();
         Some(LineDraft {
-            session_id: snapshot.session_id.clone(),
-            projection_id: snapshot.projection_id,
-            parent: snapshot.focus.clone(),
+            session_id,
+            projection_id,
+            parent,
             at,
+            message_number: self.cut_message_count(at),
         })
     }
 
@@ -4976,6 +5605,7 @@ impl App {
                 self.switches.begin(SwitchKind::Resumed);
                 self.host.send(Command::CloseSessions);
                 self.prompt = None;
+                self.leave_send_now_composer();
                 self.composer.clear();
                 self.host.send(Command::Resume(id));
             }
@@ -6568,20 +7198,12 @@ impl App {
                 Outcome::Continue
             }
             "branch" if args.is_empty() => {
+                self.detach_send_now_for_overlay();
                 self.dismiss_suggestion();
                 self.composer.set_command_draft("/branch ");
                 Outcome::Continue
             }
-            "branch" => {
-                match self.head_cut().and_then(|at| self.line_at(at)) {
-                    Some(draft) => {
-                        self.line_draft = Some(draft);
-                        self.open_line(args);
-                    }
-                    None => self.composer.set_command_draft(&format!("/branch {args}")),
-                }
-                Outcome::Continue
-            }
+            "branch" => self.open_branch_command(args, None),
             "fork" => {
                 if let Some(at) = self.head_cut() {
                     self.ask_fork(at, args.to_owned(), None);
@@ -7220,46 +7842,144 @@ impl App {
         let palette_overlay = self.fullscreen
             && self.composer.slash_palette_open()
             && (self.prompt.is_none() || command_entry);
-        let (cursor_row, cursor_col) = if self.composer.is_empty() || palette_overlay {
-            let offer = self
-                .suggestion
-                .as_ref()
-                .filter(|_| shell.is_none() && self.prompt.is_none() && !palette_overlay)
-                .filter(|_| cols >= 20)
-                .map(|suggestion| truncate_cells(&suggestion.text, text_width))
-                .filter(|text| !text.is_empty());
-            let placeholder = match offer {
-                Some(text) => text,
-                None if shell.is_some() => t(SHELL_PLACEHOLDER).to_owned(),
-                None => t(COMPOSER_PLACEHOLDER).to_owned(),
-            };
-            rows.push(format!(
-                "{}{}",
-                fg(prompt, prompt_color),
-                fg(&placeholder, &p.muted)
-            ));
-            (0, prompt_width)
-        } else {
-            let (input_rows, cursor) =
-                self.composer
-                    .render_rows(text_width as u16, input_budget, p);
-            for (i, row) in input_rows.into_iter().enumerate() {
-                let lead = if i == 0 {
-                    fg(prompt, prompt_color)
+        let line_title_visible = self.line_title_visible();
+        let (cursor_row, cursor_col, task_row_offset, task_col_offset, task_width, task_row_count) =
+            if line_title_visible {
+                let title_focused = self.line_title_focused();
+                let title_label = t("Title (optional)");
+                let task_label = t("Task");
+                let marker = "\u{203a} ";
+                let marker_width = 2;
+                let label_width = width_of(title_label).max(width_of(task_label));
+                let inline = label_width + 2 + marker_width + 12 <= inner;
+                let (field_start, field_width) = if inline {
+                    let label_col = label_width + 2;
+                    let start = label_col + marker_width;
+                    (start, inner.saturating_sub(start).max(1))
                 } else {
-                    " ".repeat(prompt_width)
+                    (marker_width, inner.saturating_sub(marker_width).max(1))
                 };
-                rows.push(format!("{lead}{row}"));
-            }
-            (cursor.1 as usize, prompt_width + cursor.0 as usize)
-        };
+                let (shown_title, title_cursor_col) = self.line_title.view(field_width);
+                let title_lead = if title_focused {
+                    fg(marker, prompt_color)
+                } else {
+                    " ".repeat(marker_width)
+                };
+                if inline {
+                    let label_col = label_width + 2;
+                    let title_pad = " ".repeat(label_col.saturating_sub(width_of(title_label)));
+                    let title_label_styled =
+                        fg(title_label, if title_focused { &p.text } else { &p.muted });
+                    rows.push(format!(
+                        "{title_label_styled}{title_pad}{title_lead}{}",
+                        fg(&shown_title, &p.text)
+                    ));
+                } else {
+                    let value = if self.line_title.is_empty() {
+                        fg(&truncate_cells(title_label, field_width), &p.muted)
+                    } else {
+                        fg(&shown_title, &p.text)
+                    };
+                    rows.push(format!("{title_lead}{value}"));
+                }
+                let task_lead = if !title_focused {
+                    fg(marker, prompt_color)
+                } else {
+                    " ".repeat(marker_width)
+                };
+                let task_prefix = if inline {
+                    let label_col = label_width + 2;
+                    let task_pad = " ".repeat(label_col.saturating_sub(width_of(task_label)));
+                    let task_label_styled =
+                        fg(task_label, if !title_focused { &p.text } else { &p.muted });
+                    format!("{task_label_styled}{task_pad}{task_lead}")
+                } else {
+                    task_lead
+                };
+                let cont_indent = " ".repeat(field_start);
+                let task_budget = input_budget.saturating_sub(1).max(1);
+                let (task_cursor_row, task_cursor_col, task_rows) =
+                    if self.composer.is_empty() || palette_overlay {
+                        rows.push(format!(
+                            "{task_prefix}{}",
+                            fg(t(COMPOSER_PLACEHOLDER), &p.muted)
+                        ));
+                        (0, 0, 1)
+                    } else {
+                        let (input_rows, cursor) =
+                            self.composer
+                                .render_rows(field_width as u16, task_budget, p);
+                        let count = input_rows.len();
+                        for (i, row) in input_rows.into_iter().enumerate() {
+                            if i == 0 {
+                                rows.push(format!("{task_prefix}{row}"));
+                            } else {
+                                rows.push(format!("{cont_indent}{row}"));
+                            }
+                        }
+                        (cursor.1 as usize, cursor.0 as usize, count)
+                    };
+                let (cursor_row, cursor_col) = if title_focused {
+                    (0, field_start + title_cursor_col)
+                } else {
+                    (1 + task_cursor_row, field_start + task_cursor_col)
+                };
+                (
+                    cursor_row,
+                    cursor_col,
+                    1,
+                    field_start,
+                    field_width,
+                    task_rows,
+                )
+            } else if self.composer.is_empty() || palette_overlay {
+                let offer = self
+                    .suggestion
+                    .as_ref()
+                    .filter(|_| shell.is_none() && self.prompt.is_none() && !palette_overlay)
+                    .filter(|_| cols >= 20)
+                    .map(|suggestion| truncate_cells(&suggestion.text, text_width))
+                    .filter(|text| !text.is_empty());
+                let placeholder = match offer {
+                    Some(text) => text,
+                    None if shell.is_some() => t(SHELL_PLACEHOLDER).to_owned(),
+                    None => t(COMPOSER_PLACEHOLDER).to_owned(),
+                };
+                rows.push(format!(
+                    "{}{}",
+                    fg(prompt, prompt_color),
+                    fg(&placeholder, &p.muted)
+                ));
+                (0, prompt_width, 0, prompt_width, text_width, 1)
+            } else {
+                let (input_rows, cursor) =
+                    self.composer
+                        .render_rows(text_width as u16, input_budget, p);
+                let count = input_rows.len();
+                for (i, row) in input_rows.into_iter().enumerate() {
+                    let lead = if i == 0 {
+                        fg(prompt, prompt_color)
+                    } else {
+                        " ".repeat(prompt_width)
+                    };
+                    rows.push(format!("{lead}{row}"));
+                }
+                (
+                    cursor.1 as usize,
+                    prompt_width + cursor.0 as usize,
+                    0,
+                    prompt_width,
+                    text_width,
+                    count,
+                )
+            };
         let box_top = live.len();
         if self.prompt.is_none() && !palette_overlay {
             frame.composer = Some(Rect::new(
-                (MARGIN + 2 + prompt_width) as u16,
-                (box_top + 1 - frame.dock) as u16,
-                text_width as u16,
-                rows.len() as u16,
+                (MARGIN + 2 + task_col_offset) as u16,
+                (box_top + 1 + task_row_offset - frame.dock) as u16,
+                task_width as u16,
+                task_row_count as u16,
             ));
         }
         if self.fullscreen {
@@ -7284,9 +8004,11 @@ impl App {
         let room = outer.saturating_sub(2);
         let max_border = outer.saturating_sub(6);
         let title = shell_title
-            .map(|text| clip(text, max_border).0)
-            .filter(|text| !text.is_empty())
-            .map(|text| fg(&text, shell_color));
+            .map(|text| (text.to_owned(), shell_color))
+            .or_else(|| self.line_box_title().map(|text| (text, &p.accent)))
+            .map(|(text, color)| (clip(&text, max_border).0, color))
+            .filter(|(text, _)| !text.is_empty())
+            .map(|(text, color)| fg(&text, color));
         let left = title.as_deref().map_or(0, |text| width_of(text) + 3);
         let model = self
             .label
@@ -8601,6 +9323,10 @@ impl App {
         self.awaiting_window = true;
         self.pending_line = Some(line);
         self.line_draft = None;
+        self.line_title.clear();
+        if let Some((opening, _)) = &mut self.palette_line_stash {
+            *opening = None;
+        }
         if matches!(self.prompt, Some(Prompt::Fork(_))) {
             self.prompt = None;
         }
@@ -8693,8 +9419,14 @@ impl App {
         self.composer.clear();
         if let Some(pending) = &mut self.send_now {
             pending.draft_lost = true;
+            pending.draft = None;
+            pending.in_composer = false;
+            pending.restore_on_return = false;
         }
+        self.unsent_send_now.clear();
         self.line_draft = None;
+        self.line_title.clear();
+        self.palette_line_stash = None;
         self.suggestion = None;
         if let Some(text) = self.fork_draft.take()
             && kind == SwitchKind::Forked
@@ -8725,11 +9457,7 @@ impl App {
         match action {
             TimelineAction::Jump => self.jump_to(index),
             TimelineAction::Edit => self.set_draft(&text),
-            TimelineAction::Quote => {
-                if !self.composer.quote(&text) && self.composer.shell().is_some() {
-                    self.set_notice(t("Leave shell mode to quote a message"));
-                }
-            }
+            TimelineAction::Quote => self.quote_into_composer(&text),
             TimelineAction::Branch => {
                 if let Some(at) = cut {
                     self.draft_line(at, &text);
@@ -10371,15 +11099,16 @@ fn side_panel(side: &SideLine, reply: Frame, height: usize, cols: usize, p: &Pal
         _ => crate::ui::lines_panel::state_label(&side.state),
     };
     rows.push(fg(&truncate_cells(&format!("⑂ {state}"), inner), &p.muted));
-    let title = paint(
-        &truncate_cells(
-            &format!(
-                "⑂ {} · {}",
-                crate::sanitize::safe(side.purpose.lines().next().unwrap_or_default()),
-                short_id(&side.id)
-            ),
-            inner.saturating_sub(4),
+    let header = match side.label() {
+        Some(label) => format!(
+            "⑂ {} · {}",
+            crate::sanitize::safe(label),
+            short_id(&side.id)
         ),
+        None => format!("⑂ {}", short_id(&side.id)),
+    };
+    let title = paint(
+        &truncate_cells(&header, inner.saturating_sub(4)),
         Paint {
             fg: Some(&p.accent),
             bold: true,
@@ -10656,12 +11385,13 @@ fn line_path(lines: &[LineView], line: &str) -> String {
 
 fn line_name(lines: &[LineView], line: &str) -> String {
     const NAME_COLUMNS: usize = 24;
-    match lines.iter().find(|view| view.id == line) {
-        Some(view) if !view.purpose.is_empty() => {
-            let first = view.purpose.lines().next().unwrap_or_default();
-            truncate_cells(&crate::sanitize::safe(first), NAME_COLUMNS)
-        }
-        _ => short_id(line).to_owned(),
+    match lines
+        .iter()
+        .find(|view| view.id == line)
+        .and_then(LineView::label)
+    {
+        Some(label) => truncate_cells(&crate::sanitize::safe(label), NAME_COLUMNS),
+        None => short_id(line).to_owned(),
     }
 }
 
@@ -11090,6 +11820,7 @@ mod tests {
                     LineView {
                         id: "main".into(),
                         parent: None,
+                        title: None,
                         purpose: String::new(),
                         state: LineState::Main,
                         running: Some(false),
@@ -11099,6 +11830,7 @@ mod tests {
                     LineView {
                         id: "b-7c".into(),
                         parent: Some("main".into()),
+                        title: None,
                         purpose: "parser race".into(),
                         state: LineState::Working,
                         running: Some(true),
@@ -11684,6 +12416,7 @@ mod tests {
         LineView {
             id: id.into(),
             parent: (id != "main").then(|| "main".into()),
+            title: None,
             purpose: String::new(),
             state,
             running,
@@ -13414,6 +14147,7 @@ mod tests {
             lines: vec![LineView {
                 id: "main".into(),
                 parent: None,
+                title: None,
                 purpose: String::new(),
                 state: LineState::Main,
                 running: Some(false),
@@ -16449,6 +17183,7 @@ mod tests {
                 parent,
                 at,
                 prompt,
+                ..
             }) => assert_eq!(
                 (
                     session_id.as_str(),
@@ -16623,6 +17358,7 @@ mod tests {
         };
         app.apply(snapshot(Some(SideLine {
             id: "b-7c".into(),
+            title: None,
             purpose: "try the parser".into(),
             state: LineState::Working,
             rows: vec![
@@ -16645,6 +17381,7 @@ mod tests {
             .collect();
         let side = SideLine {
             id: "b-7c".into(),
+            title: None,
             purpose: "long".into(),
             state: LineState::Working,
             rows: long,
@@ -17267,6 +18004,7 @@ mod tests {
                     LineView {
                         id: "main".into(),
                         parent: None,
+                        title: None,
                         purpose: String::new(),
                         state: LineState::Main,
                         running: Some(false),
@@ -17276,6 +18014,7 @@ mod tests {
                     LineView {
                         id: "b-7c".into(),
                         parent: Some("main".into()),
+                        title: None,
                         purpose: "parser race".into(),
                         state: LineState::Waiting,
                         running: Some(false),
@@ -17545,6 +18284,7 @@ mod tests {
             lines: vec![crate::model::view::LineView {
                 id: "main".into(),
                 parent: None,
+                title: None,
                 purpose: String::new(),
                 state: LineState::Main,
                 running: Some(true),
@@ -17570,6 +18310,7 @@ mod tests {
                 crate::model::view::LineView {
                     id: "main".into(),
                     parent: None,
+                    title: None,
                     purpose: String::new(),
                     state: LineState::Main,
                     running: Some(false),
@@ -17579,6 +18320,7 @@ mod tests {
                 crate::model::view::LineView {
                     id: "b-91".into(),
                     parent: Some("main".into()),
+                    title: None,
                     purpose: "review".into(),
                     state: LineState::Working,
                     running: Some(true),
@@ -18417,6 +19159,7 @@ mod tests {
             focus: "main".into(),
             side: Some(SideLine {
                 id: "side".into(),
+                title: None,
                 purpose: "inspect".into(),
                 state: LineState::Working,
                 rows: vec![std::sync::Arc::new(thought)],
@@ -18798,6 +19541,7 @@ mod tests {
             thought.row_id = "thought-side".into();
             drawn.app.snapshot.as_mut().unwrap().side = Some(SideLine {
                 id: "side".into(),
+                title: None,
                 purpose: "inspect".into(),
                 state: LineState::Working,
                 rows: vec![std::sync::Arc::new(thought)],
@@ -22853,6 +23597,7 @@ mod tests {
                     history_complete: true,
                     side: Some(SideLine {
                         id: "side".into(),
+                        title: None,
                         purpose: "Check the build".into(),
                         state: LineState::Working,
                         rows,
@@ -29724,5 +30469,2548 @@ mod tests {
             Some((0, HISTORY_WINDOW)),
             "the jump schedules the page instead of saying it is already shown"
         );
+    }
+
+    struct IsolatedHome(tempfile::TempDir);
+
+    impl Drop for IsolatedHome {
+        fn drop(&mut self) {
+            history::flush();
+        }
+    }
+
+    fn isolated_line_app(
+        fullscreen: bool,
+    ) -> (
+        App,
+        std::rc::Rc<std::cell::RefCell<Vec<Command>>>,
+        IsolatedHome,
+    ) {
+        let home = IsolatedHome(tempfile::tempdir().unwrap());
+        let work = home.0.path().join("work");
+        std::fs::create_dir(&work).unwrap();
+        let theme = test_theme();
+        let sent = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut app = App::new(
+            Box::new(Recorder(sent.clone())),
+            MarkdownRenderer::new(&theme),
+            theme.palette.clone(),
+            home.0.path().to_path_buf(),
+            work.to_string_lossy().into_owned(),
+        );
+        app.fullscreen = fullscreen;
+        app.window_floor = 0;
+        app.history_floor = 0;
+        (app, sent, home)
+    }
+
+    fn line_title_snapshot(offers_title: bool, running: bool) -> ViewSnapshot {
+        use crate::model::view::TurnEnd;
+
+        ViewSnapshot {
+            session_id: "s1".into(),
+            projection_id: 7,
+            focus: "main".into(),
+            running,
+            history_complete: true,
+            branch_create_title: offers_title,
+            ended: Some((9, TurnEnd::Completed)),
+            rows: vec![
+                std::sync::Arc::new(ViewRow {
+                    row_id: "u1".into(),
+                    provisional_id: None,
+                    kind: RowKind::UserMessage,
+                    display: None,
+                    text: "first ask".into(),
+                    text_revision: 0,
+                    streaming: false,
+                    replaceable: false,
+                    elapsed_ms: None,
+                    tone: None,
+                    call_id: None,
+                    tool_lookup_done: false,
+                    tool_name: None,
+                    tool_input: None,
+                    batch: None,
+                    parent_call_id: None,
+                    pending: false,
+                    parked: false,
+                    result_text: None,
+                    result_is_error: false,
+                    diff: None,
+                    exit_code: None,
+                    member: None,
+                    cut: Some(0),
+                    line: None,
+                    parent_row: None,
+                    compaction: None,
+                    failure: None,
+                    reportable: false,
+                }),
+                std::sync::Arc::new(ViewRow {
+                    row_id: "u2".into(),
+                    provisional_id: None,
+                    kind: RowKind::UserMessage,
+                    display: None,
+                    text: "Compare the two parser versions.".into(),
+                    text_revision: 0,
+                    streaming: false,
+                    replaceable: false,
+                    elapsed_ms: None,
+                    tone: None,
+                    call_id: None,
+                    tool_lookup_done: false,
+                    tool_name: None,
+                    tool_input: None,
+                    batch: None,
+                    parent_call_id: None,
+                    pending: false,
+                    parked: false,
+                    result_text: None,
+                    result_is_error: false,
+                    diff: None,
+                    exit_code: None,
+                    member: None,
+                    cut: Some(4),
+                    line: None,
+                    parent_row: None,
+                    compaction: None,
+                    failure: None,
+                    reportable: false,
+                }),
+            ],
+            lines: vec![
+                LineView {
+                    id: "main".into(),
+                    parent: None,
+                    title: None,
+                    purpose: String::new(),
+                    state: LineState::Main,
+                    running: Some(running),
+                    branch_point: None,
+                    cut: None,
+                },
+                LineView {
+                    id: "b-titled".into(),
+                    parent: Some("main".into()),
+                    title: Some("Parser regression".into()),
+                    purpose: "Compare the two parser versions.".into(),
+                    state: LineState::Working,
+                    running: Some(true),
+                    branch_point: Some(4),
+                    cut: Some(crate::model::view::LineCut {
+                        sequence: 4,
+                        messages: 1,
+                    }),
+                },
+            ],
+            ..ViewSnapshot::default()
+        }
+    }
+
+    #[test]
+    fn branch_title_entry_supports_slash_branch_and_b_in_scrollback_and_fullscreen() {
+        use crate::ui::render::panel::{strip_escapes, visible_width};
+
+        let key = |code, mods| InputEvent::Key(crate::ui::terminal::KeyEvent::new(code, mods));
+        let plain = |code| key(code, Modifiers::NONE);
+        let type_text = |app: &mut App, text: &str| {
+            for c in text.chars() {
+                app.handle(plain(KeyCode::Char(c)));
+            }
+        };
+        let screen = |app: &mut App, size: (u16, u16)| {
+            let frame = app.frame(size);
+            assert!(
+                frame
+                    .live
+                    .iter()
+                    .all(|row| visible_width(row) <= size.0 as usize),
+                "every live row fits {size:?}"
+            );
+            frame
+                .live
+                .iter()
+                .map(|row| strip_escapes(row))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        for fullscreen in [false, true] {
+            let (mut app, sent, home) = isolated_line_app(fullscreen);
+            assert_ne!(app.home, std::path::Path::new("/tmp"));
+            let make_snapshot = |offers_title: bool| line_title_snapshot(offers_title, false);
+
+            app.apply(Update::Snapshot(Box::new(make_snapshot(true))));
+            assert_eq!(
+                line_name(&app.snapshot.as_ref().unwrap().lines, "b-titled"),
+                "Parser regression"
+            );
+            let mut side_snap = make_snapshot(true);
+            side_snap.side = Some(SideLine {
+                id: "b-titled".into(),
+                title: Some("Parser regression".into()),
+                purpose: "Compare the two parser versions.".into(),
+                state: LineState::Working,
+                rows: Vec::new(),
+            });
+            app.apply(Update::Snapshot(Box::new(side_snap)));
+            let side_shown = screen(&mut app, (100, 32));
+            assert!(
+                side_shown.contains("⑂ Parser regression · b-titled"),
+                "side panel prefers title: {side_shown}"
+            );
+            app.apply(Update::Snapshot(Box::new(make_snapshot(true))));
+
+            app.draft_line(4, "Compare the two parser versions.");
+            let shown = screen(&mut app, (100, 32));
+            assert!(
+                shown.contains("new line from main · after message 1"),
+                "{shown}"
+            );
+            assert!(shown.contains("Title (optional)"), "{shown}");
+            assert!(shown.contains("Task"), "{shown}");
+            assert!(
+                shown.contains("Tab switch field · Enter open · Esc cancel"),
+                "{shown}"
+            );
+            assert!(
+                !app.line_title_focused(),
+                "default focus stays on task body"
+            );
+            let narrow = screen(&mut app, (28, 20));
+            assert!(
+                narrow.contains("Title"),
+                "narrow layout stays readable: {narrow}"
+            );
+
+            app.handle(key(KeyCode::Enter, Modifiers::SHIFT));
+            type_text(&mut app, "Report the first differing token.");
+            app.handle(plain(KeyCode::Tab));
+            assert!(app.line_title_focused(), "Tab switches focus to title");
+
+            app.handle(InputEvent::Paste("First line\nSecond line".into()));
+            assert!(
+                app.notice
+                    .as_ref()
+                    .is_some_and(|(msg, _)| msg == t("Line title must be a single line")),
+                "multiline paste prompts immediately"
+            );
+            let with_break = screen(&mut app, (100, 32));
+            assert!(
+                with_break.contains("First line↵Second line"),
+                "line break renders safely on a single row: {with_break}"
+            );
+            let before = sent.borrow().len();
+            app.handle(plain(KeyCode::Enter));
+            assert_eq!(
+                sent.borrow().len(),
+                before,
+                "multiline title is refused before creation"
+            );
+            assert_eq!(
+                app.composer.text(),
+                "Compare the two parser versions.\nReport the first differing token.",
+                "task draft is preserved after multiline title refusal"
+            );
+
+            app.line_title.clear();
+            app.line_title.toggle();
+            type_text(
+                &mut app,
+                &"x".repeat(dim_agent_types::BRANCH_TITLE_LIMIT + 1),
+            );
+            app.handle(plain(KeyCode::Enter));
+            assert_eq!(
+                sent.borrow().len(),
+                before,
+                "over-limit title is refused before creation"
+            );
+            assert!(
+                app.notice
+                    .as_ref()
+                    .is_some_and(|(msg, _)| msg.contains("120")),
+                "over-limit notice names the character limit"
+            );
+
+            app.line_title.clear();
+            app.line_title.toggle();
+            type_text(&mut app, "Parser regression");
+            app.handle(key(KeyCode::Enter, Modifiers::SHIFT));
+            assert!(
+                app.notice
+                    .as_ref()
+                    .is_some_and(|(msg, _)| msg == t("Line title must be a single line"))
+            );
+            app.handle(plain(KeyCode::Enter));
+            match sent.borrow().last() {
+                Some(Command::OpenLine {
+                    parent,
+                    at,
+                    prompt,
+                    title,
+                    ..
+                }) => {
+                    assert_eq!(parent, "main");
+                    assert_eq!(*at, 4);
+                    assert_eq!(
+                        prompt,
+                        "Compare the two parser versions.\nReport the first differing token."
+                    );
+                    assert_eq!(title.as_deref(), Some("Parser regression"));
+                }
+                other => panic!(
+                    "fullscreen={fullscreen}: expected OpenLine, got {:?}",
+                    other.is_some()
+                ),
+            }
+            assert!(app.line_draft.is_none() && app.line_title.is_empty());
+
+            app.draft_line(4, "cancel me");
+            app.handle(plain(KeyCode::Tab));
+            type_text(&mut app, "Abandoned title");
+            let count = sent.borrow().len();
+            app.handle(plain(KeyCode::Esc));
+            assert_eq!(sent.borrow().len(), count, "Esc cancels without opening");
+            assert!(
+                app.line_draft.is_none() && app.line_title.is_empty() && app.composer.is_empty()
+            );
+
+            type_text(&mut app, "/branch Verify the existing fixtures");
+            let slash_view = screen(&mut app, (100, 32));
+            assert!(slash_view.contains("Title (optional)"), "{slash_view}");
+            app.handle(plain(KeyCode::Tab));
+            type_text(&mut app, "   ");
+            app.handle(plain(KeyCode::Tab));
+            assert!(!app.line_title_focused(), "Tab switches back to task");
+            app.handle(plain(KeyCode::Enter));
+            match sent.borrow().last() {
+                Some(Command::OpenLine { prompt, title, .. }) => {
+                    assert_eq!(prompt, "Verify the existing fixtures");
+                    assert_eq!(*title, None, "whitespace-only title is omitted");
+                }
+                _ => panic!("expected untitled OpenLine from /branch"),
+            }
+
+            type_text(&mut app, "/branch ");
+            app.handle(plain(KeyCode::Tab));
+            type_text(&mut app, "From slash");
+            let count = sent.borrow().len();
+            app.handle(plain(KeyCode::Enter));
+            assert_eq!(sent.borrow().len(), count, "empty task does not open");
+            assert!(
+                !app.line_title_focused(),
+                "focus returns to task to complete /branch"
+            );
+            assert_eq!(
+                app.line_title.text(),
+                "From slash",
+                "title draft survives empty task rejection"
+            );
+            type_text(&mut app, "Run the suite");
+            app.handle(plain(KeyCode::Enter));
+            match sent.borrow().last() {
+                Some(Command::OpenLine { prompt, title, .. }) => {
+                    assert_eq!(prompt, "Run the suite");
+                    assert_eq!(title.as_deref(), Some("From slash"));
+                }
+                _ => panic!("expected titled OpenLine from /branch"),
+            }
+
+            type_text(&mut app, "/branch ");
+            app.handle(plain(KeyCode::Tab));
+            assert!(app.line_title_focused());
+            app.apply(Update::Snapshot(Box::new(make_snapshot(false))));
+            assert!(
+                !app.line_title_visible() && !app.line_title_focused(),
+                "losing server feature hides title input and drops title focus"
+            );
+            let hidden = screen(&mut app, (100, 32));
+            assert!(
+                !hidden.contains("Title (optional)"),
+                "title input is hidden when feature is absent: {hidden}"
+            );
+            type_text(&mut app, "Legacy task");
+            app.handle(plain(KeyCode::Enter));
+            match sent.borrow().last() {
+                Some(Command::OpenLine { prompt, title, .. }) => {
+                    assert_eq!(prompt, "Legacy task");
+                    assert_eq!(*title, None);
+                }
+                _ => panic!("expected untitled OpenLine without feature"),
+            }
+            history::flush();
+            assert!(
+                home.0.path().join("input-history.json").exists(),
+                "history writes stay inside the test-owned home"
+            );
+        }
+    }
+
+    #[test]
+    fn line_title_keeps_shift_tab_for_permissions_while_tab_switches_fields() {
+        let key = |code, mods| InputEvent::Key(crate::ui::terminal::KeyEvent::new(code, mods));
+        let plain = |code| key(code, Modifiers::NONE);
+        let type_text = |app: &mut App, text: &str| {
+            for c in text.chars() {
+                app.handle(plain(KeyCode::Char(c)));
+            }
+        };
+
+        for fullscreen in [false, true] {
+            for via_b in [false, true] {
+                let (mut app, sent, _home) = isolated_line_app(fullscreen);
+                app.apply(Update::Snapshot(Box::new(line_title_snapshot(true, false))));
+                if via_b {
+                    app.draft_line(4, "Compare versions");
+                } else {
+                    type_text(&mut app, "/branch Compare versions");
+                }
+                assert!(app.line_title_visible() && !app.line_title_focused());
+
+                for backtab in [
+                    key(KeyCode::BackTab, Modifiers::SHIFT),
+                    key(KeyCode::BackTab, Modifiers::NONE),
+                ] {
+                    let before = sent.borrow().len();
+                    app.handle(backtab);
+                    assert!(
+                        !app.line_title_focused(),
+                        "fullscreen={fullscreen} via_b={via_b}: Shift+Tab keeps focus in task"
+                    );
+                    assert_eq!(sent.borrow().len(), before + 1);
+                    assert!(
+                        matches!(
+                            sent.borrow().last(),
+                            Some(Command::SetPermission {
+                                change: crate::permission::PresetSelection::Next,
+                                ..
+                            })
+                        ),
+                        "fullscreen={fullscreen} via_b={via_b}: Shift+Tab cycles permissions"
+                    );
+                }
+
+                let before = sent.borrow().len();
+                app.handle(plain(KeyCode::Tab));
+                assert!(
+                    app.line_title_focused(),
+                    "fullscreen={fullscreen} via_b={via_b}: Tab switches to title"
+                );
+                assert_eq!(
+                    sent.borrow().len(),
+                    before,
+                    "Tab does not emit SetPermission"
+                );
+                app.handle(plain(KeyCode::Tab));
+                assert!(
+                    !app.line_title_focused(),
+                    "fullscreen={fullscreen} via_b={via_b}: Tab switches back to task"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn line_draft_title_enter_never_runs_shell_while_normal_shell_still_works() {
+        let key = |code, mods| InputEvent::Key(crate::ui::terminal::KeyEvent::new(code, mods));
+        let plain = |code| key(code, Modifiers::NONE);
+        let type_text = |app: &mut App, text: &str| {
+            for c in text.chars() {
+                app.handle(plain(KeyCode::Char(c)));
+            }
+        };
+
+        for fullscreen in [false, true] {
+            let (mut app, sent, _home) = isolated_line_app(fullscreen);
+            app.apply(Update::Snapshot(Box::new(line_title_snapshot(true, false))));
+            app.draft_line(4, "initial");
+            for _ in 0.."initial".len() {
+                app.handle(plain(KeyCode::Backspace));
+            }
+            assert!(app.composer.is_empty());
+
+            type_text(&mut app, "!echo ok");
+            app.handle(plain(KeyCode::Tab));
+            assert!(app.line_title_focused());
+            type_text(&mut app, "Shell check");
+            app.handle(plain(KeyCode::Enter));
+
+            assert!(
+                !sent
+                    .borrow()
+                    .iter()
+                    .any(|command| matches!(command, Command::ShellRun { .. })),
+                "fullscreen={fullscreen}: line title Enter must never execute ShellRun"
+            );
+            assert!(
+                matches!(
+                    sent.borrow().last(),
+                    Some(Command::OpenLine {
+                        parent,
+                        at: 4,
+                        prompt,
+                        title,
+                        ..
+                    }) if parent == "main"
+                        && prompt == "!echo ok"
+                        && title.as_deref() == Some("Shell check")
+                ),
+                "fullscreen={fullscreen}: line title Enter opens the line with literal prompt"
+            );
+
+            type_text(&mut app, "!echo ok");
+            app.handle(plain(KeyCode::Enter));
+            assert!(
+                matches!(
+                    sent.borrow().last(),
+                    Some(Command::ShellRun {
+                        command,
+                        private: false,
+                        ..
+                    }) if command == "echo ok"
+                ),
+                "fullscreen={fullscreen}: ordinary composer shell entry still runs ShellRun"
+            );
+        }
+    }
+
+    #[test]
+    fn line_title_validation_preserves_draft_on_ctrl_s_and_unmatched_mention_submit() {
+        let key = |code, mods| InputEvent::Key(crate::ui::terminal::KeyEvent::new(code, mods));
+        let plain = |code| key(code, Modifiers::NONE);
+        let type_text = |app: &mut App, text: &str| {
+            for c in text.chars() {
+                app.handle(plain(KeyCode::Char(c)));
+            }
+        };
+
+        for fullscreen in [false, true] {
+            let (mut app, sent, _home) = isolated_line_app(fullscreen);
+            app.apply(Update::Snapshot(Box::new(line_title_snapshot(true, true))));
+            app.draft_line(4, "Keep this task body");
+            app.handle(plain(KeyCode::Tab));
+            app.handle(InputEvent::Paste("Bad\nTitle".into()));
+            app.handle(plain(KeyCode::Tab));
+            assert!(!app.line_title_focused());
+
+            let before = sent.borrow().len();
+            app.handle(key(KeyCode::Char('s'), Modifiers::CTRL));
+            assert_eq!(
+                sent.borrow().len(),
+                before,
+                "fullscreen={fullscreen}: Ctrl+S refuses invalid title before creating"
+            );
+            assert_eq!(
+                app.composer.text(),
+                "Keep this task body",
+                "fullscreen={fullscreen}: Ctrl+S refusal preserves task draft"
+            );
+            assert_eq!(app.line_title.text(), "Bad\nTitle");
+            assert_eq!(
+                app.line_draft.as_ref().map(|d| (d.parent.as_str(), d.at)),
+                Some(("main", 4))
+            );
+
+            app.line_title.clear();
+            app.line_title.toggle();
+            type_text(&mut app, "Fixed title");
+            app.handle(plain(KeyCode::Enter));
+            assert_eq!(sent.borrow().len(), before + 1);
+            assert!(matches!(
+                sent.borrow().last(),
+                Some(Command::OpenLine {
+                    parent,
+                    at: 4,
+                    prompt,
+                    title,
+                    ..
+                }) if parent == "main"
+                    && prompt == "Keep this task body"
+                    && title.as_deref() == Some("Fixed title")
+            ));
+
+            app.apply(Update::Snapshot(Box::new(line_title_snapshot(true, false))));
+            app.draft_line(4, "Check ");
+            app.handle(plain(KeyCode::Tab));
+            app.handle(InputEvent::Paste("Multi\nLine".into()));
+            app.handle(plain(KeyCode::Tab));
+            type_text(&mut app, "@missing");
+            assert!(app.composer.mention_open());
+
+            let before = sent.borrow().len();
+            app.handle(plain(KeyCode::Enter));
+            assert_eq!(
+                sent.borrow().len(),
+                before,
+                "fullscreen={fullscreen}: unmatched @query Enter refuses invalid title"
+            );
+            assert_eq!(
+                app.composer.text(),
+                "Check @missing",
+                "fullscreen={fullscreen}: unmatched @query refusal preserves task draft"
+            );
+            assert_eq!(app.line_title.text(), "Multi\nLine");
+            assert_eq!(
+                app.line_draft.as_ref().map(|d| (d.parent.as_str(), d.at)),
+                Some(("main", 4))
+            );
+
+            app.handle(plain(KeyCode::Esc));
+            app.line_title.clear();
+            app.line_title.toggle();
+            type_text(&mut app, "Clean title");
+            app.handle(plain(KeyCode::Enter));
+            assert_eq!(sent.borrow().len(), before + 1);
+            assert!(matches!(
+                sent.borrow().last(),
+                Some(Command::OpenLine {
+                    parent,
+                    at: 4,
+                    prompt,
+                    title,
+                    ..
+                }) if parent == "main"
+                    && prompt == "Check @missing"
+                    && title.as_deref() == Some("Clean title")
+            ));
+        }
+    }
+
+    #[test]
+    fn line_title_accepts_paste_ignores_ctrl_v_and_keeps_composer_clipboard_in_task() {
+        use crate::clipboard::terminal::{Reply, Status};
+
+        let key = |code, mods| InputEvent::Key(crate::ui::terminal::KeyEvent::new(code, mods));
+        let plain = |code| key(code, Modifiers::NONE);
+        let type_text = |app: &mut App, text: &str| {
+            for c in text.chars() {
+                app.handle(plain(KeyCode::Char(c)));
+            }
+        };
+        let deliver_terminal = |app: &mut App, id: &str, text: &str| {
+            let reply = |status| {
+                InputEvent::Clipboard(Reply {
+                    id: Some(id.to_owned()),
+                    status,
+                })
+            };
+            app.handle(reply(Status::Data {
+                mime: ".".into(),
+                data: b"text/plain".to_vec(),
+            }));
+            app.handle(reply(Status::Done));
+            app.handle(reply(Status::Data {
+                mime: "text/plain".into(),
+                data: text.as_bytes().to_vec(),
+            }));
+            app.handle(reply(Status::Done));
+        };
+
+        let (mut app, _sent, _home) = isolated_line_app(false);
+        app.apply(Update::Snapshot(Box::new(line_title_snapshot(true, false))));
+
+        type_text(&mut app, "/branch Keep prompt");
+        app.handle(plain(KeyCode::Tab));
+        assert!(app.line_title_focused());
+        app.handle(InputEvent::Paste("Bracketed title".into()));
+        assert_eq!(app.line_title.text(), "Bracketed title");
+        assert_eq!(app.composer.text(), "/branch Keep prompt");
+        assert!(app.notice.is_none());
+
+        app.handle(InputEvent::Paste("\nSecond line".into()));
+        assert_eq!(app.line_title.text(), "Bracketed title\nSecond line");
+        assert_eq!(app.composer.text(), "/branch Keep prompt");
+        assert_eq!(
+            app.notice.as_ref().map(|(msg, _)| msg.as_str()),
+            Some(t("Line title must be a single line"))
+        );
+
+        for terminal_clipboard in [true, false] {
+            app.terminal_clipboard = terminal_clipboard;
+            app.notice = None;
+            app.terminal_requests.clear();
+            let before_reads = app.clipboard_reads;
+            let before_title = app.line_title.text().to_owned();
+            app.handle(key(KeyCode::Char('v'), Modifiers::CTRL));
+            assert!(
+                app.clipboard.is_none(),
+                "terminal_clipboard={terminal_clipboard}: Ctrl+V in title must not start clipboard read"
+            );
+            assert!(
+                app.terminal_requests.is_empty(),
+                "terminal_clipboard={terminal_clipboard}: Ctrl+V in title must not emit terminal request"
+            );
+            assert_eq!(app.clipboard_reads, before_reads);
+            assert_eq!(app.line_title.text(), before_title);
+            assert_eq!(app.composer.text(), "/branch Keep prompt");
+            assert!(app.notice.is_none());
+        }
+        app.handle(plain(KeyCode::Esc));
+
+        app.terminal_clipboard = true;
+        app.draft_line(4, "Prompt ");
+        assert!(!app.line_title_focused());
+        app.handle(key(KeyCode::Char('v'), Modifiers::CTRL));
+        let task_read = format!("dim-{}", app.clipboard_reads);
+        app.handle(plain(KeyCode::Tab));
+        assert!(app.line_title_focused());
+        deliver_terminal(&mut app, &task_read, "body tail");
+        assert!(
+            app.line_title.is_empty(),
+            "terminal clipboard reply started in task must not write into title after Tab"
+        );
+        assert_eq!(
+            app.composer.text(),
+            "Prompt body tail",
+            "terminal clipboard reply started in task lands in task body after Tab"
+        );
+        app.handle(plain(KeyCode::Esc));
+
+        app.terminal_clipboard = false;
+        app.draft_line(4, "Native ");
+        let (send, receive) = std::sync::mpsc::channel();
+        app.clipboard = Some(ClipboardRead::Native(receive));
+        app.handle(plain(KeyCode::Tab));
+        assert!(app.line_title_focused());
+        send.send(Ok(crate::clipboard::Source::Text("body".into())))
+            .unwrap();
+        app.tick();
+        assert!(
+            app.line_title.is_empty(),
+            "native clipboard reply started in task must not write into title after Tab"
+        );
+        assert_eq!(
+            app.composer.text(),
+            "Native body",
+            "native clipboard reply started in task lands in task body after Tab"
+        );
+    }
+
+    #[test]
+    fn command_palette_stashes_and_restores_line_title_without_leaking_to_temp_commands() {
+        let key = |code, mods| InputEvent::Key(crate::ui::terminal::KeyEvent::new(code, mods));
+        let plain = |code| key(code, Modifiers::NONE);
+        let type_text = |app: &mut App, text: &str| {
+            for c in text.chars() {
+                app.handle(plain(KeyCode::Char(c)));
+            }
+        };
+
+        let (mut app, sent, _home) = isolated_line_app(false);
+        app.apply(Update::Snapshot(Box::new(line_title_snapshot(true, false))));
+
+        type_text(&mut app, "/branch task");
+        app.handle(plain(KeyCode::Tab));
+        type_text(&mut app, "Title A");
+        app.handle(plain(KeyCode::Tab));
+        app.handle(key(KeyCode::Char('p'), Modifiers::CTRL));
+        app.handle(plain(KeyCode::Esc));
+        assert_eq!(app.composer.text(), "/branch task");
+        assert_eq!(app.line_title.text(), "Title A");
+        app.handle(plain(KeyCode::Enter));
+        assert!(matches!(
+            sent.borrow().last(),
+            Some(Command::OpenLine { prompt, title, .. })
+                if prompt == "task" && title.as_deref() == Some("Title A")
+        ));
+
+        type_text(&mut app, "/branch stashed task");
+        app.handle(plain(KeyCode::Tab));
+        type_text(&mut app, "Title A");
+        app.handle(plain(KeyCode::Tab));
+        app.handle(key(KeyCode::Char('p'), Modifiers::CTRL));
+        type_text(&mut app, "branch");
+        app.handle(plain(KeyCode::Tab));
+        type_text(&mut app, "temp");
+        assert!(
+            app.line_title.is_empty(),
+            "temporary /branch command must not borrow stashed title"
+        );
+        app.handle(plain(KeyCode::Enter));
+        assert!(matches!(
+            sent.borrow().last(),
+            Some(Command::OpenLine { prompt, title, .. })
+                if prompt == "temp" && title.is_none()
+        ));
+        assert_eq!(app.composer.text(), "/branch stashed task");
+        assert_eq!(app.line_title.text(), "Title A");
+        app.handle(plain(KeyCode::Enter));
+        assert!(matches!(
+            sent.borrow().last(),
+            Some(Command::OpenLine { prompt, title, .. })
+                if prompt == "stashed task" && title.as_deref() == Some("Title A")
+        ));
+
+        app.draft_line(4, "from cut");
+        app.handle(plain(KeyCode::Tab));
+        type_text(&mut app, "Title B");
+        app.handle(plain(KeyCode::Tab));
+        app.handle(key(KeyCode::Char('p'), Modifiers::CTRL));
+        type_text(&mut app, "branch");
+        app.handle(plain(KeyCode::Tab));
+        type_text(&mut app, "temp from b");
+        app.handle(plain(KeyCode::Enter));
+        assert!(matches!(
+            sent.borrow().last(),
+            Some(Command::OpenLine { at: 9, prompt, title, .. })
+                if prompt == "temp from b" && title.is_none()
+        ));
+        assert_eq!(app.composer.text(), "from cut");
+        assert_eq!(app.line_title.text(), "Title B");
+        assert_eq!(app.line_draft.as_ref().map(|d| d.at), Some(4));
+        app.handle(plain(KeyCode::Enter));
+        assert!(matches!(
+            sent.borrow().last(),
+            Some(Command::OpenLine { at: 4, prompt, title, .. })
+                if prompt == "from cut" && title.as_deref() == Some("Title B")
+        ));
+    }
+
+    #[test]
+    fn line_draft_from_palette_isolates_stashed_shell_branch_and_text_drafts() {
+        let key = |code, mods| InputEvent::Key(crate::ui::terminal::KeyEvent::new(code, mods));
+        let plain = |code| key(code, Modifiers::NONE);
+        let type_text = |app: &mut App, text: &str| {
+            for c in text.chars() {
+                app.handle(plain(KeyCode::Char(c)));
+            }
+        };
+        let open_timeline_b = |app: &mut App| {
+            app.handle(key(KeyCode::Char('p'), Modifiers::CTRL));
+            type_text(app, "timeline");
+            app.handle(plain(KeyCode::Enter));
+            assert!(matches!(app.prompt, Some(Prompt::Timeline(_))));
+            app.handle(plain(KeyCode::Char('b')));
+            assert!(app.line_draft.is_some());
+        };
+        let clear_task = |app: &mut App| {
+            app.handle(plain(KeyCode::End));
+            let count = app.composer.text().chars().count();
+            for _ in 0..count {
+                app.handle(plain(KeyCode::Backspace));
+            }
+        };
+
+        for fullscreen in [false, true] {
+            let (mut app, sent, _home) = isolated_line_app(fullscreen);
+            app.apply(Update::Snapshot(Box::new(line_title_snapshot(true, false))));
+            app.composer.push_history("!echo from-history");
+
+            type_text(&mut app, "!echo saved");
+            assert_eq!(app.composer.shell(), Some(Shell::Recorded));
+            open_timeline_b(&mut app);
+            clear_task(&mut app);
+            assert!(
+                app.composer.is_empty() && app.composer.shell().is_none(),
+                "fullscreen={fullscreen}: clearing temporary b task must not restore stashed shell"
+            );
+            assert!(app.line_draft.is_some() && app.palette_stash.is_some());
+
+            app.handle(plain(KeyCode::Tab));
+            type_text(&mut app, "Check");
+            let before = sent.borrow().len();
+            app.handle(plain(KeyCode::Enter));
+            assert_eq!(sent.borrow().len(), before);
+            assert!(!app.line_title_focused() && app.line_draft.is_some());
+
+            app.handle(plain(KeyCode::Up));
+            assert_eq!(app.composer.shell(), None);
+            assert_eq!(app.composer.text(), "!echo from-history");
+            clear_task(&mut app);
+            type_text(&mut app, "!echo ok");
+            app.handle(plain(KeyCode::Tab));
+            app.handle(plain(KeyCode::Enter));
+            assert!(matches!(
+                sent.borrow().last(),
+                Some(Command::OpenLine {
+                    at: 4,
+                    prompt,
+                    title,
+                    ..
+                }) if prompt == "!echo ok" && title.as_deref() == Some("Check")
+            ));
+            assert_eq!(app.composer.shell(), Some(Shell::Recorded));
+            assert_eq!(app.composer.text(), "echo saved");
+            assert!(app.line_draft.is_none() && app.line_title.is_empty());
+            app.handle(plain(KeyCode::Enter));
+            assert!(matches!(
+                sent.borrow().last(),
+                Some(Command::ShellRun {
+                    command,
+                    private: false,
+                    ..
+                }) if command == "echo saved"
+            ));
+
+            for saved_title in [None, Some("Saved title")] {
+                type_text(&mut app, "/branch saved");
+                if let Some(title) = saved_title {
+                    app.handle(plain(KeyCode::Tab));
+                    type_text(&mut app, title);
+                    app.handle(plain(KeyCode::Tab));
+                }
+                open_timeline_b(&mut app);
+                app.handle(plain(KeyCode::Tab));
+                type_text(&mut app, "Temporary");
+                app.handle(plain(KeyCode::Tab));
+                clear_task(&mut app);
+                assert!(
+                    app.composer.is_empty(),
+                    "fullscreen={fullscreen}: clearing b task must not pull stashed /branch draft"
+                );
+                assert_eq!(app.line_draft.as_ref().map(|d| d.at), Some(4));
+                assert_eq!(app.line_title.text(), "Temporary");
+
+                let before = sent.borrow().len();
+                app.handle(plain(KeyCode::Tab));
+                app.handle(plain(KeyCode::Enter));
+                assert_eq!(
+                    sent.borrow().len(),
+                    before,
+                    "empty temporary b draft must not submit stashed /branch"
+                );
+                type_text(&mut app, "Replacement task");
+                app.handle(plain(KeyCode::Tab));
+                app.handle(plain(KeyCode::Enter));
+                assert!(matches!(
+                    sent.borrow().last(),
+                    Some(Command::OpenLine {
+                        at: 4,
+                        prompt,
+                        title,
+                        ..
+                    }) if prompt == "Replacement task" && title.as_deref() == Some("Temporary")
+                ));
+                assert_eq!(app.composer.text(), "/branch saved");
+                assert_eq!(app.line_title.text(), saved_title.unwrap_or(""));
+                app.handle(plain(KeyCode::Enter));
+                assert!(matches!(
+                    sent.borrow().last(),
+                    Some(Command::OpenLine {
+                        at: 9,
+                        prompt,
+                        title,
+                        ..
+                    }) if prompt == "saved" && title.as_deref() == saved_title
+                ));
+            }
+
+            type_text(&mut app, "private-draft");
+            open_timeline_b(&mut app);
+            app.handle(plain(KeyCode::Tab));
+            type_text(&mut app, "Temporary");
+            app.handle(plain(KeyCode::Tab));
+            clear_task(&mut app);
+            assert!(
+                app.composer.is_empty(),
+                "fullscreen={fullscreen}: clearing b task must not pull stashed plain text"
+            );
+            assert_eq!(app.line_title.text(), "Temporary");
+            app.handle(plain(KeyCode::Esc));
+            assert!(app.line_draft.is_none() && app.line_title.is_empty());
+            assert_eq!(app.composer.text(), "private-draft");
+            clear_task(&mut app);
+
+            type_text(&mut app, "/branch saved-untitled");
+            app.handle(key(KeyCode::Char('p'), Modifiers::CTRL));
+            type_text(&mut app, "branch");
+            app.handle(plain(KeyCode::Tab));
+            type_text(&mut app, "temp");
+            app.handle(plain(KeyCode::Tab));
+            type_text(&mut app, "Temp title");
+            let saved = app.save_device_draft().expect("stashed draft saved");
+            let (mut resumed, _, _resumed_home) = isolated_line_app(fullscreen);
+            resumed.apply(Update::Snapshot(Box::new(line_title_snapshot(true, false))));
+            resumed.restore_device_draft(saved);
+            assert_eq!(resumed.composer.text(), "/branch saved-untitled");
+            assert!(
+                resumed.line_title.is_empty(),
+                "device draft restore must not mix temporary title onto stashed untitled /branch"
+            );
+
+            resumed.composer.clear();
+            resumed.draft_line(4, "cut task");
+            resumed.handle(plain(KeyCode::Tab));
+            type_text(&mut resumed, "Cut title");
+            resumed.handle(plain(KeyCode::Tab));
+            let saved = resumed.save_device_draft().expect("active b draft saved");
+            let (mut target, _, _target_home) = isolated_line_app(fullscreen);
+            target.apply(Update::Snapshot(Box::new(line_title_snapshot(true, false))));
+            target.restore_device_draft(saved);
+            assert_eq!(target.composer.text(), "cut task");
+            assert_eq!(target.line_title.text(), "Cut title");
+            assert_eq!(target.line_draft.as_ref().map(|d| d.at), Some(4));
+        }
+    }
+
+    #[test]
+    fn line_title_validation_preserves_attachments_and_defers_to_remote_mention_search() {
+        let key = |code, mods| InputEvent::Key(crate::ui::terminal::KeyEvent::new(code, mods));
+        let plain = |code| key(code, Modifiers::NONE);
+        let type_text = |app: &mut App, text: &str| {
+            for c in text.chars() {
+                app.handle(plain(KeyCode::Char(c)));
+            }
+        };
+
+        let (mut app, sent, home) = isolated_line_app(false);
+        let work = home.0.path().join("work");
+        let docs = work.join("docs");
+        std::fs::create_dir(&docs).unwrap();
+        std::fs::write(docs.join("readme.md"), "hello").unwrap();
+        app.apply(Update::Snapshot(Box::new(line_title_snapshot(true, true))));
+
+        app.draft_line(4, "Review ");
+        app.handle(InputEvent::Paste("line1\nline2\nline3\nline4".into()));
+        let expected_body = app.composer.expanded_text();
+        assert!(expected_body.contains("line1\nline2\nline3\nline4"));
+        app.handle(plain(KeyCode::Tab));
+        app.handle(InputEvent::Paste("Bad\nTitle".into()));
+        app.handle(plain(KeyCode::Tab));
+
+        let before = sent.borrow().len();
+        app.handle(key(KeyCode::Char('s'), Modifiers::CTRL));
+        assert_eq!(sent.borrow().len(), before);
+        assert_eq!(app.composer.expanded_text(), expected_body);
+        assert_eq!(app.line_title.text(), "Bad\nTitle");
+        assert_eq!(app.line_draft.as_ref().map(|d| d.at), Some(4));
+
+        app.handle(plain(KeyCode::Enter));
+        assert_eq!(sent.borrow().len(), before);
+        assert_eq!(app.composer.expanded_text(), expected_body);
+        assert_eq!(app.line_title.text(), "Bad\nTitle");
+
+        app.line_title.clear();
+        app.line_title.toggle();
+        type_text(&mut app, "Fixed draft title");
+        app.handle(plain(KeyCode::Enter));
+        assert_eq!(sent.borrow().len(), before + 1);
+        assert!(matches!(
+            sent.borrow().last(),
+            Some(Command::OpenLine {
+                at: 4,
+                prompt,
+                title,
+                ..
+            }) if prompt == &expected_body && title.as_deref() == Some("Fixed draft title")
+        ));
+
+        app.apply(Update::Snapshot(Box::new(line_title_snapshot(true, false))));
+        app.composer.set_root(docs);
+        app.draft_line(4, "See ");
+        app.handle(plain(KeyCode::Tab));
+        app.handle(InputEvent::Paste("Bad\nTitle".into()));
+        app.handle(plain(KeyCode::Tab));
+        type_text(&mut app, "@read");
+        assert!(app.composer.mention_open());
+        let theme = test_theme();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while {
+            let _ = app.composer.mention_panel(80, &theme.palette);
+            app.composer.mention_searching() && Instant::now() < deadline
+        } {
+            std::thread::yield_now();
+        }
+        app.notice = None;
+        let before = sent.borrow().len();
+        app.handle(plain(KeyCode::Enter));
+        assert_eq!(sent.borrow().len(), before);
+        assert!(
+            app.composer.text().contains("@readme.md"),
+            "matching @ completion accepts candidate instead of submitting: {}",
+            app.composer.text()
+        );
+        assert!(
+            app.notice.is_none(),
+            "matching @ completion must not trigger title validation notice"
+        );
+        assert_eq!(app.line_title.text(), "Bad\nTitle");
+        app.handle(plain(KeyCode::Esc));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            let socket_dir = home.0.path().join("r");
+            std::fs::create_dir(&socket_dir).unwrap();
+            std::fs::set_permissions(&socket_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let endpoint = socket_dir.join("d.sock");
+            let target = runtime.block_on(async {
+                let listener = tokio::net::UnixListener::bind(&endpoint).unwrap();
+                std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600))
+                    .unwrap();
+                let server = tokio::spawn(async move {
+                    let Ok((stream, _)) = listener.accept().await else {
+                        return;
+                    };
+                    let (read, mut write) = stream.into_split();
+                    let mut lines = BufReader::new(read).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                        if req["method"] == "hello" {
+                            let reply = serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": req["id"],
+                                "result": {
+                                    "instanceId": "remote-1",
+                                    "serverVersion": "test",
+                                    "protocolVersion": 4,
+                                    "features": [
+                                        "session.create",
+                                        "session.history",
+                                        "session.history.latestTurn",
+                                        "session.input.pending.blockPresence",
+                                        "session.branch_create.title"
+                                    ],
+                                    "daemonProfile": {"kind": "product"}
+                                }
+                            });
+                            write
+                                .write_all(format!("{reply}\n").as_bytes())
+                                .await
+                                .unwrap();
+                        }
+                    }
+                });
+                let mut options = crate::args::Options::parse(
+                    ["--home".into(), home.0.path().to_str().unwrap().to_owned()].into_iter(),
+                )
+                .unwrap();
+                options.select_workspace(work.to_string_lossy().into_owned(), Some(endpoint));
+                let link = crate::client::connect_inner(&options, true, crate::locale::Locale::En)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let devices = Devices::new(options);
+                let target = devices.initial(&link.client);
+                server.abort();
+                target
+            });
+            app.composer
+                .set_remote(target, work.to_string_lossy().into_owned());
+            app.draft_line(4, "Inspect ");
+            app.handle(plain(KeyCode::Tab));
+            app.handle(InputEvent::Paste("Bad\nTitle".into()));
+            app.handle(plain(KeyCode::Tab));
+            type_text(&mut app, "@remote");
+            let theme = test_theme();
+            let _ = app.composer.mention_panel(80, &theme.palette);
+            assert!(app.composer.mention_searching());
+            app.notice = None;
+            let before = sent.borrow().len();
+            app.handle(plain(KeyCode::Enter));
+            assert_eq!(sent.borrow().len(), before);
+            assert!(
+                app.notice.is_none(),
+                "Enter during active remote mention search must not trigger title validation"
+            );
+            assert_eq!(app.composer.text(), "Inspect @remote");
+            assert_eq!(app.line_title.text(), "Bad\nTitle");
+        }
+    }
+
+    #[test]
+    fn send_now_stop_submits_origin_draft_without_consuming_temp_branch() {
+        let key = |code, mods| InputEvent::Key(crate::ui::terminal::KeyEvent::new(code, mods));
+        let plain = |code| key(code, Modifiers::NONE);
+        let type_text = |app: &mut App, text: &str| {
+            for c in text.chars() {
+                app.handle(plain(KeyCode::Char(c)));
+            }
+        };
+        let describe_commands = |commands: &[Command]| -> Vec<String> {
+            commands
+                .iter()
+                .map(|command| match command {
+                    Command::Submit { text, mode, .. } => format!("submit({mode:?}, {text:?})"),
+                    Command::OpenLine {
+                        parent,
+                        at,
+                        prompt,
+                        title,
+                        ..
+                    } => format!(
+                        "open_line(parent={parent:?}, at={at}, prompt={prompt:?}, title={title:?})"
+                    ),
+                    _ => "other".to_owned(),
+                })
+                .collect()
+        };
+        let running_with_queue = |queued: &[(&str, &str)]| {
+            let mut snapshot = line_title_snapshot(true, true);
+            snapshot.queued = queued
+                .iter()
+                .map(|(id, text)| crate::model::view::QueuedInput {
+                    id: (*id).into(),
+                    text: (*text).into(),
+                    display: None,
+                    held: true,
+                    recallable: true,
+                })
+                .collect();
+            snapshot
+        };
+
+        for fullscreen in [false, true] {
+            let (mut app, sent, _home) = isolated_line_app(fullscreen);
+            app.apply(Update::Snapshot(Box::new(running_with_queue(&[]))));
+
+            type_text(&mut app, "original");
+            app.handle(key(KeyCode::Enter, Modifiers::CTRL));
+            assert!(app.send_now.is_some());
+
+            app.handle(key(KeyCode::Char('p'), Modifiers::CTRL));
+            type_text(&mut app, "branch");
+            app.handle(plain(KeyCode::Tab));
+            type_text(&mut app, "temporary");
+            app.handle(plain(KeyCode::Tab));
+            type_text(&mut app, "New title");
+            assert!(app.line_title_focused());
+
+            let before_stop = sent.borrow().len();
+            app.apply(Update::Stopped { error: None });
+            {
+                let after = sent.borrow();
+                let emitted = &after[before_stop..];
+                assert_eq!(
+                    emitted.len(),
+                    1,
+                    "fullscreen={fullscreen}: stop must emit exactly one command for the origin draft: {}",
+                    describe_commands(emitted).join(", ")
+                );
+                assert!(
+                    matches!(
+                        &emitted[0],
+                        Command::Submit {
+                            text,
+                            mode: SubmitMode::Queue,
+                            ..
+                        } if text == "original"
+                    ),
+                    "fullscreen={fullscreen}: stop must submit original draft, not temporary /branch: {}",
+                    describe_commands(emitted).join(", ")
+                );
+            }
+            assert_eq!(app.composer.text(), "/branch temporary");
+            assert_eq!(app.line_title.text(), "New title");
+            assert!(app.line_title_focused());
+
+            let before_branch = sent.borrow().len();
+            app.handle(plain(KeyCode::Enter));
+            {
+                let after = sent.borrow();
+                let emitted = &after[before_branch..];
+                assert_eq!(emitted.len(), 1);
+                assert!(matches!(
+                    &emitted[0],
+                    Command::OpenLine {
+                        parent,
+                        at: 9,
+                        prompt,
+                        title,
+                        ..
+                    } if parent == "main"
+                        && prompt == "temporary"
+                        && title.as_deref() == Some("New title")
+                ));
+            }
+
+            app.apply(Update::Snapshot(Box::new(running_with_queue(&[(
+                "q1", "queued",
+            )]))));
+            type_text(&mut app, "origin queued");
+            app.handle(key(KeyCode::Enter, Modifiers::CTRL));
+            app.handle(key(KeyCode::Char('p'), Modifiers::CTRL));
+            type_text(&mut app, "branch");
+            app.handle(plain(KeyCode::Tab));
+            type_text(&mut app, "queued temp");
+            app.handle(plain(KeyCode::Tab));
+            type_text(&mut app, "Queued title");
+            app.apply(Update::Withdrawn(dim_agent_types::UserInput {
+                content: vec![dim_agent_types::ContentBlock::Text {
+                    text: "queued".into(),
+                }],
+            }));
+            assert_eq!(app.composer.text(), "/branch queued temp");
+            assert_eq!(app.line_title.text(), "Queued title");
+            let before_queued_stop = sent.borrow().len();
+            app.apply(Update::Stopped { error: None });
+            {
+                let after = sent.borrow();
+                let emitted = &after[before_queued_stop..];
+                assert_eq!(emitted.len(), 1);
+                assert!(
+                    matches!(
+                        &emitted[0],
+                        Command::Submit {
+                            text,
+                            mode: SubmitMode::Queue,
+                            ..
+                        } if text == "queued\norigin queued"
+                    ),
+                    "fullscreen={fullscreen}: stop must submit recalled + original draft, not temporary /branch: {}",
+                    describe_commands(emitted).join(", ")
+                );
+            }
+            assert_eq!(app.composer.text(), "/branch queued temp");
+            assert_eq!(app.line_title.text(), "Queued title");
+            app.handle(plain(KeyCode::Esc));
+
+            app.apply(Update::Snapshot(Box::new(running_with_queue(&[(
+                "q2",
+                "recalled b",
+            )]))));
+            type_text(&mut app, "origin b");
+            app.handle(key(KeyCode::Enter, Modifiers::CTRL));
+            app.draft_line(4, "cut task");
+            app.handle(plain(KeyCode::Tab));
+            type_text(&mut app, "Cut title");
+            let before_title_enter = sent.borrow().len();
+            app.handle(plain(KeyCode::Enter));
+            assert_eq!(
+                sent.borrow().len(),
+                before_title_enter,
+                "fullscreen={fullscreen}: title Enter must be refused while send-now is stopping"
+            );
+            assert!(
+                app.notice
+                    .as_ref()
+                    .is_some_and(|(msg, _)| msg.contains("still stopping the run")),
+                "fullscreen={fullscreen}: refused title Enter explains why: {:?}",
+                app.notice
+            );
+            assert_eq!(app.composer.text(), "cut task");
+            assert_eq!(app.line_title.text(), "Cut title");
+            app.apply(Update::Withdrawn(dim_agent_types::UserInput {
+                content: vec![dim_agent_types::ContentBlock::Text {
+                    text: "recalled b".into(),
+                }],
+            }));
+            let before_b_stop = sent.borrow().len();
+            app.apply(Update::Stopped { error: None });
+            {
+                let after = sent.borrow();
+                let emitted = &after[before_b_stop..];
+                assert_eq!(emitted.len(), 1);
+                assert!(
+                    matches!(
+                        &emitted[0],
+                        Command::Submit {
+                            text,
+                            mode: SubmitMode::Queue,
+                            ..
+                        } if text == "recalled b\norigin b"
+                    ),
+                    "fullscreen={fullscreen}: stop must not open temporary b draft: {}",
+                    describe_commands(emitted).join(", ")
+                );
+            }
+            assert_eq!(app.line_draft.as_ref().map(|d| d.at), Some(4));
+            assert_eq!(app.composer.text(), "cut task");
+            assert_eq!(app.line_title.text(), "Cut title");
+            app.handle(plain(KeyCode::Enter));
+            assert!(matches!(
+                sent.borrow().last(),
+                Some(Command::OpenLine {
+                    at: 4,
+                    prompt,
+                    title,
+                    ..
+                }) if prompt == "cut task" && title.as_deref() == Some("Cut title")
+            ));
+
+            app.apply(Update::Snapshot(Box::new(running_with_queue(&[]))));
+            type_text(&mut app, "keep on stop error");
+            app.handle(key(KeyCode::Enter, Modifiers::CTRL));
+            app.handle(key(KeyCode::Char('p'), Modifiers::CTRL));
+            type_text(&mut app, "branch");
+            app.handle(plain(KeyCode::Tab));
+            type_text(&mut app, "temp err");
+            let before_err_stop = sent.borrow().len();
+            app.apply(Update::Stopped {
+                error: Some("stop failed".into()),
+            });
+            assert_eq!(sent.borrow().len(), before_err_stop);
+            assert_eq!(app.composer.text(), "/branch temp err");
+            app.handle(plain(KeyCode::Esc));
+            assert_eq!(
+                app.composer.text(),
+                "keep on stop error",
+                "fullscreen={fullscreen}: cancelling temp /branch after failed stop restores origin draft"
+            );
+            app.composer.clear();
+
+            app.apply(Update::Snapshot(Box::new(running_with_queue(&[(
+                "q3",
+                "queued only",
+            )]))));
+            app.handle(key(KeyCode::Enter, Modifiers::CTRL));
+            type_text(&mut app, "/branch");
+            app.handle(plain(KeyCode::Tab));
+            type_text(&mut app, "after slash");
+            app.handle(plain(KeyCode::Tab));
+            type_text(&mut app, "Empty origin");
+            app.apply(Update::Withdrawn(dim_agent_types::UserInput {
+                content: vec![dim_agent_types::ContentBlock::Text {
+                    text: "queued only".into(),
+                }],
+            }));
+            let before_empty_stop = sent.borrow().len();
+            app.apply(Update::Stopped { error: None });
+            {
+                let after = sent.borrow();
+                let emitted = &after[before_empty_stop..];
+                assert_eq!(emitted.len(), 1);
+                assert!(matches!(
+                    &emitted[0],
+                    Command::Submit {
+                        text,
+                        mode: SubmitMode::Queue,
+                        ..
+                    } if text == "queued only"
+                ));
+            }
+            assert_eq!(app.composer.text(), "/branch after slash");
+            assert_eq!(app.line_title.text(), "Empty origin");
+        }
+    }
+
+    #[test]
+    fn send_now_stop_does_not_bypass_multiline_line_title_validation() {
+        let key = |code, mods| InputEvent::Key(crate::ui::terminal::KeyEvent::new(code, mods));
+        let plain = |code| key(code, Modifiers::NONE);
+        let type_text = |app: &mut App, text: &str| {
+            for c in text.chars() {
+                app.handle(plain(KeyCode::Char(c)));
+            }
+        };
+
+        let describe_commands = |commands: &[Command]| -> Vec<String> {
+            commands
+                .iter()
+                .map(|command| match command {
+                    Command::Submit { text, mode, .. } => format!("submit({mode:?}, {text:?})"),
+                    Command::OpenLine {
+                        parent,
+                        at,
+                        prompt,
+                        title,
+                        ..
+                    } => format!(
+                        "open_line(parent={parent:?}, at={at}, prompt={prompt:?}, title={title:?})"
+                    ),
+                    _ => "other".to_owned(),
+                })
+                .collect()
+        };
+
+        for fullscreen in [false, true] {
+            let (mut app, sent, _home) = isolated_line_app(fullscreen);
+            app.apply(Update::Snapshot(Box::new(line_title_snapshot(true, true))));
+
+            type_text(&mut app, "original");
+            app.handle(key(KeyCode::Enter, Modifiers::CTRL));
+            app.handle(key(KeyCode::Char('p'), Modifiers::CTRL));
+            type_text(&mut app, "branch");
+            app.handle(plain(KeyCode::Tab));
+            type_text(&mut app, "temporary");
+            app.handle(plain(KeyCode::Tab));
+            app.handle(InputEvent::Paste("Wrong\nTitle".into()));
+            assert_eq!(app.line_title.text(), "Wrong\nTitle");
+
+            let before_stop = sent.borrow().len();
+            app.apply(Update::Stopped { error: None });
+            {
+                let after = sent.borrow();
+                let emitted = &after[before_stop..];
+                assert_eq!(
+                    emitted.len(),
+                    1,
+                    "fullscreen={fullscreen}: stop must submit only the origin draft: {}",
+                    describe_commands(emitted).join(", ")
+                );
+                assert!(
+                    matches!(
+                        &emitted[0],
+                        Command::Submit {
+                            text,
+                            mode: SubmitMode::Queue,
+                            ..
+                        } if text == "original"
+                    ),
+                    "fullscreen={fullscreen}: stop must not bypass title validation or open /branch: {}",
+                    describe_commands(emitted).join(", ")
+                );
+            }
+            assert_eq!(app.composer.text(), "/branch temporary");
+            assert_eq!(app.line_title.text(), "Wrong\nTitle");
+
+            let before_invalid_enter = sent.borrow().len();
+            app.handle(plain(KeyCode::Enter));
+            assert_eq!(sent.borrow().len(), before_invalid_enter);
+            assert_eq!(
+                app.notice.as_ref().map(|(msg, _)| msg.as_str()),
+                Some(t("Line title must be a single line"))
+            );
+            assert_eq!(app.composer.text(), "/branch temporary");
+            assert_eq!(app.line_title.text(), "Wrong\nTitle");
+
+            app.handle(plain(KeyCode::Tab));
+            app.notice = None;
+            app.handle(plain(KeyCode::Enter));
+            assert_eq!(sent.borrow().len(), before_invalid_enter);
+            assert_eq!(
+                app.notice.as_ref().map(|(msg, _)| msg.as_str()),
+                Some(t("Line title must be a single line"))
+            );
+            assert_eq!(app.composer.text(), "/branch temporary");
+            assert_eq!(app.line_title.text(), "Wrong\nTitle");
+
+            app.line_title.clear();
+            app.line_title.toggle();
+            type_text(&mut app, "Fixed title");
+            app.handle(plain(KeyCode::Enter));
+            {
+                let after = sent.borrow();
+                let emitted = &after[before_invalid_enter..];
+                assert_eq!(emitted.len(), 1);
+                assert!(matches!(
+                    &emitted[0],
+                    Command::OpenLine {
+                        parent,
+                        at: 9,
+                        prompt,
+                        title,
+                        ..
+                    } if parent == "main"
+                        && prompt == "temporary"
+                        && title.as_deref() == Some("Fixed title")
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn send_now_snapshot_stays_bound_across_history_and_stashed_drafts() {
+        let key = |code, mods| InputEvent::Key(crate::ui::terminal::KeyEvent::new(code, mods));
+        let plain = |code| key(code, Modifiers::NONE);
+        let type_text = |app: &mut App, text: &str| {
+            for c in text.chars() {
+                app.handle(plain(KeyCode::Char(c)));
+            }
+        };
+        let open_temp_branch_with_invalid_title = |app: &mut App| {
+            app.handle(key(KeyCode::Char('p'), Modifiers::CTRL));
+            type_text(app, "branch");
+            app.handle(plain(KeyCode::Tab));
+            type_text(app, "temporary");
+            app.handle(plain(KeyCode::Tab));
+            app.handle(InputEvent::Paste("Wrong\nTitle".into()));
+            assert_eq!(app.composer.text(), "/branch temporary");
+            assert_eq!(app.line_title.text(), "Wrong\nTitle");
+            assert!(app.line_title_focused());
+        };
+        let setup = |fullscreen: bool| {
+            let (mut app, sent, home) = isolated_line_app(fullscreen);
+            app.apply(Update::Snapshot(Box::new(line_title_snapshot(true, true))));
+            app.composer.push_history("baseline");
+            app.composer.push_history("run");
+            (app, sent, home)
+        };
+        let assert_only_submit = |sent: &[Command], expected: &str, label: &str| {
+            assert_eq!(
+                sent.len(),
+                1,
+                "{label}: expected exactly one command, got {}",
+                describe(sent).join(", ")
+            );
+            assert!(
+                matches!(
+                    &sent[0],
+                    Command::Submit {
+                        text,
+                        mode: SubmitMode::Queue,
+                        ..
+                    } if text == expected
+                ),
+                "{label}: expected Submit({expected:?}), got {}",
+                describe(sent).join(", ")
+            );
+        };
+
+        for fullscreen in [false, true] {
+            {
+                let (mut app, sent, _home) = setup(fullscreen);
+                type_text(&mut app, "original");
+                app.handle(key(KeyCode::Enter, Modifiers::CTRL));
+                app.handle(plain(KeyCode::Home));
+                app.handle(plain(KeyCode::Up));
+                app.handle(plain(KeyCode::Up));
+                assert_eq!(app.composer.text(), "baseline");
+                open_temp_branch_with_invalid_title(&mut app);
+
+                let before = sent.borrow().len();
+                app.apply(Update::Stopped { error: None });
+                assert_only_submit(
+                    &sent.borrow()[before..],
+                    "original",
+                    &format!("late fullscreen={fullscreen}"),
+                );
+                assert_eq!(app.composer.text(), "/branch temporary");
+                assert_eq!(app.line_title.text(), "Wrong\nTitle");
+
+                app.handle(plain(KeyCode::Esc));
+                assert_eq!(app.composer.text(), "baseline");
+                app.handle(plain(KeyCode::Down));
+                assert_eq!(app.composer.text(), "run");
+                app.handle(plain(KeyCode::Down));
+                assert_eq!(app.composer.text(), "original");
+                app.handle(plain(KeyCode::Down));
+                assert!(
+                    app.composer.is_empty(),
+                    "late fullscreen={fullscreen}: exiting history must not resurrect sent draft"
+                );
+            }
+
+            {
+                let (mut app, sent, _home) = setup(fullscreen);
+                type_text(&mut app, "original");
+                app.handle(key(KeyCode::Enter, Modifiers::CTRL));
+                open_temp_branch_with_invalid_title(&mut app);
+                app.handle(plain(KeyCode::Esc));
+                assert_eq!(app.composer.text(), "original");
+                app.handle(plain(KeyCode::Home));
+                app.handle(plain(KeyCode::Up));
+                app.handle(plain(KeyCode::Up));
+                assert_eq!(app.composer.text(), "baseline");
+
+                let before = sent.borrow().len();
+                app.apply(Update::Stopped { error: None });
+                assert_only_submit(
+                    &sent.borrow()[before..],
+                    "original",
+                    &format!("history fullscreen={fullscreen}"),
+                );
+                assert_eq!(app.composer.text(), "baseline");
+                app.handle(plain(KeyCode::Down));
+                assert_eq!(app.composer.text(), "run");
+                app.handle(plain(KeyCode::Down));
+                assert_eq!(app.composer.text(), "original");
+                app.handle(plain(KeyCode::Down));
+                assert!(
+                    app.composer.is_empty(),
+                    "history fullscreen={fullscreen}: exiting history must not resurrect sent draft"
+                );
+            }
+
+            {
+                let (mut app, sent, _home) = setup(fullscreen);
+                type_text(&mut app, "private-draft");
+                app.handle(key(KeyCode::Char('p'), Modifiers::CTRL));
+                type_text(&mut app, "branch");
+                app.handle(plain(KeyCode::Tab));
+                type_text(&mut app, "original");
+                assert_eq!(app.composer.text(), "/branch original");
+                app.handle(plain(KeyCode::Home));
+                for _ in 0..8 {
+                    app.handle(plain(KeyCode::Delete));
+                }
+                assert_eq!(app.composer.text(), "original");
+                app.handle(key(KeyCode::Enter, Modifiers::CTRL));
+                app.handle(plain(KeyCode::End));
+                for _ in 0..8 {
+                    app.handle(plain(KeyCode::Backspace));
+                }
+                assert_eq!(app.composer.text(), "private-draft");
+
+                let before = sent.borrow().len();
+                app.apply(Update::Stopped { error: None });
+                assert_only_submit(
+                    &sent.borrow()[before..],
+                    "original",
+                    &format!("other fullscreen={fullscreen}"),
+                );
+                assert_eq!(app.composer.text(), "private-draft");
+            }
+
+            {
+                let (mut app, sent, _home) = setup(fullscreen);
+                type_text(&mut app, "original");
+                app.handle(key(KeyCode::Enter, Modifiers::CTRL));
+                open_temp_branch_with_invalid_title(&mut app);
+
+                let before = sent.borrow().len();
+                app.apply(Update::Stopped { error: None });
+                assert_only_submit(
+                    &sent.borrow()[before..],
+                    "original",
+                    &format!("invalid fullscreen={fullscreen}"),
+                );
+                assert_eq!(app.composer.text(), "/branch temporary");
+                assert_eq!(app.line_title.text(), "Wrong\nTitle");
+
+                let before_enter = sent.borrow().len();
+                app.handle(plain(KeyCode::Enter));
+                assert_eq!(sent.borrow().len(), before_enter);
+                assert_eq!(
+                    app.notice.as_ref().map(|(msg, _)| msg.as_str()),
+                    Some(t("Line title must be a single line"))
+                );
+                assert_eq!(app.composer.text(), "/branch temporary");
+                assert_eq!(app.line_title.text(), "Wrong\nTitle");
+            }
+
+            {
+                let (mut app, sent, _home) = setup(fullscreen);
+                type_text(&mut app, "original");
+                app.handle(key(KeyCode::Enter, Modifiers::CTRL));
+                open_temp_branch_with_invalid_title(&mut app);
+                app.handle(plain(KeyCode::Esc));
+                assert_eq!(app.composer.text(), "original");
+
+                let before = sent.borrow().len();
+                app.apply(Update::Stopped { error: None });
+                assert_only_submit(
+                    &sent.borrow()[before..],
+                    "original",
+                    &format!("back fullscreen={fullscreen}"),
+                );
+                assert!(app.composer.is_empty());
+            }
+
+            {
+                let (mut app, sent, _home) = setup(fullscreen);
+                type_text(&mut app, "original");
+                app.handle(key(KeyCode::Enter, Modifiers::CTRL));
+                open_temp_branch_with_invalid_title(&mut app);
+                app.handle(plain(KeyCode::Tab));
+                assert!(!app.line_title_focused());
+                app.handle(plain(KeyCode::Esc));
+                assert_eq!(app.composer.text(), "original");
+
+                let before = sent.borrow().len();
+                app.apply(Update::Stopped { error: None });
+                assert_only_submit(
+                    &sent.borrow()[before..],
+                    "original",
+                    &format!("body fullscreen={fullscreen}"),
+                );
+                assert!(app.composer.is_empty());
+            }
+
+            {
+                let (mut app, sent, home) = setup(fullscreen);
+                app.composer.set_accepts_images(true);
+                type_text(&mut app, "with img");
+                let path = home.0.path().join("snap.png");
+                wide_png(&path, 32);
+                let image =
+                    crate::ui::composer::read_planned(&app.composer.plan_files(&[path]).unwrap())
+                        .unwrap()
+                        .remove(0)
+                        .unwrap();
+                app.composer.attach_image(image).unwrap();
+                app.handle(key(KeyCode::Enter, Modifiers::CTRL));
+                open_temp_branch_with_invalid_title(&mut app);
+                app.handle(plain(KeyCode::Esc));
+                assert_eq!(app.composer.text(), "with img [Image]");
+                app.handle(plain(KeyCode::Home));
+                app.handle(plain(KeyCode::Up));
+                assert_eq!(app.composer.text(), "run");
+
+                let before = sent.borrow().len();
+                app.apply(Update::Stopped { error: None });
+                let after = sent.borrow();
+                let emitted = &after[before..];
+                assert!(
+                    matches!(
+                        emitted,
+                        [Command::SubmitDraft {
+                            parts,
+                            mode: SubmitMode::Queue,
+                            ..
+                        }] if matches!(
+                            parts.as_slice(),
+                            [
+                                DraftPart::Text(text),
+                                DraftPart::Block(dim_agent_types::ContentBlock::Image { .. })
+                            ] if text == "with img "
+                        )
+                    ),
+                    "image snapshot clone fullscreen={fullscreen}: {}",
+                    describe(emitted).join(", ")
+                );
+                assert_eq!(app.composer.text(), "run");
+            }
+        }
+    }
+
+    #[test]
+    fn send_now_detached_handles_cancel_reject_device_and_session_switch() {
+        let key = |code, mods| InputEvent::Key(crate::ui::terminal::KeyEvent::new(code, mods));
+        let plain = |code| key(code, Modifiers::NONE);
+        let type_text = |app: &mut App, text: &str| {
+            for c in text.chars() {
+                app.handle(plain(KeyCode::Char(c)));
+            }
+        };
+        let setup = |fullscreen: bool| {
+            let (mut app, sent, home) = isolated_line_app(fullscreen);
+            app.apply(Update::Snapshot(Box::new(line_title_snapshot(true, true))));
+            app.composer.push_history("baseline");
+            app.composer.push_history("run");
+            (app, sent, home)
+        };
+
+        for fullscreen in [false, true] {
+            {
+                let (mut app, sent, _home) = setup(fullscreen);
+                type_text(&mut app, "original");
+                app.handle(key(KeyCode::Enter, Modifiers::CTRL));
+                app.handle(plain(KeyCode::Home));
+                app.handle(plain(KeyCode::Up));
+                app.handle(plain(KeyCode::Up));
+                assert_eq!(app.composer.text(), "baseline");
+
+                app.handle(plain(KeyCode::Esc));
+                assert!(
+                    app.notice
+                        .as_ref()
+                        .is_some_and(|(msg, _)| msg.contains("Send now cancelled")),
+                    "cancel detached fullscreen={fullscreen}: {:?}",
+                    app.notice
+                );
+                app.apply(Update::Withdrawn(dim_agent_types::UserInput {
+                    content: vec![dim_agent_types::ContentBlock::Text {
+                        text: "recalled".into(),
+                    }],
+                }));
+                assert_eq!(
+                    app.composer.text(),
+                    "baseline",
+                    "cancel detached fullscreen={fullscreen}: withdrawn must not overwrite browsed draft"
+                );
+                let before = sent.borrow().len();
+                app.apply(Update::Stopped { error: None });
+                assert_eq!(sent.borrow().len(), before);
+                assert_eq!(app.composer.text(), "baseline");
+
+                app.handle(plain(KeyCode::Down));
+                app.handle(plain(KeyCode::Down));
+                assert_eq!(
+                    app.composer.text(),
+                    "recalled\noriginal",
+                    "cancel detached fullscreen={fullscreen}: clearing active draft restores cancelled snapshot"
+                );
+            }
+
+            {
+                let (mut app, sent, _home) = setup(fullscreen);
+                type_text(&mut app, "first");
+                app.handle(key(KeyCode::Enter, Modifiers::CTRL));
+                app.handle(plain(KeyCode::Esc));
+                for _ in 0..5 {
+                    app.handle(plain(KeyCode::Backspace));
+                }
+                type_text(&mut app, "revised");
+                app.handle(key(KeyCode::Enter, Modifiers::CTRL));
+                app.handle(plain(KeyCode::Home));
+                app.handle(plain(KeyCode::Up));
+                assert_eq!(app.composer.text(), "run");
+
+                let before = sent.borrow().len();
+                app.apply(Update::Stopped { error: None });
+                let after = sent.borrow();
+                assert!(
+                    matches!(
+                        &after[before..],
+                        [Command::Submit {
+                            text,
+                            mode: SubmitMode::Queue,
+                            ..
+                        }] if text == "revised"
+                    ),
+                    "rearm detached fullscreen={fullscreen}: {}",
+                    describe(&after[before..]).join(", ")
+                );
+                assert_eq!(app.composer.text(), "run");
+            }
+
+            {
+                let (mut app, sent, home) = setup(fullscreen);
+                app.composer.set_accepts_images(true);
+                type_text(&mut app, "img draft");
+                let path = home.0.path().join("reject.png");
+                wide_png(&path, 32);
+                let image =
+                    crate::ui::composer::read_planned(&app.composer.plan_files(&[path]).unwrap())
+                        .unwrap()
+                        .remove(0)
+                        .unwrap();
+                app.composer.attach_image(image).unwrap();
+                app.handle(key(KeyCode::Enter, Modifiers::CTRL));
+                app.handle(key(KeyCode::Char('p'), Modifiers::CTRL));
+                type_text(&mut app, "branch");
+                app.handle(plain(KeyCode::Tab));
+                type_text(&mut app, "temp");
+                assert_eq!(app.composer.text(), "/branch temp");
+
+                app.composer.set_accepts_images(false);
+                let before = sent.borrow().len();
+                app.apply(Update::Stopped { error: None });
+                assert_eq!(sent.borrow().len(), before);
+                assert!(
+                    app.notice
+                        .as_ref()
+                        .is_some_and(|(msg, _)| msg.contains("does not accept images")),
+                    "rejected detached fullscreen={fullscreen}: {:?}",
+                    app.notice
+                );
+                assert_eq!(app.composer.text(), "/branch temp");
+                app.handle(plain(KeyCode::Esc));
+                assert_eq!(
+                    app.composer.text(),
+                    "img draft [Image]",
+                    "rejected detached fullscreen={fullscreen}: cancelling temp /branch restores rejected snapshot"
+                );
+            }
+
+            {
+                let (mut app, sent, _home) = setup(fullscreen);
+                type_text(&mut app, "original");
+                app.handle(key(KeyCode::Enter, Modifiers::CTRL));
+                app.handle(plain(KeyCode::Home));
+                app.handle(plain(KeyCode::Up));
+                app.handle(plain(KeyCode::Up));
+                assert_eq!(app.composer.text(), "baseline");
+                app.preparing_draft = Some(PreparingDraft {
+                    original: vec![DraftPart::Text("upload".into())],
+                    session: Origin::Session("s1".into()),
+                    line: "main".into(),
+                    cancel: tokio_util::sync::CancellationToken::new(),
+                });
+
+                let before = sent.borrow().len();
+                app.apply(Update::Stopped { error: None });
+                assert_eq!(sent.borrow().len(), before);
+                assert!(
+                    app.notice.as_ref().is_some_and(|(msg, _)| {
+                        msg.contains("The previous attachment submission is pending")
+                    }),
+                    "pending upload detached fullscreen={fullscreen}: {:?}",
+                    app.notice
+                );
+                assert_eq!(app.composer.text(), "baseline");
+                app.handle(plain(KeyCode::Down));
+                app.handle(plain(KeyCode::Down));
+                assert_eq!(app.composer.text(), "original");
+            }
+
+            {
+                let (mut app, _sent, _home) = setup(fullscreen);
+                type_text(&mut app, "original");
+                app.handle(key(KeyCode::Enter, Modifiers::CTRL));
+                app.handle(plain(KeyCode::End));
+                for _ in 0..8 {
+                    app.handle(plain(KeyCode::Backspace));
+                }
+                assert!(app.composer.is_empty());
+                assert!(!app.switch_would_strand_drafts());
+                let saved = app
+                    .save_device_draft()
+                    .expect("detached send-now draft must be saved for device switch");
+                let (mut next, _next_sent, _next_home) = isolated_line_app(fullscreen);
+                next.restore_device_draft(saved);
+                assert_eq!(next.composer.text(), "original");
+            }
+
+            {
+                let (mut app, _sent, _home) = setup(fullscreen);
+                type_text(&mut app, "original");
+                app.handle(key(KeyCode::Enter, Modifiers::CTRL));
+                app.handle(plain(KeyCode::Home));
+                app.handle(plain(KeyCode::Up));
+                app.handle(plain(KeyCode::Up));
+                assert_eq!(app.composer.text(), "baseline");
+                app.handle(key(KeyCode::Char('p'), Modifiers::CTRL));
+                app.composer.clear();
+                app.run_command("timeline", "");
+                assert!(matches!(app.prompt, Some(Prompt::Timeline(_))));
+                assert!(app.composer.is_empty());
+                assert!(
+                    app.switch_would_strand_drafts(),
+                    "device switch fullscreen={fullscreen}: palette_stash + detached send_now must block"
+                );
+            }
+
+            {
+                let (mut app, _sent, _home) = setup(fullscreen);
+                type_text(&mut app, "original");
+                app.handle(key(KeyCode::Enter, Modifiers::CTRL));
+                app.handle(key(KeyCode::Char('p'), Modifiers::CTRL));
+                type_text(&mut app, "branch");
+                app.handle(plain(KeyCode::Tab));
+                type_text(&mut app, "temp");
+                assert!(
+                    app.switch_would_strand_drafts(),
+                    "device switch fullscreen={fullscreen}: active draft + detached send_now must block"
+                );
+            }
+
+            {
+                let (mut app, sent, _home) = setup(fullscreen);
+                type_text(&mut app, "original");
+                app.handle(key(KeyCode::Enter, Modifiers::CTRL));
+                app.handle(plain(KeyCode::Home));
+                app.handle(plain(KeyCode::Up));
+                app.handle(plain(KeyCode::Up));
+                app.switch_session("s2".into(), SwitchKind::Resumed);
+                type_text(&mut app, "new session");
+                app.apply(Update::Withdrawn(dim_agent_types::UserInput {
+                    content: vec![dim_agent_types::ContentBlock::Text {
+                        text: "old queued".into(),
+                    }],
+                }));
+                assert_eq!(app.composer.text(), "new session");
+                let before = sent.borrow().len();
+                app.apply(Update::Stopped { error: None });
+                assert_eq!(
+                    sent.borrow().len(),
+                    before,
+                    "session switch detached fullscreen={fullscreen}: stale stop must not submit"
+                );
+                assert_eq!(app.composer.text(), "new session");
+            }
+
+            {
+                let (mut app, sent, _home) = setup(fullscreen);
+                type_text(&mut app, "original");
+                app.handle(key(KeyCode::Enter, Modifiers::CTRL));
+                app.handle(key(KeyCode::Char('p'), Modifiers::CTRL));
+                type_text(&mut app, "branch");
+                app.handle(plain(KeyCode::Tab));
+                type_text(&mut app, "temp");
+                app.switch_session("s2".into(), SwitchKind::Resumed);
+                type_text(&mut app, "new session");
+                let before = sent.borrow().len();
+                app.apply(Update::Stopped {
+                    error: Some("stop failed".into()),
+                });
+                assert_eq!(sent.borrow().len(), before);
+                assert_eq!(app.composer.text(), "new session");
+                assert!(
+                    app.notices.iter().any(|notice| {
+                        notice.contains("Send now failed: stop failed")
+                            && !notice.contains("the draft was kept")
+                    }),
+                    "session switch stop failure fullscreen={fullscreen}: {:?}",
+                    app.notices
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn send_now_late_cancel_keeps_snapshot_when_composer_and_palette_stash_are_full() {
+        let key = |code, mods| InputEvent::Key(crate::ui::terminal::KeyEvent::new(code, mods));
+        let plain = |code| key(code, Modifiers::NONE);
+        let type_text = |app: &mut App, text: &str| {
+            for c in text.chars() {
+                app.handle(plain(KeyCode::Char(c)));
+            }
+        };
+
+        for fullscreen in [false, true] {
+            let (mut app, sent, _home) = isolated_line_app(fullscreen);
+            app.apply(Update::Snapshot(Box::new(line_title_snapshot(true, true))));
+            app.composer.push_history("baseline");
+            app.composer.push_history("run");
+
+            type_text(&mut app, "original");
+            app.handle(key(KeyCode::Enter, Modifiers::CTRL));
+            app.handle(plain(KeyCode::Esc));
+            assert!(
+                app.notice
+                    .as_ref()
+                    .is_some_and(|(msg, _)| msg.contains("Send now cancelled")),
+                "late cancel fullscreen={fullscreen}: {:?}",
+                app.notice
+            );
+            app.handle(plain(KeyCode::Home));
+            app.handle(plain(KeyCode::Up));
+            app.handle(plain(KeyCode::Up));
+            assert_eq!(app.composer.text(), "baseline");
+            app.handle(key(KeyCode::Char('p'), Modifiers::CTRL));
+            type_text(&mut app, "branch");
+            app.handle(plain(KeyCode::Tab));
+            type_text(&mut app, "temporary");
+            app.handle(plain(KeyCode::Tab));
+            app.handle(InputEvent::Paste("Wrong\nTitle".into()));
+            assert_eq!(app.composer.text(), "/branch temporary");
+            assert_eq!(app.line_title.text(), "Wrong\nTitle");
+
+            app.apply(Update::Withdrawn(dim_agent_types::UserInput {
+                content: vec![dim_agent_types::ContentBlock::Text {
+                    text: "recalled".into(),
+                }],
+            }));
+            let before = sent.borrow().len();
+            app.apply(Update::Stopped { error: None });
+            assert_eq!(sent.borrow().len(), before);
+            assert_eq!(app.composer.text(), "/branch temporary");
+            assert_eq!(app.line_title.text(), "Wrong\nTitle");
+
+            app.handle(plain(KeyCode::Esc));
+            assert_eq!(app.composer.text(), "baseline");
+            assert!(app.line_title.is_empty());
+            app.handle(plain(KeyCode::Down));
+            assert_eq!(app.composer.text(), "run");
+            app.handle(plain(KeyCode::Down));
+            assert_eq!(
+                app.composer.text(),
+                "recalled\noriginal",
+                "late cancel fullscreen={fullscreen}: unsent snapshot must restore after history"
+            );
+        }
+    }
+
+    #[test]
+    fn send_now_other_cancel_keeps_snapshot_alongside_palette_stash() {
+        let key = |code, mods| InputEvent::Key(crate::ui::terminal::KeyEvent::new(code, mods));
+        let plain = |code| key(code, Modifiers::NONE);
+        let type_text = |app: &mut App, text: &str| {
+            for c in text.chars() {
+                app.handle(plain(KeyCode::Char(c)));
+            }
+        };
+
+        for fullscreen in [false, true] {
+            let (mut app, sent, _home) = isolated_line_app(fullscreen);
+            app.apply(Update::Snapshot(Box::new(line_title_snapshot(true, true))));
+            app.composer.push_history("baseline");
+            app.composer.push_history("run");
+
+            type_text(&mut app, "private-draft");
+            app.handle(key(KeyCode::Char('p'), Modifiers::CTRL));
+            type_text(&mut app, "branch");
+            app.handle(plain(KeyCode::Tab));
+            type_text(&mut app, "original");
+            assert_eq!(app.composer.text(), "/branch original");
+            app.handle(plain(KeyCode::Home));
+            for _ in 0..8 {
+                app.handle(plain(KeyCode::Delete));
+            }
+            assert_eq!(app.composer.text(), "original");
+
+            app.handle(key(KeyCode::Enter, Modifiers::CTRL));
+            app.handle(plain(KeyCode::Home));
+            app.handle(plain(KeyCode::Up));
+            app.handle(plain(KeyCode::Up));
+            assert_eq!(app.composer.text(), "baseline");
+            app.handle(plain(KeyCode::Esc));
+            assert!(
+                app.notice
+                    .as_ref()
+                    .is_some_and(|(msg, _)| msg.contains("Send now cancelled")),
+                "other cancel fullscreen={fullscreen}: {:?}",
+                app.notice
+            );
+
+            let before = sent.borrow().len();
+            app.apply(Update::Stopped { error: None });
+            assert_eq!(sent.borrow().len(), before);
+            assert_eq!(app.composer.text(), "baseline");
+
+            app.handle(plain(KeyCode::Down));
+            assert_eq!(app.composer.text(), "run");
+            app.handle(plain(KeyCode::Down));
+            assert_eq!(app.composer.text(), "private-draft");
+            app.handle(plain(KeyCode::End));
+            app.handle(key(KeyCode::Char('u'), Modifiers::CTRL));
+            assert_eq!(
+                app.composer.text(),
+                "original",
+                "other cancel fullscreen={fullscreen}: clearing stashed draft must restore snapshot"
+            );
+        }
+    }
+
+    #[test]
+    fn send_now_stop_failure_keeps_snapshot_when_composer_and_palette_stash_are_full() {
+        let key = |code, mods| InputEvent::Key(crate::ui::terminal::KeyEvent::new(code, mods));
+        let plain = |code| key(code, Modifiers::NONE);
+        let type_text = |app: &mut App, text: &str| {
+            for c in text.chars() {
+                app.handle(plain(KeyCode::Char(c)));
+            }
+        };
+
+        for fullscreen in [false, true] {
+            let (mut app, sent, _home) = isolated_line_app(fullscreen);
+            app.apply(Update::Snapshot(Box::new(line_title_snapshot(true, true))));
+            app.composer.push_history("baseline");
+            app.composer.push_history("run");
+
+            type_text(&mut app, "original");
+            app.handle(key(KeyCode::Enter, Modifiers::CTRL));
+            app.handle(plain(KeyCode::Home));
+            app.handle(plain(KeyCode::Up));
+            app.handle(plain(KeyCode::Up));
+            assert_eq!(app.composer.text(), "baseline");
+            app.handle(key(KeyCode::Char('p'), Modifiers::CTRL));
+            type_text(&mut app, "branch");
+            app.handle(plain(KeyCode::Tab));
+            type_text(&mut app, "temporary");
+            app.handle(plain(KeyCode::Tab));
+            app.handle(InputEvent::Paste("Wrong\nTitle".into()));
+
+            app.apply(Update::Withdrawn(dim_agent_types::UserInput {
+                content: vec![dim_agent_types::ContentBlock::Text {
+                    text: "recalled".into(),
+                }],
+            }));
+            let before = sent.borrow().len();
+            app.apply(Update::Stopped {
+                error: Some("session_closed".into()),
+            });
+            assert_eq!(sent.borrow().len(), before);
+            assert!(
+                app.notices.iter().any(|notice| {
+                    notice.contains("Send now failed: session_closed; the draft was kept")
+                }),
+                "late fail fullscreen={fullscreen}: {:?}",
+                app.notices
+            );
+            assert_eq!(app.composer.text(), "/branch temporary");
+            assert_eq!(app.line_title.text(), "Wrong\nTitle");
+
+            app.handle(plain(KeyCode::Esc));
+            assert_eq!(app.composer.text(), "baseline");
+            app.handle(plain(KeyCode::Down));
+            assert_eq!(app.composer.text(), "run");
+            app.handle(plain(KeyCode::Down));
+            assert_eq!(
+                app.composer.text(),
+                "recalled\noriginal",
+                "late fail fullscreen={fullscreen}: failed stop must preserve combined draft"
+            );
+        }
+    }
+
+    #[test]
+    fn send_now_rejected_keeps_snapshot_when_composer_and_palette_stash_are_full() {
+        let key = |code, mods| InputEvent::Key(crate::ui::terminal::KeyEvent::new(code, mods));
+        let plain = |code| key(code, Modifiers::NONE);
+        let type_text = |app: &mut App, text: &str| {
+            for c in text.chars() {
+                app.handle(plain(KeyCode::Char(c)));
+            }
+        };
+
+        for fullscreen in [false, true] {
+            let (mut app, sent, home) = isolated_line_app(fullscreen);
+            app.apply(Update::Snapshot(Box::new(line_title_snapshot(true, true))));
+            app.composer.push_history("baseline");
+            app.composer.push_history("run");
+            app.composer.set_accepts_images(true);
+            type_text(&mut app, "img draft");
+            let path = home.0.path().join("reject-full.png");
+            wide_png(&path, 32);
+            let image =
+                crate::ui::composer::read_planned(&app.composer.plan_files(&[path]).unwrap())
+                    .unwrap()
+                    .remove(0)
+                    .unwrap();
+            app.composer.attach_image(image).unwrap();
+
+            app.handle(key(KeyCode::Enter, Modifiers::CTRL));
+            app.handle(plain(KeyCode::Home));
+            app.handle(plain(KeyCode::Up));
+            app.handle(plain(KeyCode::Up));
+            assert_eq!(app.composer.text(), "baseline");
+            app.handle(key(KeyCode::Char('p'), Modifiers::CTRL));
+            type_text(&mut app, "branch");
+            app.handle(plain(KeyCode::Tab));
+            type_text(&mut app, "temporary");
+            app.handle(plain(KeyCode::Tab));
+            app.handle(InputEvent::Paste("Wrong\nTitle".into()));
+
+            app.composer.set_accepts_images(false);
+            let before = sent.borrow().len();
+            app.apply(Update::Stopped { error: None });
+            assert_eq!(sent.borrow().len(), before);
+            assert!(
+                app.notice
+                    .as_ref()
+                    .is_some_and(|(msg, _)| msg.contains("does not accept images")),
+                "rejected full fullscreen={fullscreen}: {:?}",
+                app.notice
+            );
+            assert_eq!(app.composer.text(), "/branch temporary");
+            assert_eq!(app.line_title.text(), "Wrong\nTitle");
+
+            app.handle(plain(KeyCode::Esc));
+            assert_eq!(app.composer.text(), "baseline");
+            app.handle(plain(KeyCode::Down));
+            assert_eq!(app.composer.text(), "run");
+            app.handle(plain(KeyCode::Down));
+            assert_eq!(
+                app.composer.text(),
+                "img draft [Image]",
+                "rejected full fullscreen={fullscreen}: rejected snapshot must restore"
+            );
+        }
+    }
+
+    #[test]
+    fn send_now_pending_attachment_keeps_snapshot_when_composer_and_palette_stash_are_full() {
+        let key = |code, mods| InputEvent::Key(crate::ui::terminal::KeyEvent::new(code, mods));
+        let plain = |code| key(code, Modifiers::NONE);
+        let type_text = |app: &mut App, text: &str| {
+            for c in text.chars() {
+                app.handle(plain(KeyCode::Char(c)));
+            }
+        };
+
+        for fullscreen in [false, true] {
+            let (mut app, sent, _home) = isolated_line_app(fullscreen);
+            app.apply(Update::Snapshot(Box::new(line_title_snapshot(true, true))));
+            app.composer.push_history("baseline");
+            app.composer.push_history("run");
+
+            type_text(&mut app, "original");
+            app.handle(key(KeyCode::Enter, Modifiers::CTRL));
+            app.handle(plain(KeyCode::Home));
+            app.handle(plain(KeyCode::Up));
+            app.handle(plain(KeyCode::Up));
+            assert_eq!(app.composer.text(), "baseline");
+            app.handle(key(KeyCode::Char('p'), Modifiers::CTRL));
+            type_text(&mut app, "branch");
+            app.handle(plain(KeyCode::Tab));
+            type_text(&mut app, "temporary");
+            app.handle(plain(KeyCode::Tab));
+            app.handle(InputEvent::Paste("Wrong\nTitle".into()));
+
+            app.preparing_draft = Some(PreparingDraft {
+                original: vec![DraftPart::Text("upload".into())],
+                session: Origin::Session("s1".into()),
+                line: "main".into(),
+                cancel: tokio_util::sync::CancellationToken::new(),
+            });
+            let before = sent.borrow().len();
+            app.apply(Update::Stopped { error: None });
+            assert_eq!(sent.borrow().len(), before);
+            assert!(
+                app.notice.as_ref().is_some_and(|(msg, _)| {
+                    msg.contains("The previous attachment submission is pending")
+                }),
+                "pending upload full fullscreen={fullscreen}: {:?}",
+                app.notice
+            );
+            assert_eq!(app.composer.text(), "/branch temporary");
+            assert_eq!(app.line_title.text(), "Wrong\nTitle");
+
+            app.handle(plain(KeyCode::Esc));
+            assert_eq!(app.composer.text(), "baseline");
+            app.handle(plain(KeyCode::Down));
+            assert_eq!(app.composer.text(), "run");
+            app.handle(plain(KeyCode::Down));
+            assert_eq!(
+                app.composer.text(),
+                "original",
+                "pending upload full fullscreen={fullscreen}: retained snapshot must restore"
+            );
+        }
+    }
+
+    #[test]
+    fn unsent_send_now_queue_preserves_device_switch_and_clears_on_session_switch() {
+        let key = |code, mods| InputEvent::Key(crate::ui::terminal::KeyEvent::new(code, mods));
+        let plain = |code| key(code, Modifiers::NONE);
+        let type_text = |app: &mut App, text: &str| {
+            for c in text.chars() {
+                app.handle(plain(KeyCode::Char(c)));
+            }
+        };
+        let setup = |fullscreen: bool| {
+            let (mut app, sent, home) = isolated_line_app(fullscreen);
+            app.apply(Update::Snapshot(Box::new(line_title_snapshot(true, true))));
+            app.composer.push_history("baseline");
+            app.composer.push_history("run");
+            (app, sent, home)
+        };
+
+        for fullscreen in [false, true] {
+            {
+                let (mut app, _sent, _home) = setup(fullscreen);
+                type_text(&mut app, "original");
+                app.handle(key(KeyCode::Enter, Modifiers::CTRL));
+                app.handle(plain(KeyCode::Esc));
+                app.handle(plain(KeyCode::End));
+                app.handle(key(KeyCode::Char('u'), Modifiers::CTRL));
+                assert!(app.composer.is_empty());
+                app.run_command("timeline", "");
+                assert!(matches!(app.prompt, Some(Prompt::Timeline(_))));
+                app.apply(Update::Stopped { error: None });
+                assert!(
+                    app.composer.is_empty(),
+                    "queued behind prompt fullscreen={fullscreen}: prompt keeps composer empty"
+                );
+                assert!(!app.switch_would_strand_drafts());
+                let saved = app
+                    .save_device_draft()
+                    .expect("single queued unsent snapshot must migrate across device switch");
+                let (mut next, _next_sent, _next_home) = isolated_line_app(fullscreen);
+                next.restore_device_draft(saved);
+                assert_eq!(next.composer.text(), "original");
+            }
+
+            {
+                let (mut app, _sent, _home) = setup(fullscreen);
+                type_text(&mut app, "original");
+                app.handle(key(KeyCode::Enter, Modifiers::CTRL));
+                app.handle(plain(KeyCode::Esc));
+                app.handle(plain(KeyCode::Home));
+                app.handle(plain(KeyCode::Up));
+                app.handle(plain(KeyCode::Up));
+                app.handle(key(KeyCode::Char('p'), Modifiers::CTRL));
+                type_text(&mut app, "branch");
+                app.handle(plain(KeyCode::Tab));
+                type_text(&mut app, "temporary");
+                app.apply(Update::Stopped { error: None });
+                app.handle(plain(KeyCode::Esc));
+                assert_eq!(app.composer.text(), "baseline");
+                assert!(
+                    app.switch_would_strand_drafts(),
+                    "active plus queued fullscreen={fullscreen}: device switch must block"
+                );
+            }
+
+            {
+                let (mut app, _sent, _home) = setup(fullscreen);
+                type_text(&mut app, "first-unsent");
+                app.handle(key(KeyCode::Enter, Modifiers::CTRL));
+                app.handle(plain(KeyCode::Esc));
+                app.handle(plain(KeyCode::Home));
+                app.handle(plain(KeyCode::Up));
+                assert_eq!(app.composer.text(), "run");
+                app.apply(Update::Stopped { error: None });
+
+                app.handle(key(KeyCode::Enter, Modifiers::CTRL));
+                app.handle(plain(KeyCode::Esc));
+                app.handle(plain(KeyCode::Home));
+                app.handle(plain(KeyCode::Up));
+                assert_eq!(app.composer.text(), "baseline");
+                app.apply(Update::Stopped { error: None });
+
+                app.run_command("timeline", "");
+                app.composer.clear();
+                assert!(app.composer.is_empty());
+                assert!(
+                    app.switch_would_strand_drafts(),
+                    "two queued drafts fullscreen={fullscreen}: device switch must block"
+                );
+                app.handle(plain(KeyCode::Esc));
+                assert_eq!(
+                    app.composer.text(),
+                    "first-unsent",
+                    "two queued drafts fullscreen={fullscreen}: FIFO first restore"
+                );
+                app.handle(plain(KeyCode::End));
+                app.handle(key(KeyCode::Char('u'), Modifiers::CTRL));
+                assert_eq!(
+                    app.composer.text(),
+                    "run",
+                    "two queued drafts fullscreen={fullscreen}: FIFO second restore"
+                );
+                app.handle(plain(KeyCode::Down));
+                assert!(app.composer.is_empty());
+            }
+
+            {
+                let (mut app, _sent, _home) = setup(fullscreen);
+                type_text(&mut app, "original");
+                app.handle(key(KeyCode::Enter, Modifiers::CTRL));
+                app.handle(plain(KeyCode::Esc));
+                app.handle(plain(KeyCode::Home));
+                app.handle(plain(KeyCode::Up));
+                app.handle(plain(KeyCode::Up));
+                app.handle(key(KeyCode::Char('p'), Modifiers::CTRL));
+                type_text(&mut app, "branch");
+                app.handle(plain(KeyCode::Tab));
+                type_text(&mut app, "temporary");
+                app.apply(Update::Stopped { error: None });
+                app.handle(plain(KeyCode::Esc));
+                assert_eq!(app.composer.text(), "baseline");
+
+                app.switch_session("s2".into(), SwitchKind::Resumed);
+                assert!(app.composer.is_empty());
+                assert!(!app.switch_would_strand_drafts());
+                type_text(&mut app, "new session");
+                app.handle(plain(KeyCode::End));
+                app.handle(key(KeyCode::Char('u'), Modifiers::CTRL));
+                assert!(
+                    app.composer.is_empty(),
+                    "session switch fullscreen={fullscreen}: old unsent snapshot must not leak"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn leave_send_now_composer_clears_history_saved_draft_on_quote() {
+        let key = |code, mods| InputEvent::Key(crate::ui::terminal::KeyEvent::new(code, mods));
+        let plain = |code| key(code, Modifiers::NONE);
+        let type_text = |app: &mut App, text: &str| {
+            for c in text.chars() {
+                app.handle(plain(KeyCode::Char(c)));
+            }
+        };
+
+        for fullscreen in [false, true] {
+            let (mut app, sent, _home) = isolated_line_app(fullscreen);
+            app.apply(Update::Snapshot(Box::new(line_title_snapshot(true, true))));
+            app.composer.push_history("baseline");
+            app.composer.push_history("run");
+
+            type_text(&mut app, "unsaved");
+            app.handle(plain(KeyCode::Home));
+            app.handle(plain(KeyCode::Up));
+            assert_eq!(app.composer.text(), "run");
+            app.handle(key(KeyCode::Enter, Modifiers::CTRL));
+
+            app.quote_into_composer("quoted");
+            assert!(app.composer.text().contains("> quoted"));
+            app.handle(plain(KeyCode::End));
+            app.handle(plain(KeyCode::Down));
+            assert!(
+                app.composer.is_empty(),
+                "quote detach fullscreen={fullscreen}: exiting history must not restore stale saved_draft"
+            );
+
+            let before = sent.borrow().len();
+            app.apply(Update::Stopped { error: None });
+            let after = sent.borrow();
+            assert!(
+                matches!(
+                    &after[before..],
+                    [Command::Submit {
+                        text,
+                        mode: SubmitMode::Queue,
+                        ..
+                    }] if text == "run"
+                ),
+                "quote detach fullscreen={fullscreen}: {}",
+                describe(&after[before..]).join(", ")
+            );
+            assert!(app.composer.is_empty());
+        }
     }
 }

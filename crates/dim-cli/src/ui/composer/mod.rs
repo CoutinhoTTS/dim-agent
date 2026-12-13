@@ -88,6 +88,51 @@ pub(super) struct SavedDraft {
     saved_shell: Option<Shell>,
 }
 
+#[derive(PartialEq, Eq)]
+pub(super) struct DraftState {
+    text: String,
+    elements: Vec<(std::ops::Range<usize>, ElementKind)>,
+    shell: Option<Shell>,
+    skill_draft: bool,
+    history_index: Option<usize>,
+}
+
+fn clone_area_and_tokens(area: &TextArea, tokens: &[Token]) -> (TextArea, Vec<Token>) {
+    let mut cloned = TextArea::new();
+    cloned.set_text(area.text());
+    let mut cloned_tokens = Vec::with_capacity(tokens.len());
+    for element in area.elements() {
+        let Some(id) =
+            cloned.restore_element(element.range.clone(), element.kind, element.display.clone())
+        else {
+            continue;
+        };
+        if let Some(token) = tokens.iter().find(|token| token.id == element.id) {
+            let mut token = token.clone();
+            token.id = id;
+            cloned_tokens.push(token);
+        }
+    }
+    cloned.set_cursor(area.cursor());
+    (cloned, cloned_tokens)
+}
+
+impl Clone for SavedDraft {
+    fn clone(&self) -> Self {
+        let (area, tokens) = clone_area_and_tokens(&self.area, &self.tokens);
+        Self {
+            area,
+            state: self.state,
+            tokens,
+            shell: self.shell,
+            skill_draft: self.skill_draft,
+            recalled: self.recalled.clone(),
+            saved_draft: self.saved_draft.clone(),
+            saved_shell: self.saved_shell,
+        }
+    }
+}
+
 pub struct Composer {
     area: TextArea,
     state: TextAreaState,
@@ -170,6 +215,47 @@ impl Composer {
         !self.is_empty() || self.shell.is_some() || self.skill_draft || self.history_index.is_some()
     }
 
+    pub(super) fn clone_draft(&self) -> Option<SavedDraft> {
+        if !self.has_draft() {
+            return None;
+        }
+        let (area, tokens) = clone_area_and_tokens(&self.area, &self.tokens);
+        Some(SavedDraft {
+            recalled: self.history_index.map(|i| {
+                self.history.get(i).cloned().unwrap_or_else(|| {
+                    format!("{}{}", self.shell.map_or("", Shell::prefix), self.text())
+                })
+            }),
+            area,
+            saved_draft: self.saved_draft.clone(),
+            saved_shell: self.saved_shell,
+            state: self.state,
+            tokens,
+            shell: self.shell,
+            skill_draft: self.skill_draft,
+        })
+    }
+
+    pub(super) fn draft_state(&self) -> DraftState {
+        DraftState {
+            text: self.area.text().to_owned(),
+            elements: self
+                .area
+                .elements()
+                .iter()
+                .map(|element| (element.range.clone(), element.kind))
+                .collect(),
+            shell: self.shell,
+            skill_draft: self.skill_draft,
+            history_index: self.history_index,
+        }
+    }
+
+    pub(super) fn clear_saved_draft(&mut self) {
+        self.saved_draft.clear();
+        self.saved_shell = None;
+    }
+
     pub(super) fn take_draft(&mut self) -> Option<SavedDraft> {
         if !self.has_draft() {
             return None;
@@ -207,6 +293,45 @@ impl Composer {
         self.shell = draft.shell;
         self.skill_draft = draft.skill_draft;
         self.renumber();
+    }
+
+    pub(super) fn with_saved_draft<R>(
+        &mut self,
+        draft: &mut Option<Box<SavedDraft>>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let area = std::mem::replace(&mut self.area, TextArea::new());
+        let state = std::mem::take(&mut self.state);
+        let tokens = std::mem::take(&mut self.tokens);
+        let shell = self.shell.take();
+        let skill_draft = std::mem::take(&mut self.skill_draft);
+        let history_index = self.history_index.take();
+        let saved_draft = std::mem::take(&mut self.saved_draft);
+        let saved_shell = self.saved_shell.take();
+        let palette = std::mem::take(&mut self.palette);
+        let skill_query_start = self.skill_query_start.take();
+        let palette_return = self.palette_return.take();
+        let picker = std::mem::take(&mut self.picker);
+
+        if let Some(target) = draft.take() {
+            self.put_draft(*target);
+        }
+        let result = f(self);
+        *draft = self.take_draft().map(Box::new);
+
+        self.area = area;
+        self.state = state;
+        self.tokens = tokens;
+        self.shell = shell;
+        self.skill_draft = skill_draft;
+        self.history_index = history_index;
+        self.saved_draft = saved_draft;
+        self.saved_shell = saved_shell;
+        self.palette = palette;
+        self.skill_query_start = skill_query_start;
+        self.palette_return = palette_return;
+        self.picker = picker;
+        result
     }
 
     pub fn set_draft(&mut self, text: &str) {
@@ -503,6 +628,10 @@ impl Composer {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> Outcome {
+        self.handle_key_with_triggers(key, true)
+    }
+
+    pub(super) fn handle_key_with_triggers(&mut self, key: KeyEvent, triggers: bool) -> Outcome {
         let plain = key.mods.0 & !Modifiers::SHIFT.0 == 0;
         let ctrl_only = key.mods.contains(Modifiers::CTRL) && key.mods.0 == Modifiers::CTRL.0;
 
@@ -527,7 +656,7 @@ impl Composer {
                 return Outcome::Handled;
             }
         }
-        if self.area.text().is_empty() {
+        if triggers && self.area.text().is_empty() {
             match key.code {
                 KeyCode::Char('/') if plain && self.shell.is_none() => {
                     self.area
@@ -564,7 +693,7 @@ impl Composer {
             KeyCode::Up | KeyCode::Down
                 if plain
                     && !key.mods.contains(Modifiers::SHIFT)
-                    && self.browse_history(key.code == KeyCode::Up) =>
+                    && self.browse_history(key.code == KeyCode::Up, triggers) =>
             {
                 return Outcome::Handled;
             }
@@ -890,7 +1019,11 @@ impl Composer {
         if self.mention_open()
             && key.mods.0 == 0
             && let Some(trigger) = self.mention()
-            && !self.mention_candidates(&trigger.query).is_empty()
+            && (!self.mention_candidates(&trigger.query).is_empty()
+                || self
+                    .remote
+                    .as_ref()
+                    .is_some_and(mentions::Remote::searching))
         {
             return false;
         }
@@ -1175,7 +1308,7 @@ impl Composer {
         }
     }
 
-    fn browse_history(&mut self, up: bool) -> bool {
+    fn browse_history(&mut self, up: bool, triggers: bool) -> bool {
         if self.history.is_empty() && (up || self.history_index.is_none()) {
             return false;
         }
@@ -1194,7 +1327,7 @@ impl Composer {
             } else if let Some(index) = self.history_index.filter(|i| *i > 0) {
                 self.history_index = Some(index - 1);
             }
-            self.load_history(0);
+            self.load_history(0, triggers);
             return true;
         }
         if !browsing || !(cursor == len || (cursor == 0 && single_line)) {
@@ -1203,7 +1336,7 @@ impl Composer {
         match self.history_index {
             Some(index) if index + 1 < self.history.len() => {
                 self.history_index = Some(index + 1);
-                self.load_history(0);
+                self.load_history(0, triggers);
             }
             _ => {
                 self.history_index = None;
@@ -1217,13 +1350,17 @@ impl Composer {
         true
     }
 
-    fn load_history(&mut self, cursor: usize) {
+    fn load_history(&mut self, cursor: usize, triggers: bool) {
         if let Some(entry) = self
             .history_index
             .and_then(|i| self.history.get(i))
             .cloned()
         {
-            let (shell, entry) = Shell::split(&entry);
+            let (shell, entry) = if triggers {
+                Shell::split(&entry)
+            } else {
+                (None, entry.as_str())
+            };
             self.shell = shell;
             self.skill_query_start = None;
             self.area.set_text(entry);

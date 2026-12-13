@@ -8,6 +8,8 @@ pub const DIM_OAUTH_ID: &str = "dimcode-api-oauth";
 
 pub const ACCOUNT_NAMESPACE: &str = "account";
 
+pub const BRANCH_CREATE_TITLE_FEATURE: &str = "session.branch_create.title";
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum DraftPart {
     File {
@@ -261,6 +263,7 @@ pub enum Command {
         parent: String,
         at: u64,
         prompt: String,
+        title: Option<String>,
     },
     Fork {
         session_id: String,
