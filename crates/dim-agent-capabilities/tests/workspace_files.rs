@@ -3961,6 +3961,38 @@ async fn read_names_the_maximum_limit() {
 }
 
 #[tokio::test]
+async fn read_clamps_a_limit_above_the_maximum() {
+    let workspace = Workspace::new();
+    let reads = branch();
+    let body: String = (1..=10_002).map(|i| format!("line {i}\n")).collect();
+    workspace.put("over.txt", body.as_bytes());
+    let result = workspace
+        .call(
+            &reads,
+            "read",
+            json!({ "path": "over.txt", "limit": 12_345 }),
+        )
+        .await;
+    assert!(
+        !ok(&result).contains("read limit must not exceed"),
+        "{}",
+        ok(&result)
+    );
+    assert_eq!(structured(&result)["offloaded"], true);
+    let full = fs::read_to_string(structured(&result)["outputPath"].as_str().unwrap()).unwrap();
+    assert!(
+        full.starts_with("Requested limit 12345 is above the 10000-line maximum; using 10000.\n\n"),
+        "{}",
+        &full[..200.min(full.len())]
+    );
+    assert!(
+        full.ends_with(
+            "\n\nThe maximum limit of 10000 lines was reached. Showing lines 1-10000 of 10002. Continue with read({ path: \"over.txt\", offset: 10001 })."
+        )
+    );
+}
+
+#[tokio::test]
 async fn exec_declares_the_title_as_a_few_capitalized_words() {
     let platform = dim_agent_capabilities::host_platform::testing::platform_with(
         dim_agent_capabilities::host_platform::HostFacts::default(),
