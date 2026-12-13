@@ -1031,12 +1031,10 @@ async fn connect_negotiating(
 }
 
 fn is_transient_closing_error(error: &crate::Error) -> bool {
-    matches!(
-        app_error(error),
-        Some("daemon_draining" | "service_reloading")
-    ) || error
-        .downcast_ref::<RpcError>()
-        .is_some_and(|rpc| rpc.code == -32603 && rpc.message == "Server is shutting down")
+    app_error(error) == Some("daemon_draining")
+        || error
+            .downcast_ref::<RpcError>()
+            .is_some_and(|rpc| rpc.code == -32603 && rpc.message == "Server is shutting down")
         || error.downcast_ref::<io::Error>().is_some()
 }
 
@@ -1066,10 +1064,13 @@ async fn connect_negotiating_with_features(
                 let greeting = wait.reply(&mut client, id).await;
                 match greeting.and_then(|reply| client.complete_hello(reply)) {
                     Err(error) if hello_invalid_params(&error) => {
-                        let id = client.greet_without_features().await?;
-                        wait.reply(&mut client, id)
-                            .await
-                            .and_then(|reply| client.complete_hello(reply))
+                        match client.greet_without_features().await {
+                            Ok(id) => wait
+                                .reply(&mut client, id)
+                                .await
+                                .and_then(|reply| client.complete_hello(reply)),
+                            Err(error) => Err(error),
+                        }
                     }
                     other => other,
                 }
@@ -1087,7 +1088,7 @@ async fn connect_negotiating_with_features(
             }
             Err(error) if wait_on_closing && is_transient_closing_error(&error) => {
                 if !closing_extended && test_timeout("DIM_TEST_DAEMON_START_TIMEOUT_MS").is_none() {
-                    wait.rebind(DAEMON_SHUTDOWN_TIMEOUT.saturating_add(DAEMON_START_TIMEOUT));
+                    wait.rebind(daemon_shutdown_timeout().saturating_add(DAEMON_START_TIMEOUT));
                     closing_extended = true;
                 }
                 if wait.expired() {
@@ -1882,5 +1883,229 @@ mod hello_fallback_tests {
         assert!(client.offers("session.approval.tool"));
         drop(client);
         server.await.unwrap();
+    }
+}
+
+#[cfg(all(test, unix))]
+mod closing_retry_tests {
+    use super::{
+        ConnectionConfig, RpcError, Server, StartupWait, connect_negotiating_with_features,
+        is_transient_closing_error,
+    };
+    use crate::locale::Locale;
+    use serde_json::{Value, json};
+    use std::{io, os::unix::fs::PermissionsExt, path::PathBuf, time::Duration};
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+        net::UnixListener,
+    };
+
+    fn test_config(endpoint: PathBuf) -> ConnectionConfig {
+        ConnectionConfig {
+            endpoint,
+            server: Server {
+                program: PathBuf::from("dimcode"),
+                embedded: false,
+            },
+            profile: None,
+            client_kind: "cli",
+            client_name: "dimcode",
+            protocol_version: 4,
+        }
+    }
+
+    #[test]
+    fn closing_error_classifier_excludes_service_reloading() {
+        let draining: crate::Error = Box::new(RpcError {
+            code: -32000,
+            message: "Server is draining for shutdown".into(),
+            data: Some(json!({"appError": "daemon_draining"})),
+        });
+        assert!(is_transient_closing_error(&draining));
+
+        let shutting_down: crate::Error = Box::new(RpcError {
+            code: -32603,
+            message: "Server is shutting down".into(),
+            data: None,
+        });
+        assert!(is_transient_closing_error(&shutting_down));
+
+        let eof: crate::Error = Box::new(io::Error::new(io::ErrorKind::UnexpectedEof, "eof"));
+        assert!(is_transient_closing_error(&eof));
+
+        let reloading: crate::Error = Box::new(RpcError {
+            code: -32000,
+            message: "The App Server is reloading".into(),
+            data: Some(json!({"appError": "service_reloading"})),
+        });
+        assert!(!is_transient_closing_error(&reloading));
+
+        let protocol: crate::Error = Box::new(RpcError {
+            code: -32000,
+            message: "Unsupported protocol version".into(),
+            data: Some(json!({"appError": "protocol_version"})),
+        });
+        assert!(!is_transient_closing_error(&protocol));
+
+        let internal: crate::Error = Box::new(RpcError {
+            code: -32603,
+            message: "Internal error".into(),
+            data: None,
+        });
+        assert!(!is_transient_closing_error(&internal));
+    }
+
+    #[tokio::test]
+    async fn hello_retries_transient_closing_errors_and_recovers() {
+        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let endpoint = home.path().join("daemon.sock");
+        let listener = UnixListener::bind(&endpoint).unwrap();
+        std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let server = tokio::spawn(async move {
+            let responses = [
+                Some(json!({
+                    "code": -32000,
+                    "message": "Server is draining for shutdown",
+                    "data": {"appError": "daemon_draining"}
+                })),
+                Some(json!({
+                    "code": -32603,
+                    "message": "Server is shutting down"
+                })),
+                None,
+            ];
+            for response in responses {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (read, mut write) = stream.into_split();
+                let mut read = BufReader::new(read).lines();
+                let hello: Value =
+                    serde_json::from_str(&read.next_line().await.unwrap().unwrap()).unwrap();
+                if let Some(error) = response {
+                    let frame = json!({"jsonrpc":"2.0","id":hello["id"],"error":error});
+                    write
+                        .write_all(format!("{frame}\n").as_bytes())
+                        .await
+                        .unwrap();
+                }
+            }
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let mut read = BufReader::new(read).lines();
+            let hello: Value =
+                serde_json::from_str(&read.next_line().await.unwrap().unwrap()).unwrap();
+            let reply = json!({
+                "jsonrpc": "2.0",
+                "id": hello["id"],
+                "result": {
+                    "instanceId": "fixture",
+                    "serverVersion": "fixture",
+                    "protocolVersion": 4,
+                    "daemonProfile": {"kind": "product"},
+                    "features": ["session.create", "session.history"]
+                }
+            });
+            write
+                .write_all(format!("{reply}\n").as_bytes())
+                .await
+                .unwrap();
+        });
+        let config = test_config(endpoint);
+        let startup_note = home.path().join("dimcode.sqlite.startup");
+        let mut wait = StartupWait::new(&startup_note, Duration::from_secs(5), Locale::En);
+        let client = connect_negotiating_with_features(&config, false, true, true, &mut wait, &[])
+            .await
+            .unwrap()
+            .expect("the daemon recovers after transient closing errors");
+        assert_eq!(client.server_version(), "fixture");
+        drop(client);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn hello_returns_none_when_draining_daemon_exits() {
+        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let endpoint = home.path().join("daemon.sock");
+        let listener = UnixListener::bind(&endpoint).unwrap();
+        std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let sock_path = endpoint.clone();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let mut read = BufReader::new(read).lines();
+            let hello: Value =
+                serde_json::from_str(&read.next_line().await.unwrap().unwrap()).unwrap();
+            let frame = json!({
+                "jsonrpc": "2.0",
+                "id": hello["id"],
+                "error": {
+                    "code": -32000,
+                    "message": "Server is draining for shutdown",
+                    "data": {"appError": "daemon_draining"}
+                }
+            });
+            write
+                .write_all(format!("{frame}\n").as_bytes())
+                .await
+                .unwrap();
+            drop(write);
+            drop(read);
+            drop(listener);
+            std::fs::remove_file(&sock_path).unwrap();
+        });
+        let config = test_config(endpoint);
+        let startup_note = home.path().join("dimcode.sqlite.startup");
+        let mut wait = StartupWait::new(&startup_note, Duration::from_secs(5), Locale::En);
+        let client = connect_negotiating_with_features(&config, false, true, true, &mut wait, &[])
+            .await
+            .unwrap();
+        assert!(client.is_none());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn hello_does_not_retry_service_reloading() {
+        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let endpoint = home.path().join("daemon.sock");
+        let listener = UnixListener::bind(&endpoint).unwrap();
+        std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let config = test_config(endpoint);
+        let startup_note = home.path().join("dimcode.sqlite.startup");
+        let mut wait = StartupWait::new(&startup_note, Duration::from_secs(5), Locale::En);
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let mut read = BufReader::new(read).lines();
+            let hello: Value =
+                serde_json::from_str(&read.next_line().await.unwrap().unwrap()).unwrap();
+            let frame = json!({
+                "jsonrpc": "2.0",
+                "id": hello["id"],
+                "error": {
+                    "code": -32000,
+                    "message": "The App Server is reloading",
+                    "data": {"appError": "service_reloading"}
+                }
+            });
+            write
+                .write_all(format!("{frame}\n").as_bytes())
+                .await
+                .unwrap();
+            assert!(read.next_line().await.unwrap().is_none());
+            listener
+        });
+        let error =
+            match connect_negotiating_with_features(&config, false, true, true, &mut wait, &[])
+                .await
+            {
+                Ok(_) => panic!("service_reloading on hello must fail"),
+                Err(error) => error,
+            };
+        assert_eq!(crate::client::app_error(&error), Some("service_reloading"));
+        let listener = server.await.unwrap().into_std().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        assert!(matches!(
+            listener.accept(),
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock
+        ));
     }
 }
