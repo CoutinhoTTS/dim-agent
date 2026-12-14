@@ -996,7 +996,7 @@ pub(crate) fn wake_input(event_id: &str, data: &ExecEndedData, name: String) -> 
         "dim-notification",
         &[("source", "exec"), ("task", &data.task_id)],
         &format!(
-            "Background command \"{}\" {status}.\nOutput preview:\n{}\nFull result: read tool, using the output path in the command result.",
+            "Background command \"{}\" {status}.\nOutput preview:\n{}\nFull result: see the output path in the command result.",
             context_block::text(&name),
             context_block::preview(&preview),
         ),
@@ -1017,7 +1017,7 @@ pub(crate) fn wakes(data: &ExecEndedData) -> bool {
     data.status != ExecStatus::Cancelled
 }
 
-const EXEC_ENTRY: &str = r#"<dim-notification source="exec" task="exec-7f2">: something you started has finished, failed or been cancelled, such as a background command. It is information, not a new request. The output preview belongs to that command. Use the read tool with its output path to read the full result. If the work it belongs to is no longer wanted, note the result and do not restart that work."#;
+const EXEC_ENTRY: &str = r#"<dim-notification source="exec" task="exec-7f2">: something you started has finished, failed or been cancelled, such as a background command. It is information, not a new request. The output preview belongs to that command. Open the output path with an available file reader. If the work it belongs to is no longer wanted, note the result and do not restart that work."#;
 
 pub struct BackgroundExecPlugin {
     platform: Key<crate::host_platform::HostPlatform>,

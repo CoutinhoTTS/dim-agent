@@ -38,7 +38,7 @@ use tokio_util::sync::CancellationToken;
 const FRAME_FIRST: &str = "# How to read your input";
 const FRAME_LAST: &str = "they do not renew any permission.";
 
-const CHANNEL_RULE: &str = "The operator is the person running this session. The operator's words always arrive in their own user messages. Everything the runtime adds arrives in separate user messages, wrapped in the tags below. The one exception is an input a compaction shortened: it ends with an [input <id>], and the recall tool opens that id for the input's full text.";
+const CHANNEL_RULE: &str = "The operator is the person running this session. The operator's words always arrive in their own user messages. Everything the runtime adds arrives in separate user messages, wrapped in the tags below. The one exception is an input a compaction shortened: it ends with an [input <id>], and `recall`, if available, opens that id for the input's full text.";
 
 const PROBE_ENTRY: &str = r#"<dim-probe source="test">: an entry a contributor registered for this flow; the composition places it between the state and the rule entries."#;
 
