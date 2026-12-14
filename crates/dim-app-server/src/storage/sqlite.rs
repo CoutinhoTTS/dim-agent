@@ -1795,8 +1795,11 @@ impl SqliteStorage {
                 path.display()
             )));
         }
-        for (_, sql) in DERIVED_INDEXES {
-            connection.execute_batch(sql).map_err(storage)?;
+        {
+            let _lease = migrated.then(|| migration_progress.lease(store_bytes(&path)));
+            for (_, sql) in DERIVED_INDEXES {
+                connection.execute_batch(sql).map_err(storage)?;
+            }
         }
         if needs_binding {
             super::binding::require_empty_sessions(&connection)?;
@@ -1818,25 +1821,28 @@ impl SqliteStorage {
                 .map_err(storage)?;
         }
         migration_progress.cancel().checkpoint()?;
-        connection
-            .pragma_update(None, "synchronous", "FULL")
-            .map_err(storage)?;
-        connection
-            .pragma_update(None, "wal_autocheckpoint", 0)
-            .map_err(storage)?;
-        connection
-            .pragma_update(None, "journal_size_limit", WAL_LIMIT_BYTES)
-            .map_err(storage)?;
-        connection
-            .pragma_update(None, "cache_size", -WRITER_CACHE_KIB)
-            .map_err(storage)?;
-        connection
-            .pragma_update(None, "foreign_keys", true)
-            .map_err(storage)?;
-        #[cfg(target_os = "macos")]
-        connection
-            .pragma_update(None, "fullfsync", true)
-            .map_err(storage)?;
+        {
+            let _lease = migrated.then(|| migration_progress.lease(store_bytes(&path)));
+            connection
+                .pragma_update(None, "synchronous", "FULL")
+                .map_err(storage)?;
+            connection
+                .pragma_update(None, "wal_autocheckpoint", 0)
+                .map_err(storage)?;
+            connection
+                .pragma_update(None, "journal_size_limit", WAL_LIMIT_BYTES)
+                .map_err(storage)?;
+            connection
+                .pragma_update(None, "cache_size", -WRITER_CACHE_KIB)
+                .map_err(storage)?;
+            connection
+                .pragma_update(None, "foreign_keys", true)
+                .map_err(storage)?;
+            #[cfg(target_os = "macos")]
+            connection
+                .pragma_update(None, "fullfsync", true)
+                .map_err(storage)?;
+        }
         let _ = std::fs::remove_file(startup_note_path(&path));
         opening_progress.unwatch(&mut connection)?;
         let readers = Readers::demand();

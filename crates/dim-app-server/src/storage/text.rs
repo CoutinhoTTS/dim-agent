@@ -179,7 +179,9 @@ fn write_document(
     session: &str,
     branch: &str,
     doc: &PendingDoc,
+    progress: Option<&super::migrate::MigrationProgress>,
 ) -> Result<()> {
+    let _lease = progress.map(|progress| progress.lease(doc.text.len() as u64));
     let existing: Option<i64> = connection
         .prepare_cached(
             "SELECT id FROM timeline_text WHERE session_id=?1 AND branch_id=?2 AND first_sequence=?3 AND property=?4",
@@ -454,32 +456,39 @@ fn safe_watermark(
     }
 }
 
+struct FlushState {
+    flushed_w: u64,
+    docs: Vec<PendingDoc>,
+    emitted_delta_tails: BTreeMap<Vec<u8>, String>,
+}
+
 fn flush_ready_docs(
     connection: &Connection,
     session: &str,
     branch: &str,
     safe_w: u64,
-    flushed_w: &mut u64,
-    docs: &mut Vec<PendingDoc>,
-    emitted_delta_tails: &mut BTreeMap<Vec<u8>, String>,
+    state: &mut FlushState,
+    progress: Option<&super::migrate::MigrationProgress>,
 ) -> Result<()> {
-    if safe_w <= *flushed_w {
+    if safe_w <= state.flushed_w {
         return Ok(());
     }
     let mut deferred = Vec::new();
-    for doc in std::mem::take(docs) {
+    for doc in std::mem::take(&mut state.docs) {
         if doc.last_seq <= safe_w {
-            write_document(connection, session, branch, &doc)?;
+            write_document(connection, session, branch, &doc, progress)?;
         } else {
             deferred.push(doc);
         }
     }
-    *docs = deferred;
-    emitted_delta_tails.retain(|key, _| {
-        docs.iter()
+    state.docs = deferred;
+    state.emitted_delta_tails.retain(|key, _| {
+        state
+            .docs
+            .iter()
             .any(|doc| doc.property == PROPERTY_DELTA && doc.partition_key == *key)
     });
-    *flushed_w = safe_w;
+    state.flushed_w = safe_w;
     Ok(())
 }
 
@@ -488,6 +497,7 @@ fn index_branch(
     session: &str,
     branch: &str,
     max_seqs: Option<u64>,
+    progress: Option<&super::migrate::MigrationProgress>,
 ) -> Result<bool> {
     let w = watermark(connection, session, branch)?;
     let head = branch_head(connection, session, branch)?;
@@ -495,13 +505,16 @@ fn index_branch(
         return Ok(false);
     }
     let mut open: BTreeMap<String, OpenOutput> = BTreeMap::new();
-    let mut docs: Vec<PendingDoc> = Vec::new();
-    let mut emitted_delta_tails: BTreeMap<Vec<u8>, String> = BTreeMap::new();
-    let mut flushed_w = w;
+    let mut flush = FlushState {
+        flushed_w: w,
+        docs: Vec::new(),
+        emitted_delta_tails: BTreeMap::new(),
+    };
     let mut scanned_through = w;
     let mut cursor = w;
     let target = max_seqs.map(|limit| w.saturating_add(limit).min(head));
     let mut extending_for: Option<String> = None;
+    let mut heartbeat = progress.map(super::migrate::CopyHeartbeat::new);
 
     const PAGE: i64 = 128;
     'scan: loop {
@@ -566,6 +579,9 @@ fn index_branch(
                 .min(head)
                 .min(next_physical.map_or(head, |next| next.saturating_sub(1)));
             if effective_last < *seq {
+                if let Some(heartbeat) = &mut heartbeat {
+                    heartbeat.row(body.len())?;
+                }
                 cursor = *seq;
                 continue;
             }
@@ -679,8 +695,8 @@ fn index_branch(
                                     branch,
                                     &request_id,
                                     output,
-                                    &mut emitted_delta_tails,
-                                    &mut docs,
+                                    &mut flush.emitted_delta_tails,
+                                    &mut flush.docs,
                                 )?;
                             }
                         } else if kind == "step/model-output-end"
@@ -693,8 +709,8 @@ fn index_branch(
                                 branch,
                                 request_id,
                                 output,
-                                &mut emitted_delta_tails,
-                                &mut docs,
+                                &mut flush.emitted_delta_tails,
+                                &mut flush.docs,
                             )?;
                         }
                         if indexed(kind, "data") {
@@ -702,7 +718,7 @@ fn index_branch(
                                 Some(request_id) => encode_tagged_id(request_id),
                                 None => encode_event_partition_key(*seq),
                             };
-                            docs.push(PendingDoc {
+                            flush.docs.push(PendingDoc {
                                 first_seq: *seq,
                                 last_seq: *seq,
                                 property: PROPERTY_DATA,
@@ -713,6 +729,9 @@ fn index_branch(
                     }
                 }
             }
+            if let Some(heartbeat) = &mut heartbeat {
+                heartbeat.row(body.len())?;
+            }
             scanned_through = effective_last;
             cursor = *seq;
 
@@ -720,7 +739,7 @@ fn index_branch(
                 && !open.contains_key(watched)
             {
                 extending_for = None;
-                if safe_watermark(&open, &docs, scanned_through) > w {
+                if safe_watermark(&open, &flush.docs, scanned_through) > w {
                     break 'scan;
                 }
             }
@@ -728,7 +747,7 @@ fn index_branch(
                 && let Some(target) = target
                 && scanned_through >= target
             {
-                if safe_watermark(&open, &docs, scanned_through) > w {
+                if safe_watermark(&open, &flush.docs, scanned_through) > w {
                     break 'scan;
                 }
                 let earliest = open
@@ -754,35 +773,21 @@ fn index_branch(
                 }
             }
         }
-        let page_safe = safe_watermark(&open, &docs, scanned_through);
-        flush_ready_docs(
-            connection,
-            session,
-            branch,
-            page_safe,
-            &mut flushed_w,
-            &mut docs,
-            &mut emitted_delta_tails,
-        )?;
+        let page_safe = safe_watermark(&open, &flush.docs, scanned_through);
+        flush_ready_docs(connection, session, branch, page_safe, &mut flush, progress)?;
         if scanned_through >= head {
             break;
         }
     }
 
-    let final_safe = safe_watermark(&open, &docs, scanned_through);
+    let final_safe = safe_watermark(&open, &flush.docs, scanned_through);
     flush_ready_docs(
-        connection,
-        session,
-        branch,
-        final_safe,
-        &mut flushed_w,
-        &mut docs,
-        &mut emitted_delta_tails,
+        connection, session, branch, final_safe, &mut flush, progress,
     )?;
-    if flushed_w <= w {
+    if flush.flushed_w <= w {
         return Ok(false);
     }
-    update_watermark(connection, session, branch, flushed_w)?;
+    update_watermark(connection, session, branch, flush.flushed_w)?;
     Ok(true)
 }
 
@@ -792,20 +797,24 @@ pub(super) fn catch_up_branch(
     branch: &str,
     max_seqs: u64,
 ) -> Result<bool> {
-    index_branch(connection, session, branch, Some(max_seqs))
+    index_branch(connection, session, branch, Some(max_seqs), None)
 }
 
 pub(super) fn index_branch_to_closed_boundary(
     connection: &Connection,
     session: &str,
     branch: &str,
+    progress: Option<&super::migrate::MigrationProgress>,
 ) -> Result<()> {
     seed_watermark(connection, session, branch)?;
-    index_branch(connection, session, branch, None)?;
+    index_branch(connection, session, branch, None, progress)?;
     Ok(())
 }
 
-pub(super) fn backfill(connection: &Connection) -> Result<()> {
+pub(super) fn backfill(
+    connection: &Connection,
+    progress: Option<&super::migrate::MigrationProgress>,
+) -> Result<()> {
     connection
         .execute_batch("DELETE FROM timeline_text; DELETE FROM timeline_text_watermarks;")
         .map_err(error)?;
@@ -821,7 +830,7 @@ pub(super) fn backfill(connection: &Connection) -> Result<()> {
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(error)?;
     for (session, branch) in branches {
-        index_branch_to_closed_boundary(connection, &session, &branch)?;
+        index_branch_to_closed_boundary(connection, &session, &branch, progress)?;
     }
     Ok(())
 }
@@ -845,7 +854,7 @@ pub fn initialize_session_text_index(connection: &Connection, session: &str) -> 
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(error)?;
     for branch in branches {
-        index_branch_to_closed_boundary(connection, session, &branch)?;
+        index_branch_to_closed_boundary(connection, session, &branch, None)?;
     }
     Ok(())
 }
