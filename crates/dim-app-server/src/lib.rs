@@ -143,6 +143,8 @@ pub struct ServerConfig {
     pub write_failure: Option<std::io::ErrorKind>,
     #[cfg(feature = "testing")]
     pub testing_migration_fault: Option<fn(&str) -> dim_agent_runtime::Result<()>>,
+    #[cfg(feature = "testing")]
+    pub testing_startup_clock: Option<dim_agent_runtime::TestStartupClock>,
 }
 impl Default for ServerConfig {
     fn default() -> Self {
@@ -186,6 +188,8 @@ impl Default for ServerConfig {
             write_failure: None,
             #[cfg(feature = "testing")]
             testing_migration_fault: None,
+            #[cfg(feature = "testing")]
+            testing_startup_clock: None,
         }
     }
 }
@@ -930,6 +934,12 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         tokio::runtime::Handle::current(),
         Arc::new(|error| tracing::error!(%error, "App Server runtime error")),
     );
+    #[cfg(feature = "testing")]
+    let mut progress = match &config.testing_startup_clock {
+        Some(clock) => StartupProgress::with_testing_clock(&root, config.startup_timeout, clock)?,
+        None => StartupProgress::new(&root, config.startup_timeout)?,
+    };
+    #[cfg(not(feature = "testing"))]
     let mut progress = StartupProgress::new(&root, config.startup_timeout)?;
     let startup_progress = progress.external();
     let credential_variables = config

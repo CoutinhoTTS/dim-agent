@@ -107,7 +107,7 @@ libc = "0.2.189"
 
 [features]
 # Hooks that race flow tests use to hold an operation open.
-testing = []
+testing = ["dim-agent-runtime/testing"]
 embedded-web = []
 
 [dev-dependencies]

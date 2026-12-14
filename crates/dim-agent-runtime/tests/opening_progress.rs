@@ -241,6 +241,182 @@ async fn a_released_lease_lets_the_watchdog_measure_from_the_release() {
     root.shutdown().await.unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stalled_wait_times_out_on_the_virtual_clock() {
+    let root = Ctx::root().unwrap();
+    let clock = dim_agent_runtime::TestStartupClock::new();
+    let mut progress =
+        StartupProgress::with_testing_clock(&root, Duration::from_millis(300), &clock).unwrap();
+    let waiting =
+        tokio::spawn(async move { progress.wait(std::future::pending::<()>(), Vec::new).await });
+    tokio::task::yield_now().await;
+    clock.advance(Duration::from_millis(200));
+    tokio::task::yield_now().await;
+    tokio::task::yield_now().await;
+    assert!(
+        !waiting.is_finished(),
+        "a wait within its startup budget must survive frozen real time"
+    );
+    clock.advance(Duration::from_millis(101));
+    let done = tokio::time::timeout(Duration::from_secs(10), waiting)
+        .await
+        .expect("the watchdog must fire once virtual time crosses the startup timeout")
+        .unwrap();
+    assert!(done.is_none(), "a stalled wait must time out");
+    root.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_armed_lease_covers_virtual_advancement_but_expiry_still_times_out() {
+    let root = Ctx::root().unwrap();
+    let clock = dim_agent_runtime::TestStartupClock::new();
+    let mut progress =
+        StartupProgress::with_testing_clock(&root, Duration::from_millis(300), &clock).unwrap();
+    let external = progress.external();
+    external.lease(Duration::from_millis(500));
+    let waiting =
+        tokio::spawn(async move { progress.wait(std::future::pending::<()>(), Vec::new).await });
+    tokio::task::yield_now().await;
+    clock.advance(Duration::from_millis(400));
+    tokio::task::yield_now().await;
+    tokio::task::yield_now().await;
+    assert!(
+        !waiting.is_finished(),
+        "advancement inside an armed lease must not trip the watchdog"
+    );
+    clock.advance(Duration::from_millis(101));
+    let done = tokio::time::timeout(Duration::from_secs(10), waiting)
+        .await
+        .expect("an expired lease must fall back to the progress timeout")
+        .unwrap();
+    assert!(
+        done.is_none(),
+        "a lease shorter than the timeout must not keep the watchdog alive on its own"
+    );
+    root.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn virtual_reports_keep_a_progressing_wait_alive_across_many_budgets() {
+    let root = Ctx::root().unwrap();
+    let clock = dim_agent_runtime::TestStartupClock::new();
+    let mut progress =
+        StartupProgress::with_testing_clock(&root, Duration::from_millis(300), &clock).unwrap();
+    let external = progress.external();
+    let waiting =
+        tokio::spawn(async move { progress.wait(std::future::pending::<()>(), Vec::new).await });
+    tokio::task::yield_now().await;
+    for step in 0..6 {
+        external.report();
+        clock.advance(Duration::from_millis(200));
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+        assert!(
+            !waiting.is_finished(),
+            "a wait renewed every sub-timeout step must survive step {step}"
+        );
+    }
+    assert!(
+        clock.elapsed() > Duration::from_millis(1000),
+        "the virtual time base must have crossed several timeout budgets: {:?}",
+        clock.elapsed()
+    );
+    clock.advance(Duration::from_millis(301));
+    let done = tokio::time::timeout(Duration::from_secs(10), waiting)
+        .await
+        .expect("once reports stop, the watchdog must fire after one more timeout")
+        .unwrap();
+    assert!(done.is_none(), "reports stopping must still time out");
+    root.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn copy_milestones_wait_for_the_watchdog_even_when_the_driver_is_late() {
+    let root = Ctx::root().unwrap();
+    let clock = dim_agent_runtime::TestStartupClock::new();
+    let mut progress =
+        StartupProgress::with_testing_clock(&root, Duration::from_millis(300), &clock).unwrap();
+    let external = progress.external();
+    clock.wait_for_copy_progress(0, Duration::ZERO);
+    let copying_clock = clock.clone();
+    let (copied_tx, copied_rx) = tokio::sync::oneshot::channel::<()>();
+    std::thread::spawn(move || {
+        for _ in 0..30 {
+            external.report();
+            copying_clock.record_copy_progress();
+        }
+        external.lease(Duration::from_secs(30));
+        copying_clock.record_lease(Duration::from_secs(30));
+        let _ = copied_tx.send(());
+    });
+    let waiting = tokio::spawn(async move {
+        progress
+            .wait(
+                async move {
+                    copied_rx.await.expect("the copy thread must finish");
+                },
+                Vec::new,
+            )
+            .await
+    });
+
+    for milestone in 1..=30u64 {
+        assert!(
+            clock.wait_for_copy_progress(milestone, Duration::from_secs(30)),
+            "the copy must reach milestone {milestone}"
+        );
+        assert_eq!(
+            clock.count_copy_progress() as u64,
+            milestone,
+            "the copy may never run ahead of the advances the watchdog has judged"
+        );
+        clock.advance(Duration::from_millis(50));
+    }
+
+    let done = tokio::time::timeout(Duration::from_secs(30), waiting)
+        .await
+        .expect("the wait must complete once the copy finishes and the lease is armed")
+        .unwrap();
+    assert!(
+        done.is_some(),
+        "a copy renewed within budget must not time out"
+    );
+
+    use dim_agent_runtime::StartupTraceEvent;
+    let copy_ats: Vec<Duration> = clock
+        .trace()
+        .iter()
+        .filter_map(|event| match event {
+            StartupTraceEvent::CopyProgress { at } => Some(*at),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        copy_ats.len(),
+        30,
+        "the copy must produce exactly its thirty milestones: {copy_ats:?}"
+    );
+    assert!(
+        *copy_ats.last().unwrap() >= Duration::from_millis(1450),
+        "the thirtieth copy milestone must be recorded only after the watchdog judged the advances it provoked: {copy_ats:?}"
+    );
+    assert!(
+        clock
+            .trace()
+            .iter()
+            .any(|event| matches!(event, StartupTraceEvent::Lease { .. })),
+        "the copy must end in an armed lease"
+    );
+    assert!(
+        clock
+            .waiting_elapsed()
+            .is_some_and(|elapsed| elapsed >= Duration::from_millis(1450)),
+        "the wait must end with the virtual clock far across the startup timeout: {:?}",
+        clock.waiting_elapsed()
+    );
+    root.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn a_stalled_stage_after_a_released_lease_times_out_within_one_budget() {
     let root = Ctx::root().unwrap();

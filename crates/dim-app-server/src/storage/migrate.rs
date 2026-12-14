@@ -122,6 +122,20 @@ impl MigrationProgress {
     pub(crate) fn report(&self) {
         if let Some(external) = &self.external {
             external.report();
+            #[cfg(feature = "testing")]
+            if let Some(clock) = external.testing_clock() {
+                clock.record_report();
+            }
+        }
+    }
+
+    pub(crate) fn report_copy(&self) {
+        if let Some(external) = &self.external {
+            external.report();
+            #[cfg(feature = "testing")]
+            if let Some(clock) = external.testing_clock() {
+                clock.record_copy_progress();
+            }
         }
     }
 
@@ -157,7 +171,12 @@ impl MigrationProgress {
 
     pub(crate) fn lease(&self, bytes: u64) -> LeaseGuard<'_> {
         if let Some(external) = &self.external {
-            external.lease(lease_budget(bytes));
+            let budget = lease_budget(bytes);
+            external.lease(budget);
+            #[cfg(feature = "testing")]
+            if let Some(clock) = external.testing_clock() {
+                clock.record_lease(budget);
+            }
         }
         LeaseGuard { progress: self }
     }
@@ -171,10 +190,59 @@ impl MigrationProgress {
     }
 }
 
+const COPY_REPORT_ROWS: u64 = 64;
+const COPY_REPORT_BYTES: usize = 1024 * 1024;
+
+pub(crate) struct CopyHeartbeat<'a> {
+    progress: &'a MigrationProgress,
+    rows: u64,
+    bytes: usize,
+}
+
+impl<'a> CopyHeartbeat<'a> {
+    pub(crate) fn new(progress: &'a MigrationProgress) -> Self {
+        Self {
+            progress,
+            rows: 0,
+            bytes: 0,
+        }
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        if self.rows == 0 {
+            return Ok(());
+        }
+        self.progress.cancel().checkpoint()?;
+        self.progress.report_copy();
+        self.rows = 0;
+        self.bytes = 0;
+        Ok(())
+    }
+
+    pub(crate) fn row(&mut self, bytes: usize) -> Result<()> {
+        self.rows += 1;
+        self.bytes = self.bytes.saturating_add(bytes);
+        if self.rows >= COPY_REPORT_ROWS || self.bytes >= COPY_REPORT_BYTES {
+            self.flush()?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for CopyHeartbeat<'_> {
+    fn drop(&mut self) {
+        let _ = self.flush();
+    }
+}
+
 impl Drop for LeaseGuard<'_> {
     fn drop(&mut self) {
         if let Some(external) = &self.progress.external {
             external.release();
+            #[cfg(feature = "testing")]
+            if let Some(clock) = external.testing_clock() {
+                clock.record_release();
+            }
         }
     }
 }
@@ -410,8 +478,8 @@ fn verify_installed_database(
             .query_row("PRAGMA quick_check(1)", [], |row| row.get(0))
             .map_err(error)?;
         let _ = check.execute_batch("COMMIT");
+        check.close().map_err(|(_, failure)| error(failure))?;
     }
-    check.close().map_err(|(_, failure)| error(failure))?;
     if !schema_ok || quick != "ok" {
         return Err(error(format!(
             "installed v{FORMAT} database at {} failed verification ({quick})",
@@ -589,7 +657,12 @@ impl Drop for StagingCleanup {
     }
 }
 
-fn copy_table_verbatim(src: &Connection, dest: &Connection, table: &str) -> Result<u64> {
+fn copy_table_verbatim(
+    src: &Connection,
+    dest: &Connection,
+    table: &str,
+    progress: &MigrationProgress,
+) -> Result<u64> {
     let mut select = src
         .prepare(&format!("SELECT * FROM \"{table}\""))
         .map_err(error)?;
@@ -600,18 +673,27 @@ fn copy_table_verbatim(src: &Connection, dest: &Connection, table: &str) -> Resu
         .map_err(error)?;
     let mut rows = select.query([]).map_err(error)?;
     let mut copied = 0u64;
+    let mut heartbeat = CopyHeartbeat::new(progress);
     while let Some(row) = rows.next().map_err(error)? {
         let mut values = Vec::with_capacity(columns);
+        let mut row_bytes = 0usize;
         for index in 0..columns {
-            values.push(row.get::<_, SqlValue>(index).map_err(error)?);
+            let value: SqlValue = row.get(index).map_err(error)?;
+            row_bytes += match &value {
+                SqlValue::Text(text) => text.len(),
+                SqlValue::Blob(blob) => blob.len(),
+                _ => 8,
+            };
+            values.push(value);
         }
         insert.execute(params_from_iter(&values)).map_err(error)?;
+        heartbeat.row(row_bytes)?;
         copied += 1;
     }
     Ok(copied)
 }
 
-fn copy_content(src: &Connection, dest: &Connection) -> Result<u64> {
+fn copy_content(src: &Connection, dest: &Connection, progress: &MigrationProgress) -> Result<u64> {
     let mut select = src
         .prepare("SELECT session_id, hash, kind, body FROM timeline_content")
         .map_err(error)?;
@@ -622,21 +704,24 @@ fn copy_content(src: &Connection, dest: &Connection) -> Result<u64> {
         .map_err(error)?;
     let mut rows = select.query([]).map_err(error)?;
     let mut copied = 0u64;
+    let mut heartbeat = CopyHeartbeat::new(progress);
     while let Some(row) = rows.next().map_err(error)? {
         let session: String = row.get(0).map_err(error)?;
         let hash_hex: String = row.get(1).map_err(error)?;
         let kind: String = row.get(2).map_err(error)?;
         let body: String = row.get(3).map_err(error)?;
         let hash = decode_hex32(&hash_hex)?;
+        let body_bytes = body.len();
         insert
             .execute(params![session, &hash[..], kind, body])
             .map_err(error)?;
+        heartbeat.row(body_bytes)?;
         copied += 1;
     }
     Ok(copied)
 }
 
-fn copy_arrays(src: &Connection, dest: &Connection) -> Result<u64> {
+fn copy_arrays(src: &Connection, dest: &Connection, progress: &MigrationProgress) -> Result<u64> {
     let mut select = src
         .prepare(
             "SELECT session_id, array_id, element_index, content_ref, array_length \
@@ -651,6 +736,7 @@ fn copy_arrays(src: &Connection, dest: &Connection) -> Result<u64> {
         .map_err(error)?;
     let mut rows = select.query([]).map_err(error)?;
     let mut copied = 0u64;
+    let mut heartbeat = CopyHeartbeat::new(progress);
     while let Some(row) = rows.next().map_err(error)? {
         let session: String = row.get(0).map_err(error)?;
         let array_hex: String = row.get(1).map_err(error)?;
@@ -668,12 +754,13 @@ fn copy_arrays(src: &Connection, dest: &Connection) -> Result<u64> {
                 array_length
             ])
             .map_err(error)?;
+        heartbeat.row(128)?;
         copied += 1;
     }
     Ok(copied)
 }
 
-fn copy_events(src: &Connection, dest: &Connection) -> Result<u64> {
+fn copy_events(src: &Connection, dest: &Connection, progress: &MigrationProgress) -> Result<u64> {
     let mut select = src
         .prepare(
             "SELECT session_id, branch_id, sequence, last_sequence, kind, body, event_id, context_render, context_state \
@@ -682,6 +769,7 @@ fn copy_events(src: &Connection, dest: &Connection) -> Result<u64> {
         .map_err(error)?;
     let mut rows = select.query([]).map_err(error)?;
     let mut copied = 0u64;
+    let mut heartbeat = CopyHeartbeat::new(progress);
     while let Some(row) = rows.next().map_err(error)? {
         let session: String = row.get(0).map_err(error)?;
         let branch: String = row.get(1).map_err(error)?;
@@ -714,12 +802,17 @@ fn copy_events(src: &Connection, dest: &Connection) -> Result<u64> {
             (render != 0, state != 0),
             &cols,
         )?;
+        heartbeat.row(body.len())?;
         copied += 1;
     }
     Ok(copied)
 }
 
-fn copy_snapshots(src: &Connection, dest: &Connection) -> Result<u64> {
+fn copy_snapshots(
+    src: &Connection,
+    dest: &Connection,
+    progress: &MigrationProgress,
+) -> Result<u64> {
     let mut select = src
         .prepare(
             "SELECT session_id, branch_id, sequence, interpreter, event_id, state \
@@ -734,6 +827,7 @@ fn copy_snapshots(src: &Connection, dest: &Connection) -> Result<u64> {
         .map_err(error)?;
     let mut rows = select.query([]).map_err(error)?;
     let mut copied = 0u64;
+    let mut heartbeat = CopyHeartbeat::new(progress);
     while let Some(row) = rows.next().map_err(error)? {
         let session: String = row.get(0).map_err(error)?;
         let branch: String = row.get(1).map_err(error)?;
@@ -742,6 +836,7 @@ fn copy_snapshots(src: &Connection, dest: &Connection) -> Result<u64> {
         let event_id: String = row.get(4).map_err(error)?;
         let state: String = row.get(5).map_err(error)?;
         let (uuid_id, bytes) = encode_event_id(&event_id);
+        let state_bytes = state.len();
         insert
             .execute(params![
                 session,
@@ -753,12 +848,18 @@ fn copy_snapshots(src: &Connection, dest: &Connection) -> Result<u64> {
                 state
             ])
             .map_err(error)?;
+        heartbeat.row(state_bytes)?;
         copied += 1;
     }
     Ok(copied)
 }
 
-fn copy_or_rebuild_output_ids(src: &Connection, dest: &Connection, from: u32) -> Result<()> {
+fn copy_or_rebuild_output_ids(
+    src: &Connection,
+    dest: &Connection,
+    from: u32,
+    progress: &MigrationProgress,
+) -> Result<()> {
     if from >= 40 {
         let mut select = src
             .prepare(
@@ -773,6 +874,7 @@ fn copy_or_rebuild_output_ids(src: &Connection, dest: &Connection, from: u32) ->
             )
             .map_err(error)?;
         let mut rows = select.query([]).map_err(error)?;
+        let mut heartbeat = CopyHeartbeat::new(progress);
         while let Some(row) = rows.next().map_err(error)? {
             let session: String = row.get(0).map_err(error)?;
             let event_id: String = row.get(1).map_err(error)?;
@@ -790,6 +892,7 @@ fn copy_or_rebuild_output_ids(src: &Connection, dest: &Connection, from: u32) ->
                     sql_sequence(logical)?
                 ])
                 .map_err(error)?;
+            heartbeat.row(64)?;
         }
     } else {
         let mut select = dest
@@ -800,6 +903,7 @@ fn copy_or_rebuild_output_ids(src: &Connection, dest: &Connection, from: u32) ->
             )
             .map_err(error)?;
         let mut rows = select.query([]).map_err(error)?;
+        let mut heartbeat = CopyHeartbeat::new(progress);
         while let Some(row) = rows.next().map_err(error)? {
             let session: String = row.get(0).map_err(error)?;
             let branch: String = row.get(1).map_err(error)?;
@@ -809,6 +913,7 @@ fn copy_or_rebuild_output_ids(src: &Connection, dest: &Connection, from: u32) ->
             if output_row(&kind) {
                 identities::row(dest, &session, &branch, physical, &body, u64::MAX)?;
             }
+            heartbeat.row(body.len())?;
         }
     }
     Ok(())
@@ -1161,7 +1266,10 @@ fn migrate_store_run(
             .map_err(error)?;
         staged.execute_batch("BEGIN IMMEDIATE").map_err(error)?;
         let actual = schema(&staged)?;
-        upgrade_legacy_to_v61(&staged, &actual, from, path)?;
+        {
+            let _lease = progress.lease(store_bytes(&staging_v61));
+            upgrade_legacy_to_v61(&staged, &actual, from, path)?;
+        }
         {
             let _lease = progress.lease(store_bytes(&staging_v61));
             staged.execute_batch("COMMIT").map_err(error)?;
@@ -1224,14 +1332,14 @@ fn migrate_store_run(
         dest.execute_batch("BEGIN IMMEDIATE").map_err(error)?;
         for (name, sql) in &all_schema {
             if sql.starts_with("CREATE TABLE ") && !TRANSFORMED_TABLES.contains(name) {
-                copy_table_verbatim(&src, &dest, name)?;
+                copy_table_verbatim(&src, &dest, name, progress)?;
             }
         }
-        let content_copied = copy_content(&src, &dest)?;
-        let arrays_copied = copy_arrays(&src, &dest)?;
-        let events_copied = copy_events(&src, &dest)?;
-        let snapshots_copied = copy_snapshots(&src, &dest)?;
-        copy_or_rebuild_output_ids(&src, &dest, from)?;
+        let content_copied = copy_content(&src, &dest, progress)?;
+        let arrays_copied = copy_arrays(&src, &dest, progress)?;
+        let events_copied = copy_events(&src, &dest, progress)?;
+        let snapshots_copied = copy_snapshots(&src, &dest, progress)?;
+        copy_or_rebuild_output_ids(&src, &dest, from, progress)?;
         {
             let _lease = progress.lease(store_bytes(&staging_v62));
             dest.execute_batch("COMMIT").map_err(error)?;
@@ -1251,14 +1359,17 @@ fn migrate_store_run(
     progress.cancel().checkpoint()?;
 
     dest.execute_batch("BEGIN IMMEDIATE").map_err(error)?;
-    for (_, sql) in all_schema
-        .iter()
-        .filter(|(_, sql)| !sql.starts_with("CREATE TABLE "))
     {
-        dest.execute_batch(sql).map_err(error)?;
-    }
-    for (_, sql) in DERIVED_INDEXES {
-        dest.execute_batch(sql).map_err(error)?;
+        let _lease = progress.lease(store_bytes(&staging_v62));
+        for (_, sql) in all_schema
+            .iter()
+            .filter(|(_, sql)| !sql.starts_with("CREATE TABLE "))
+        {
+            dest.execute_batch(sql).map_err(error)?;
+        }
+        for (_, sql) in DERIVED_INDEXES {
+            dest.execute_batch(sql).map_err(error)?;
+        }
     }
     {
         let _lease = progress.lease(store_bytes(&staging_v62));
@@ -1267,7 +1378,7 @@ fn migrate_store_run(
 
     heartbeat.enter(UpgradeStage::Index);
     dest.execute_batch("BEGIN IMMEDIATE").map_err(error)?;
-    text::backfill(&dest)?;
+    text::backfill(&dest, Some(progress))?;
     {
         let _lease = progress.lease(store_bytes(&staging_v62));
         dest.execute_batch("COMMIT").map_err(error)?;
@@ -1322,14 +1433,18 @@ fn migrate_store_run(
             path.display()
         )));
     }
-    reclaim::verify_all_sessions(&dest)?;
+    {
+        let _lease = progress.lease(verify_bytes);
+        reclaim::verify_all_sessions(&dest)?;
+    }
     for (table, where_clause) in [
         ("timeline_events", "WHERE event_id IS NOT NULL"),
         ("timeline_snapshots", ""),
         ("timeline_output_ids", ""),
     ] {
-        let bad: i64 = dest
-            .query_row(
+        let bad: i64 = {
+            let _lease = progress.lease(verify_bytes);
+            dest.query_row(
                 &format!(
                     "SELECT count(*) FROM {table} {where_clause} {}",
                     if where_clause.is_empty() {
@@ -1341,7 +1456,8 @@ fn migrate_store_run(
                 [],
                 |row| row.get(0),
             )
-            .map_err(error)?;
+            .map_err(error)?
+        };
         if bad != 0 {
             return Err(error(format!(
                 "migrated {table} contains {bad} undecodable binary event_id rows"
@@ -1354,18 +1470,18 @@ fn migrate_store_run(
         let _lease = progress.lease(verify_bytes);
         dest.pragma_update(None, "journal_mode", "WAL")
             .map_err(error)?;
+        dest.pragma_update(None, "synchronous", "FULL")
+            .map_err(error)?;
+        dest.pragma_update(None, "wal_autocheckpoint", 0)
+            .map_err(error)?;
+        dest.pragma_update(None, "journal_size_limit", WAL_LIMIT_BYTES)
+            .map_err(error)?;
+        dest.pragma_update(None, "foreign_keys", true)
+            .map_err(error)?;
+        #[cfg(target_os = "macos")]
+        dest.pragma_update(None, "fullfsync", true).map_err(error)?;
+        dest.close().map_err(|(_, failure)| error(failure))?;
     }
-    dest.pragma_update(None, "synchronous", "FULL")
-        .map_err(error)?;
-    dest.pragma_update(None, "wal_autocheckpoint", 0)
-        .map_err(error)?;
-    dest.pragma_update(None, "journal_size_limit", WAL_LIMIT_BYTES)
-        .map_err(error)?;
-    dest.pragma_update(None, "foreign_keys", true)
-        .map_err(error)?;
-    #[cfg(target_os = "macos")]
-    dest.pragma_update(None, "fullfsync", true).map_err(error)?;
-    dest.close().map_err(|(_, failure)| error(failure))?;
 
     sync_file(&staging_v62, progress)?;
     let _ = std::fs::remove_file(wal_path(&staging_v62));

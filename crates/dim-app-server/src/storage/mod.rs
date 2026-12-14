@@ -65,7 +65,7 @@ pub use text::initialize_session_text_index;
 pub use timeline::testing as timeline_testing;
 #[cfg(feature = "testing")]
 pub fn rebuild_text_index(connection: &rusqlite::Connection) -> dim_agent_runtime::Result<()> {
-    text::backfill(connection)
+    text::backfill(connection, None)
 }
 pub(crate) use timeline::RemovalError;
 pub use timeline::{
