@@ -101,6 +101,24 @@ fn slot_now(slot: &StartupClockSlot) -> tokio::time::Instant {
     tokio::time::Instant::now()
 }
 
+fn slot_finish_judgment(slot: &StartupClockSlot) {
+    #[cfg(feature = "testing")]
+    if let Some(clock) = slot {
+        clock.finish_judgment();
+    }
+    #[cfg(not(feature = "testing"))]
+    let _ = slot;
+}
+
+fn slot_waiter_done(slot: &StartupClockSlot) {
+    #[cfg(feature = "testing")]
+    if let Some(clock) = slot {
+        clock.waiter_done();
+    }
+    #[cfg(not(feature = "testing"))]
+    let _ = slot;
+}
+
 async fn slot_sleep_until(slot: &StartupClockSlot, wake: tokio::time::Instant) {
     #[cfg(feature = "testing")]
     if let Some(clock) = slot {
@@ -125,8 +143,10 @@ pub enum StartupTraceEvent {
 struct TestClockState {
     elapsed: Duration,
     ticks: u64,
+    judged: u64,
+    subscribed: u64,
+    waiter_done: bool,
     trace: Vec<StartupTraceEvent>,
-    armed_sleepers: u64,
 }
 
 #[cfg(feature = "testing")]
@@ -162,16 +182,49 @@ impl TestStartupClock {
     }
 
     pub fn advance(&self, step: Duration) {
-        let ticks = {
+        const SYNC_BOUND: Duration = Duration::from_secs(10);
+        let tick = {
             let mut state = self.inner.state.lock().unwrap();
-            while state.armed_sleepers == 0 {
-                state = self.inner.sync.wait(state).unwrap();
+            let mut remaining = SYNC_BOUND;
+            let started = std::time::Instant::now();
+            while !state.waiter_done && state.subscribed == 0 && !remaining.is_zero() {
+                let (next, _) = self.inner.sync.wait_timeout(state, remaining).unwrap();
+                state = next;
+                remaining = SYNC_BOUND.saturating_sub(started.elapsed());
+            }
+            if state.waiter_done {
+                state.elapsed += step;
+                return;
             }
             state.elapsed += step;
             state.ticks += 1;
             state.ticks
         };
-        let _ = self.inner.wake.send(ticks);
+        let _ = self.inner.wake.send(tick);
+        let mut state = self.inner.state.lock().unwrap();
+        let started = std::time::Instant::now();
+        loop {
+            if state.waiter_done || (state.judged >= tick && state.subscribed > 0) {
+                return;
+            }
+            let remaining = SYNC_BOUND.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                return;
+            }
+            let (next, _) = self.inner.sync.wait_timeout(state, remaining).unwrap();
+            state = next;
+        }
+    }
+
+    fn waiter_done(&self) {
+        let mut state = self.inner.state.lock().unwrap();
+        state.waiter_done = true;
+        self.inner.sync.notify_all();
+    }
+
+    fn finish_judgment(&self) {
+        let mut state = self.inner.state.lock().unwrap();
+        state.judged += 1;
         self.inner.sync.notify_all();
     }
 
@@ -238,20 +291,27 @@ impl TestStartupClock {
     }
 
     async fn sleep_until(&self, deadline: tokio::time::Instant) {
+        struct Disarm<'a> {
+            clock: &'a TestStartupClock,
+        }
+        impl Drop for Disarm<'_> {
+            fn drop(&mut self) {
+                let mut state = self.clock.inner.state.lock().unwrap();
+                state.subscribed = state.subscribed.saturating_sub(1);
+                self.clock.inner.sync.notify_all();
+            }
+        }
         let mut rx = self.inner.wake.subscribe();
         {
             let mut state = self.inner.state.lock().unwrap();
-            state.armed_sleepers += 1;
+            state.subscribed += 1;
         }
         self.inner.sync.notify_all();
-        loop {
-            if self.now_instant() >= deadline {
-                return;
-            }
-            if rx.changed().await.is_err() {
-                return;
-            }
+        let _disarm = Disarm { clock: self };
+        if self.now_instant() >= deadline {
+            return;
         }
+        let _ = rx.changed().await;
     }
 }
 
@@ -423,15 +483,25 @@ impl StartupProgress {
         future: F,
         roots: impl Fn() -> Vec<PluginId>,
     ) -> Option<F::Output> {
+        struct SignalDone(StartupClockSlot);
+        impl Drop for SignalDone {
+            fn drop(&mut self) {
+                slot_waiter_done(&self.0);
+            }
+        }
         tokio::pin!(future);
+        let _signal_done = SignalDone(self.clock.clone());
         let started = slot_now(&self.clock);
         let mut deadline = started + self.timeout;
         loop {
             let wake = deadline.min(slot_now(&self.clock) + self.timeout);
             tokio::select! {
                 biased;
-                result = &mut future => return Some(result),
-                _ = slot_sleep_until(&self.clock, wake) => {}
+                result = &mut future => {
+                    return Some(result);
+                }
+                _ = slot_sleep_until(&self.clock, wake) => {
+                }
             }
             let snapshot = self.ctx.diagnostics();
             let members: HashSet<_> = roots()
@@ -466,6 +536,7 @@ impl StartupProgress {
                 deadline = deadline.max(lease_deadline);
             }
             drop(external);
+            slot_finish_judgment(&self.clock);
             if deadline <= now {
                 return None;
             }

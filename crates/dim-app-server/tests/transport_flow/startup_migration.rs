@@ -677,13 +677,9 @@ async fn a_large_store_with_a_fast_row_copy_still_outlives_a_small_startup_timeo
         stop: Arc<std::sync::atomic::AtomicBool>,
     ) {
         let step = timeout / 5;
-        let patience = Duration::from_millis(250);
-        let mut len = 0usize;
         while !stop.load(std::sync::atomic::Ordering::SeqCst) {
-            if clock.wait_for_trace_events(len, patience) {
-                len = clock.trace_len();
-                clock.advance(step);
-            }
+            clock.advance(step);
+            std::thread::sleep(step);
         }
     }
     struct DriverGuard {
