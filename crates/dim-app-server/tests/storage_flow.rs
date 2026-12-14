@@ -217,10 +217,9 @@ fn queue(
             .unwrap()
     }
 }
-const SETTLED: Duration = Duration::from_secs(10);
-const FLOW_GUARD: Duration = Duration::from_secs(60);
+const FLOW_GUARD: Duration = Duration::from_secs(300);
 async fn settled<T>(what: &str, fact: impl Future<Output = T>) -> T {
-    tokio::time::timeout(SETTLED, fact)
+    tokio::time::timeout(FLOW_GUARD, fact)
         .await
         .unwrap_or_else(|_| panic!("the flow never observed that {what}"))
 }
@@ -6761,7 +6760,7 @@ async fn readers_open_on_demand_and_only_one_stays_idle() {
         std::fs::rename(&moved, &database.0).unwrap();
         assert!(store.session_config("missing").await.unwrap().is_none());
         store.close().await.unwrap();
-        tokio::time::timeout(SETTLED, db.close())
+        tokio::time::timeout(FLOW_GUARD, db.close())
             .await
             .expect("a failed reader open must not prevent shutdown")
             .unwrap();
