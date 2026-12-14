@@ -32,7 +32,6 @@ var mobileSessionTools = []mobileParityMethod{
 	{"session.files.search", "session.files.search", false},
 	{"session.files.changes", "session.files.changes", false},
 	{"session.input.pending", "session.input.pending", false},
-	{"session.input.update", "session.input.update", true},
 	{"session.input.withdraw", "session.input.withdraw", true},
 	{"session.context.compact", "session.context.compact", true},
 }
@@ -97,7 +96,6 @@ type mobileSessionToolRequest struct {
 	Title   string `json:"title"`
 	Query   string `json:"query"`
 	InputID string `json:"inputId"`
-	Text    string `json:"text"`
 }
 
 func (b *mobileBusiness) sessionTool(ctx context.Context, method mobileParityMethod, raw json.RawMessage) (any, error) {
@@ -161,7 +159,7 @@ func (b *mobileBusiness) sessionTool(ctx context.Context, method mobileParityMet
 			reply.Files, reply.More = reply.Files[:200], true
 		}
 		return reply, err
-	case "session.input.pending", "session.input.update", "session.input.withdraw":
+	case "session.input.pending", "session.input.withdraw":
 		return b.queueOperation(ctx, method.native, p)
 	case "session.context.compact":
 		var reply struct {
@@ -188,75 +186,52 @@ func (b *mobileBusiness) queueOperation(ctx context.Context, method string, p mo
 			ID      string `json:"inputId"`
 			Mode    string `json:"mode"`
 			Applied bool   `json:"applied"`
-			HasRaw  bool   `json:"hasRawBlocks"`
 			User    *struct {
 				Content []v4MobileContentBlock `json:"content"`
 			} `json:"user"`
 		} `json:"inputs"`
 		Next json.RawMessage `json:"next"`
 	}
-	if err := b.call(ctx, "session.input.pending", struct {
-		v4MobileTarget
-		IncludeBlockPresence bool `json:"includeBlockPresence"`
-	}{p.v4MobileTarget, true}, &pending); err != nil || pending.Branch != p.BranchID {
+	if err := b.call(ctx, "session.input.pending", p.v4MobileTarget, &pending); err != nil || pending.Branch != p.BranchID {
 		return nil, errMobileQueueChanged
 	}
-	held := make([]mobileHeldInput, 0, len(pending.Inputs))
-	receiptIDs := make(map[string]bool)
+	owned := make(map[string]bool)
 	for _, row := range pending.Inputs {
-		if row.Mode != "queue" || row.Applied || row.User == nil {
-			continue
+		if row.Mode == "queue" && !row.Applied && row.User != nil {
+			owned[row.ID] = false
 		}
-		text := ""
-		for _, block := range row.User.Content {
-			if block.Type == "text" {
-				if text != "" {
-					text += "\n"
-				}
-				text += block.Text
-			}
-		}
-		editable := !row.HasRaw && len(row.User.Content) == 1 && row.User.Content[0].Type == "text"
-		held = append(held, mobileHeldInput{ID: row.ID, Text: text, Editable: editable})
-		receiptIDs[row.ID] = false
 	}
-	if b.input != nil && len(receiptIDs) != 0 {
-		b.input.markOwnedQueued(ctx, p.v4MobileTarget, receiptIDs)
-	}
-	for i := range held {
-		held[i].Withdrawable = receiptIDs[held[i].ID]
-		held[i].Editable = held[i].Editable && held[i].Withdrawable
+	if b.input != nil && len(owned) != 0 {
+		b.input.markOwnedQueued(ctx, p.v4MobileTarget, owned)
 	}
 	if method == "session.input.pending" {
-		held = slices.DeleteFunc(held, func(item mobileHeldInput) bool { return !item.Withdrawable })
+		held := make([]mobileHeldInput, 0, len(owned))
+		for _, row := range pending.Inputs {
+			if !owned[row.ID] {
+				continue
+			}
+			var text []string
+			for _, block := range row.User.Content {
+				if block.Type == "text" && block.Text != "" {
+					text = append(text, block.Text)
+				}
+			}
+			held = append(held, mobileHeldInput{ID: row.ID, Text: strings.Join(text, "\n"), Withdrawable: true})
+		}
 		return struct {
 			Inputs []mobileHeldInput `json:"inputs"`
 			More   bool              `json:"more"`
 		}{held, len(pending.Next) > 0 && string(pending.Next) != "null"}, nil
 	}
-	for _, entry := range held {
-		if entry.ID != p.InputID {
-			continue
-		}
-		id := struct {
-			v4MobileTarget
-			InputID string `json:"inputId"`
-		}{p.v4MobileTarget, p.InputID}
+	if method == "session.input.withdraw" && owned[p.InputID] {
 		var reply struct {
 			Status string `json:"status"`
 		}
-		if method == "session.input.withdraw" && entry.Withdrawable {
-			err := b.call(ctx, method, id, &reply)
-			return reply, err
-		}
-		if method == "session.input.update" && entry.Editable && len(p.Text) <= 65536 && strings.TrimSpace(p.Text) != "" {
-			err := b.call(ctx, method, struct {
-				v4MobileTarget
-				InputID string            `json:"inputId"`
-				User    v4MobileUserInput `json:"user"`
-			}{p.v4MobileTarget, p.InputID, v4MobileUserInput{Content: []v4MobileContentBlock{{Type: "text", Text: p.Text}}}}, &reply)
-			return reply, err
-		}
+		err := b.call(ctx, method, struct {
+			v4MobileTarget
+			InputID string `json:"inputId"`
+		}{p.v4MobileTarget, p.InputID}, &reply)
+		return reply, err
 	}
 	return nil, errMobileQueueChanged
 }

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -23,48 +24,82 @@ func TestMobileParityRestrictedGrantsDoNotGainOperations(t *testing.T) {
 }
 
 func TestMobileQueueNeverReturnsOrWithdrawsAnotherGrantsInput(t *testing.T) {
-	store := newMobileInputStore(t.TempDir(), accountTicket{AuthorizedClientID: "regular"})
-	id, err := mobileClientUUID(fixtureInputID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	record := mobileInputRecord{ID: fixtureInputID, NativeID: store.nativeID(id), Intent: "intent",
-		Phase: inputAccepted, Event: "owned", Target: v4MobileTarget{"s", "real-branch"}}
-	if err := store.save(record); err != nil {
-		t.Fatal(err)
-	}
-	b := inputTestBusiness(t, store, func(req mobileInputTestRequest) string {
-		switch req.Method {
-		case "session.methods":
-			return `{"methods":[{"name":"session.input.pending","mutating":false},{"name":"session.input.withdraw","mutating":true}]}`
-		case "session.input.pending":
-			return `{"branchId":"real-branch","inputs":[{"inputId":"owned","mode":"queue","user":{"content":[{"type":"text","text":"ordinary"}]}},{"inputId":"protected","mode":"queue","user":{"content":[{"type":"text","text":"restricted"}]}}]}`
-		case "session.input.withdraw":
-			if !strings.Contains(string(req.Params), `"inputId":"owned"`) {
-				t.Errorf("withdrew another grant's input: %s", req.Params)
-			}
-			return `{"status":"deleted","sequence":9}`
-		default:
-			t.Errorf("unrecognized native method %s", req.Method)
-			return ""
+	dir := t.TempDir()
+	regular := newMobileInputStore(dir, accountTicket{AuthorizedClientID: "regular"})
+	other := newMobileInputStore(dir, accountTicket{AuthorizedClientID: "other"})
+	target := v4MobileTarget{"s", "real-branch"}
+	seed := func(store mobileInputStore, id, event string) {
+		t.Helper()
+		native, err := store.operationID(id, false)
+		if err != nil {
+			t.Fatal(err)
 		}
-	})
-	b.controls = []string{mobileSessionToolsCapability}
-	b.historyAuthorize = func(context.Context) error { return nil }
-	call := func(method, suffix string) mobileResponse {
+		if err := store.save(mobileInputRecord{ID: id, NativeID: native, Intent: "intent",
+			Phase: inputAccepted, Event: event, Target: target}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seed(regular, fixtureInputID, "first")
+	seed(regular, "12345678-8c60-4d54-9000-123456789abd", "second")
+	seed(other, fixtureInputID, "third")
+	connect := func(store mobileInputStore) *mobileBusiness {
+		b := inputTestBusiness(t, store, func(req mobileInputTestRequest) string {
+			switch req.Method {
+			case "session.methods":
+				return `{"methods":[{"name":"session.input.pending","mutating":false},{"name":"session.input.update","mutating":true},{"name":"session.input.withdraw","mutating":true}]}`
+			case "session.input.pending":
+				return `{"branchId":"real-branch","inputs":[{"inputId":"first","mode":"queue","user":{"content":[{"type":"text","text":"earlier"}]}},{"inputId":"second","mode":"queue","user":{"content":[{"type":"text","text":"later"}]}},{"inputId":"third","mode":"queue","user":{"content":[{"type":"text","text":"other phone"}]}}]}`
+			case "session.input.withdraw":
+				return `{"status":"deleted","sequence":9}`
+			default:
+				t.Errorf("unexpected native method %s", req.Method)
+				return ""
+			}
+		})
+		b.controls = []string{mobileSessionToolsCapability}
+		b.historyAuthorize = func(context.Context) error { return nil }
+		return b
+	}
+	call := func(b *mobileBusiness, method, suffix string) mobileResponse {
 		return b.respond(t.Context(), mobileRequest{Method: method, Params: json.RawMessage(
 			`{"sessionId":"s","branchId":"real-branch"` + suffix + "}")})
 	}
-	list := call("session.input.pending", "")
-	body, _ := json.Marshal(list.Result)
-	if list.Error != nil || !strings.Contains(string(body), "ordinary") || strings.Contains(string(body), "restricted") {
-		t.Fatalf("queue view escaped its owner: %s error: %+v", body, list.Error)
+	first := connect(regular)
+	tools := call(first, "session.tools", "")
+	body, _ := json.Marshal(tools.Result)
+	if tools.Error != nil || strings.Contains(string(body), "session.input.update") || !strings.Contains(string(body), "session.input.withdraw") {
+		t.Fatalf("unsafe queue controls: %s %+v", body, tools.Error)
 	}
-	if reply := call("session.input.withdraw", `,"inputId":"protected"`); reply.Error == nil {
-		t.Fatal("withdrew a protected input")
+	if reply := call(first, "session.input.update", `,"inputId":"first","text":"change"`); reply.Error == nil || reply.Error.Code != -32601 {
+		t.Fatalf("stale client could replace pending inputs: %+v", reply)
 	}
-	if reply := call("session.input.withdraw", `,"inputId":"owned"`); reply.Error != nil {
-		t.Fatalf("owned withdrawal failed: %+v", reply)
+	for _, tc := range []struct {
+		store mobileInputStore
+		want  []mobileHeldInput
+	}{
+		{regular, []mobileHeldInput{{ID: "first", Text: "earlier", Withdrawable: true}, {ID: "second", Text: "later", Withdrawable: true}}},
+		{other, []mobileHeldInput{{ID: "third", Text: "other phone", Withdrawable: true}}},
+	} {
+		phone := connect(tc.store)
+		status := inputTestCall(t, phone, "session.send_status", `{"clientMessageId":"`+fixtureInputID+`"}`)
+		if status.State != "accepted" || status.Event != tc.want[0].ID {
+			t.Fatalf("original receipt changed: %+v", status)
+		}
+		list := call(phone, "session.input.pending", "")
+		body, _ := json.Marshal(list.Result)
+		var pending struct {
+			Inputs []mobileHeldInput `json:"inputs"`
+		}
+		if list.Error != nil || json.Unmarshal(body, &pending) != nil || !slices.Equal(pending.Inputs, tc.want) {
+			t.Fatalf("pending after reconnect: %s %+v", body, list.Error)
+		}
+		for _, id := range []string{"first", "second", "third"} {
+			owned := slices.ContainsFunc(tc.want, func(row mobileHeldInput) bool { return row.ID == id })
+			reply := call(phone, "session.input.withdraw", `,"inputId":"`+id+`"`)
+			if (reply.Error == nil) != owned {
+				t.Fatalf("wrong withdrawal for %s: %+v", id, reply)
+			}
+		}
 	}
 }
 
