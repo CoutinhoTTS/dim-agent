@@ -6,7 +6,7 @@ use super::{
     ManagedError, ManagedModel, ProviderDescriptor, management::BrowserLogin,
 };
 use crate::model_catalog::{
-    CatalogCapabilities, ModelEntry, ModelMetadata, ModelReasoning, ModelStatus,
+    CatalogCapabilities, ModelEntry, ModelMetadata, ModelReasoning, ModelStatus, limit_valid,
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use dim_agent_capabilities::{
@@ -148,6 +148,8 @@ struct RemoteModel {
     supported_reasoning_levels: Option<serde_json::Value>,
     default_reasoning_level: Option<serde_json::Value>,
     input_modalities: Option<serde_json::Value>,
+    context_window: Option<serde_json::Value>,
+    max_output_tokens: Option<serde_json::Value>,
 }
 
 const ACCEPTED_EFFORTS: [&str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
@@ -199,14 +201,24 @@ fn project_remote_model(model: &RemoteModel) -> (CatalogCapabilities, Option<Mod
         efforts.retain(|effort| accepted.contains(&effort.as_str()));
     }
     let modalities = declared_modalities(model.input_modalities.as_ref());
+    let mut metadata: Option<ModelMetadata> = None;
+    let mut declared_limit = |field: &str, value: Option<&serde_json::Value>| {
+        let tokens = value?.as_u64().filter(|&tokens| limit_valid(tokens))?;
+        metadata
+            .get_or_insert_default()
+            .capability_override_fields
+            .push(field.into());
+        Some(tokens)
+    };
     let mut capabilities = CatalogCapabilities {
         vision: modalities.iter().any(|modality| modality == "image"),
+        audio: modalities.iter().any(|modality| modality == "audio"),
         modalities,
+        context_window: declared_limit("contextWindow", model.context_window.as_ref()),
+        max_output_tokens: declared_limit("maxOutputTokens", model.max_output_tokens.as_ref()),
         ..Default::default()
     };
-    let metadata = if efforts.is_empty() {
-        None
-    } else {
+    if !efforts.is_empty() {
         capabilities.reasoning = true;
         let default_effort = model
             .default_reasoning_level
@@ -215,16 +227,13 @@ fn project_remote_model(model: &RemoteModel) -> (CatalogCapabilities, Option<Mod
             .map(str::trim)
             .filter(|effort| efforts.iter().any(|option| option.as_str() == *effort))
             .map(str::to_owned);
-        Some(ModelMetadata {
-            reasoning: Some(ModelReasoning {
-                supported: true,
-                effort: default_effort,
-                effort_options: Some(efforts),
-                ..Default::default()
-            }),
+        metadata.get_or_insert_default().reasoning = Some(ModelReasoning {
+            supported: true,
+            effort: default_effort,
+            effort_options: Some(efforts),
             ..Default::default()
-        })
-    };
+        });
+    }
     (capabilities, metadata)
 }
 
@@ -808,6 +817,8 @@ impl ChatGpt {
             if !ids.insert(model_id.clone()) {
                 return Err(ManagedError::InvalidResponse);
             }
+            let unavailable_reason =
+                (!capabilities.missing_limits().is_empty()).then(|| "limits_undeclared".into());
             models.push(ManagedModel {
                 entry: ModelEntry {
                     model_id,
@@ -819,7 +830,7 @@ impl ChatGpt {
                     normalized_override: false,
                 },
                 protocol: ModelProtocol::OpenaiResponses,
-                unavailable_reason: Some("limits_undeclared".into()),
+                unavailable_reason,
                 zdr: false,
             });
         }

@@ -976,7 +976,7 @@ impl ProviderService {
                                             .map(|index| {
                                                 record.model_config_overrides[index].clone()
                                             })
-                                            .unwrap_or_else(|| default.entry.clone());
+                                            .unwrap_or_else(|| managed_override_base(default));
                                         infer_capability_edits(&default.entry, &mut base);
                                         let mut next = bundled.merge_visible_edit(&base, edit);
                                         next.normalized_override = true;
