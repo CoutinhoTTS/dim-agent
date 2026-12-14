@@ -1533,6 +1533,7 @@ struct RecoveryProbe {
     mode: u8,
     calls: Arc<std::sync::atomic::AtomicUsize>,
     recovered: Arc<std::sync::atomic::AtomicUsize>,
+    refreshed_attempts: Arc<std::sync::atomic::AtomicUsize>,
     rejected: Arc<std::sync::atomic::AtomicUsize>,
     drained: Arc<AtomicBool>,
     resume: Option<Arc<Notify>>,
@@ -1603,6 +1604,21 @@ impl ResolveModelConnection for RecoveryProbe {
     }
 }
 impl RecoverModelConnection for RecoveryProbe {
+    fn authorize_attempt<'a>(
+        &'a self,
+        _: &'a ModelRequest,
+        _: CancellationToken,
+    ) -> Option<HostFuture<'a, ()>> {
+        if self.mode == 36 {
+            self.refreshed_attempts.fetch_add(1, Ordering::SeqCst);
+        }
+        if self.mode == 35 && self.recovered.load(Ordering::SeqCst) > 0 {
+            return Some(Box::pin(async {
+                Err(HostError::failed("expired original credential"))
+            }));
+        }
+        None
+    }
     fn rejection(&self, error: &HostError, phase: CredentialRecoveryPhase) -> CredentialRejection {
         if self.mode == 20 {
             return CredentialRejection::Recoverable;
@@ -1636,9 +1652,13 @@ impl RecoverModelConnection for RecoveryProbe {
             if self.mode == 33 {
                 return Err(HostError::failed("fixture credential refresh failed"));
             }
+            let mut replacement = self.clone();
+            if self.mode == 35 {
+                replacement.mode = 36;
+            }
             Ok(RecoveredModelConnection {
                 connection: ModelConnection::Local,
-                recovery: Arc::new(self.clone()),
+                recovery: Arc::new(replacement),
             })
         })
     }
@@ -1906,6 +1926,7 @@ async fn recovery_agent_with(
         mode,
         calls: Default::default(),
         recovered: Default::default(),
+        refreshed_attempts: Default::default(),
         rejected: Default::default(),
         drained: Default::default(),
         resume,
@@ -2172,6 +2193,7 @@ async fn process_model_recovery_respects_output_cleanup_and_cancellation() {
                 mode,
                 calls: Default::default(),
                 recovered: Default::default(),
+                refreshed_attempts: Default::default(),
                 rejected: Default::default(),
                 drained: Default::default(),
                 resume: None,
@@ -2272,6 +2294,7 @@ async fn transient_retries_are_bounded_and_stop_after_irreversible_output() {
                 mode,
                 calls: Default::default(),
                 recovered: Default::default(),
+                refreshed_attempts: Default::default(),
                 rejected: Default::default(),
                 drained: Default::default(),
                 resume: None,
@@ -2395,6 +2418,7 @@ async fn waiting_to_retry_obeys_stop_and_provider_reload() {
                 mode,
                 calls: Default::default(),
                 recovered: Default::default(),
+                refreshed_attempts: Default::default(),
                 rejected: Default::default(),
                 drained: Default::default(),
                 resume: None,
@@ -6003,4 +6027,170 @@ async fn a_tool_result_image_counts_as_one_image_in_the_estimate() {
         (1_500. ..=1_700.).contains(&counted),
         "one image, not its base64 size: {with:?} against {without:?}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prepared_turn_is_conditional_consumed_and_deduplicated() {
+    use dim_agent_capabilities::agent_loop::{AgentLoopTestExt, submit_prepared};
+
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let agent = MinimalHost::start(&builder(
+        Arc::new(RecordingModel(requests.clone())),
+        Arc::new(MockTools),
+    ))
+    .await
+    .unwrap();
+    let config = SessionConfig::default();
+    let model = ModelId {
+        provider_id: config.model.provider_id.clone(),
+        model_id: config.model.model_id.clone(),
+    };
+    let session = agent
+        .create_session(config, Default::default())
+        .await
+        .unwrap();
+    let branch = String::from("main");
+    let line = session.line(&branch).unwrap();
+    session.idle(&branch).await.unwrap();
+    let mut input = InputMessageData::text("accepted once", Some(InputMode::Queue));
+    input.submission_id = Some(uuid::Uuid::new_v4().to_string());
+    let submit = |head, input: &InputMessageData| {
+        submit_prepared(
+            &line,
+            head,
+            input.clone(),
+            model.clone(),
+            ResolvedModelConnection {
+                connection: ModelConnection::Local,
+                failure_policy: None,
+                recovery: None,
+            },
+        )
+    };
+    let through = line.sequence();
+    assert!(submit(through - 1, &input).await.unwrap().is_none());
+    assert!(
+        line.context()
+            .lookup(input.submission_id.clone().unwrap())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let (left, right) = tokio::join!(submit(through, &input), submit(through, &input));
+    let (left, right) = (left.unwrap().unwrap(), right.unwrap().unwrap());
+    assert_ne!(left.written, right.written);
+    assert_eq!(left.event.id, right.event.id);
+    let accepted = if left.written { left } else { right };
+    session.idle(&branch).await.unwrap();
+    agent.loader().restart("Loop").await.unwrap();
+    let duplicate = submit(through, &input).await.unwrap().unwrap();
+    assert!(!duplicate.written);
+    assert_eq!(duplicate.event.id, accepted.event.id);
+    let events = chain_events(&session, &branch, ..).await.unwrap();
+    assert_eq!(events.iter().filter(|event|matches!(&event.kind,EventKind::InputConsumed(data) if data.input_id==accepted.event.id)).count(),1);
+    assert_eq!(requests.lock().unwrap().len(), 1);
+    session
+        .submit("ordinary".into(), InputMode::Queue, &branch)
+        .await
+        .unwrap();
+    session.idle(&branch).await.unwrap();
+    assert_eq!(requests.lock().unwrap().len(), 2);
+    let head = line.sequence();
+    line.service::<AgentLoop>()
+        .unwrap()
+        .fail_dispatch_for_test(AgentError::fault("Loop", "dispatch stopped"));
+    assert_eq!(
+        submit(head, &input).await.unwrap().unwrap().event.id,
+        accepted.event.id
+    );
+    input.submission_id = Some(uuid::Uuid::new_v4().to_string());
+    assert!(
+        matches!(submit(head, &input).await, Err(AgentError::Fault { component, message }) if component == "Loop" && message == "dispatch stopped")
+    );
+    assert_eq!(line.sequence(), head);
+    assert!(
+        line.context()
+            .lookup(input.submission_id.unwrap())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        session
+            .close()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("dispatch stopped")
+    );
+    agent.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prepared_turn_keeps_refreshed_credentials_until_provider_unload() {
+    tokio::time::timeout(FLOW_GUARD, async {
+        for reload in [false, true] {
+            let probe = RecoveryProbe {
+                mode: 35,
+                calls: Default::default(),
+                recovered: Default::default(),
+                refreshed_attempts: Default::default(),
+                rejected: Default::default(),
+                drained: Default::default(),
+                resume: None,
+            };
+            let entered = Arc::new(Notify::new());
+            let release = Arc::new(Notify::new());
+            let agent = MinimalHost::start(&builder(
+                Arc::new(probe.clone()),
+                Arc::new(BoundaryTools {
+                    entered: entered.clone(),
+                    release: release.clone(),
+                }),
+            ))
+            .await
+            .unwrap();
+            let session = boundary_session(&agent).await;
+            let line = session.line("main").unwrap();
+            session.idle(line.id()).await.unwrap();
+            let config = &session.config().model;
+            let model = ModelId {
+                provider_id: config.provider_id.clone(),
+                model_id: config.model_id.clone(),
+            };
+            let mut input = InputMessageData::text("tool:boundary {}", Some(InputMode::Queue));
+            input.submission_id = Some(uuid::Uuid::new_v4().to_string());
+            let accepted = dim_agent_capabilities::agent_loop::submit_prepared(
+                &line,
+                line.sequence(),
+                input,
+                model,
+                probe.connection(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(accepted.written);
+            entered.notified().await;
+            assert_eq!(probe.recovered.load(Ordering::SeqCst), 1);
+            assert_eq!(probe.calls.load(Ordering::SeqCst), 2);
+            if reload {
+                agent.loader().restart("ModelProvider").await.unwrap();
+            }
+            release.notify_one();
+            session.idle(line.id()).await.unwrap();
+            assert_eq!(
+                probe.calls.load(Ordering::SeqCst),
+                if reload { 2 } else { 3 }
+            );
+            assert_eq!(probe.recovered.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                probe.refreshed_attempts.load(Ordering::SeqCst),
+                if reload { 1 } else { 2 }
+            );
+            agent.close().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
 }

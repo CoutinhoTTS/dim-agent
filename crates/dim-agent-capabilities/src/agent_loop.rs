@@ -67,6 +67,42 @@ struct Turn {
     web_search: bool,
 }
 
+impl Turn {
+    fn opening(id: String) -> Self {
+        Self {
+            id,
+            opened_at: None,
+            request: None,
+            ending: false,
+            interrupted: None,
+            failed: None,
+            continued: false,
+            deferred: None,
+            web_search: false,
+        }
+    }
+}
+
+impl Request {
+    fn preparing(
+        id: String,
+        source: Option<ContextPrepareData>,
+        chain: Option<FailureChain>,
+    ) -> Self {
+        Self {
+            id,
+            stage: Stage::Preparing,
+            calls: Vec::new(),
+            call_event_id: None,
+            source,
+            preparation: None,
+            started: Vec::new(),
+            replaced: false,
+            chain,
+        }
+    }
+}
+
 fn reload_settlement(outcome: &ModelOutputOutcome) -> bool {
     match outcome {
         ModelOutputOutcome::Failed { error, .. } => error == CAPABILITY_RELOADING,
@@ -158,6 +194,111 @@ impl From<AgentError> for LoopOperationError {
     }
 }
 
+pub async fn submit_prepared(
+    line: &dim_agent_runtime::Line,
+    through: u64,
+    input: InputMessageData,
+    model: ModelId,
+    connection: crate::host::ResolvedModelConnection,
+) -> Result<Option<dim_agent_runtime::InputWrite>> {
+    let Some(submission) = input.submission_id.clone() else {
+        return Err(AgentError::InvalidInput(
+            "A prepared turn requires a submission ID".into(),
+        ));
+    };
+    if input.handover.is_some()
+        || input.effective_mode() != InputMode::Queue
+        || input.user.is_none()
+    {
+        return Err(AgentError::InvalidInput(
+            "A prepared turn requires a new user message".into(),
+        ));
+    }
+    input
+        .validate()
+        .map_err(|e| AgentError::InvalidInput(e.into()))?;
+    let context = line.context();
+    let receipt = async || -> Result<_> {
+        Ok(context
+            .lookup(submission.clone())
+            .await?
+            .map(|event| dim_agent_runtime::InputWrite {
+                event,
+                written: false,
+            }))
+    };
+    let current = line.sequence();
+    let previous = receipt().await?;
+    if previous.is_some() || through != current {
+        return Ok(previous);
+    }
+    match start_prepared(line, through, input, model, connection)? {
+        Some(write) => Ok(Some(write)),
+        None => receipt().await,
+    }
+}
+
+fn start_prepared(
+    line: &dim_agent_runtime::Line,
+    through: u64,
+    mut input: InputMessageData,
+    model: ModelId,
+    connection: crate::host::ResolvedModelConnection,
+) -> Result<Option<dim_agent_runtime::InputWrite>> {
+    let owner = line.service::<AgentLoop>()?;
+    let provider = line.service::<crate::model_provider::ModelProvider>()?;
+    let mut slot = owner.turn.lock().unwrap();
+    let progress = line.dispatch();
+    if let Some(failure) = progress.failure {
+        return Err(failure.into());
+    }
+    if line.ended()
+        || line.is_closing()
+        || owner.ensure_open().is_err()
+        || owner.ending.load(Ordering::Acquire)
+        || progress.sequence != through
+        || slot.is_some()
+        || !owner.pending.lock().unwrap().is_empty()
+        || owner.compaction.lock().unwrap().command.is_some()
+    {
+        return Ok(None);
+    }
+    let turn_id = uuid::Uuid::new_v4().to_string();
+    let request_id = uuid::Uuid::new_v4().to_string();
+    let input_id = uuid::Uuid::new_v4().to_string();
+    input.handover = Some(InputHandover {
+        turn_id: turn_id.clone(),
+        request_id: request_id.clone(),
+    });
+    let events = vec![
+        EventKind::TurnStart(TurnStartData {
+            turn_id: turn_id.clone(),
+        })
+        .into(),
+        EventDraft::from(EventKind::InputMessage(input)).with_id(input_id.clone()),
+        EventKind::InputConsumed(InputConsumedData { input_id }).into(),
+        EventKind::ModelStart(ModelStartData {
+            turn_id: turn_id.clone(),
+            request_id: request_id.clone(),
+        })
+        .into(),
+    ];
+    let Some(reservation) = crate::model_provider::TurnReservation::acquire(&provider) else {
+        return Ok(None);
+    };
+    let Some(events) = owner.timeline.append_at(through, events)? else {
+        return Ok(None);
+    };
+    reservation.bind(turn_id.clone(), model, connection);
+    let mut turn = Turn::opening(turn_id);
+    turn.request = Some(Request::preparing(request_id, None, None));
+    *slot = Some(turn);
+    Ok(Some(dim_agent_runtime::InputWrite {
+        event: events[1].clone(),
+        written: true,
+    }))
+}
+
 #[rutis::service]
 impl AgentLoop {
     pub fn compact(&self) -> std::result::Result<u64, LoopOperationError> {
@@ -198,11 +339,16 @@ impl AgentLoop {
 
 #[cfg(feature = "testing")]
 pub trait AgentLoopTestExt {
+    fn fail_dispatch_for_test(&self, error: AgentError);
     fn rebuild_for_test(&self) -> BoxFuture<'_, Result<(bool, u64)>>;
 }
 
 #[cfg(feature = "testing")]
 impl AgentLoopTestExt for AgentLoop {
+    fn fail_dispatch_for_test(&self, error: AgentError) {
+        self.dispatcher.fail(error.into());
+    }
+
     fn rebuild_for_test(&self) -> BoxFuture<'_, Result<(bool, u64)>> {
         Box::pin(async move {
             self.rebuild().await?;
@@ -299,17 +445,7 @@ impl AgentLoop {
             return Ok(());
         }
         let id = uuid::Uuid::new_v4().to_string();
-        *slot = Some(Turn {
-            id: id.clone(),
-            opened_at: None,
-            request: None,
-            ending: false,
-            interrupted: None,
-            failed: None,
-            continued: false,
-            deferred: None,
-            web_search: false,
-        });
+        *slot = Some(Turn::opening(id.clone()));
         self.timeline
             .append(EventKind::TurnStart(TurnStartData { turn_id: id }).into())?;
         Ok(())
@@ -581,17 +717,7 @@ impl AgentLoop {
         for event in events {
             self.timeline.append(event)?;
         }
-        turn.request = Some(Request {
-            id,
-            stage: Stage::Preparing,
-            calls: Vec::new(),
-            call_event_id: None,
-            source,
-            preparation: None,
-            started: Vec::new(),
-            replaced: false,
-            chain,
-        });
+        turn.request = Some(Request::preparing(id, source, chain));
         Ok(())
     }
     fn steer(&self, turn: &mut Turn) {
@@ -1588,11 +1714,15 @@ impl AgentLoop {
                 let turn = slot
                     .as_mut()
                     .filter(|turn| {
-                        turn.id == data.turn_id && turn.request.is_none() && !turn.ending
+                        turn.id == data.turn_id && turn.opened_at.is_none() && !turn.ending
                     })
                     .ok_or_else(|| AgentError::fault("Loop", "invalid turn/start"))?;
                 turn.opened_at = Some(event.sequence);
-                let result = self.next_model(turn, None, None, event.sequence);
+                let result = if turn.request.is_some() {
+                    Ok(())
+                } else {
+                    self.next_model(turn, None, None, event.sequence)
+                };
                 self.publish(&slot);
                 return result;
             }
@@ -2019,6 +2149,7 @@ impl DynPlugin for LoopPlugin {
             let owner = service.clone();
             ctx.effect(move || async move {
                 owner.lifecycle.cancel();
+                drop(owner.turn.lock().unwrap());
                 owner.tasks.close();
                 owner.tasks.wait().await;
                 owner.clear_projection();
