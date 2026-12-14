@@ -76,7 +76,54 @@ jobs:
     env:
       CARGO_INCREMENTAL: "0"
       RUSTC_WRAPPER: ""
+      DIM_GITHUB_WAIT_SECONDS: "180"
     steps:
+      - &wait-for-github
+        name: Wait for GitHub to accept connections
+        shell: powershell
+        run: |
+          $budget = [int]$env:DIM_GITHUB_WAIT_SECONDS
+          $deadline = (Get-Date).AddSeconds($budget)
+          $proxyEnv = @("HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy") | Where-Object { [Environment]::GetEnvironmentVariable($_) }
+          git config --get http.proxy | Out-Null
+          $gitProxy = $LASTEXITCODE -eq 0
+          $global:LASTEXITCODE = 0
+          $shown = "proxy env: " + $(if ($proxyEnv) { $proxyEnv -join "," } else { "none" }) + "; git http.proxy: " + $(if ($gitProxy) { "set" } else { "unset" })
+          function GitProbe([int]$timeoutMs) {
+            $info = New-Object System.Diagnostics.ProcessStartInfo
+            $info.FileName = "git"
+            $info.Arguments = "ls-remote https://github.com/arcships/dim.git HEAD"
+            $info.UseShellExecute = $false
+            $info.RedirectStandardError = $true
+            $info.RedirectStandardOutput = $true
+            $info.CreateNoWindow = $true
+            $watch = [System.Diagnostics.Stopwatch]::StartNew()
+            $process = [System.Diagnostics.Process]::Start($info)
+            if (-not $process.WaitForExit($timeoutMs)) { try { $process.Kill() } catch {}; return "git ls-remote timed out after ${timeoutMs}ms" }
+            $detail = ($process.StandardError.ReadToEnd() -split "`n" | Where-Object { $_ -match "Failed to connect|Could not resolve|unable to access|fatal" } | Select-Object -First 1)
+            if ($process.ExitCode -eq 0) { return "git ls-remote ok in $($watch.ElapsedMilliseconds)ms" }
+            return "git ls-remote exit $($process.ExitCode) in $($watch.ElapsedMilliseconds)ms: $detail"
+          }
+          function RawProbe([int]$timeoutSec) {
+            $watch = [System.Diagnostics.Stopwatch]::StartNew()
+            try {
+              $response = Invoke-WebRequest -UseBasicParsing -Method Head -TimeoutSec $timeoutSec -Uri "https://raw.githubusercontent.com/arcships/dim/main/README.md"
+              return "raw ok ($($response.StatusCode)) in $($watch.ElapsedMilliseconds)ms"
+            } catch {
+              return "raw failed in $($watch.ElapsedMilliseconds)ms: $($_.Exception.GetBaseException().Message)"
+            }
+          }
+          $attempt = 0
+          while ($true) {
+            $attempt++
+            if (($deadline - (Get-Date)).TotalMilliseconds -le 0) { Write-Error "GitHub stayed unreachable for ${budget}s across $attempt attempts; this runner cannot reach GitHub"; exit 1 }
+            $git = GitProbe ([int][Math]::Min(20000, ($deadline - (Get-Date)).TotalMilliseconds))
+            $raw = RawProbe ([int][Math]::Max(1, [Math]::Min(15, ($deadline - (Get-Date)).TotalSeconds)))
+            Write-Host "attempt $attempt at $(Get-Date -Format o): $git; $raw; $shown"
+            if ($git -match "^git ls-remote ok" -and $raw -match "^raw ok") { exit 0 }
+            if (($deadline - (Get-Date)).TotalSeconds -le 15) { Write-Error "GitHub stayed unreachable for ${budget}s across $attempt attempts; this runner cannot reach GitHub"; exit 1 }
+            Start-Sleep -Seconds 15
+          }
       - &clear-windows-git-lock
         name: Clear stale git config lock
         shell: powershell
@@ -128,7 +175,9 @@ jobs:
       CARGO_INCREMENTAL: "0"
       CARGO_TARGET_DIR: ${{ github.workspace }}/../.dim-windows-cli-target
       RUSTC_WRAPPER: ""
+      DIM_GITHUB_WAIT_SECONDS: "60"
     steps:
+      - *wait-for-github
       - *clear-windows-git-lock
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -199,7 +248,10 @@ jobs:
     if: needs.changes.outputs.web == 'true'
     runs-on: [self-hosted, windows, x64]
     timeout-minutes: 15
+    env:
+      DIM_GITHUB_WAIT_SECONDS: "120"
     steps:
+      - *wait-for-github
       - *clear-windows-git-lock
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
