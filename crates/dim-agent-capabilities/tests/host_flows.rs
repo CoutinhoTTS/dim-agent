@@ -6127,6 +6127,24 @@ async fn prepared_turn_is_conditional_consumed_and_deduplicated() {
     assert!(!duplicate.written);
     assert_eq!(duplicate.event.id, accepted.event.id);
     assert_eq!(requests.lock().unwrap().len(), 1);
+    let head = line.sequence();
+    let mut scoped = input.clone();
+    scoped.submission_id = Some(uuid::Uuid::new_v4().to_string());
+    dim_agent_runtime::core::with_parent_call_id("child-tool".into(), async {
+        let replay = submit(head, &input).await.unwrap().unwrap();
+        assert!(!replay.written);
+        assert_eq!(replay.event.id, accepted.event.id);
+        assert!(submit(head, &scoped).await.unwrap().is_none());
+    })
+    .await;
+    assert_eq!(line.timeline().committed(), head);
+    assert!(
+        line.context()
+            .lookup(scoped.submission_id.unwrap())
+            .await
+            .unwrap()
+            .is_none()
+    );
     let ordinary = session
         .submit("ordinary".into(), InputMode::Queue, &branch)
         .await
@@ -6145,9 +6163,31 @@ async fn prepared_turn_is_conditional_consumed_and_deduplicated() {
         .collect();
     assert_eq!(consumed, expected);
     let head = line.sequence();
-    line.service::<AgentLoop>()
-        .unwrap()
-        .fail_dispatch_for_test(AgentError::fault("Loop", "dispatch stopped"));
+    let owner = line.service::<AgentLoop>().unwrap();
+    let _fault = dim_agent_runtime::testing::timeline_before(
+        line.timeline(),
+        agent.root(),
+        "fail-before-prepared-commit",
+        &["turn/start"],
+        move |draft| {
+            owner.fail_dispatch_for_test(AgentError::fault("Loop", "dispatch stopped"));
+            Ok(draft)
+        },
+    )
+    .unwrap();
+    let mut racing = input.clone();
+    racing.submission_id = Some(uuid::Uuid::new_v4().to_string());
+    assert!(
+        matches!(submit(head, &racing).await, Err(AgentError::Fault { component, message }) if component == "Loop" && message == "dispatch stopped")
+    );
+    assert_eq!(line.timeline().committed(), head);
+    assert!(
+        line.context()
+            .lookup(racing.submission_id.unwrap())
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(
         submit(head, &input).await.unwrap().unwrap().event.id,
         accepted.event.id

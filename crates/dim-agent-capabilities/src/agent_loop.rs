@@ -229,7 +229,10 @@ pub async fn submit_prepared(
     };
     let current = line.sequence();
     let previous = receipt().await?;
-    if previous.is_some() || through != current {
+    if previous.is_some()
+        || through != current
+        || dim_agent_runtime::core::current_parent_call_id().is_some()
+    {
         return Ok(previous);
     }
     match start_prepared(line, through, input, model, connection)? {
@@ -298,7 +301,9 @@ fn start_prepared(
     let Some(reservation) = crate::model_provider::TurnReservation::acquire(&provider) else {
         return Ok(None);
     };
-    let Some(events) = owner.timeline.append_at(through, events)? else {
+    let Some(events) =
+        dim_agent_runtime::core::append_at_dispatch(&owner.dispatcher, through, events)?
+    else {
         return Ok(None);
     };
     reservation.bind(turn_id.clone(), model, connection);

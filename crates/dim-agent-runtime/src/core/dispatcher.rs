@@ -1,6 +1,6 @@
 use super::keys::KeyFilter;
 use crate::{AgentError, BoxFuture, Result, Timeline, panic_message};
-use dim_agent_types::AgentEvent;
+use dim_agent_types::{AgentEvent, EventDraft};
 use futures_util::FutureExt;
 use rutis::host::{ErrorKind, InstanceId};
 use rutis::service;
@@ -120,6 +120,14 @@ impl DispatchProgress {
         });
     }
 
+    pub(super) fn admission(&self) -> Result<watch::Ref<'_, DispatchState>> {
+        let state = self.state.borrow();
+        if let Some(error) = &state.failure {
+            return Err(error.clone());
+        }
+        Ok(state)
+    }
+
     pub(crate) fn failure(&self) -> Option<AgentError> {
         self.state.borrow().failure.clone()
     }
@@ -151,6 +159,17 @@ pub struct Dispatcher {
     instance: InstanceId,
     timeline: Timeline,
 }
+
+pub fn append_at_dispatch(
+    dispatcher: &Dispatcher,
+    expected: u64,
+    drafts: Vec<EventDraft>,
+) -> Result<Option<Vec<Arc<AgentEvent>>>> {
+    dispatcher
+        .timeline
+        .append_at_guarded(expected, drafts, Some(&dispatcher.progress))
+}
+
 #[service]
 impl Dispatcher {
     pub(crate) fn new(

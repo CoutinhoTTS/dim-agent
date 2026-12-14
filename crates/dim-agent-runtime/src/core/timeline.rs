@@ -252,13 +252,21 @@ impl Timeline {
         expected: u64,
         originals: Vec<EventDraft>,
     ) -> Result<Option<Vec<Arc<AgentEvent>>>> {
+        self.append_at_guarded(expected, originals, None)
+    }
+    pub(super) fn append_at_guarded(
+        &self,
+        expected: u64,
+        originals: Vec<EventDraft>,
+        progress: Option<&super::DispatchProgress>,
+    ) -> Result<Option<Vec<Arc<AgentEvent>>>> {
         let mut moved = false;
-        let written = self.append_batch_registered(originals, |_| {
+        let written = self.append_batch_registered_with_create_at(originals, None, |_| {
             if self.committed() != expected {
                 moved = true;
                 return Err(AgentError::Cancelled("timeline position moved".into()));
             }
-            Ok(())
+            progress.map(super::DispatchProgress::admission).transpose()
         });
         match written {
             Err(_) if moved => Ok(None),
@@ -272,11 +280,11 @@ impl Timeline {
     ) -> Result<Vec<Arc<AgentEvent>>> {
         self.append_batch_registered_with_create_at(originals, None, register)
     }
-    fn append_batch_registered_with_create_at(
+    fn append_batch_registered_with_create_at<G>(
         &self,
         mut originals: Vec<EventDraft>,
         create_at: Option<u64>,
-        register: impl FnOnce(&[Arc<AgentEvent>]) -> Result<()>,
+        register: impl FnOnce(&[Arc<AgentEvent>]) -> Result<G>,
     ) -> Result<Vec<Arc<AgentEvent>>> {
         if let Ok(parent) = PARENT_CALL_ID.try_with(Clone::clone) {
             for draft in &mut originals {
@@ -540,11 +548,11 @@ impl Timeline {
         }
         Ok(())
     }
-    fn commit(
+    fn commit<G>(
         &self,
         originals: Vec<EventDraft>,
         create_at: Option<u64>,
-        register: impl FnOnce(&[Arc<AgentEvent>]) -> Result<()>,
+        register: impl FnOnce(&[Arc<AgentEvent>]) -> Result<G>,
     ) -> Result<Vec<Arc<AgentEvent>>> {
         if let Some(error) = self.0.faults.failure().filter(AgentError::is_storage) {
             return Err(error);
@@ -645,7 +653,7 @@ impl Timeline {
         for record in &mut records {
             record.batch_end = last_sequence;
         }
-        catch_unwind(AssertUnwindSafe(|| register(&events))).map_err(|_| {
+        let guard = catch_unwind(AssertUnwindSafe(|| register(&events))).map_err(|_| {
             AgentError::fault("timeline.registration", "registration callback panicked")
         })??;
         {
@@ -667,6 +675,7 @@ impl Timeline {
             }
             data.hot.extend(records.iter().cloned());
         }
+        drop(guard);
         let weak = Arc::downgrade(&self.0);
         let result = self.0.store.append(
             self.0.key.clone(),
