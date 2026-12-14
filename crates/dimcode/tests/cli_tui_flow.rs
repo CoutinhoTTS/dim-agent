@@ -4258,6 +4258,38 @@ fn tui_web_toggles_the_daemon_switch_without_leaving() {
 }
 
 #[test]
+fn a_first_submit_that_cannot_bind_the_ui_leaf_names_the_socket_cause() {
+    let home = Home::new();
+    let daemon = home.daemon(move |wire| {
+        wire.2 = true;
+        let hello = wire.read("hello");
+        wire.reply(&hello,json!({"instanceId":"server","serverVersion":env!("CARGO_PKG_VERSION"),"protocolVersion":4,"daemonProfile":{"kind":"product"},"features":["session.create","session.history","session.history.latestTurn","session.input.pending.blockPresence","session.methods","provider.list"]}));
+        wire.created();
+        wire.attached();
+        while wire.trailing_request().is_some() {}
+    });
+    let mut command = home.command();
+    command.env("DIM_TEST_RECONNECT_TIMEOUT_MS", "500");
+    command.env("DIM_TEST_UI_BIND_ERROR", "10055");
+    sized(&mut command, 160, 36);
+    let mut terminal = Terminal::launch_tui(command);
+    terminal.until("Ask anything");
+    terminal.write(b"bind failure draft\r");
+    terminal.until("Error: Cannot reach the App Server: the Windows network stack could not allocate a socket buffer (WSAENOBUFS)");
+    terminal.until("os error 10055");
+    terminal.until("Could not open this Session; draft kept.");
+    assert!(
+        !terminal.transcript.contains("Disconnected;"),
+        "{}",
+        terminal.transcript
+    );
+    terminal.until("bind failure draft");
+    home.kill(&terminal);
+    terminal.wait();
+    daemon.join().unwrap();
+}
+
+#[test]
 fn tui_stays_up_when_the_daemon_leaves_and_restores_the_terminal_on_exit() {
     let home = Home::new();
     let (release, wait_release) = std::sync::mpsc::channel();
@@ -4325,7 +4357,8 @@ fn tui_stays_up_when_the_daemon_leaves_and_restores_the_terminal_on_exit() {
         let rewritten = strip_ansi(&terminal.transcript[start..]);
         assert!(rewritten.contains("Error: App Server connection closed"));
         assert!(rewritten.contains("Disconnected; draft kept."));
-        assert!(rewritten.contains("dimcode --resume session"));
+        let unwrapped: String = rewritten.chars().filter(|ch| !ch.is_whitespace()).collect();
+        assert!(unwrapped.contains("dimcode--resumesession"), "{rewritten}");
     }
     terminal.write(b"\x04");
     terminal.until("Bye!");

@@ -286,6 +286,7 @@ struct Worker {
     ui_identity: Option<crate::leaf::Opened>,
     session_id: String,
     shutdown_interrupted: bool,
+    startup_pending: bool,
     session_title: Option<String>,
     title_revision: u64,
     session_cwd: Option<String>,
@@ -645,6 +646,7 @@ async fn run(
         });
         return;
     }
+    worker.startup_pending = worker.session_id.is_empty();
     let mut preparation = tokio::task::JoinSet::new();
     loop {
         if let Err(error) = worker.poll_member().await {
@@ -655,7 +657,7 @@ async fn run(
                 ReconnectOutcome::Restored => continue,
                 ReconnectOutcome::Exited => break,
                 ReconnectOutcome::Failed(error) => {
-                    worker.send(Update::Failed(error.to_string()));
+                    worker.fail(error);
                     break;
                 }
             }
@@ -668,7 +670,7 @@ async fn run(
                 ReconnectOutcome::Restored => continue,
                 ReconnectOutcome::Exited => break,
                 ReconnectOutcome::Failed(error) => {
-                    worker.send(Update::Failed(error.to_string()));
+                    worker.fail(error);
                     break;
                 }
             }
@@ -697,58 +699,63 @@ async fn run(
                             | Command::SubmitDraft { .. }
                             | Command::ShellRun { .. }
                     )
-                    && let Err(error) = worker.start_session().await
                 {
-                    if client::is_reconnectable_error(&error) {
-                        let lost_command = match command {
-                            Command::SubmitDraft { parts, preparation: None, .. } => {
-                                Some(Update::DraftNotSent {
-                                    parts,
-                                    message: "Reconnecting to App Server".into(),
-                                })
+                    let started = worker.start_session().await;
+                    if started.is_ok() {
+                        worker.startup_pending = false;
+                    }
+                    if let Err(error) = started {
+                        if client::is_reconnectable_error(&error) {
+                            let lost_command = match command {
+                                Command::SubmitDraft { parts, preparation: None, .. } => {
+                                    Some(Update::DraftNotSent {
+                                        parts,
+                                        message: "Reconnecting to App Server".into(),
+                                    })
+                                }
+                                Command::ShellRun { run_id, .. } => Some(Update::ShellDone {
+                                    run_id,
+                                    result: Err("Reconnecting to App Server".into()),
+                                }),
+                                _ => Some(Update::SubmitNotSent("Reconnecting to App Server".into())),
+                            };
+                            if let Some(update) = lost_command {
+                                worker.send(update);
                             }
-                            Command::ShellRun { run_id, .. } => Some(Update::ShellDone {
+                            match worker
+                                .recover_or_fail(error, &mut commands, &mut preparation)
+                                .await
+                            {
+                                ReconnectOutcome::Restored => continue,
+                                ReconnectOutcome::Exited => break,
+                                ReconnectOutcome::Failed(error) => {
+                                    worker.fail(error);
+                                    break;
+                                }
+                            }
+                        }
+                        if !worker.session_id.is_empty() {
+                            worker.send(Update::StartupFailed {
+                                message: client::startup_failure_text(&error),
+                                resumable: client::resume_can_succeed(&error),
+                            });
+                            break;
+                        }
+                        let error =
+                            if worker.options.startup.is_some() || worker.model_session.is_some() {
+                                error.to_string()
+                            } else {
+                                no_session(&error)
+                            };
+                        worker.send(match command {
+                            Command::ShellRun { run_id, .. } => Update::ShellDone {
                                 run_id,
-                                result: Err("Reconnecting to App Server".into()),
-                            }),
-                            _ => Some(Update::SubmitNotSent("Reconnecting to App Server".into())),
-                        };
-                        if let Some(update) = lost_command {
-                            worker.send(update);
-                        }
-                        match worker
-                            .recover_or_fail(error, &mut commands, &mut preparation)
-                            .await
-                        {
-                            ReconnectOutcome::Restored => continue,
-                            ReconnectOutcome::Exited => break,
-                            ReconnectOutcome::Failed(error) => {
-                                worker.send(Update::Failed(error.to_string()));
-                                break;
-                            }
-                        }
-                    }
-                    if !worker.session_id.is_empty() {
-                        worker.send(Update::StartupFailed {
-                            message: client::startup_failure_text(&error),
-                            resumable: client::resume_can_succeed(&error),
+                                result: Err(error),
+                            },
+                            _ => Update::SubmitNotSent(error),
                         });
-                        break;
+                        continue;
                     }
-                    let error =
-                        if worker.options.startup.is_some() || worker.model_session.is_some() {
-                            error.to_string()
-                        } else {
-                            no_session(&error)
-                        };
-                    worker.send(match command {
-                        Command::ShellRun { run_id, .. } => Update::ShellDone {
-                            run_id,
-                            result: Err(error),
-                        },
-                        _ => Update::SubmitNotSent(error),
-                    });
-                    continue;
                 }
                 let submitted_line = match &command {
                     Command::Submit { line, .. } | Command::SubmitDraft { line, .. } => {
@@ -811,7 +818,7 @@ async fn run(
                         ReconnectOutcome::Restored => continue,
                         ReconnectOutcome::Exited => break,
                         ReconnectOutcome::Failed(error) => {
-                            let _ = updates.send(Update::Failed(error.to_string()));
+                            worker.fail(error);
                             break;
                         }
                     }
@@ -834,7 +841,7 @@ async fn run(
                             ReconnectOutcome::Restored => continue,
                             ReconnectOutcome::Exited => break,
                             ReconnectOutcome::Failed(error) => {
-                                let _ = updates.send(Update::Failed(error.to_string()));
+                                worker.fail(error);
                                 break;
                             }
                         }
@@ -848,7 +855,7 @@ async fn run(
                         ReconnectOutcome::Restored => continue,
                         ReconnectOutcome::Exited => break,
                         ReconnectOutcome::Failed(error) => {
-                            let _ = updates.send(Update::Failed(error.to_string()));
+                            worker.fail(error);
                             break;
                         }
                     }
@@ -928,7 +935,7 @@ async fn run(
                             ReconnectOutcome::Restored => continue,
                             ReconnectOutcome::Exited => break,
                             ReconnectOutcome::Failed(error) => {
-                                let _ = updates.send(Update::Failed(error.to_string()));
+                                worker.fail(error);
                                 break;
                             }
                         }
@@ -957,7 +964,7 @@ async fn run(
                             ReconnectOutcome::Restored => continue,
                             ReconnectOutcome::Exited => break,
                             ReconnectOutcome::Failed(error) => {
-                                worker.send(Update::Failed(error.to_string()));
+                                worker.fail(error);
                                 break;
                             }
                         }
@@ -973,7 +980,7 @@ async fn run(
                             ReconnectOutcome::Restored => continue,
                             ReconnectOutcome::Exited => break,
                             ReconnectOutcome::Failed(error) => {
-                                worker.send(Update::Failed(error.to_string()));
+                                worker.fail(error);
                                 break;
                             }
                         }
@@ -1185,6 +1192,7 @@ impl Worker {
             ui_identity: None,
             session_id: String::new(),
             shutdown_interrupted: false,
+            startup_pending: true,
             session_title: None,
             title_revision: 0,
             session_cwd: None,
@@ -7275,6 +7283,16 @@ impl Worker {
 
     fn send(&self, update: Update) {
         let _ = self.updates.send(update);
+    }
+    fn fail(&self, error: crate::Error) {
+        if self.startup_pending {
+            self.send(Update::StartupFailed {
+                message: client::startup_failure_text(&error),
+                resumable: client::resume_can_succeed(&error),
+            });
+        } else {
+            self.send(Update::Failed(error.to_string()));
+        }
     }
 }
 

@@ -2092,7 +2092,7 @@ fn tui_main_history_failure_is_visible_and_disables_submission() {
         let mut terminal = Terminal::launch_tui(launch);
         terminal.until("Main branch history:");
         terminal.write(b"do not submit an invisible turn\r");
-        terminal.until("Could not open this Session; draft kept.");
+        terminal.until("draft kept.");
         home.kill(&terminal);
         terminal.wait();
         daemon.join().unwrap();
@@ -2125,7 +2125,7 @@ fn tui_main_history_failure_is_visible_on_a_reporting_daemon() {
     terminal.write(b"keep this draft");
     terminal.until("keep this draft");
     terminal.write(b"\r");
-    terminal.until("Could not open this Session; draft kept. Exit and resume this Session.");
+    terminal.until("draft kept. Exit and resume this Session.");
     assert!(
         terminal.transcript.contains("keep this draft"),
         "the refused submission stays in the composer: {}",

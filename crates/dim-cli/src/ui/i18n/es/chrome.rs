@@ -405,6 +405,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Could not open this Session; draft kept. Exit and resume this Session." => {
             "No se puede abrir esta Sesión; borrador guardado. Sal y reanuda esta Sesión."
         }
+        "Could not open this Session; draft kept. Exit and start again." => {
+            "No se puede abrir esta Sesión; borrador guardado. Sal y vuelve a empezar."
+        }
         "Could not open this Session · draft kept" => {
             "No se puede abrir esta Sesión · borrador guardado"
         }

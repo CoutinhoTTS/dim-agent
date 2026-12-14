@@ -1111,7 +1111,7 @@ async fn adopt(
 }
 
 pub fn invocation(options: &Options) -> String {
-    let program = shell_word(&crate::update::entry_command());
+    let program = invocation_word(&crate::update::entry_command());
     if options.home_explicit {
         format!(
             "{program} --home {}",
@@ -1126,6 +1126,15 @@ fn daemon_stop_command(executable: &Path, home: &Path) -> String {
     let program = shell_word(&crate::update::entry(executable));
     let home = shell_word(&home.display().to_string());
     format!("{program} --home {home} daemon stop")
+}
+
+fn invocation_word(word: &str) -> String {
+    let quoted = shell_word(word);
+    if cfg!(windows) && quoted.starts_with('\'') {
+        format!("& {quoted}")
+    } else {
+        quoted
+    }
 }
 
 pub(crate) fn shell_word(word: &str) -> String {
@@ -2318,6 +2327,24 @@ mod closing_retry_tests {
 #[cfg(test)]
 mod startup_failure_tests {
     use super::*;
+
+    #[test]
+    fn an_installed_entry_point_reads_as_typed_and_a_spaced_path_as_a_shell_call() {
+        assert_eq!(invocation_word("dima"), "dima");
+        let spaced = invocation_word("C:\\Program Files\\dimcode\\dimcode.exe");
+        assert_eq!(
+            spaced,
+            if cfg!(windows) {
+                format!(
+                    "& {}",
+                    shell_word("C:\\Program Files\\dimcode\\dimcode.exe")
+                )
+            } else {
+                shell_word("C:\\Program Files\\dimcode\\dimcode.exe")
+            }
+        );
+        assert!(spaced.contains(' '), "{spaced}");
+    }
 
     #[test]
     fn a_windows_socket_code_becomes_a_cause_with_the_os_text_kept() {

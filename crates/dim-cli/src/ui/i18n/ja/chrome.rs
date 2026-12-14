@@ -393,6 +393,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Could not open this Session; draft kept. Exit and resume this Session." => {
             "このセッションは開けません。下書きは保持。終了してセッションを再開。"
         }
+        "Could not open this Session; draft kept. Exit and start again." => {
+            "このセッションは開けません。下書きは保持。終了してもう一度始めてください。"
+        }
         "Could not open this Session · draft kept" => "このセッションは開けません · 下書きは保持",
         "Disconnected; draft kept. Exit and resume this Session." => {
             "切断。下書きは保持。終了してセッションを再開"

@@ -290,6 +290,7 @@ fn run_terminal(
         app.switches.begin(SwitchKind::Resumed);
     }
     app.startup_session = surroundings.resume;
+    app.invocation = surroundings.invocation;
     app.terminal_clipboard =
         terminal.clipboard_protocol() && crate::clipboard::terminal::native_unreachable();
     app.host.send(Command::LoginStatus(DIM_OAUTH_ID.into()));
@@ -1374,6 +1375,8 @@ struct App {
     failure: Option<String>,
     failure_resumable: bool,
     failure_at_startup: bool,
+    failure_resume: Option<String>,
+    invocation: String,
     reconnecting: bool,
     exit_code: Option<i32>,
     failure_committed: bool,
@@ -1893,6 +1896,8 @@ impl App {
             failure: None,
             failure_resumable: true,
             failure_at_startup: false,
+            failure_resume: None,
+            invocation: String::new(),
             reconnecting: false,
             exit_code: None,
             failure_committed: false,
@@ -4184,6 +4189,7 @@ impl App {
                 self.restore_unsent();
                 self.failure = Some(message);
                 self.failure_at_startup = false;
+                self.failure_resume = None;
                 self.run_started = None;
                 if self.target.as_ref().is_some_and(|t| t.address.is_some()) {
                     if let Some(Prompt::Devices(panel)) = &mut self.prompt {
@@ -4296,6 +4302,9 @@ impl App {
                 self.failure = Some(message);
                 self.failure_resumable = resumable;
                 self.failure_at_startup = true;
+                self.failure_resume = Some(self.session_id.clone())
+                    .filter(|id| !id.is_empty())
+                    .or_else(|| self.startup_session.clone());
                 self.startup_session = None;
                 if self.initial.is_some() || self.unsent.is_some() || self.preparing_draft.is_some()
                 {
@@ -4535,10 +4544,12 @@ impl App {
             }
             if key.code == KeyCode::Enter {
                 self.set_notice(if self.failure_resumable {
-                    t(if self.failure_at_startup {
+                    t(if !self.failure_at_startup {
+                        "Disconnected; draft kept. Exit and resume this Session."
+                    } else if self.resume_target().is_some() {
                         "Could not open this Session; draft kept. Exit and resume this Session."
                     } else {
-                        "Disconnected; draft kept. Exit and resume this Session."
+                        "Could not open this Session; draft kept. Exit and start again."
                     })
                 } else {
                     t("Cannot open this Session; draft kept.")
@@ -4984,6 +4995,13 @@ impl App {
 
     fn restore_outcome(&mut self, outcome: ComposerOutcome) {
         Self::restore_outcome_into(&mut self.composer, outcome);
+    }
+
+    fn resume_target(&self) -> Option<&str> {
+        self.failure_resume
+            .as_deref()
+            .filter(|id| !id.is_empty())
+            .or(Some(self.session_id.as_str()).filter(|id| !id.is_empty()))
     }
 
     fn dispatch_composer(
@@ -7765,11 +7783,9 @@ impl App {
             self.record(Block::Failure(message));
             frame.commits.push(text);
             let status = if self.failure_resumable {
-                let program = crate::client::shell_word(&crate::update::entry_command());
-                let resume = if self.session_id.is_empty() {
-                    program
-                } else {
-                    format!("{program} --resume {}", self.session_id)
+                let resume = match self.resume_target() {
+                    Some(session) => format!("{} --resume {session}", self.invocation),
+                    None => self.invocation.clone(),
                 };
                 Block::Status {
                     text: tf(
@@ -30254,9 +30270,58 @@ mod tests {
     }
 
     #[test]
+    fn a_startup_failure_before_the_first_switch_keeps_the_requested_session_and_invocation() {
+        let mut drawn = Drawn::new((400, 40), None, true);
+        drawn.app.invocation = r"'C:\Program Files\dimcode\dimcode.exe' --home 'D:\my home'".into();
+        drawn.app.startup_session = Some("s9".into());
+        drawn.app.apply(Update::StartupFailed {
+            message: "Cannot reach the App Server: the Windows network stack could not allocate a socket buffer (WSAENOBUFS). (os error 10055)".into(),
+            resumable: true,
+        });
+        drawn.draw();
+        let shown = drawn_text(&mut drawn);
+        assert!(
+            shown.contains(r"Exit and run: 'C:\Program Files\dimcode\dimcode.exe' --home 'D:\my home' --resume s9"),
+            "{shown}"
+        );
+        assert!(shown.contains("os error 10055"), "{shown}");
+        drawn.key(KeyCode::Enter);
+        let notice = drawn_text(&mut drawn);
+        assert!(
+            notice
+                .contains("Could not open this Session; draft kept. Exit and resume this Session."),
+            "{notice}"
+        );
+    }
+
+    #[test]
+    fn a_startup_failure_without_a_session_offers_a_fresh_retry() {
+        let mut drawn = Drawn::new((400, 40), None, true);
+        drawn.app.invocation = "dima --home '/tmp/h'".into();
+        drawn.app.apply(Update::StartupFailed {
+            message: "x".into(),
+            resumable: true,
+        });
+        drawn.draw();
+        let shown = drawn_text(&mut drawn);
+        assert!(
+            shown.contains("Exit and run: dima --home '/tmp/h'"),
+            "{shown}"
+        );
+        assert!(!shown.contains("--resume"), "{shown}");
+        drawn.key(KeyCode::Enter);
+        let notice = drawn_text(&mut drawn);
+        assert!(
+            notice.contains("Could not open this Session; draft kept. Exit and start again."),
+            "{notice}"
+        );
+    }
+
+    #[test]
     fn a_refused_protocol_version_offers_no_resume_command() {
         for (resumable, offered) in [(true, true), (false, false)] {
             let mut drawn = Drawn::new((400, 40), None, true);
+            drawn.app.invocation = "dimcode".into();
             drawn.app.switch_session("s1".into(), SwitchKind::Resumed);
             drawn.app.apply(Update::StartupFailed {
                 message: "Session was created by protocol version 5; this connection speaks 4"
@@ -30272,12 +30337,7 @@ mod tests {
                 "{shown}"
             );
             assert!(!shown.contains("Disconnected;"), "{shown}");
-            let program = crate::client::shell_word(&crate::update::entry_command());
-            assert_eq!(
-                shown.contains(&format!("{program} --resume s1")),
-                offered,
-                "{shown}"
-            );
+            assert_eq!(shown.contains("dimcode --resume s1"), offered, "{shown}");
             drawn.key(KeyCode::Enter);
             let notice = drawn_text(&mut drawn);
             assert_eq!(

@@ -366,6 +366,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Could not open this Session; draft kept. Exit and resume this Session." => {
             "无法打开此会话，草稿已保留。请退出后恢复此会话。"
         }
+        "Could not open this Session; draft kept. Exit and start again." => {
+            "无法打开此会话，草稿已保留。请退出后重新开始。"
+        }
         "Could not open this Session · draft kept" => "无法打开此会话 · 草稿已保留",
         "Disconnected; draft kept. Exit and resume this Session." => {
             "连接已断开，草稿已保留。请退出后恢复此会话。"

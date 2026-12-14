@@ -403,6 +403,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Could not open this Session; draft kept. Exit and resume this Session." => {
             "Impossible d'ouvrir cette session; brouillon conservé. Quitter et reprendre la session."
         }
+        "Could not open this Session; draft kept. Exit and start again." => {
+            "Impossible d'ouvrir cette session; brouillon conservé. Quitter et recommencer."
+        }
         "Could not open this Session · draft kept" => {
             "Impossible d'ouvrir cette session · brouillon conservé"
         }

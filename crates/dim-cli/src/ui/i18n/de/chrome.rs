@@ -409,6 +409,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Could not open this Session; draft kept. Exit and resume this Session." => {
             "Diese Session lässt sich nicht öffnen; Entwurf behalten. Beenden und Session fortsetzen."
         }
+        "Could not open this Session; draft kept. Exit and start again." => {
+            "Diese Session lässt sich nicht öffnen; Entwurf behalten. Beenden und neu starten."
+        }
         "Could not open this Session · draft kept" => {
             "Diese Session lässt sich nicht öffnen · Entwurf behalten"
         }
