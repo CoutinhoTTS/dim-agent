@@ -171,7 +171,6 @@ fn declared_efforts(model: &RemoteModel) -> Vec<String> {
             .map(str::trim)
             .filter(|effort| match *effort {
                 "ultra" => fixed.is_some(),
-                "persistent" => slug == "gpt-6.3-astra",
                 _ => fixed
                     .unwrap_or(&["none", "minimal", "low", "medium", "high", "xhigh", "max"])
                     .contains(effort),
@@ -215,7 +214,7 @@ fn project_remote_model(model: &RemoteModel) -> (CatalogCapabilities, Option<Mod
             .map(str::trim);
         let effort = efforts
             .iter()
-            .filter(|effort| !matches!(effort.as_str(), "ultra" | "persistent" | "none"))
+            .filter(|effort| !matches!(effort.as_str(), "ultra" | "none"))
             .max_by_key(|effort| (Some(effort.as_str()) == declared, effort.as_str() == "max"));
         if let Some(effort) = effort {
             provider_state = Some(serde_json::Map::from_iter([(

@@ -1,4 +1,3 @@
-mod chatgpt;
 pub mod config;
 mod driver;
 mod face;

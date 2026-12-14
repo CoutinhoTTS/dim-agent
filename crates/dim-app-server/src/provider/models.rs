@@ -34,7 +34,7 @@ fn validate_effort_options(
     for option in options {
         let valid = match option.as_str() {
             "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" => true,
-            "ultra" | "persistent" => chatgpt
+            "ultra" => chatgpt
                 .and_then(|model| model.metadata.as_ref())
                 .and_then(|metadata| metadata.reasoning.as_ref())
                 .and_then(|reasoning| reasoning.effort_options.as_ref())

@@ -3227,38 +3227,6 @@ async fn respond_native(
                 }
             }
             events.push(json!({"type":"response.completed","response":{"id":"resp-1","created_at":1,"model":"test-model","status":"completed","usage":{"input_tokens":5,"output_tokens":3,"total_tokens":8}}}));
-            if !continuation && request["reasoning"]["experimental"]["persistent"].is_object() {
-                let timing = [
-                    json!({"type":"reasoning_deadline","id":"rd-1","deadline":"2026-12-15T00:00:00Z","reason":"activated"}),
-                    json!({"type":"current_time_reminder","id":"tr-1","current_time":"2026-12-14T00:00:00Z"}),
-                    json!({"type":"clock_call","id":"cc-1","call_id":"time-1"}),
-                    json!({"type":"clock_call_output","id":"co-1","call_id":"time-1","output":"2026-12-14T00:00:00Z"}),
-                ];
-                for event in &mut events {
-                    if let Some(index) = event["output_index"].as_u64() {
-                        event["output_index"] = json!(index + timing.len() as u64);
-                    }
-                }
-                events.splice(1..1, timing.into_iter().enumerate().map(|(index, item)|
-                    json!({"type":"response.output_item.done","output_index":index,"item":item})
-                ));
-                let mut output = Vec::new();
-                let mut done: Vec<_> = events
-                    .iter()
-                    .filter(|event| event["type"] == "response.output_item.done")
-                    .collect();
-                done.sort_by_key(|event| event["output_index"].as_u64());
-                for event in done {
-                    let mut item = event["item"].clone();
-                    if item["type"] == "function_call" {
-                        item["namespace"] = json!("dim");
-                    } else if item["type"] == "message" {
-                        item["content"] = json!([{"type":"output_text","text":"before"},{"type":"output_text","text":"after"}]);
-                    }
-                    output.push(item);
-                }
-                events.last_mut().unwrap()["response"]["output"] = Value::Array(output);
-            }
             if missing_terminal {
                 events.retain(|event| event["type"] != "response.completed");
             }
@@ -6242,7 +6210,7 @@ async fn an_override_replaces_the_user_agent_and_keeps_the_library_parts() {
 
 #[tokio::test]
 async fn chatgpt_plan_replays_namespaced_tool_calls_without_stored_responses() {
-    for mode in [None, Some("ultra"), Some("persistent")] {
+    for mode in [None, Some("max"), Some("ultra")] {
         chatgpt_tool_turn(mode).await;
     }
 }
@@ -6302,12 +6270,7 @@ async fn chatgpt_tool_turn(mode: Option<&str>) {
             capabilities,
             reasoning: Some(ModelReasoning {
                 supported: true,
-                effort_options: Some(vec![
-                    "xhigh".into(),
-                    "max".into(),
-                    "ultra".into(),
-                    "persistent".into(),
-                ]),
+                effort_options: Some(vec!["xhigh".into(), "max".into(), "ultra".into()]),
                 ..Default::default()
             }),
             service_tier: None,
@@ -6329,10 +6292,8 @@ async fn chatgpt_tool_turn(mode: Option<&str>) {
         .unwrap();
     let mut parts = None;
     let mut stop = None;
-    let mut response_output = None;
     while let Some(chunk) = result.next().await {
         match chunk.unwrap() {
-            ModelChunk::ProviderResponse(output) => response_output = Some(output),
             ModelChunk::Content(value) => parts = Some(value),
             ModelChunk::MessageStop { reason, .. } => stop = Some(reason),
             _ => {}
@@ -6353,12 +6314,11 @@ async fn chatgpt_tool_turn(mode: Option<&str>) {
         })
         .collect();
     assert_eq!(tool_results.len(), 2);
-    assert_eq!(response_output.is_some(), mode == Some("persistent"));
     request.messages.extend([
         Arc::new(Message {
             role: Role::Assistant,
             content: MessageContent::Parts(parts),
-            response_output,
+            response_output: None,
         }),
         Arc::new(Message {
             role: Role::ToolResult,
@@ -6402,26 +6362,10 @@ async fn chatgpt_tool_turn(mode: Option<&str>) {
                     .contains("Proactively delegate"),
                 mode == "ultra"
             );
-            if mode == "ultra" {
-                assert_eq!(body["reasoning"]["effort"], "xhigh");
-                assert!(body["reasoning"].get("experimental").is_none());
-                assert_eq!(body["tools"].as_array().unwrap().len(), 1);
-            } else {
-                assert!(body["reasoning"].get("effort").is_none());
-                assert_eq!(
-                    body["reasoning"]["experimental"]["persistent"]["deadline"],
-                    "24h"
-                );
-                assert_eq!(body["tools"][1], json!({"type":"clock"}));
-                assert_ne!(body["tool_choice"], "none");
-                assert!(
-                    body["include"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .any(|item| item == "reasoning.encrypted_content")
-                );
-            }
+            let expected = if mode == "ultra" { "xhigh" } else { mode };
+            assert_eq!(body["reasoning"]["effort"], expected);
+            assert!(body["reasoning"].get("experimental").is_none());
+            assert_eq!(body["tools"].as_array().unwrap().len(), 1);
         }
         for field in [
             "temperature",
@@ -6433,18 +6377,6 @@ async fn chatgpt_tool_turn(mode: Option<&str>) {
         }
     }
     let replay = requests[1].2["input"].as_array().unwrap();
-    if mode == Some("persistent") {
-        assert_eq!(replay[2]["deadline"], "2026-12-15T00:00:00Z");
-        assert_eq!(replay[3]["type"], "current_time_reminder");
-        assert_eq!(replay[4]["type"], "clock_call");
-        assert_eq!(replay[5]["type"], "clock_call_output");
-        assert_eq!(replay[6]["encrypted_content"], "encrypted-final");
-        assert_eq!(replay[7]["phase"], "commentary");
-        assert_eq!(replay[8]["call_id"], "call-1");
-        assert_eq!(replay[9]["call_id"], "call-2");
-        assert_eq!(replay[10]["type"], "function_call_output");
-        assert_eq!(replay.len(), 12);
-    }
     let call = replay
         .iter()
         .find(|item| item["type"] == "function_call")

@@ -675,15 +675,7 @@ async fn chatgpt_catalog_projects_declared_capabilities() {
     assert_eq!(reasoning.effort.as_deref(), Some("medium"));
     assert_eq!(
         reasoning.effort_options.unwrap(),
-        [
-            "low",
-            "medium",
-            "high",
-            "xhigh",
-            "max",
-            "ultra",
-            "persistent"
-        ]
+        ["low", "medium", "high", "xhigh", "max", "ultra"]
     );
     owner.close().await;
     root.shutdown().await.unwrap();

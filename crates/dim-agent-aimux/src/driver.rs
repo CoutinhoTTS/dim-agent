@@ -251,19 +251,12 @@ struct ResponseReport {
 
 struct ResponseWatch {
     inner: FetchFunction,
-    persistent: Option<crate::chatgpt::Persistent>,
     status: Mutex<Option<tokio::sync::oneshot::Sender<ResponseReport>>>,
 }
 
 #[async_trait::async_trait]
 impl Fetch for ResponseWatch {
-    async fn fetch(&self, mut request: FetchRequest) -> Result<FetchResponse, FetchError> {
-        if let Some(persistent) = &self.persistent {
-            request.body = persistent
-                .body(&request.body)
-                .map_err(|error| FetchError::Other(error.to_string().into()))?
-                .into();
-        }
+    async fn fetch(&self, request: FetchRequest) -> Result<FetchResponse, FetchError> {
         let response = self.inner.fetch(request).await?;
         let received = tokio::time::Instant::now();
         if let Some(status) = self.status.lock().unwrap().take() {
@@ -664,6 +657,11 @@ impl ModelDriver for AimuxDriver {
                     fetch(&self.transport, network, query)
                 };
             let transport = BodyLimitedFetch::new(inner, network, model_limit);
+            let (report, mut response) = tokio::sync::oneshot::channel();
+            let fetch: FetchFunction = Arc::new(ResponseWatch {
+                inner: transport.clone(),
+                status: Mutex::new(Some(report)),
+            });
             if preset == Some(OPENAI_CODEX_PRESET) && protocol != ModelProtocol::OpenaiResponses {
                 return Err(HostError::classified(
                     HostErrorKind::InvalidRequest,
@@ -700,29 +698,6 @@ impl ModelDriver for AimuxDriver {
                     official_deepseek: official_deepseek.is_some(),
                 },
             )?;
-            let persistent = if preset == Some(OPENAI_CHATGPT_PRESET)
-                && protocol == ModelProtocol::OpenaiResponses
-            {
-                crate::chatgpt::prepare(&request, &mut options, &base_url)?
-            } else {
-                None
-            };
-            let route = if let Some(persistent) = &persistent {
-                stream::ResponseRoute::Persistent {
-                    model_id: request.model_id.clone(),
-                    endpoint: persistent.endpoint.clone(),
-                }
-            } else if official_deepseek.is_some() {
-                stream::ResponseRoute::DeepSeek
-            } else {
-                stream::ResponseRoute::Standard
-            };
-            let (report, mut response) = tokio::sync::oneshot::channel();
-            let fetch: FetchFunction = Arc::new(ResponseWatch {
-                inner: transport.clone(),
-                persistent,
-                status: Mutex::new(Some(report)),
-            });
             if preset == Some(OPENAI_CODEX_PRESET) {
                 options.max_output_tokens = None;
                 options
@@ -923,7 +898,7 @@ impl ModelDriver for AimuxDriver {
                 stream::StreamStops { cancel, abort },
                 self.generation.clone(),
                 lease,
-                route,
+                official_deepseek.is_some(),
             );
             let mut streams = self.streams.lock().unwrap();
             if self.generation.is_cancelled() {

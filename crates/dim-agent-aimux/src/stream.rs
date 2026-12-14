@@ -20,7 +20,7 @@ use dim_agent_capabilities::host::{
 };
 use dim_agent_types::{
     FAILURE_CAUSE_CHARS, FAILURE_CAUSE_FRAMES, FAILURE_REASON_CHARS, MessagePart, ModelFailureKind,
-    ProviderResponseOutput, ProviderToolOutput, ToolCall, Usage, one_line,
+    ProviderToolOutput, ToolCall, Usage, one_line,
 };
 use futures_util::{StreamExt, future::poll_immediate};
 use serde_json::Value;
@@ -33,12 +33,6 @@ pub(crate) const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const RESPONSE_OUTPUT_LIMIT_BYTES: usize = 4 * 1024 * 1024;
 
 type ProviderCall = (String, serde_json::Map<String, serde_json::Value>);
-
-pub(crate) enum ResponseRoute {
-    Standard,
-    DeepSeek,
-    Persistent { model_id: String, endpoint: String },
-}
 
 pub(crate) struct StreamStops {
     pub cancel: CancellationToken,
@@ -62,7 +56,7 @@ pub(crate) fn convert(
         StreamStops { cancel, abort },
         generation,
         lease,
-        ResponseRoute::Standard,
+        false,
     )
 }
 
@@ -73,9 +67,8 @@ pub(crate) fn convert_on_route(
     stops: StreamStops,
     generation: CancellationToken,
     lease: tokio_util::task::task_tracker::TaskTrackerToken,
-    route: ResponseRoute,
+    deepseek_web_search: bool,
 ) -> ModelStream {
-    let deepseek_web_search = matches!(route, ResponseRoute::DeepSeek);
     let StreamStops { cancel, abort } = stops;
     let StreamResult { mut stream, .. } = result;
     Box::pin(async_stream::stream! {
@@ -84,7 +77,6 @@ pub(crate) fn convert_on_route(
         let mut calls = HashMap::<String, String>::new();
         let mut provider_calls = HashMap::<String, ProviderCall>::new();
         let mut response_output = None;
-        let mut persistent_items = None;
         let preserve = !matches!(
             protocol,
             ModelProtocol::OpenaiChat | ModelProtocol::OpenaiCompatible
@@ -495,20 +487,6 @@ pub(crate) fn convert_on_route(
                             Err(failure) => break Some(Err(failure)),
                         }
                     }
-                    if let ResponseRoute::Persistent { model_id, endpoint } = route
-                        && reason == ModelStopReason::ToolUse
-                    {
-                        let Some(items) = persistent_items else {
-                            break Some(Err(HostError::failed("Missing ChatGPT output for tool continuation")));
-                        };
-                        let output = crate::chatgpt::continuation(
-                            items, model_id, endpoint, completed_calls,
-                        ).and_then(|output| bounded_output(output, "ChatGPT response.output"));
-                        match output {
-                            Ok(output) => response_output = Some(output),
-                            Err(failure) => break Some(Err(failure)),
-                        }
-                    }
                     break Some(Ok((usage_chunk(usage), reason)));
                 }
                 StreamPart::Error { error: failure } => break Some(Err(error(failure, &cancel))),
@@ -559,11 +537,6 @@ pub(crate) fn convert_on_route(
                     answered = true;
                     yield Ok(ModelChunk::Source(source));
                 }
-                StreamPart::Raw { mut raw_value }
-                    if matches!(route, ResponseRoute::Persistent { .. })
-                        && raw_value["type"] == "response.completed" => {
-                    persistent_items = raw_value.pointer_mut("/response/output").map(Value::take);
-                }
                 StreamPart::ResponseMetadata(_)
                 | StreamPart::Raw { .. }
                 | StreamPart::Custom { .. } => {}
@@ -612,22 +585,15 @@ fn provider_response(
         .map_err(|_| {
             HostError::failed("deepseek.responseOutput is not a provider response record")
         })?;
-    bounded_output(output, "deepseek.responseOutput").map(Some)
-}
-
-fn bounded_output(
-    output: ProviderResponseOutput,
-    field: &str,
-) -> Result<ProviderResponseOutput, HostError> {
     let bytes = serde_json::to_vec(&output)
-        .map_err(|_| HostError::failed(format!("{field} cannot be measured")))?;
+        .map_err(|_| HostError::failed("deepseek.responseOutput cannot be measured"))?;
     if bytes.len() > RESPONSE_OUTPUT_LIMIT_BYTES {
         return Err(HostError::classified(
             HostErrorKind::RequestTooLarge,
-            format!("{field} exceeds {RESPONSE_OUTPUT_LIMIT_BYTES} bytes"),
+            format!("deepseek.responseOutput exceeds {RESPONSE_OUTPUT_LIMIT_BYTES} bytes"),
         ));
     }
-    Ok(output)
+    Ok(Some(output))
 }
 
 fn source_reference(source: Source) -> Option<dim_agent_types::SourceReference> {
