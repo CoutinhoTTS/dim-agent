@@ -297,6 +297,7 @@ impl TestStartupClock {
         let at = state.elapsed;
         state.copy_progress += 1;
         state.trace.push(StartupTraceEvent::CopyProgress { at });
+        self.inner.sync.notify_all();
         while state.copy_blocking_armed
             && !state.leased
             && !state.waiter_done
@@ -305,7 +306,6 @@ impl TestStartupClock {
             let next = self.inner.sync.wait(state).unwrap();
             state = next;
         }
-        self.inner.sync.notify_all();
     }
 
     pub fn is_leased(&self) -> bool {

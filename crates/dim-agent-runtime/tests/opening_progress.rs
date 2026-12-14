@@ -360,17 +360,16 @@ async fn copy_milestones_wait_for_the_watchdog_even_when_the_driver_is_late() {
             .await
     });
 
-    assert!(
-        clock.wait_for_copy_progress(1, Duration::from_secs(30)),
-        "the copy must reach its first milestone"
-    );
-    assert_eq!(
-        clock.count_copy_progress(),
-        1,
-        "an unjudged copy milestone must hold the copy until the watchdog judges its advance"
-    );
-
-    for _ in 0..30 {
+    for milestone in 1..=30u64 {
+        assert!(
+            clock.wait_for_copy_progress(milestone, Duration::from_secs(30)),
+            "the copy must reach milestone {milestone}"
+        );
+        assert_eq!(
+            clock.count_copy_progress() as u64,
+            milestone,
+            "the copy may never run ahead of the advances the watchdog has judged"
+        );
         clock.advance(Duration::from_millis(50));
     }
 
