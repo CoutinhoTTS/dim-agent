@@ -16,6 +16,43 @@ function quote(value) {
   return `'${String(value).replace(/'/g, "'\\''")}'`;
 }
 
+function installUpdateFixture(tui) {
+  const prefix = path.join(tui.root, 'prefix');
+  const pkg = 'lib/node_modules/dimcode-alpha';
+  const payload = `${pkg}/node_modules/dimcode-${process.platform}-${process.arch}/bin/dimcode`;
+  const binary = path.join(prefix, payload);
+  fs.mkdirSync(path.dirname(binary), {recursive: true});
+  fs.copyFileSync(tui.binary, binary, fs.constants.COPYFILE_FICLONE);
+  tui.binary = binary;
+  fs.mkdirSync(path.join(prefix, 'bin'));
+  fs.writeFileSync(path.join(prefix, 'bin/npm'), `#!/bin/sh
+set -eu
+while [ "$1" != --prefix ]; do shift; done
+case "$2" in ${quote(prefix)}/*) ;; *) exit 1 ;; esac
+mv ${quote(path.join(tui.root, 'candidate'))}/lib "$2/"
+mkdir -p "$2/bin"
+ln -s ../${pkg}/launcher "$2/bin/dima"
+`, {mode: 0o700});
+  return (current) => {
+    const next = current.replace(/\d+$/, (n) => String(Number(n) + 1));
+    const candidate = path.join(tui.root, 'candidate');
+    fs.mkdirSync(path.dirname(path.join(candidate, payload)), {recursive: true});
+    fs.copyFileSync(binary, path.join(candidate, payload), fs.constants.COPYFILE_FICLONE);
+    const manifest = (version) => JSON.stringify({name: 'dimcode-alpha', version, bin: {dima: 'launcher'}});
+    const live = path.join(prefix, pkg, 'package.json');
+    fs.writeFileSync(live, manifest(current));
+    fs.writeFileSync(path.join(candidate, pkg, 'package.json'), manifest(next));
+    const ready = path.join(tui.root, 'start-replacement');
+    fs.writeFileSync(path.join(candidate, pkg, 'launcher'), `#!/bin/sh
+set -eu
+if [ "$1" = --version ]; then echo ${quote(next)}; exit 0; fi
+while [ ! -e ${quote(ready)} ]; do sleep 0.05; done
+exec ${quote(binary)} "$@"
+`, {mode: 0o700});
+    return {live, next, ready};
+  };
+}
+
 function lastMessage(request) {
   return (request.messages ?? []).at(-1) ?? {};
 }
@@ -3757,7 +3794,7 @@ const scenarios = [
   {
     name: 'daemon_drained_handover_recovers_two_windows_in_place',
     area: 'daemon',
-    title: 'Drained handover waits for or interrupts active work, restarts the daemon, and recovers two attached windows with drafts intact',
+    title: 'Staged update drains active work and automatically restores two windows and their draft before a second, immediate shutdown',
     async run(tui) {
       const DRAINED_ANSWER = 'The drained turn finished before handover.';
       const AFTER_HANDOVER = 'The preserved draft ran on the replacement daemon.';
@@ -3791,6 +3828,7 @@ const scenarios = [
           return {text: ANSWER};
         },
       });
+      const prepareUpdate = installUpdateFixture(tui);
       const socket = path.join(tui.home, 'rust', 'daemon.sock');
       const windowA = await tui.launch([], {cols: 120, rows: 30, waitForComposer: true});
       await windowA.sendPrompt('before handover');
@@ -3798,7 +3836,6 @@ const scenarios = [
 
       const inspect = await rpc(socket);
       const listed = await inspect.call('session.summaries', {});
-      inspect.stream.destroy();
       assert(!listed.error, `session.summaries failed: ${JSON.stringify(listed.error)}`);
       const sessionId = listed.result[0]?.sessionId;
       assert(sessionId, 'expected an active session id');
@@ -3817,31 +3854,35 @@ const scenarios = [
         describe: 'the active turn before drain',
       });
 
-      const drainClient = await rpc(socket);
-      let shutdownSettled = false;
-      const shutdownPromise = drainClient
-        .call('daemon.shutdown', {drain: true, drainTimeoutMs: 10_000})
-        .then((reply) => {
-          shutdownSettled = true;
-          return reply;
-        });
-      await sleep(350);
-      assert(!shutdownSettled, 'drained shutdown must wait while the turn is running');
-      releaseDrained();
-      const shutdownReply = await shutdownPromise;
-      drainClient.stream.destroy();
-      assert(!shutdownReply.error, `drained shutdown failed: ${JSON.stringify(shutdownReply.error)}`);
-
-      await windowA.waitFor('Reconnecting to App Server…');
-      await windowB.waitFor('Reconnecting to App Server…');
-      assert(windowA.alive(), 'window A stays open while reconnecting');
-      assert(windowB.alive(), 'window B stays open while reconnecting');
-      assert(
-        windowB.capture().includes('follow-up from window B'),
-        'window B keeps its composer draft while reconnecting',
-      );
-
-      await tui.runCommandAsync(['--home', tui.home, '--model-config', tui.modelFile, 'daemon', 'start']);
+      const {live, next, ready} = prepareUpdate(inspect.hello.serverVersion);
+      const update = tui.runCommandAsync(['--home', tui.home, '--model-config', tui.modelFile, 'update'], {
+        env: {DIMCODE_NPM_PACKAGE: 'dimcode-alpha', PATH: '/usr/bin:/bin'},
+      });
+      try {
+        await Promise.race([
+          update.then(() => assert.fail('update finished before the active turn')),
+          waitUntil(async () => {
+            const reply = await inspect.call('session.attach', {sessionId: 'drain-probe'});
+            return reply.error?.data?.appError === 'daemon_draining';
+          }, {describe: 'update to reject new attaches during drain'}),
+        ]);
+        assert.equal(JSON.parse(fs.readFileSync(live)).version, inspect.hello.serverVersion);
+        releaseDrained();
+        await windowA.waitFor('Reconnecting to App Server…');
+        await windowB.waitFor('Reconnecting to App Server…');
+        assert(windowA.alive(), 'window A stays open while reconnecting');
+        assert(windowB.alive(), 'window B stays open while reconnecting');
+        assert(
+          windowB.capture().includes('follow-up from window B'),
+          'window B keeps its composer draft while reconnecting',
+        );
+      } finally {
+        inspect.stream.destroy();
+        releaseDrained();
+        fs.writeFileSync(ready, '');
+        await update;
+      }
+      assert.equal(JSON.parse(fs.readFileSync(live)).version, next);
       await windowA.waitFor('Reconnected to App Server.');
       await windowB.waitFor('Reconnected to App Server.');
       await windowA.waitFor(DRAINED_ANSWER, {history: true});
@@ -3850,6 +3891,16 @@ const scenarios = [
       windowB.key('Enter');
       await windowB.waitFor(AFTER_HANDOVER);
       await windowA.waitFor(AFTER_HANDOVER);
+
+      const replacement = await rpc(socket);
+      assert(replacement.hello.instanceId && replacement.hello.instanceId !== inspect.hello.instanceId);
+      const history = await replacement.call('session.history', {sessionId, branchId: 'main'});
+      replacement.stream.destroy();
+      assert(!history.error, `session.history failed: ${JSON.stringify(history.error)}`);
+      const prompts = history.result.events.filter((event) => event.type === 'input' && event.data.user);
+      assert.deepEqual(prompts.map((event) => event.data.user.content[0].text), [
+        'before handover', 'slow drained turn', 'follow-up from window B',
+      ]);
 
       const beforeBlocked = tui.model.requests.length;
       windowA.send('blocked turn');
