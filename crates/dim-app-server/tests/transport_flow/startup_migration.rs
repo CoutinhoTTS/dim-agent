@@ -671,11 +671,12 @@ async fn a_large_store_with_a_fast_row_copy_still_outlives_a_small_startup_timeo
         testing_startup_clock: Some(clock.clone()),
         ..ServerConfig::default()
     };
+    type CrossingProbe = Arc<std::sync::Mutex<Option<(bool, Duration, Option<Duration>)>>>;
     fn drive_virtual_time(
         clock: dim_agent_runtime::TestStartupClock,
         timeout: Duration,
         stop: Arc<std::sync::atomic::AtomicBool>,
-        crossing: Arc<std::sync::Mutex<Option<(bool, Duration, Option<Duration>)>>>,
+        crossing: CrossingProbe,
     ) {
         let step = timeout / 20;
         let mut seen = 0u64;
@@ -707,7 +708,7 @@ async fn a_large_store_with_a_fast_row_copy_still_outlives_a_small_startup_timeo
         }
     }
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let crossing = Arc::new(std::sync::Mutex::new(None));
+    let crossing: CrossingProbe = Arc::new(std::sync::Mutex::new(None));
     clock.wait_for_copy_progress(0, Duration::ZERO);
     let driving_clock = clock.clone();
     let driving_stop = stop.clone();
