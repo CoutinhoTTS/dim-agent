@@ -233,7 +233,7 @@ func (b *mobileBusiness) submitPhoneInput(ctx context.Context, id string, target
 	if resuming {
 		record = prior
 		resumeCreation := prior.Phase == inputCreating && canResume && prior.Launch != nil
-		resumeCreated := prior.Phase == inputCreated && (canResume || hasFiles)
+		resumeCreated := prior.Phase == inputCreated && prior.Reason == "" && (canResume || hasFiles)
 		if !resumeCreation && !resumeCreated {
 			resumeFirst := canResume && target.WorkspaceID != ""
 			if prior.Phase == inputSubmitting && resumeFirst && b.active == nil &&
@@ -454,6 +454,9 @@ func (b *mobileBusiness) selectIOSInputModel(ctx context.Context, selected *v4Mo
 func (b *mobileBusiness) inputRejected(record mobileInputRecord, reason string) mobileInputReply {
 	if record.Original.WorkspaceID != "" && record.Target.SessionID != "" {
 		record.Phase = inputCreated
+		if reason == mobileImportRejected || reason == mobileImportUnknown {
+			record.Reason = reason
+		}
 	} else {
 		record.Phase, record.Reason = inputNotWritten, reason
 	}
@@ -542,6 +545,9 @@ func (r mobileInputRecord) reply(id string) mobileInputReply {
 		result.State, result.Reason = "notWritten", r.Reason
 	case inputCreated:
 		result.State, result.Session, result.Branch, result.Input = "created", r.Target.SessionID, r.Target.BranchID, "notSubmitted"
+		if r.Reason == mobileImportUnknown {
+			result.Input = "unknown"
+		}
 	case inputSubmitting:
 		if r.Original.WorkspaceID != "" && r.Target.SessionID != "" && r.Target.BranchID != "" {
 			result.State, result.Session, result.Branch, result.Input = "created", r.Target.SessionID, r.Target.BranchID, "unknown"

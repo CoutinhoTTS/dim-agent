@@ -1656,6 +1656,26 @@ async function exerciseStandaloneMobilePlugin(t, product) {
     target: { workspaceId },
     message: 'first-input-before-native-restart',
   };
+  const draftLink = await first.call('open', admission);
+  const draftId = randomUUID();
+  const stagedImage = await reply(first, draftLink.connectionId,
+    await receive(first, draftLink.connectionId, 'attachment.upload', {
+      ...invalidImage, sessionId: undefined, clientMessageId: undefined,
+      createSession: { clientMessageId: draftId, workspaceRootHash: workspaceId },
+    }));
+  assert.equal(stagedImage.complete, true);
+  const draft = {
+    clientMessageId: draftId, target: { workspaceId }, message: 'do not submit text without the image',
+    attachments: [{ uploadId: stagedImage.uploadId, name: invalidImage.name, mediaType: invalidImage.mediaType, size: file.length }],
+  };
+  const refusedImage = await reply(first, draftLink.connectionId,
+    await receive(first, draftLink.connectionId, 'session.send_input', draft));
+  assert.ok(refusedImage.sessionId && refusedImage.branchId);
+  assert.deepEqual(refusedImage, {
+    state: 'created', clientMessageId: draftId, sessionId: refusedImage.sessionId,
+    branchId: refusedImage.branchId, input: 'notSubmitted',
+  });
+  await first.call('close', { connectionId: draftLink.connectionId });
   async function sendWithoutReading(input) {
     await receive(first, firstLink.connectionId, 'session.send_input', input);
     const deadline = Date.now() + 10_000;
@@ -1749,6 +1769,15 @@ async function exerciseStandaloneMobilePlugin(t, product) {
   ].map(async ([connectionId, input]) =>
     reply(second, connectionId, await receive(second, connectionId, 'session.send_input', input, 2))));
   assert.deepEqual(independentRetries, [newStatus, status]);
+  const draftStatus = await reply(second, retryLink.connectionId,
+    await receive(second, retryLink.connectionId, 'session.send_status', { clientMessageId: draftId }));
+  assert.deepEqual(draftStatus, refusedImage);
+  const replayedDraft = await reply(second, retryLink.connectionId,
+    await receive(second, retryLink.connectionId, 'session.send_input', draft));
+  assert.deepEqual(replayedDraft, refusedImage);
+  const draftHistory = await reply(second, retryLink.connectionId,
+    await receive(second, retryLink.connectionId, 'session.load', { sessionId: refusedImage.sessionId }));
+  assert.ok(!draftHistory.messages.some(message => message.role === 'user'));
   await second.call('close', { connectionId: retryLink.connectionId });
 
   const refreshed = await reply(second, secondLink.connectionId,
@@ -1756,7 +1785,7 @@ async function exerciseStandaloneMobilePlugin(t, product) {
   assert.deepEqual(refreshed.workspaces.map(row => row.workspaceId), [workspaceId]);
   const catalog = await reply(second, secondLink.connectionId,
     await receive(second, secondLink.connectionId, 'session.list', { workspaceRootHash: workspaceId }));
-  assert.deepEqual(catalog.sessions.map(row => row.id).sort(), [sessionId, copy.session.id, newStatus.sessionId].sort());
+  assert.deepEqual(catalog.sessions.map(row => row.id).sort(), [sessionId, copy.session.id, newStatus.sessionId, refusedImage.sessionId].sort());
   const newHistory = await reply(second, secondLink.connectionId,
     await receive(second, secondLink.connectionId, 'session.load', { sessionId: newStatus.sessionId }));
   assert.equal(newHistory.messages.filter(message => message.role === 'user' &&

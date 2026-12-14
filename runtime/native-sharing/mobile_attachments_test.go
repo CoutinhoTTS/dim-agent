@@ -288,7 +288,7 @@ func TestMobileAttachmentCreationStagesBeforeCreatingAndWaitsForImport(t *testin
 
 func testMobileAttachmentCreatedInput(t *testing.T, interruption string) {
 	lostReceipt := interruption == "import"
-	rejected := interruption == "invalid image" || interruption == "no importer"
+	failedImport := lostReceipt || interruption == "invalid image" || interruption == "no importer"
 	var interrupted atomic.Bool
 	var firstLaunch atomic.Value
 	dir := t.TempDir()
@@ -355,7 +355,7 @@ func testMobileAttachmentCreatedInput(t *testing.T, interruption string) {
 			}
 			submitted.Add(1)
 			var input v4MobileSubmit
-			if lostReceipt || imported.Load() != 1 || json.Unmarshal(request.Params, &input) != nil ||
+			if failedImport || imported.Load() != 1 || json.Unmarshal(request.Params, &input) != nil ||
 				input.SessionID != "new" || input.BranchID != "main" || input.Text != "" ||
 				input.User == nil || len(input.User.Content) != 2 ||
 				input.User.Content[0] != (v4MobileContentBlock{Type: "text", Text: "keep this draft"}) ||
@@ -371,7 +371,7 @@ func testMobileAttachmentCreatedInput(t *testing.T, interruption string) {
 	}
 	data := []byte("file body")
 	name, media := "file.txt", "text/plain"
-	if rejected {
+	if failedImport {
 		name, media = "image.png", "image/png"
 	}
 	configure := func() *mobileBusiness {
@@ -380,17 +380,18 @@ func testMobileAttachmentCreatedInput(t *testing.T, interruption string) {
 		b.directory.groupWorktrees = true
 		b.active = nil
 		b.attachments = &mobileAttachmentStore{dir}
-		if rejected {
-			b.fileImport = attachmentPipe(t, data, invalidImageReply, &imported)
+		if failedImport {
+			reply := invalidImageReply
+			if lostReceipt {
+				reply = ""
+			}
+			b.fileImport = attachmentPipe(t, data, reply, &imported)
 			return b
 		}
 		b.fileImport = func(_ context.Context, header mobileNativeUploadHeader, _ io.Reader, _ func(context.Context) error) (mobileNativeFile, bool, error) {
 			imported.Add(1)
 			if created.Load() != 1 || header.SessionID != "new" || header.Image {
 				t.Errorf("attachment imported before confirming its created session: %+v", header)
-			}
-			if lostReceipt {
-				return mobileNativeFile{}, true, io.EOF
 			}
 			return mobileNativeFile{Path: "/native/file.txt"}, true, nil
 		}
@@ -413,24 +414,51 @@ func testMobileAttachmentCreatedInput(t *testing.T, interruption string) {
 	}
 	ref, _ := json.Marshal(mobileInputAttachment{staged.ID, name, media, uint64(len(data))})
 	params := fmt.Sprintf(`{"target":{"workspaceId":%q,"model":{"providerId":"route","modelId":"model"},"modelPreferences":{"reasoningEffort":"high","serviceTier":"priority"},"worktree":{"base":"main"}},"clientMessageId":%q,"message":"keep this draft","attachments":[%s]}`, hash, fixtureInputID, ref)
-	if rejected {
+	status := fmt.Sprintf(`{"clientMessageId":%q}`, fixtureInputID)
+	if failedImport {
 		want := mobileInputReply{State: "created", ID: fixtureInputID, Session: "new", Branch: "main", Input: "notSubmitted"}
+		if lostReceipt {
+			want.Input = "unknown"
+		}
 		if got := inputTestCall(t, first, "session.send_input", params); got != want {
-			t.Fatalf("rejected first attachment lost the created session: %+v", got)
+			t.Fatalf("first send lost the attachment outcome: got %+v, want %+v", got, want)
 		}
 		phone := configure()
-		if got := inputTestCall(t, phone, "session.send_status", fmt.Sprintf(`{"clientMessageId":%q}`, fixtureInputID)); got != want {
-			t.Fatalf("reconnect lost the original receipt: %+v", got)
+		if got := inputTestCall(t, phone, "session.send_status", status); got != want {
+			t.Fatalf("reconnect lost the attachment outcome: %+v", got)
 		}
-		if reply, failure := mobileAttachmentTestCall(t, phone, upload); failure != nil || reply != staged {
+		if got := inputTestCall(t, phone, "session.send_input", params); got != want {
+			t.Fatalf("automatic replay changed the receipt: %+v", got)
+		}
+		assertMobileSpoolReclaimed(t, *first.attachments, staged.ID)
+		reply, failure := mobileAttachmentTestCall(t, configure(), upload)
+		if lostReceipt {
+			if failure == nil || failure.Data == nil || failure.Data.Kind != "attachment_import_unknown" {
+				t.Fatalf("unconfirmed import returned a finished transfer: %+v", failure)
+			}
+		} else if failure != nil || reply != staged {
 			t.Fatalf("refused import stayed pending: %+v %+v", reply, failure)
 		}
-		if created.Load() != 1 || submitted.Load() != 0 || (interruption == "no importer" && imported.Load() != 0) || (interruption == "invalid image" && imported.Load() != 1) {
+		if got := inputTestCall(t, configure(), "session.send_input", params); got != want {
+			t.Fatalf("staging replay changed the receipt: %+v", got)
+		}
+		if got := inputTestCall(t, configure(), "session.send_status", status); got != want {
+			t.Fatalf("status after replay: %+v", got)
+		}
+		changed := strings.Replace(params, "keep this draft", "a different draft", 1)
+		if got := inputTestCall(t, configure(), "session.send_input", changed); got.State != "conflict" {
+			t.Fatalf("changed content reused a failed attachment receipt: %+v", got)
+		}
+		wantImports := int32(1)
+		if interruption == "no importer" {
+			wantImports = 0
+		}
+		if created.Load() != 1 || imported.Load() != wantImports || submitted.Load() != 0 {
 			t.Fatalf("created=%d imported=%d submitted=%d", created.Load(), imported.Load(), submitted.Load())
 		}
 		return
 	}
-	if interruption != "none" && !lostReceipt {
+	if interruption != "none" {
 		pending := mobileInputReply{State: "unknown", ID: fixtureInputID}
 		switch interruption {
 		case "session.attach":
@@ -441,7 +469,6 @@ func testMobileAttachmentCreatedInput(t *testing.T, interruption string) {
 		if got := inputTestCall(t, first, "session.send_input", params); got != pending {
 			t.Fatalf("lost initial receipt: %+v", got)
 		}
-		status := fmt.Sprintf(`{"clientMessageId":%q}`, fixtureInputID)
 		for range 3 {
 			if got := inputTestCall(t, configure(), "session.send_status", status); got != pending || submitted.Load() != 0 {
 				t.Fatalf("status mutated the initial outcome: %+v", got)
@@ -459,27 +486,21 @@ func testMobileAttachmentCreatedInput(t *testing.T, interruption string) {
 			}
 		}
 	}
-	want := mobileInputReply{State: "created", ID: fixtureInputID, Session: "new", Branch: "main", Input: "notSubmitted"}
-	wantSubmits := int32(0)
-	if !lostReceipt {
-		want.State, want.Input, want.Event = "accepted", "", "accepted"
-		wantSubmits = 1
-	}
+	want := mobileInputReply{State: "accepted", ID: fixtureInputID, Session: "new", Branch: "main", Event: "accepted"}
 	for _, business := range []*mobileBusiness{configure(), first} {
 		if got := inputTestCall(t, business, "session.send_input", params); got != want {
 			t.Fatalf("lost the original session or claimed the input was sent: %+v", got)
 		}
 	}
 	assertMobileSpoolReclaimed(t, *first.attachments, staged.ID)
+	if got := inputTestCall(t, configure(), "session.send_status", status); got != want {
+		t.Fatalf("reconnect lost the original accepted receipt: %+v", got)
+	}
 	latest, failure := mobileAttachmentTestCall(t, configure(), upload)
-	if lostReceipt {
-		if failure == nil || failure.Data == nil || failure.Data.Kind != "attachment_import_unknown" {
-			t.Fatalf("unconfirmed import returned a finished transfer: %+v", failure)
-		}
-	} else if failure != nil || latest != staged {
+	if failure != nil || latest != staged {
 		t.Fatalf("confirmed upload could not be replayed: %+v %+v", latest, failure)
 	}
-	if created.Load() != 1 || imported.Load() != 1 || submitted.Load() != wantSubmits {
+	if created.Load() != 1 || imported.Load() != 1 || submitted.Load() != 1 {
 		t.Fatalf("created=%d imported=%d submitted=%d", created.Load(), imported.Load(), submitted.Load())
 	}
 }

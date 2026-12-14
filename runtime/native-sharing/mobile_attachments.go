@@ -10,7 +10,11 @@ import (
 	"strings"
 )
 
-const mobileAttachmentCapability = "attachment_slot_resume_v1"
+const (
+	mobileAttachmentCapability = "attachment_slot_resume_v1"
+	mobileImportRejected       = "attachment_rejected"
+	mobileImportUnknown        = "attachment_import_unknown"
+)
 
 var mobileAttachmentDigest = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 
@@ -201,7 +205,10 @@ func mobileAttachmentReason(err error) string {
 		return "attachment_staging_expired"
 	}
 	if errors.Is(err, errMobileAttachmentPending) {
-		return "attachment_import_unknown"
+		return mobileImportUnknown
+	}
+	if errors.Is(err, errMobileAttachmentRejected) {
+		return mobileImportRejected
 	}
 	if errors.Is(err, errMobileControlDenied) {
 		return "authorization_changed"
