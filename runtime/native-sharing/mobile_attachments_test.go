@@ -65,6 +65,9 @@ func checkMobileAttachmentRecovery(t *testing.T, policy *accountIOSPolicy) {
 		dispatch = mobileIOSSubmitMethod
 	}
 	handle := func(request mobileInputTestRequest) string {
+		if request.Method == "session.methods" {
+			return attachmentMethods(t, request, "s")
+		}
 		if request.Method == "session.input_lookup" {
 			var lookup v4MobileInputLookup
 			if err := json.Unmarshal(request.Params, &lookup); err != nil || lookup.UUID != nativeID ||
@@ -278,13 +281,14 @@ func TestMobileAttachmentExpiredStagingRestartsWithoutCreatingASession(t *testin
 }
 
 func TestMobileAttachmentCreationStagesBeforeCreatingAndWaitsForImport(t *testing.T) {
-	for _, interruption := range []string{"none", "session.create", "session.attach", "import", "session.submit"} {
+	for _, interruption := range []string{"none", "session.create", "session.attach", "import", "invalid image", "no importer", "session.submit"} {
 		t.Run(interruption, func(t *testing.T) { testMobileAttachmentCreatedInput(t, interruption) })
 	}
 }
 
 func testMobileAttachmentCreatedInput(t *testing.T, interruption string) {
 	lostReceipt := interruption == "import"
+	rejected := interruption == "invalid image" || interruption == "no importer"
 	var interrupted atomic.Bool
 	var firstLaunch atomic.Value
 	dir := t.TempDir()
@@ -295,6 +299,11 @@ func testMobileAttachmentCreatedInput(t *testing.T, interruption string) {
 	var created, submitted, imported atomic.Int32
 	handle := func(request mobileInputTestRequest) string {
 		switch request.Method {
+		case "session.methods":
+			if interruption == "no importer" {
+				return `{"methods":[]}`
+			}
+			return attachmentMethods(t, request, "new")
 		case "session.workspace.summaries":
 			return fmt.Sprintf(`{"workspaces":[{"cwd":%q,"nonAcpSessionCount":1}]}`, workspace)
 		case "session.create":
@@ -360,12 +369,21 @@ func testMobileAttachmentCreatedInput(t *testing.T, interruption string) {
 		}
 		return ""
 	}
+	data := []byte("file body")
+	name, media := "file.txt", "text/plain"
+	if rejected {
+		name, media = "image.png", "image/png"
+	}
 	configure := func() *mobileBusiness {
 		b := inputTestBusiness(t, store, handle)
 		b.controls = []string{mobileInputResumeCapability, mobileCreatePreferencesCapability, mobileCreateWorktreeCapability, mobileWorktreeGroupCapability}
 		b.directory.groupWorktrees = true
 		b.active = nil
 		b.attachments = &mobileAttachmentStore{dir}
+		if rejected {
+			b.fileImport = attachmentPipe(t, data, invalidImageReply, &imported)
+			return b
+		}
 		b.fileImport = func(_ context.Context, header mobileNativeUploadHeader, _ io.Reader, _ func(context.Context) error) (mobileNativeFile, bool, error) {
 			imported.Add(1)
 			if created.Load() != 1 || header.SessionID != "new" || header.Image {
@@ -380,9 +398,8 @@ func testMobileAttachmentCreatedInput(t *testing.T, interruption string) {
 	}
 	first := configure()
 	first.directory.workspace = map[string]string{hash: workspace}
-	data := []byte("file body")
 	upload := attachmentFrame(fixtureInputID, fmt.Sprintf(`"createSession":{"clientMessageId":%q,"workspaceRootHash":%q}`, fixtureInputID, hash),
-		"file.txt", "text/plain", 0, data, data, 0, true)
+		name, media, 0, data, data, 0, true)
 	staged, failure := mobileAttachmentTestCall(t, first, upload)
 	if failure != nil || !staged.Complete || created.Load() != 0 || imported.Load() != 0 {
 		t.Fatalf("staging caused a native effect: %+v %+v", staged, failure)
@@ -394,8 +411,25 @@ func testMobileAttachmentCreatedInput(t *testing.T, interruption string) {
 	if _, failure := mobileAttachmentTestCall(t, configure(), unrelated); failure == nil || failure.Code != -32602 || created.Load() != 0 {
 		t.Fatalf("an unknown workspace was admitted: %+v", failure)
 	}
-	ref, _ := json.Marshal(mobileInputAttachment{staged.ID, "file.txt", "text/plain", uint64(len(data))})
+	ref, _ := json.Marshal(mobileInputAttachment{staged.ID, name, media, uint64(len(data))})
 	params := fmt.Sprintf(`{"target":{"workspaceId":%q,"model":{"providerId":"route","modelId":"model"},"modelPreferences":{"reasoningEffort":"high","serviceTier":"priority"},"worktree":{"base":"main"}},"clientMessageId":%q,"message":"keep this draft","attachments":[%s]}`, hash, fixtureInputID, ref)
+	if rejected {
+		want := mobileInputReply{State: "created", ID: fixtureInputID, Session: "new", Branch: "main", Input: "notSubmitted"}
+		if got := inputTestCall(t, first, "session.send_input", params); got != want {
+			t.Fatalf("rejected first attachment lost the created session: %+v", got)
+		}
+		phone := configure()
+		if got := inputTestCall(t, phone, "session.send_status", fmt.Sprintf(`{"clientMessageId":%q}`, fixtureInputID)); got != want {
+			t.Fatalf("reconnect lost the original receipt: %+v", got)
+		}
+		if reply, failure := mobileAttachmentTestCall(t, phone, upload); failure != nil || reply != staged {
+			t.Fatalf("refused import stayed pending: %+v %+v", reply, failure)
+		}
+		if created.Load() != 1 || submitted.Load() != 0 || (interruption == "no importer" && imported.Load() != 0) || (interruption == "invalid image" && imported.Load() != 1) {
+			t.Fatalf("created=%d imported=%d submitted=%d", created.Load(), imported.Load(), submitted.Load())
+		}
+		return
+	}
 	if interruption != "none" && !lostReceipt {
 		pending := mobileInputReply{State: "unknown", ID: fixtureInputID}
 		switch interruption {
@@ -450,10 +484,22 @@ func testMobileAttachmentCreatedInput(t *testing.T, interruption string) {
 	}
 }
 
-func TestMobileNativeFileUsesTheOriginalInstanceAndWaitsForReceipt(t *testing.T) {
+const invalidImageReply = `{"jsonrpc":"2.0","id":2,"error":{"code":-32602,"message":"Invalid image: Unsupported format","data":{"appError":"invalid_params"}}}`
+
+func attachmentMethods(t *testing.T, request mobileInputTestRequest, session string) string {
+	t.Helper()
+	var ref mobileSessionRef
+	if json.Unmarshal(request.Params, &ref) != nil || ref.SessionID != session {
+		t.Errorf("wrong session for attachment check: %s", request.Params)
+	}
+	return `{"methods":[{"name":"attachment.import","mutating":true}]}`
+}
+
+func attachmentPipe(t *testing.T, payload []byte, reply string, imports *atomic.Int32) mobileFileImport {
+	t.Helper()
 	backend := mobileBackend{instanceID: "owner"}
-	payload := []byte{0, 10, 128, 255}
 	dial := func(context.Context) (io.ReadWriteCloser, error) {
+		imports.Add(1)
 		conn, peer := net.Pipe()
 		go func() {
 			defer peer.Close()
@@ -465,7 +511,7 @@ func TestMobileNativeFileUsesTheOriginalInstanceAndWaitsForReceipt(t *testing.T)
 			}
 			fmt.Fprintln(peer, `{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":4,"instanceId":"owner","features":["native.uploadSessionFile"]}}`)
 			header, err := read.ReadBytes('\n')
-			if err != nil || !bytes.Contains(header, []byte(`"byteLength":4`)) {
+			if err != nil || !bytes.Contains(header, []byte(fmt.Sprintf(`"byteLength":%d`, len(payload)))) {
 				t.Errorf("incorrect upload header: %s %v", header, err)
 				return
 			}
@@ -475,13 +521,65 @@ func TestMobileNativeFileUsesTheOriginalInstanceAndWaitsForReceipt(t *testing.T)
 				t.Errorf("invalid raw upload body: %v %v", body, err)
 				return
 			}
-			fmt.Fprintln(peer, `{"jsonrpc":"2.0","id":2,"result":{"path":"/session/attachment.bin"}}`)
+			if reply != "" {
+				fmt.Fprintln(peer, reply)
+			}
 		}()
 		return conn, nil
 	}
-	receipt, dispatched, err := backend.importFile(dial)(t.Context(), mobileNativeUploadHeader{"s", "attachment.bin", int64(len(payload)), false}, bytes.NewReader(payload),
+	return backend.importFile(dial)
+}
+
+func TestMobileNativeFileUsesTheOriginalInstanceAndWaitsForReceipt(t *testing.T) {
+	payload := []byte{0, 10, 128, 255}
+	upload := attachmentPipe(t, payload, `{"jsonrpc":"2.0","id":2,"result":{"path":"/session/attachment.bin"}}`, new(atomic.Int32))
+	receipt, dispatched, err := upload(t.Context(), mobileNativeUploadHeader{"s", "attachment.bin", int64(len(payload)), false}, bytes.NewReader(payload),
 		func(context.Context) error { return nil })
 	if err != nil || !dispatched || receipt.Path != "/session/attachment.bin" {
 		t.Fatalf("native upload receipt: %+v %t %v", receipt, dispatched, err)
+	}
+}
+
+func TestMobileAttachmentRefusalAndLostReceiptAfterReconnect(t *testing.T) {
+	for _, tc := range []struct {
+		name, reply string
+		pending     bool
+		wantCalls   int32
+	}{
+		{"invalid image", invalidImageReply, false, 2},
+		{"no importer", invalidImageReply, false, 0},
+		{"too large", `{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"data":{"appError":"attachment_too_large"}}}`, false, 2},
+		{"storage failed", `{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"data":{"appError":"storage_failed"}}}`, true, 1},
+		{"timeout", `{"jsonrpc":"2.0","id":2,"error":{"code":-32602,"message":"Upload timed out","data":{"appError":"invalid_params"}}}`, true, 1},
+		{"missing receipt", "", true, 1},
+		{"different request", strings.Replace(invalidImageReply, `"id":2`, `"id":3`, 1), true, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			data := []byte("undecodable")
+			frame := attachmentFrame(fixtureInputID, `"sessionId":"s"`, "image.png", "image/png", 0, data, data, 0, true)
+			var imports atomic.Int32
+			for range 2 {
+				phone := inputTestBusiness(t, newMobileInputStore(dir, accountTicket{Generation: "g1"}), func(req mobileInputTestRequest) string {
+					if req.Method != "session.methods" {
+						t.Errorf("unexpected request: %s", req.Method)
+						return ""
+					}
+					if tc.name == "no importer" {
+						return `{"methods":[{"name":"attachment.import","mutating":false}]}`
+					}
+					return attachmentMethods(t, req, "s")
+				})
+				phone.attachments = &mobileAttachmentStore{dir}
+				phone.fileImport = attachmentPipe(t, data, tc.reply, &imports)
+				_, failure := mobileAttachmentTestCall(t, phone, frame)
+				if failure == nil || (tc.pending && (failure.Data == nil || failure.Data.Kind != "attachment_import_unknown")) || (!tc.pending && failure.Code != -32602) {
+					t.Fatalf("wrong import outcome: %+v", failure)
+				}
+			}
+			if imports.Load() != tc.wantCalls {
+				t.Fatalf("made %d native upload attempts, want %d", imports.Load(), tc.wantCalls)
+			}
+		})
 	}
 }

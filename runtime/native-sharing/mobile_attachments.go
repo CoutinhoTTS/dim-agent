@@ -116,7 +116,7 @@ func (b *mobileBusiness) attachmentUpload(ctx context.Context, raw json.RawMessa
 		return empty, errMobileAttachmentPending
 	}
 	if record.Staged && target.SessionID != "" {
-		_, err = b.attachments.importFile(ctx, id, b.active.v4MobileTarget, b.fileImport, b.inputAuthorize)
+		_, err = b.importAttachment(ctx, id, b.active.v4MobileTarget)
 		if err != nil {
 			return empty, err
 		}
@@ -181,7 +181,7 @@ func (b *mobileBusiness) attachmentContent(ctx context.Context, target v4MobileT
 		if err := b.inputAuthorize(ctx); err != nil {
 			return nil, errMobileControlDenied
 		}
-		file, err := b.attachments.importFile(ctx, ref.ID, target, b.fileImport, b.inputAuthorize)
+		file, err := b.importAttachment(ctx, ref.ID, target)
 		if err != nil {
 			return nil, err
 		}

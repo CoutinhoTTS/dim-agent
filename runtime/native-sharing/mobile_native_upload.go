@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"slices"
+	"strings"
 )
 
 const mobileNativeUploadMethod = "native.uploadSessionFile"
@@ -28,8 +29,22 @@ type mobileNativeFile struct {
 	Image *mobileNativeImage `json:"image,omitempty"`
 }
 
-// The boolean is true once the native App Server might have imported the file.
-type mobileFileImport func(context.Context, mobileNativeUploadHeader, io.Reader, func(context.Context) error) (mobileNativeFile, bool, error)
+type mobileFileImport func(context.Context, mobileNativeUploadHeader, io.Reader, func(context.Context) error) (receipt mobileNativeFile, mayHaveImported bool, err error)
+
+func (h mobileNativeUploadHeader) rejectedBeforeImport(raw json.RawMessage) bool {
+	var failure mobileBackendError
+	if json.Unmarshal(raw, &failure) != nil {
+		return false
+	}
+	switch failure.Data.Kind {
+	case "attachment_invalid", "attachment_too_large":
+		return failure.Code == -32000
+	case "invalid_params":
+		return h.Image && failure.Code == -32602 && strings.HasPrefix(failure.Message, "Invalid image: ")
+	default:
+		return false
+	}
+}
 
 func (b *mobileBackend) importFile(dial func(context.Context) (io.ReadWriteCloser, error)) mobileFileImport {
 	return func(ctx context.Context, header mobileNativeUploadHeader, body io.Reader, authorize func(context.Context) error) (mobileNativeFile, bool, error) {
@@ -64,7 +79,6 @@ func (b *mobileBackend) importFile(dial func(context.Context) (io.ReadWriteClose
 			_, err := io.CopyN(channel.conn, body, header.ByteLength)
 			writing <- err
 		}()
-		// Closing before joining the writer also stops writes when the App Server rejects early.
 		defer func() {
 			_ = channel.conn.Close()
 			if writing != nil {
@@ -81,12 +95,20 @@ func (b *mobileBackend) importFile(dial func(context.Context) (io.ReadWriteClose
 					return receipt, true, err
 				}
 			case frame, ok := <-frames:
-				if !ok || frame.ID == nil || *frame.ID != 2 || len(frame.Error) != 0 ||
-					json.Unmarshal(frame.Result, &receipt) != nil || receipt.Path == "" ||
+				if !ok || frame.ID == nil || *frame.ID != 2 || frame.Method != "" {
+					return receipt, true, errMobileAttachmentPending
+				}
+				if len(frame.Error) != 0 {
+					if len(frame.Result) == 0 && header.rejectedBeforeImport(frame.Error) {
+						return receipt, false, errMobileAttachmentRejected
+					}
+					return receipt, true, errMobileAttachmentPending
+				}
+				if json.Unmarshal(frame.Result, &receipt) != nil || receipt.Path == "" ||
 					(header.Image && (receipt.Image == nil || receipt.Image.Type != "file" ||
 						receipt.Image.FileID == "" || receipt.Image.MediaType == "")) ||
 					(!header.Image && receipt.Image != nil) {
-					return mobileNativeFile{}, true, errors.New("the native attachment receipt is unavailable")
+					return mobileNativeFile{}, true, errMobileAttachmentPending
 				}
 				return receipt, true, nil
 			}

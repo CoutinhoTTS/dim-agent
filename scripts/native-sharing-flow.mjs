@@ -1627,6 +1627,19 @@ async function exerciseStandaloneMobilePlugin(t, product) {
   const chunk = (offset, end, eof, uploadId) => ({
     ...upload, offset, base64: file.subarray(offset, end).toString('base64'), eof, uploadId,
   });
+  const invalidImage = {
+    ...chunk(0, file.length, true), clientMessageId: randomUUID(), name: 'invalid.png', mediaType: 'image/png',
+  };
+  async function rejectInvalidImage(runtime, connectionId) {
+    const id = await receive(runtime, connectionId, 'attachment.upload', invalidImage);
+    for (;;) {
+      const { frame } = await runtime.call('next', { connectionId });
+      if (frame.id !== id) continue;
+      assert.equal(frame.error?.code, -32602, JSON.stringify(frame.error));
+      break;
+    }
+  }
+  await rejectInvalidImage(first, firstLink.connectionId);
   const staged = await reply(first, firstLink.connectionId,
     await receive(first, firstLink.connectionId, 'attachment.upload', chunk(0, 11, false)));
   assert.ok(staged.uploadId);
@@ -1753,6 +1766,7 @@ async function exerciseStandaloneMobilePlugin(t, product) {
     await receive(second, secondLink.connectionId, 'session.load', { sessionId, includeTarget: true }));
   assert.equal(restored.messages.filter(message => message.role === 'user' &&
     message.parts.some(part => part.text === body)).length, 1);
+  await rejectInvalidImage(second, secondLink.connectionId);
   const finalChunk = chunk(11, file.length, true, staged.uploadId);
   const uploaded = await reply(second, secondLink.connectionId,
     await receive(second, secondLink.connectionId, 'attachment.upload', finalChunk));

@@ -60,8 +60,9 @@ var (
 )
 
 type mobileBackendError struct {
-	Code int `json:"code"`
-	Data struct {
+	Message string `json:"message"`
+	Code    int    `json:"code"`
+	Data    struct {
 		Kind string `json:"appError"`
 	} `json:"data"`
 }
@@ -243,7 +244,7 @@ func (b *mobileBusiness) respond(ctx context.Context, request mobileRequest) mob
 		if errors.Is(err, errMobileMethodUnavailable) {
 			reply.Error = &mobileError{Code: -32601, Message: "Method not found"}
 		} else if errors.Is(err, errMobileDirectoryParams) || errors.Is(err, errMobileInputParams) || errors.Is(err, errMobileControlTarget) ||
-			errors.Is(err, errMobileAttachmentParams) || errors.Is(err, errMobileAttachmentConflict) ||
+			errors.Is(err, errMobileAttachmentParams) || errors.Is(err, errMobileAttachmentConflict) || errors.Is(err, errMobileAttachmentRejected) ||
 			errors.Is(err, errMobileApprovalParams) || errors.Is(err, errMobileQuestionParams) {
 			reply.Error = &mobileError{Code: -32602, Message: err.Error()}
 		} else {

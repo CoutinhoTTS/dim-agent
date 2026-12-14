@@ -22,7 +22,7 @@ var mobileControls = []mobileControl{
 	{capability: mobileArtifactCapability, restricted: true},
 	{capability: mobileWorktreeGroupCapability, native: []string{mobileWorktreeListMethod, "session.catalog.workspaces"}, restricted: true},
 	{capability: mobileCatalogMergeCapability, restricted: true},
-	{capability: mobileAttachmentCapability, native: []string{mobileNativeUploadMethod}, requiresInput: true},
+	{capability: mobileAttachmentCapability, native: []string{mobileNativeUploadMethod, "session.methods"}, requiresInput: true},
 	{capability: mobileApprovalCapability, native: []string{"session.attach.mobile.approvals"}, requiresInput: true},
 	{capability: mobileHistoryResumeCapability, native: []string{mobileHistoryForwardFeature}, restricted: true},
 	{capability: mobileQuestionCapability, native: []string{"session.attach.mobile.questions", "session.methods"}, requiresInput: true},

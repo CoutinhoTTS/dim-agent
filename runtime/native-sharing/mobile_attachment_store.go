@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"time"
 
@@ -26,6 +27,7 @@ const (
 var (
 	errMobileAttachmentParams   = errors.New("Invalid attachment chunk or target.")
 	errMobileAttachmentConflict = errors.New("The attachment slot belongs to another file or target.")
+	errMobileAttachmentRejected = errors.New("The host cannot import this attachment. Choose another file.")
 	errMobileAttachmentPending  = errors.New("The attachment import is pending confirmation.")
 	errMobileAttachmentStore    = errors.New("The attachment could not be staged or read.")
 )
@@ -202,7 +204,8 @@ func mobileAttachmentChunkDigest(chunk []byte) string {
 	return "sha256:" + hex.EncodeToString(digest[:])
 }
 
-func (s mobileAttachmentStore) importFile(ctx context.Context, id string, target v4MobileTarget, upload mobileFileImport, authorize func(context.Context) error) (mobileNativeFile, error) {
+func (b *mobileBusiness) importAttachment(ctx context.Context, id string, target v4MobileTarget) (mobileNativeFile, error) {
+	s := b.attachments
 	unlock, err := s.lock(ctx, id)
 	if err != nil {
 		return mobileNativeFile{}, err
@@ -222,6 +225,15 @@ func (s mobileAttachmentStore) importFile(ctx context.Context, id string, target
 		unlock()
 		return mobileNativeFile{}, errMobileAttachmentPending
 	}
+	methods, err := b.sessionMethods(ctx, target.SessionID)
+	if err != nil {
+		unlock()
+		return mobileNativeFile{}, err
+	}
+	if !slices.Contains(methods, mobileSessionMethod{"attachment.import", true}) {
+		unlock()
+		return mobileNativeFile{}, errMobileAttachmentRejected
+	}
 	body, err := os.Open(s.path(id, ".bin"))
 	if err != nil {
 		unlock()
@@ -236,11 +248,10 @@ func (s mobileAttachmentStore) importFile(ctx context.Context, id string, target
 	unlock()
 	ref := record.Slot.Ref
 	image := mobileAttachmentIsImage(ref.MediaType)
-	receipt, dispatched, err := upload(ctx, mobileNativeUploadHeader{target.SessionID, ref.Name, int64(ref.Size), image}, body, authorize)
-	if err != nil && dispatched {
+	receipt, mayHaveImported, err := b.fileImport(ctx, mobileNativeUploadHeader{target.SessionID, ref.Name, int64(ref.Size), image}, body, b.inputAuthorize)
+	if err != nil && mayHaveImported {
 		return mobileNativeFile{}, errMobileAttachmentPending
 	}
-	// Record a settled result even when the phone disconnected while the native owner replied.
 	settle, cancel := context.WithTimeout(context.WithoutCancel(ctx), mobileBusinessWait)
 	defer cancel()
 	unlock, saveErr := s.lock(settle, id)
@@ -256,8 +267,8 @@ func (s mobileAttachmentStore) importFile(ctx context.Context, id string, target
 	if s.save(record) != nil {
 		return mobileNativeFile{}, errMobileAttachmentPending
 	}
-	if err != nil {
+	if err != nil && !errors.Is(err, errMobileAttachmentRejected) {
 		return mobileNativeFile{}, errMobileAttachmentStore
 	}
-	return receipt, nil
+	return receipt, err
 }
