@@ -1,4 +1,4 @@
-import { Button, Popover } from "@heroui/react"
+import { Button, Popover, TextArea } from "@heroui/react"
 import { Pencil } from "lucide-react"
 import { createContext, useContext, useState } from "react"
 import { useToastStore } from "../stores/toast"
@@ -32,11 +32,11 @@ export function CitationChip({ citation, label, detail, save }: {
 
   return <>
     {origin && reveal
-      ? <button type="button" className="rw-citation-source" title={detail}
+      ? <Button type="button" size="sm" variant="ghost" className="rw-citation-source"
         aria-label={translate("composer.citationSource", { quote: label })}
-        onClick={() => {
+        onPress={() => {
           if (!reveal({ ...origin, excerpt: citationExcerpt(citation.block) })) useToastStore().push({ tone: "info", title: translate("composer.citationUnavailable") })
-        }}>{label}</button>
+        }}><span title={detail}>{label}</span></Button>
       : <span className="rw-citation-source" title={detail}>{label}</span>}
     <Popover isOpen={comment !== undefined && actions?.enabled === true} onOpenChange={(next) => {
       if (next) setComment(citation.comment ?? "")
@@ -54,7 +54,7 @@ export function CitationChip({ citation, label, detail, save }: {
           setComment(undefined)
         }} />}>
           <blockquote dir="auto">{detail}</blockquote>
-          <textarea autoFocus aria-label={translate("composer.citationComment")} aria-description={translate("composer.citationKeys")}
+          <TextArea autoFocus aria-label={translate("composer.citationComment")} aria-description={translate("composer.citationKeys")}
             placeholder={translate("composer.citationPlaceholder")} value={comment ?? ""} dir="auto" rows={2}
             onChange={(event) => setComment(event.currentTarget.value)} onKeyDown={(event) => {
               if (event.key !== "Enter" || event.shiftKey || event.altKey || event.nativeEvent.isComposing || event.keyCode === 229) return

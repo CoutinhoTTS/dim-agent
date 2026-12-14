@@ -1,5 +1,5 @@
 import { FieldSelect } from "./field-select"
-import { Button } from "@heroui/react"
+import { Button, Label, Radio, RadioGroup } from "@heroui/react"
 import { Monitor, Moon, Sun } from "lucide-react"
 import { appLocale } from "./i18n"
 import { useComposerStore } from "../stores/composer"
@@ -29,13 +29,20 @@ export function AppearanceSettings() {
     {preferences.error && <p className="rw-error" role="alert">{preferences.error}</p>}
     <fieldset>
       <legend>{text("Theme", "主题")}</legend>
-      <div className="rw-themes">
-        {themes.map(({ value, Icon, en, zh }) => <label key={value}>
-          <span className="rw-theme-preview" data-theme={value} aria-hidden="true" />
-          <span><Icon size={14} aria-hidden="true" />{text(en, zh)}</span>
-          <input type="radio" name="workspace-theme" value={value} checked={preferences.theme === value} onChange={() => { appearance.theme = value }} />
-        </label>)}
-      </div>
+      <RadioGroup aria-label={text("Theme", "主题")} name="workspace-theme" orientation="horizontal"
+        value={preferences.theme} onChange={(theme) => {
+          if (theme === "system" || theme === "light" || theme === "dark") appearance.theme = theme
+        }}>
+        {themes.map(({ value, Icon, en, zh }) => <Radio key={value} value={value}>
+          <Radio.Content>
+            <Radio.Control><Radio.Indicator /></Radio.Control>
+            <Label className="grid w-24 gap-1">
+              <span className="rw-theme-preview" data-theme={value} aria-hidden="true" />
+              <span className="flex items-center gap-1"><Icon size={14} aria-hidden="true" />{text(en, zh)}</span>
+            </Label>
+          </Radio.Content>
+        </Radio>)}
+      </RadioGroup>
     </fieldset>
     <fieldset>
       <legend>{text("UI font size", "界面字号")}</legend>

@@ -1,5 +1,6 @@
 import { appLocale } from "./i18n"
-import { Button, ComboBox, Input, Label, ListBox } from "@heroui/react"
+import { useConfirmation } from "./confirmation"
+import { Button, Checkbox, ComboBox, Disclosure, Input, Label, ListBox, SearchField, TextArea } from "@heroui/react"
 import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from "react"
 import { RpcError } from "../rpc/client"
 import { ROOT_BRANCH_ID, type PermissionPreset } from "../rpc/protocol"
@@ -39,6 +40,7 @@ export function ScheduledSettings({ page, text, open, openSession, onDirty }: {
   onDirty: (dirty: boolean) => void
 }) {
   const online = useStoreValue(readOnline)
+  const [confirm, dialog] = useConfirmation()
   const knownWorkspaces = useStoreValue(readWorkspaces)
   const lastCwd = useStoreValue(readLastCwd)
   const [filters, setFilters] = useState(() => {
@@ -98,7 +100,7 @@ export function ScheduledSettings({ page, text, open, openSession, onDirty }: {
 
   async function load(manual = false) {
     if (!supported || loading || busy) return
-    if (editorDirty && (!manual || !window.confirm(text("Discard the draft and reload this task?", "放弃草稿并重新加载此任务？")))) return
+    if (editorDirty && (!manual || !await confirm(text("Discard the draft and reload this task?", "放弃草稿并重新加载此任务？")))) return
     const version = routeVersion.current
     setLoading(true)
     setError("")
@@ -140,7 +142,7 @@ export function ScheduledSettings({ page, text, open, openSession, onDirty }: {
     if (!permitted("schedule.save") || conflict || (page.kind !== "new" && !selected)) return
     if (input.target.kind === "launch" && input.target.policy === "full-access" && (
       page.kind === "new" || JSON.stringify(input.target) !== JSON.stringify(baseline.target)
-    ) && !window.confirm(text("Save a task that can request full access on the host?", "保存可请求主机完全访问权限的任务？"))) return
+    ) && !await confirm(text("Save a task that can request full access on the host?", "保存可请求主机完全访问权限的任务？"))) return
     const patch: Partial<JobInput> & { id?: string } = selected ? { id: selected.id } : {}
     for (const key of ["name", "prompt", "schedule", "target", "enabled"] as const) {
       if (!selected || JSON.stringify(input[key]) !== JSON.stringify(baseline[key])) Object.assign(patch, { [key]: input[key] })
@@ -170,11 +172,11 @@ export function ScheduledSettings({ page, text, open, openSession, onDirty }: {
         `立即运行「${job.name}」？${targetLabel(job.target, text)}。任务保留当前启用状态。`,
       )
       const warning = fullAccess ? text("\n\nThis task requests full access on the host.", "\n\n此任务会请求主机完全访问权限。") : ""
-      if (!window.confirm(summary + warning)) return
+      if (!await confirm(summary + warning)) return
     }
-    if (action === "delete" && !window.confirm(text(`Delete “${job.name}”? Accepted runs continue.`, `删除「${job.name}」？已接收的运行将继续。`))) return
+    if (action === "delete" && !await confirm(text(`Delete “${job.name}”? Accepted runs continue.`, `删除「${job.name}」？已接收的运行将继续。`))) return
     if (action === "set_enabled" && !job.enabled && fullAccess
-      && !window.confirm(text("Resume this task with its full-access request?", "恢复此任务并保留完全访问权限请求？"))) return
+      && !await confirm(text("Resume this task with its full-access request?", "恢复此任务并保留完全访问权限请求？"))) return
     setBusy(true)
     setError("")
     setNotice("")
@@ -225,6 +227,7 @@ export function ScheduledSettings({ page, text, open, openSession, onDirty }: {
   })
 
   return <article className="rw-settings rw-scheduled">
+    {dialog}
     {page.kind !== "list" && <Button size="sm" variant="tertiary" className="rw-settings-reload" onPress={() => open(path())}>{text("Back to scheduled tasks", "返回定时任务")}</Button>}
     <h1>{page.kind === "new" ? text("New scheduled task", "新建定时任务") : editing ? text("Edit scheduled task", "编辑定时任务") : selected?.name ?? text("Scheduled tasks", "定时任务")}</h1>
     <p className="rw-muted">{text("The CLI host runs tasks while it is running, even after you close the browser.", "CLI 主机运行时会调度任务，关闭浏览器不影响调度。")}</p>
@@ -241,10 +244,11 @@ export function ScheduledSettings({ page, text, open, openSession, onDirty }: {
       </div>
       {loading && <p role="status">{text("Loading tasks…", "正在加载任务…")}</p>}
       {page.kind === "list" && <>
-        <div className="rw-settings-card rw-settings-fields rw-schedule-fields">
-          <label>{text("Search name or workspace", "搜索名称或工作区")}
-            <input type="search" value={filters.q} onChange={(event) => setFilters({ ...filters, q: event.target.value })} />
-          </label>
+        <div className="rw-settings-card rw-schedule-fields">
+          <SearchField fullWidth value={filters.q} onChange={(q) => setFilters({ ...filters, q })}>
+            <Label>{text("Search name or workspace", "搜索名称或工作区")}</Label>
+            <SearchField.Group><SearchField.SearchIcon /><SearchField.Input /><SearchField.ClearButton /></SearchField.Group>
+          </SearchField>
           <ScheduleSelect label={text("Status", "状态")} value={filters.state} onChange={(state) => setFilters({ ...filters, state })}
             options={[
               { id: "all", label: text("All statuses", "全部状态") }, { id: "enabled", label: text("Enabled", "已启用") },
@@ -282,9 +286,12 @@ export function ScheduledSettings({ page, text, open, openSession, onDirty }: {
             <JobSummary job={selected} text={text} />
             <pre>{selected.prompt}</pre>
             <p>{text("Origin", "来源")} · {selected.created_by === "user" ? text("User", "用户") : text("Tool", "工具")}</p>
-            <details><summary>{text("Saved target and origin", "已保存的目标和来源")}</summary>
-              <pre>{JSON.stringify({ target: selected.target, origin: selected.created_by, disabled_reason: selected.disabled_reason }, null, 2)}</pre>
-            </details>
+            <Disclosure>
+              <Disclosure.Heading><Disclosure.Trigger className="inline-flex items-center gap-1">{text("Saved target and origin", "已保存的目标和来源")}<Disclosure.Indicator /></Disclosure.Trigger></Disclosure.Heading>
+              <Disclosure.Content><Disclosure.Body>
+                <pre>{JSON.stringify({ target: selected.target, origin: selected.created_by, disabled_reason: selected.disabled_reason }, null, 2)}</pre>
+              </Disclosure.Body></Disclosure.Content>
+            </Disclosure>
           </section>
           {controls(selected, true)}
         </> : <>
@@ -295,10 +302,13 @@ export function ScheduledSettings({ page, text, open, openSession, onDirty }: {
             <h2>{run.state} · <time dateTime={run.created_at}>{timestamp(run.created_at)}</time></h2>
             {run.detail && <p>{run.detail}</p>}
             {run.ended_at && <p>{text("Ended", "结束")} · {timestamp(run.ended_at)}</p>}
-            <details><summary>{text("Run details", "运行详情")}</summary>
-              <code>{run.run_id}</code>
-              {run.policy && <pre>{JSON.stringify(run.policy, null, 2)}</pre>}
-            </details>
+            <Disclosure>
+              <Disclosure.Heading><Disclosure.Trigger className="inline-flex items-center gap-1">{text("Run details", "运行详情")}<Disclosure.Indicator /></Disclosure.Trigger></Disclosure.Heading>
+              <Disclosure.Content><Disclosure.Body>
+                <code>{run.run_id}</code>
+                {run.policy && <pre>{JSON.stringify(run.policy, null, 2)}</pre>}
+              </Disclosure.Body></Disclosure.Content>
+            </Disclosure>
             {run.session_id && <Button size="sm" variant="secondary" onPress={() => openSession(run.session_id!)}>{text("Open session", "打开会话")}</Button>}
           </section>)}
           <Button size="sm" variant="secondary" className="rw-settings-reload" isDisabled={!online || historyBusy}
@@ -346,18 +356,18 @@ function ScheduledEditor({ job, cwd, workspaceOptions, text, disabled, save, can
 
   return <form onSubmit={submit}>
     <fieldset disabled={disabled} className="rw-settings-form rw-scheduled-editor">
-      <section className="rw-settings-card rw-settings-fields rw-schedule-fields">
-        <label>{text("Name", "名称")}<input value={name} onChange={(event) => setName(event.target.value)} required /></label>
-        <label>{text("Instructions to run automatically", "未来自动执行的指令")}
-          <textarea rows={6} value={prompt} onChange={(event) => setPrompt(event.target.value)} />
-        </label>
+      <section className="rw-settings-card rw-schedule-fields">
+        <Label className="grid w-full gap-1">{text("Name", "名称")}<Input fullWidth value={name} onChange={(event) => setName(event.target.value)} required /></Label>
+        <Label className="grid w-full gap-1">{text("Instructions to run automatically", "未来自动执行的指令")}
+          <TextArea fullWidth rows={6} value={prompt} onChange={(event) => setPrompt(event.target.value)} />
+        </Label>
         <small>{promptBytes} / 32768 {text("UTF-8 bytes", "UTF-8 字节")}</small>
-        {!job && <label className="rw-recording-toggle">
-          <input type="checkbox" checked={enabled} onChange={(event) => setEnabled(event.target.checked)} /> {text("Enable after creation", "创建后启用")}
-        </label>}
+        {!job && <Checkbox isDisabled={disabled} isSelected={enabled} onChange={setEnabled}>
+          <Checkbox.Content><Checkbox.Control><Checkbox.Indicator /></Checkbox.Control><Label>{text("Enable after creation", "创建后启用")}</Label></Checkbox.Content>
+        </Checkbox>}
       </section>
       <SchedulePlan initial={baseline.schedule} text={text} disabled={disabled} onChange={setSchedule} />
-      <section className="rw-settings-card rw-settings-fields rw-schedule-fields">
+      <section className="rw-settings-card rw-schedule-fields">
         <h2>{text("Where it delivers", "投递到哪里")}</h2>
         <ScheduleSelect label={text("Target", "目标")} value={target.kind} disabled={disabled} options={[
           { id: "launch", label: text("Launch a new session", "新建会话") },
@@ -381,16 +391,16 @@ function ScheduledEditor({ job, cwd, workspaceOptions, text, disabled, save, can
               { id: "default", label: text("Undeclared · Read only", "未声明 · 只读") }, { id: "read-only", label: text("Read only", "只读") },
               { id: "workspace-write", label: text("Workspace write", "工作区读写") }, { id: "full-access", label: text("Full access", "完全访问") },
             ]} onChange={(policy) => setTarget({ ...target, policy: policy === "default" ? undefined : policy })} />
-          <label>{text("Maximum run time in minutes", "最长运行分钟数")}
-            <input type="number" min="1" max="4294967295" value={Number.isFinite(target.max_run_minutes) ? target.max_run_minutes : ""}
+          <Label className="grid w-full gap-1">{text("Maximum run time in minutes", "最长运行分钟数")}
+            <Input fullWidth type="number" min="1" max="4294967295" value={Number.isFinite(target.max_run_minutes) ? target.max_run_minutes : ""}
               required onChange={(event) => setTarget({ ...target, max_run_minutes: event.target.valueAsNumber })} />
-          </label>
-          <label>{text("Agent profile ID (optional)", "代理配置 ID（可选）")}
-            <input value={target.agent_id ?? ""} onChange={(event) => setTarget({ ...target, agent_id: event.target.value || undefined })} />
-          </label>
+          </Label>
+          <Label className="grid w-full gap-1">{text("Agent profile ID (optional)", "代理配置 ID（可选）")}
+            <Input fullWidth value={target.agent_id ?? ""} onChange={(event) => setTarget({ ...target, agent_id: event.target.value || undefined })} />
+          </Label>
         </> : <>
-          <label>{text("Session ID", "会话 ID")}<input value={target.session_id} required onChange={(event) => setTarget({ ...target, session_id: event.target.value })} /></label>
-          <label>{text("Branch", "分支")}<input value={target.branch_id} placeholder={ROOT_BRANCH_ID} onChange={(event) => setTarget({ ...target, branch_id: event.target.value })} /></label>
+          <Label className="grid w-full gap-1">{text("Session ID", "会话 ID")}<Input fullWidth value={target.session_id} required onChange={(event) => setTarget({ ...target, session_id: event.target.value })} /></Label>
+          <Label className="grid w-full gap-1">{text("Branch", "分支")}<Input fullWidth value={target.branch_id} placeholder={ROOT_BRANCH_ID} onChange={(event) => setTarget({ ...target, branch_id: event.target.value })} /></Label>
           <ScheduleSelect<InputMode> label={text("Input mode", "输入模式")} value={target.input_mode} disabled={disabled}
             options={[
               { id: "queue", label: text("Queue", "排队") }, { id: "steer", label: text("Steer", "插话") }, { id: "append", label: text("Append", "追加") },

@@ -1,4 +1,5 @@
 import { FieldSelect } from "./field-select"
+import { useConfirmation } from "./confirmation"
 import { Button } from "@heroui/react"
 import { RefreshCw } from "lucide-react"
 import { useCallback, useEffect, useState, type FormEvent } from "react"
@@ -35,6 +36,7 @@ export function ModalitySettings({ text, onDirty }: {
   const disabled = busy || conflict || !connected || !connection.supports("modality.configure")
 
   useDirtyGuard(dirty, onDirty)
+  const [confirm, dialog] = useConfirmation()
 
   useEffect(() => () => models.clear(), [models])
 
@@ -45,7 +47,7 @@ export function ModalitySettings({ text, onDirty }: {
 
   async function load() {
     if (busy || !connected) return
-    if (dirty && !window.confirm(text("Discard unsaved defaults?", "放弃未保存的默认设置？"))) return
+    if (dirty && !await confirm(text("Discard unsaved defaults?", "放弃未保存的默认设置？"))) return
     setBusy(true)
     setError("")
     setSaved(false)
@@ -124,6 +126,7 @@ export function ModalitySettings({ text, onDirty }: {
   }
 
   return <article className="rw-settings">
+    {dialog}
     <h1>{text("Modality", "多模态")}</h1>
     <p>{text("Choose a default model for each image operation, or use automatic resolution.", "为每个图像操作选择默认模型，也可使用自动解析。")}</p>
     <Button className="rw-settings-reload" size="sm" variant="secondary" isPending={busy} isDisabled={!connected} onPress={() => void load()}>

@@ -1,5 +1,6 @@
 import { FieldSelect } from "./field-select"
-import { Button } from "@heroui/react"
+import { useConfirmation } from "./confirmation"
+import { Button, Checkbox, Input, Label, SearchField } from "@heroui/react"
 import { useEffect, useState, type FormEvent } from "react"
 import { readPlugins, type PluginEntry } from "../rpc/general-settings"
 import { readAck } from "../rpc/read"
@@ -36,6 +37,7 @@ export function PluginSettings({ text, detail, onDirty }: {
   const permitted = (method: string) => online && !busy && connection.supports(method)
 
   useDirtyGuard(dirty, onDirty)
+  const [confirm, dialog] = useConfirmation()
 
   useEffect(() => setQuery(detail ?? ""), [detail])
 
@@ -68,8 +70,8 @@ export function PluginSettings({ text, detail, onDirty }: {
     const { method, params } = action
     if (!permitted(method)) return
     if (method === "plugin.remove") {
-      if (!window.confirm(text("Remove this installed plugin? Its registered content will be withdrawn.", "移除此已安装插件？它注册的内容将被撤回。"))) return
-    } else if (method !== "plugin.disable" && !window.confirm(text(
+      if (!await confirm(text("Remove this installed plugin? Its registered content will be withdrawn.", "移除此已安装插件？它注册的内容将被撤回。"))) return
+    } else if (method !== "plugin.disable" && !await confirm(text(
       "Plugins can execute code and configured commands with your user privileges. Continue?",
       "插件可以使用您的用户权限执行代码和配置命令。是否继续？",
     ))) return
@@ -112,12 +114,13 @@ export function PluginSettings({ text, detail, onDirty }: {
   }
 
   return <article className="rw-settings">
+    {dialog}
     <h1>{text("Plugins", "插件")}</h1>
     <div className="rw-field-row">
-      <label className="rw-setting-language">
-        {text("Search plugins", "搜索插件")}
-        <input type="search" value={query} onChange={(event) => setQuery(event.target.value)} />
-      </label>
+      <SearchField className="min-w-0 flex-[1_1_12rem]" value={query} onChange={setQuery}>
+        <Label>{text("Search plugins", "搜索插件")}</Label>
+        <SearchField.Group><SearchField.SearchIcon /><SearchField.Input /><SearchField.ClearButton /></SearchField.Group>
+      </SearchField>
       <Button size="sm" variant="secondary" isPending={busy} isDisabled={!online} onPress={() => void refresh()}>{text("Refresh plugins", "刷新插件")}</Button>
     </div>
     {error && <p className="rw-error" role="alert">{error}</p>}
@@ -161,7 +164,7 @@ export function PluginSettings({ text, detail, onDirty }: {
       </section>
     })}
     {entries?.length === 0 && <p role="status">{text("No matching plugins.", "没有匹配的插件。")}</p>}
-    <form className="rw-settings-card rw-settings-fields" onSubmit={install}>
+    <form className="rw-settings-card" onSubmit={install}>
       <h2>{text("Install plugin", "安装插件")}</h2>
       <fieldset className="rw-plugin-source" disabled={!permitted("plugin.install")}>
         <div className="rw-select-field">{text("Source type", "来源类型")}
@@ -174,18 +177,18 @@ export function PluginSettings({ text, detail, onDirty }: {
               { value: "git", label: "Git" },
             ]} />
         </div>
-        <label>{text("Source", "来源")}
-          <input value={source} onChange={(event) => setSource(event.target.value)} required />
-        </label>
-        {sourceType === "git" && <label>{text("Git ref (optional)", "Git 引用（可选）")}
-          <input value={gitRef} onChange={(event) => setGitRef(event.target.value)} />
-        </label>}
-        <label>{text("Installation ID (optional)", "安装 ID（可选）")}
-          <input value={installId} onChange={(event) => setInstallId(event.target.value)} />
-        </label>
-        <label className="rw-recording-toggle"><input type="checkbox" checked={enable} onChange={(event) => setEnable(event.target.checked)} />
-          {text("Enable after installation", "安装后启用")}
-        </label>
+        <Label className="grid w-full gap-1">{text("Source", "来源")}
+          <Input fullWidth value={source} onChange={(event) => setSource(event.target.value)} required />
+        </Label>
+        {sourceType === "git" && <Label className="grid w-full gap-1">{text("Git ref (optional)", "Git 引用（可选）")}
+          <Input fullWidth value={gitRef} onChange={(event) => setGitRef(event.target.value)} />
+        </Label>}
+        <Label className="grid w-full gap-1">{text("Installation ID (optional)", "安装 ID（可选）")}
+          <Input fullWidth value={installId} onChange={(event) => setInstallId(event.target.value)} />
+        </Label>
+        <Checkbox isDisabled={!permitted("plugin.install")} isSelected={enable} onChange={setEnable}>
+          <Checkbox.Content><Checkbox.Control><Checkbox.Indicator /></Checkbox.Control><Label>{text("Enable after installation", "安装后启用")}</Label></Checkbox.Content>
+        </Checkbox>
         <Button size="sm" type="submit" isDisabled={!source.trim()}>{text("Install", "安装")}</Button>
       </fieldset>
     </form>

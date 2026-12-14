@@ -1,10 +1,12 @@
-import { Button, Popover } from "@heroui/react"
-import { Boxes, Check, ChevronsUpDown, Search, Shield } from "lucide-react"
+import { Button, Popover, SearchField } from "@heroui/react"
+import { Boxes, Check, ChevronsUpDown, Shield } from "lucide-react"
 import { useCallback, useEffect, useImperativeHandle, useRef, useState, type Ref } from "react"
 import { translate } from "./i18n"
 import type { ModelId, PermissionPolicy, PermissionPreset } from "../rpc/protocol"
 import { useModels } from "../stores/models"
 import { useStoreValue } from "./stores"
+
+export const candidateListProps = { shouldUseVirtualFocus: true, selectionMode: "single" } as const
 
 const presets: PermissionPreset[] = ["read-only", "workspace-write", "full-access"]
 
@@ -108,15 +110,18 @@ export function ModelPicker({ model, disabled, choose, efforts, chooseEffort, fo
           }
           changeOpen(false)
         }} />}>
-        <label className="rw-model-search">
-          <Search size={16} aria-hidden="true" />
-          <input ref={search} autoFocus type="search" aria-label={translate("composer.searchModels")} placeholder={translate("composer.searchModels")} value={query}
-            onChange={(event) => { setQuery(event.target.value); setBrowsing(undefined) }} onKeyDown={(event) => {
-              if (event.key !== "ArrowDown" || event.nativeEvent.isComposing) return
+        <SearchField autoFocus fullWidth aria-label={translate("composer.searchModels")} value={query}
+          onChange={(value) => { setQuery(value); setBrowsing(undefined) }}>
+          <SearchField.Group>
+            <SearchField.SearchIcon />
+            <SearchField.Input ref={search} placeholder={translate("composer.searchModels")} onKeyDown={(event) => {
+              if (event.key !== "ArrowDown" || event.nativeEvent.isComposing || event.keyCode === 229) return
               const first = results.current?.querySelector<HTMLButtonElement>("button:enabled")
               if (first) { event.preventDefault(); first.focus() }
             }} />
-        </label>
+            <SearchField.ClearButton />
+          </SearchField.Group>
+        </SearchField>
         {chooseEffort && !!modelEfforts?.length && <fieldset className="rw-model-efforts" disabled={saving || disabled}>
           <legend>{modelName} · {translate("composer.supportedEfforts")}</legend>
           {modelEfforts.map(value => <Button key={value} size="sm" variant="tertiary" onPress={() => { void apply(() => chooseEffort(value)) }}>{value}</Button>)}

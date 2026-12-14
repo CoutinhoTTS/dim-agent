@@ -1,5 +1,6 @@
 import { FieldSelect } from "./field-select"
-import { Button } from "@heroui/react"
+import { useConfirmation } from "./confirmation"
+import { Button, Checkbox, Input, Label, SearchField } from "@heroui/react"
 import { useEffect, useRef, useState, type FormEvent } from "react"
 import { RpcError } from "../rpc/client"
 import { readManagement, readModelWrite, type ManagementModel, type ManagementProvider, type ModelEntry } from "../rpc/management"
@@ -87,6 +88,7 @@ export function ProviderModels({ providerId, online, refreshCount, text, onDirty
   const can = (method: string) => !unavailable && connection.supports(method)
 
   useDirtyGuard(dirty, onDirty)
+  const [confirm, dialog] = useConfirmation()
 
   async function load(more = false) {
     if (!online || !connection.supports("provider.management")) return false
@@ -163,8 +165,8 @@ export function ProviderModels({ providerId, online, refreshCount, text, onDirty
     setEditor((current) => current && { ...current, draft: { ...current.draft, ...values } })
   }
 
-  function close() {
-    if (dirty && !window.confirm(text("Discard unsaved model changes?", "放弃未保存的模型更改？"))) return
+  async function close() {
+    if (dirty && !await confirm(text("Discard unsaved model changes?", "放弃未保存的模型更改？"))) return
     setEditor(undefined)
     setConflict(false)
     setError("")
@@ -251,7 +253,7 @@ export function ProviderModels({ providerId, online, refreshCount, text, onDirty
   async function action(model: ManagementModel, kind: "set_enabled" | "reset" | "delete") {
     const method = kind === "set_enabled" ? "provider.model.set_enabled" : `provider.models.${kind}`
     if (!can(method) || conflict || provider?.version === null || provider?.version === undefined) return
-    if (kind !== "set_enabled" && !window.confirm(kind === "reset"
+    if (kind !== "set_enabled" && !await confirm(kind === "reset"
       ? text(`Reset overrides for ${model.model.displayName}?`, `重置 ${model.model.displayName} 的覆盖设置？`)
       : text(`Delete ${model.model.displayName}?`, `删除 ${model.model.displayName}？`))) return
     setBusy(true)
@@ -272,7 +274,7 @@ export function ProviderModels({ providerId, online, refreshCount, text, onDirty
   }
 
   async function reload() {
-    if (dirty && !window.confirm(text("Discard the draft and reload the model catalog?", "放弃草稿并重新加载模型目录？"))) return
+    if (dirty && !await confirm(text("Discard the draft and reload the model catalog?", "放弃草稿并重新加载模型目录？"))) return
     if (await load()) {
       setEditor(undefined)
       setConflict(false)
@@ -280,6 +282,7 @@ export function ProviderModels({ providerId, online, refreshCount, text, onDirty
   }
 
   return <section className="rw-provider-models">
+    {dialog}
     <h2>{text("Models", "模型")}</h2>
     {!connection.supports("provider.management") && <p role="status">{text("Model management is unavailable.", "模型管理不可用。")}</p>}
     {isLoading && <p role="status">{text("Loading models…", "正在加载模型…")}</p>}
@@ -291,9 +294,10 @@ export function ProviderModels({ providerId, online, refreshCount, text, onDirty
     {editor && provider ? <ModelEditor editor={editor} provider={provider} text={text} dirty={dirty} disabled={unavailable || conflict}
       edit={edit} save={save} close={close} /> : <>
       <div className="rw-field-row">
-        <label className="rw-setting-language">{text("Search models", "搜索模型")}
-          <input type="search" value={query} onChange={(event) => setQuery(event.target.value)} />
-        </label>
+        <SearchField className="min-w-0 flex-[1_1_12rem]" value={query} onChange={setQuery}>
+          <Label>{text("Search models", "搜索模型")}</Label>
+          <SearchField.Group><SearchField.SearchIcon /><SearchField.Input /><SearchField.ClearButton /></SearchField.Group>
+        </SearchField>
         {provider?.actions.includes("models.create") && <Button size="sm" isDisabled={conflict || isLoading || provider.version === null || !can("provider.models.create")}
           onPress={() => void openEditor()}>{text("Add model", "添加模型")}</Button>}
       </div>
@@ -332,27 +336,27 @@ function ModelEditor({ editor, provider, text, dirty, disabled, edit, save, clos
   const allowedEfforts = original?.model.metadata?.reasoning?.effortOptions ?? []
   const allowedTiers = original?.model.metadata?.serviceTier?.options ?? []
   const preferences = !!original && provider.actions.includes("preferences.update") && connection.supports("provider.preferences.update")
-  return <form className="rw-settings-card rw-settings-fields" onSubmit={save}>
+  return <form className="rw-settings-card" onSubmit={save}>
     <h3>{original ? text("Edit model", "编辑模型") : text("Add model", "添加模型")}</h3>
     <fieldset className="rw-mcp-fields" disabled={disabled}>
-      <label>{text("Model ID", "模型 ID")}<input required value={draft.id} readOnly={!!original} onChange={(event) => edit({ id: event.target.value })} /></label>
-      <label>{text("Model name", "模型名称")}<input required value={draft.name} onChange={(event) => edit({ name: event.target.value })} /></label>
-      <label>{text("Context window", "上下文窗口")}
-        <input type="number" min="1" step="1" required={editor.initial.context !== ""} value={draft.context} onChange={(event) => edit({ context: event.target.value })} />
-      </label>
-      <label>{text("Max output tokens", "最大输出 Token")}
-        <input type="number" min="1" step="1" required={editor.initial.output !== ""} value={draft.output} onChange={(event) => edit({ output: event.target.value })} />
-      </label>
+      <Label className="grid w-full gap-1">{text("Model ID", "模型 ID")}<Input fullWidth required value={draft.id} readOnly={!!original} onChange={(event) => edit({ id: event.target.value })} /></Label>
+      <Label className="grid w-full gap-1">{text("Model name", "模型名称")}<Input fullWidth required value={draft.name} onChange={(event) => edit({ name: event.target.value })} /></Label>
+      <Label className="grid w-full gap-1">{text("Context window", "上下文窗口")}
+        <Input fullWidth type="number" min="1" step="1" required={editor.initial.context !== ""} value={draft.context} onChange={(event) => edit({ context: event.target.value })} />
+      </Label>
+      <Label className="grid w-full gap-1">{text("Max output tokens", "最大输出 Token")}
+        <Input fullWidth type="number" min="1" step="1" required={editor.initial.output !== ""} value={draft.output} onChange={(event) => edit({ output: event.target.value })} />
+      </Label>
       <div className="rw-setting-options">
         {([
           ["tools", text("Tool calling", "工具调用")], ["vision", text("Vision", "视觉")], ["reasoning", text("Reasoning", "推理")],
-        ] as const).map(([key, label]) => <label className="rw-recording-toggle" key={key}>
-          <input type="checkbox" checked={draft[key]} onChange={(event) => edit({ [key]: event.target.checked })} />{label}
-        </label>)}
+        ] as const).map(([key, label]) => <Checkbox key={key} isDisabled={disabled} isSelected={draft[key]} onChange={(selected) => edit({ [key]: selected })}>
+          <Checkbox.Content><Checkbox.Control><Checkbox.Indicator /></Checkbox.Control><Label>{label}</Label></Checkbox.Content>
+        </Checkbox>)}
       </div>
-      {draft.reasoning && <label>{text("Available reasoning efforts", "可用推理强度")}
-        <input value={draft.efforts} placeholder="low, medium, high" onChange={(event) => edit({ efforts: event.target.value })} />
-      </label>}
+      {draft.reasoning && <Label className="grid w-full gap-1">{text("Available reasoning efforts", "可用推理强度")}
+        <Input fullWidth value={draft.efforts} placeholder="low, medium, high" onChange={(event) => edit({ efforts: event.target.value })} />
+      </Label>}
       {original && provider.connection?.driverKind === "new-api-router" && <div className="rw-select-field">{text("Endpoint override", "端点覆盖")}
         <FieldSelect label={text("Endpoint override", "端点覆盖")} value={draft.endpoint}
           onChange={(selectedValue) => edit({ endpoint: selectedValue })} options={[
@@ -361,7 +365,7 @@ function ModelEditor({ editor, provider, text, dirty, disabled, edit, save, clos
             ...endpoints.map((kind) => ({ value: kind, label: kind })),
           ]} />
       </div>}
-      {original && <label>{text("Model alias", "模型别名")}<input value={draft.alias} onChange={(event) => edit({ alias: event.target.value })} /></label>}
+      {original && <Label className="grid w-full gap-1">{text("Model alias", "模型别名")}<Input fullWidth value={draft.alias} onChange={(event) => edit({ alias: event.target.value })} /></Label>}
       {preferences && allowedEfforts.length > 0 && <div className="rw-select-field">{text("Preferred effort", "首选推理强度")}
         <FieldSelect label={text("Preferred effort", "首选推理强度")} value={draft.effort}
           onChange={(selectedValue) => edit({ effort: selectedValue })} options={[

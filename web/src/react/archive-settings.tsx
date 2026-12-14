@@ -1,5 +1,6 @@
 import { FieldSelect } from "./field-select"
-import { Button } from "@heroui/react"
+import { useConfirmation } from "./confirmation"
+import { Button, SearchField } from "@heroui/react"
 import { ArchiveRestore, RotateCw, Trash2 } from "lucide-react"
 import { useCallback, useEffect, useRef, useState } from "react"
 import { RpcError } from "../rpc/client"
@@ -18,6 +19,7 @@ export function ArchiveSettings({ openSession }: { openSession: (id: string) => 
   const hiddenBranches = useStoreValue(readHiddenBranches)
   const connected = useStoreValue(readOnline)
   const locale = useStoreValue(readLocale)
+  const [confirm, dialog] = useConfirmation()
   const text = (en: string, zh: string) => locale === "zh-CN" ? zh : en
   const storageError = text("This browser cannot store the archive list.", "此浏览器无法保存归档列表。")
   const [rows, setRows] = useState<SessionSummary[]>([])
@@ -87,7 +89,7 @@ export function ArchiveSettings({ openSession }: { openSession: (id: string) => 
       ? text(`Permanently delete ${names[0]} and its history? This cannot be undone.`, `永久删除${names[0]}及其历史？此操作不可撤销。`)
       : text(`Permanently delete ${targets.length} matching archived sessions (${names.join(", ")}) and their history? This cannot be undone.`,
         `永久删除 ${targets.length} 个匹配的已归档会话（${names.join("、")}）及其历史？此操作不可撤销。`)
-    if (!window.confirm(confirmation)) return
+    if (!await confirm(confirmation)) return
     working.current = true
     setBusy(true)
     setError("")
@@ -122,9 +124,16 @@ export function ArchiveSettings({ openSession }: { openSession: (id: string) => 
   }
 
   return <section className="rw-settings rw-archive">
+    {dialog}
     <h1>{text("Archived sessions", "已归档会话")}</h1>
     <div className="rw-field-row">
-      <input type="search" aria-label={text("Search archived sessions", "搜索已归档会话")} placeholder={text("Search archived sessions", "搜索已归档会话")} disabled={busy} value={query} onChange={(event) => setQuery(event.target.value)} />
+      <SearchField className="min-w-0 flex-[1_1_12rem]" aria-label={text("Search archived sessions", "搜索已归档会话")} isDisabled={busy} value={query} onChange={setQuery}>
+        <SearchField.Group>
+          <SearchField.SearchIcon />
+          <SearchField.Input placeholder={text("Search archived sessions", "搜索已归档会话")} />
+          <SearchField.ClearButton />
+        </SearchField.Group>
+      </SearchField>
       <FieldSelect label={text("Filter by workspace", "按工作区筛选")} value={cwd} disabled={busy}
         onChange={(selectedValue) => setCwd(selectedValue)} options={[
           { value: "", label: text("All workspaces", "所有工作区") },

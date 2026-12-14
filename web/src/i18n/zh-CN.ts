@@ -87,6 +87,8 @@ const zhCN: Messages = {
   "report.expired": "报告草稿已失效。可以重新预览所选错误。",
   "common.dismiss": "关闭",
   "common.cancel": "取消",
+  "common.confirmAction": "确认操作",
+  "common.confirm": "确认",
   "common.close": "关闭",
   "common.loading": "加载中…",
   "common.search": "搜索",

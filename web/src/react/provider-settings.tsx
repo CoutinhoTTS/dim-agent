@@ -1,5 +1,6 @@
-import { Button } from "@heroui/react"
+import { Button, Label, SearchField } from "@heroui/react"
 import { useEffect, useRef, useState } from "react"
+import { useConfirmation } from "./confirmation"
 import { readManagementPage, type ManagementInfo, type ManagementPage } from "../rpc/management"
 import { readAck } from "../rpc/read"
 import { ProviderAuth } from "./provider-auth"
@@ -43,6 +44,7 @@ export function ProviderSettings({ detail, onDirty, open, text }: {
   const supported = online && connection.supports("provider.management.list")
 
   useDirtyGuard(dirty, onDirty)
+  const [confirm, dialog] = useConfirmation()
 
   async function load(more = false) {
     if (!supported) return
@@ -91,8 +93,8 @@ export function ProviderSettings({ detail, onDirty, open, text }: {
     }
   }, [supported, detail, query])
 
-  function reload() {
-    if (dirty && !window.confirm(text("Discard unsaved provider changes?", "放弃未保存的供应商更改？"))) return
+  async function reload() {
+    if (dirty && !await confirm(text("Discard unsaved provider changes?", "放弃未保存的供应商更改？"))) return
     void load().then((loaded) => { if (loaded) setFormKey((key) => key + 1) })
   }
 
@@ -106,8 +108,8 @@ export function ProviderSettings({ detail, onDirty, open, text }: {
     if (!online || busy || dirty || !current.actions.includes(kind)) return
     const method = kind === "logout" ? `${current.account?.namespace}.logout` : `provider.${kind}`
     if (!connection.supports(method)) return
-    if (kind === "delete" && !window.confirm(text(`Remove ${current.displayName}?`, `移除 ${current.displayName}？`))) return
-    if (kind === "logout" && !window.confirm(text(`Sign out of ${current.displayName}?`, `退出 ${current.displayName}？`))) return
+    if (kind === "delete" && !await confirm(text(`Remove ${current.displayName}?`, `移除 ${current.displayName}？`))) return
+    if (kind === "logout" && !await confirm(text(`Sign out of ${current.displayName}?`, `退出 ${current.displayName}？`))) return
     setBusy(true)
     setError("")
     setNotice("")
@@ -133,6 +135,7 @@ export function ProviderSettings({ detail, onDirty, open, text }: {
     && `${provider.displayName} ${provider.providerId}`.toLowerCase().includes(query.trim().toLowerCase()))
   const loadingLabel = text("Loading providers…", "正在加载供应商…")
   return <article className="rw-settings">
+    {dialog}
     {detail && <Button className="rw-settings-reload" size="sm" variant="tertiary" onPress={() => open(base)}>{text("Back to providers", "返回供应商列表")}</Button>}
     <h1>{add ? text("Add provider", "添加供应商") : provider?.displayName ?? text("Providers", "供应商")}</h1>
     {!online && <p role="status">{text("Disconnected. Changes cannot be saved.", "连接已断开，无法保存更改。")}</p>}
@@ -145,17 +148,18 @@ export function ProviderSettings({ detail, onDirty, open, text }: {
     </div>}
     {!providerId && <>
       {!custom && <div className="rw-field-row">
-        <label className="rw-setting-language">{text("Search providers", "搜索供应商")}
-          <input type="search" value={query} onChange={(event) => (add ? setPickerQuery : setListQuery)(event.target.value)} />
-        </label>
+        <SearchField className="min-w-0 flex-[1_1_12rem]" value={query} onChange={add ? setPickerQuery : setListQuery}>
+          <Label>{text("Search providers", "搜索供应商")}</Label>
+          <SearchField.Group><SearchField.SearchIcon /><SearchField.Input /><SearchField.ClearButton /></SearchField.Group>
+        </SearchField>
         {!add && <Button size="sm" isDisabled={!supported} onPress={() => open(`${base}/new`)}>{text("Add provider", "添加供应商")}</Button>}
         {add && <Button size="sm" isDisabled={!supported || !page?.drivers.length || !connection.supports("provider.create")}
           onPress={() => setCustom(true)}>{text("Add custom provider", "添加自定义供应商")}</Button>}
       </div>}
       {!custom && page?.errors.map(({ providerId, message }, index) => <p className="rw-error" key={`${providerId}/${index}`}>{providerId} · {message}</p>)}
       {custom && page ? <ProviderConnection key={formKey} drivers={page.drivers} online={online} text={text} onDirty={markDirty}
-        onSaved={saved} onReload={reload} onCancel={() => {
-          if (!dirty || window.confirm(text("Discard unsaved provider changes?", "放弃未保存的供应商更改？"))) setCustom(false)
+        onSaved={saved} onReload={reload} onCancel={async () => {
+          if (!dirty || await confirm(text("Discard unsaved provider changes?", "放弃未保存的供应商更改？"))) setCustom(false)
         }} /> : <>
         {list?.map((row) => <section className="rw-settings-card" key={row.providerId} aria-label={row.displayName}>
           <Button size="sm" variant="tertiary" onPress={() => open(`${base}/${encodeURIComponent(row.providerId)}`)}>{row.displayName}</Button>
@@ -173,8 +177,8 @@ export function ProviderSettings({ detail, onDirty, open, text }: {
       <div className="rw-setting-options">
         {(["connection", "models"] as const).map((view) => <Button key={view} size="sm"
           variant={tab === view ? "primary" : "secondary"} aria-pressed={tab === view}
-          onPress={() => {
-            if (view === tab || (dirty && !window.confirm(text("Discard unsaved changes?", "放弃未保存的更改？")))) return
+          onPress={async () => {
+            if (view === tab || (dirty && !await confirm(text("Discard unsaved changes?", "放弃未保存的更改？")))) return
             setTab(view)
           }}>{view === "connection" ? text("Connection", "连接") : text("Models", "模型")}</Button>)}
         {provider.actions.includes("refresh") && <Button size="sm" variant="secondary" isDisabled={!online || busy || dirty || !connection.supports("provider.refresh")}

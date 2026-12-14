@@ -1,3 +1,4 @@
+import { Button, Tooltip } from "@heroui/react"
 import { fromHtml } from "hast-util-from-html"
 import { defaultSchema, sanitize } from "hast-util-sanitize"
 import { toJsxRuntime, type Components, type ExtraProps } from "hast-util-to-jsx-runtime"
@@ -68,9 +69,12 @@ export function MarkdownPreview({ text, user = false }: { text: string; user?: b
 function ClipboardButton({ text, label }: { text: string; label: string }) {
   const [result, setResult] = useState("")
   return <span className="rw-markdown-copy">
-    <button type="button" aria-label={label} title={label} onClick={() => {
-      void copyText(text).then(() => setResult(translate("chat.codeCopied")), () => setResult(translate("chat.copyFailed")))
-    }}><Copy size={14} aria-hidden="true" /></button>
+    <Tooltip>
+      <Button size="sm" variant="ghost" isIconOnly aria-label={label} onPress={() => {
+        void copyText(text).then(() => setResult(translate("chat.codeCopied")), () => setResult(translate("chat.copyFailed")))
+      }}><Copy size={14} aria-hidden="true" /></Button>
+      <Tooltip.Content>{label}</Tooltip.Content>
+    </Tooltip>
     <span role="status" className="rw-visually-hidden">{result}</span>
   </span>
 }
@@ -99,18 +103,26 @@ const components = {
     const task = node && taskLinks.get(node)
     if (!node || !task) return null
     const id = plainText(node)
-    return <button type="button" className="rw-task-reference" title={id} aria-label={task.title} onClick={task.open}>
-      <span className="rw-visually-hidden">{id}</span><span aria-hidden="true">{task.title}</span><ChevronRight size={13} aria-hidden="true" />
-    </button>
+    return <Tooltip>
+      <Button variant="ghost" className="rw-task-reference h-auto p-0 whitespace-normal [font:inherit]" aria-label={task.title} onPress={task.open}>
+        <span className="rw-visually-hidden">{id}</span><span aria-hidden="true">{task.title}</span><ChevronRight size={13} aria-hidden="true" />
+      </Button>
+      <Tooltip.Content>{id}</Tooltip.Content>
+    </Tooltip>
   },
   a: function MarkdownLink({ node: _node, children, href, ...props }) {
     const [feedback, setFeedback] = useState("")
     const external = href !== undefined && /^(?:https?:)?\/\//i.test(href)
     const path = !external && href ? markdownLinkPath(href) : undefined
-    if (path) return <><button type="button" className="rw-copy-path" title={path} onClick={() => {
-      void copyText(path).then(() => setFeedback(translate("chat.pathCopied")), () => setFeedback(translate("chat.copyFailed")))
-    }}>{children} <small><Copy size={12} aria-hidden="true" /> {translate("chat.copyPath")}</small></button>
-      <span role="status" className="rw-visually-hidden">{feedback}</span></>
+    if (path) return <>
+      <Tooltip>
+        <Button variant="ghost" className="rw-copy-path inline-block h-auto max-w-full p-0 whitespace-normal [font:inherit]" onPress={() => {
+          void copyText(path).then(() => setFeedback(translate("chat.pathCopied")), () => setFeedback(translate("chat.copyFailed")))
+        }}>{children} <small><Copy size={12} aria-hidden="true" /> {translate("chat.copyPath")}</small></Button>
+        <Tooltip.Content className="wrap-anywhere">{path}</Tooltip.Content>
+      </Tooltip>
+      <span role="status" className="rw-visually-hidden">{feedback}</span>
+    </>
     if (!href) return <>{children}</>
     return <a {...props} href={href} target={external ? "_blank" : undefined} rel={external ? "noopener noreferrer" : undefined}>{children}</a>
   },
@@ -142,8 +154,11 @@ const components = {
     const title = titleMatch?.[1] ?? titleMatch?.[2] ?? titleMatch?.[3]
       ?? meta.split(/\s+/).find((token) => /^[\w@][\w@./-]*\.[a-z\d]+$/i.test(token))
     const source = <CodeSource code={text} language={language} streaming={!settled} wrap={wrap} />
-    const wrapButton = settled && <button type="button" title={translate("chat.wrapCode")} aria-label={translate("chat.wrapCode")}
-      aria-pressed={wrap} onClick={() => setWrap(!wrap)}><WrapText size={15} /></button>
+    const wrapButton = settled && <Tooltip>
+      <Button size="sm" variant="ghost" isIconOnly aria-label={translate("chat.wrapCode")}
+        aria-pressed={wrap} onPress={() => setWrap(!wrap)}><WrapText size={15} /></Button>
+      <Tooltip.Content>{translate("chat.wrapCode")}</Tooltip.Content>
+    </Tooltip>
     const copy = settled && <ClipboardButton text={text} label={translate("chat.copyCode")} />
     const fence = <div className="rw-code-fence" data-citation-ignore={language === "mermaid" || undefined}>
       {(language || settled) && <div className="rw-code-header"><span>{title ?? (language || "text")}</span>

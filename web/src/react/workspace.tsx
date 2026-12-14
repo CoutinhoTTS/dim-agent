@@ -1,7 +1,8 @@
-import { Button, Drawer, ListBox, Modal, Popover } from "@heroui/react"
-import { ArrowLeft, ArrowUp, ArrowUpLeft, Check, ChevronDown, ChevronRight, FileText, Folder, GitBranch, Menu, PanelLeftClose, PanelRight, Paperclip, Search, SquarePen, X } from "lucide-react"
+import { Button, Drawer, Form, Input, Label, Link, ListBox, Modal, Popover, ProgressBar, SearchField, TextArea, Tooltip } from "@heroui/react"
+import { ArrowLeft, ArrowUp, ArrowUpLeft, Check, ChevronDown, ChevronRight, FileText, Folder, GitBranch, Menu, PanelLeftClose, PanelRight, Paperclip, SquarePen, X } from "lucide-react"
 import { useCallback, useEffect, useId, useRef, useState, type CSSProperties, type FormEvent, type ReactNode } from "react"
 import { translate } from "./i18n"
+import { useConfirmation } from "./confirmation"
 import { dimMarkPath } from "../components/brand-mark"
 import homeIcon from "../components/home-icon.png"
 import { useNewSessionModel } from "../features/chat/new-session-model"
@@ -124,8 +125,9 @@ export function WorkspaceApp() {
   const settingsDirty = useRef(false)
   const lastPathState = useRef<unknown>(history.state)
   const markSettingsDirty = useCallback((dirty: boolean) => { settingsDirty.current = dirty }, [])
-  const confirmDiscard = useCallback(() => !settingsDirty.current || window.confirm(locale === "zh-CN"
-    ? "放弃未保存的设置？" : "Discard unsaved settings?"), [locale])
+  const [confirm, dialog] = useConfirmation()
+  const confirmDiscard = useCallback(() => confirm(locale === "zh-CN"
+    ? "放弃未保存的设置？" : "Discard unsaved settings?"), [confirm, locale])
 
   function navigate(path: string, replace: boolean) {
     if (path === lastPath.current) return
@@ -173,13 +175,19 @@ export function WorkspaceApp() {
   }
 
   useEffect(() => {
-    function restore() {
-      if (!confirmDiscard()) {
-        history.pushState(lastPathState.current, "", lastPath.current)
-        return
+    async function restore() {
+      const destination = location.pathname + location.search
+      if (destination === lastPath.current) return
+      if (settingsDirty.current) {
+        const accepted = await confirmDiscard()
+        if (destination !== location.pathname + location.search) return
+        if (!accepted) {
+          history.pushState(lastPathState.current, "", lastPath.current)
+          return
+        }
       }
       settingsDirty.current = false
-      lastPath.current = location.pathname + location.search
+      lastPath.current = destination
       lastPathState.current = history.state
       const next = currentRoute()
       if (next.kind === "settings") {
@@ -255,9 +263,9 @@ export function WorkspaceApp() {
     return () => compact.removeEventListener("change", closeOnDesktop)
   }, [])
 
-  function select(id: string | undefined, replace = false, cwd?: string, branchId?: string) {
+  async function select(id: string | undefined, replace = false, cwd?: string, branchId?: string) {
     const path = id === undefined ? `/chat/new${cwd === undefined ? "" : `?${new URLSearchParams({ cwd })}`}` : sessionPath(id, branchId)
-    if (!confirmDiscard()) return
+    if (settingsDirty.current && !await confirmDiscard()) return
     navigate(path, replace)
     setRoute(id === undefined ? { kind: "new", cwd } : { kind: "session", id, branchId })
     setDrawer(false)
@@ -357,23 +365,23 @@ export function WorkspaceApp() {
     if (active === id) select(undefined, true)
   }
 
-  function openSettings(page: SettingsPage | "index") {
+  async function openSettings(page: SettingsPage | "index") {
     if (route.kind !== "settings" || route.page !== page || route.detail !== undefined) {
-      if (!confirmDiscard()) return
+      if (settingsDirty.current && !await confirmDiscard()) return
       navigate(page === "index" ? "/settings" : `/settings/${page}`, false)
       setRoute({ kind: "settings", page })
     }
     setDrawer(false)
   }
 
-  function openSettingsPath(path: string, replace = false, saved = false) {
-    if (!saved && !confirmDiscard()) return
+  async function openSettingsPath(path: string, replace = false, saved = false) {
+    if (!saved && settingsDirty.current && !await confirmDiscard()) return
     navigate(path, replace)
     setRoute(currentRoute())
   }
 
-  function returnToWorkspace() {
-    if (!confirmDiscard()) return
+  async function returnToWorkspace() {
+    if (settingsDirty.current && !await confirmDiscard()) return
     const depth = history.state?.settingsDepth
     if (Number.isSafeInteger(depth) && depth > 0) {
       settingsDirty.current = false
@@ -384,8 +392,8 @@ export function WorkspaceApp() {
     setRoute(currentRoute())
   }
 
-  function returnToSettingsIndex() {
-    if (!confirmDiscard()) return
+  async function returnToSettingsIndex() {
+    if (settingsDirty.current && !await confirmDiscard()) return
     const distance = history.state?.settingsIndexDistance
     if (Number.isSafeInteger(distance) && distance > 0) {
       settingsDirty.current = false
@@ -429,8 +437,12 @@ export function WorkspaceApp() {
 
   const newSession = (cwd: string | undefined = selected?.cwd) => select(undefined, false, cwd)
   const newSessionLabel = text("New session", "新建会话")
-  const newSessionButton = <button type="button" className="rw-sidebar-icon rw-new-session"
-    aria-label={newSessionLabel} title={newSessionLabel} onClick={() => newSession()}><SquarePen size={15} aria-hidden="true" /></button>
+  const newSessionButton = <Tooltip>
+    <Button isIconOnly className="rw-sidebar-icon rw-new-session" aria-label={newSessionLabel} onPress={() => newSession()}>
+      <SquarePen size={15} aria-hidden="true" />
+    </Button>
+    <Tooltip.Content>{newSessionLabel}</Tooltip.Content>
+  </Tooltip>
   const directoryProps = {
     workspaces, collapsedSessions, branchDirectories, branchErrors, branchNames, loadBranchName, forkedSessions, loadForkMarker, active, activeBranch, phase, loaded: directorySettled, error: directoryError || archiveError,
     query, setQuery, runningOnly, setRunningOnly, select, newSession, archiveSession, openArchive: () => openSettings("archived"),
@@ -460,10 +472,11 @@ export function WorkspaceApp() {
           else ui.sidebarCollapsed = !collapsed
         }
       }}>
+      {dialog}
       <aside className="rw-sidebar" aria-label="Workspace sessions" hidden={settingsOpen}>
         <div className="rw-sidebar-header">
           <strong className="rw-sidebar-title">Dim</strong>
-          <button type="button" className="rw-sidebar-icon" aria-label="Hide workspace sidebar" onClick={() => { ui.sidebarCollapsed = true }}><PanelLeftClose size={16} aria-hidden="true" /></button>
+          <Button variant="ghost" isIconOnly className="rw-sidebar-icon" aria-label="Hide workspace sidebar" onPress={() => { ui.sidebarCollapsed = true }}><PanelLeftClose size={16} aria-hidden="true" /></Button>
           {newSessionButton}
         </div>
         <SessionDirectory {...directoryProps} activeSurface={!settingsOpen && !collapsed && !compactSettings} />
@@ -494,7 +507,7 @@ export function WorkspaceApp() {
                 <Drawer.Dialog className="rw-sidebar-drawer-dialog" aria-label="Workspace sessions">
                   <header className="rw-sidebar-header">
                     <Drawer.Heading className="rw-sidebar-title">Dim</Drawer.Heading>
-                    <button type="button" className="rw-sidebar-icon" aria-label="Close workspace sidebar" onClick={() => setDrawer(false)}><X size={16} aria-hidden="true" /></button>
+                    <Button variant="ghost" isIconOnly className="rw-sidebar-icon" aria-label="Close workspace sidebar" onPress={() => setDrawer(false)}><X size={16} aria-hidden="true" /></Button>
                     {newSessionButton}
                   </header>
                   <SessionDirectory {...directoryProps} activeSurface={!settingsOpen && drawer} />
@@ -519,21 +532,21 @@ export function WorkspaceApp() {
             openScheduled={(cwd) => openSettingsPath(`/settings/scheduled?${new URLSearchParams({ cwd })}`)} />}
           {route.kind === "settings" && <div className="rw-settings-layout" data-index={settingsIndex}>
             <header className="rw-settings-header">
-              <button type="button" className="rw-sidebar-action rw-settings-back-workspace" onClick={returnToWorkspace}>
+              <Button variant="ghost" size="sm" className="rw-sidebar-action rw-settings-back-workspace" onPress={returnToWorkspace}>
                 <ArrowLeft size={16} aria-hidden="true" /> {text("Back to workspace", "返回工作区")}
-              </button>
-              <button type="button" className="rw-sidebar-action rw-settings-back-index" onClick={returnToSettingsIndex}>
+              </Button>
+              <Button variant="ghost" size="sm" className="rw-sidebar-action rw-settings-back-index" onPress={returnToSettingsIndex}>
                 <ArrowLeft size={16} aria-hidden="true" /> {text("Back to settings", "返回设置目录")}
-              </button>
+              </Button>
               <strong ref={settingsHeading} tabIndex={-1}>{text("Settings", "设置")}</strong>
             </header>
             <nav className="rw-settings-nav" aria-label={text("Settings", "设置")}>
-              {settingsPages.map(({ id, en, zh }) => <a key={id} href={`/settings/${id}`}
+              {settingsPages.map(({ id, en, zh }) => <Link key={id} href={`/settings/${id}`}
                 aria-current={settingsPage === id && !(compactSettings && settingsIndex) ? "page" : undefined} onClick={(event) => {
                   if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return
                   event.preventDefault()
                   openSettings(id)
-                }}>{text(en, zh)}<ChevronRight size={15} aria-hidden="true" /></a>)}
+                }}>{text(en, zh)}<ChevronRight size={15} aria-hidden="true" /></Link>)}
             </nav>
             <div className="rw-settings-content">
               {settingsPage === "account" && <AccountSettings text={text} onDirty={markSettingsDirty} />}
@@ -580,11 +593,11 @@ export function WorkspaceApp() {
 function ParentSessionLink({ id, title, open }: { id: string; title: string; open: (id: string) => void }) {
   const locale = useStoreValue(readLocale)
   const text = (en: string, zh: string) => locale === "zh-CN" ? zh : en
-  return <a className="rw-parent-session" href={sessionPath(id)} onClick={(event) => {
+  return <Link className="rw-parent-session" href={sessionPath(id)} onClick={(event) => {
     if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return
     event.preventDefault()
     open(id)
-  }}>{text(`Parent · ${title}`, `父会话 · ${title}`)}</a>
+  }}>{text(`Parent · ${title}`, `父会话 · ${title}`)}</Link>
 }
 
 function ConversationLoading() {
@@ -686,13 +699,12 @@ export function SessionPane({ id, active, branch, readOnly, memberParentId, sess
       <ul>{visibleLines.map((line) => {
         const name = line.id === ROOT_BRANCH_ID ? translate("lines.rootBranch") : lineDisplayName(line) || translate("lines.untitledBranch")
         return <li key={line.id}>
-          <button type="button" className="rw-branch-shortcut" aria-current={line.id === center ? "page" : undefined}
-            title={name}
-            disabled={line.state.kind === "creation-failed"} onClick={() => { setSheet(false); openBranch(line.id) }}>
+          <Button variant="ghost" className="rw-branch-shortcut" aria-current={line.id === center ? "page" : undefined}
+            isDisabled={line.state.kind === "creation-failed"} onPress={() => { setSheet(false); openBranch(line.id) }}>
             <GitBranch size={15} aria-hidden="true" />
-            <span>{name}</span>
+            <span title={name}>{name}</span>
             {line.id === center ? <Check size={14} aria-hidden="true" /> : <ChevronRight size={14} aria-hidden="true" />}
-          </button>
+          </Button>
         </li>
       })}</ul>
     </section>}
@@ -719,12 +731,12 @@ export function SessionPane({ id, active, branch, readOnly, memberParentId, sess
           </aside>}
           <div className="rw-conversation">
             <header className="rw-session-heading">
-              {centerName && (parentBranch != null ? <a className="rw-centered-line" href={sessionPath(id, parentBranch)}
-                title={parentBranchLabel} aria-label={`${centerName} · ${parentBranchLabel}`} onClick={(event) => {
+              {centerName && (parentBranch != null ? <Link className="rw-centered-line" href={sessionPath(id, parentBranch)}
+                aria-label={`${centerName} · ${parentBranchLabel}`} onClick={(event) => {
                   if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return
                   event.preventDefault()
                   openBranch(parentBranch)
-                }}><GitBranch size={15} aria-hidden="true" /> <span>{centerName}</span> <ArrowUpLeft size={13} aria-hidden="true" /></a>
+                }}><GitBranch size={15} aria-hidden="true" /> <span title={parentBranchLabel}>{centerName}</span> <ArrowUpLeft size={13} aria-hidden="true" /></Link>
                 : <p className="rw-centered-line" title={centerName}><GitBranch size={15} aria-hidden="true" /> <span>{centerName}</span></p>)}
               {(parent || readOnly || sessionDirectoryError || compactDetails && showDetails) && <div className="rw-conversation-header rw-conversation-tools">
                 {parent && <ParentSessionLink {...parent} open={openSession} />}
@@ -752,12 +764,12 @@ export function SessionPane({ id, active, branch, readOnly, memberParentId, sess
               {!centerExists && (view.status === "loading" && !view.retryingCentre ? <ConversationLoading /> : <p className="rw-branch-unavailable">
                 {view.retryingCentre || view.status === "failed" ? <>
                   {view.error && <span className="rw-error" role="alert">{view.error}</span>}
-                  <button type="button" disabled={!connected || view.retryingCentre} onClick={() => chat.retryCentre(id)}>
+                  <Button variant="secondary" size="sm" isDisabled={!connected || view.retryingCentre} onPress={() => chat.retryCentre(id)}>
                     {translate(view.retryingCentre ? "lines.retrying" : "lines.retryLoading")}
-                  </button>
+                  </Button>
                 </> : <>
                   <span role="status">{text("This branch is unavailable.", "此分支不可用。")}</span>
-                  <button type="button" onClick={() => openSession(id)}>{text("Return to conversation", "返回会话")}</button>
+                  <Button variant="secondary" size="sm" onPress={() => openSession(id)}>{text("Return to conversation", "返回会话")}</Button>
                 </>}
               </p>)}
               {[...conversations].map((branchId) => <div key={branchId} hidden={branchId !== center}>
@@ -912,14 +924,14 @@ function ConversationActionDialog({ action, close, run }: {
     <Modal.Backdrop isDismissable={!busy}>
       <Modal.Container>
         <Modal.Dialog className="rw-conversation-action">
-          <form onSubmit={(event) => { void submit(event) }}>
+          <Form onSubmit={(event) => { void submit(event) }}>
             <Modal.Header><Modal.Heading>{branch ? "Create branch" : "Fork session"}</Modal.Heading></Modal.Header>
             <Modal.Body>
               {branch ? <>
                 <p>{translate("chat.branchDescription")}</p>
                 {showTitle && <div className="rw-branch-title">
-                  <label htmlFor={titleInputId}>{translate("lines.titleLabel")}</label>
-                  <input id={titleInputId} type="text" placeholder={translate("lines.titlePlaceholder")}
+                  <Label htmlFor={titleInputId}>{translate("lines.titleLabel")}</Label>
+                  <Input id={titleInputId} type="text" placeholder={translate("lines.titlePlaceholder")}
                     value={titleDraft} readOnly={busy}
                     aria-invalid={titleError !== "" || undefined}
                     aria-describedby={titleError ? titleErrorId : undefined}
@@ -945,7 +957,7 @@ function ConversationActionDialog({ action, close, run }: {
               <Button variant="tertiary" isDisabled={busy} onPress={close}>Cancel</Button>
               <Button type="submit" isPending={busy} isDisabled={branch && (!hasPrompt || titleProblem !== undefined)}>{branch ? "Create branch" : "Fork"}</Button>
             </Modal.Footer>
-          </form>
+          </Form>
         </Modal.Dialog>
       </Modal.Container>
     </Modal.Backdrop>
@@ -958,7 +970,7 @@ function OpeningPrompt({ value, onChange, readOnly, autoFocus }: {
   readOnly: boolean
   autoFocus?: boolean
 }) {
-  return <textarea aria-label={translate("chat.composer")} placeholder={translate("composer.sendMessage")}
+  return <TextArea aria-label={translate("chat.composer")} placeholder={translate("composer.sendMessage")}
     value={value} rows={4} readOnly={readOnly} autoFocus={autoFocus} onChange={(event) => onChange(event.target.value)}
     onKeyDown={(event) => {
       if (event.nativeEvent.isComposing || event.keyCode === 229) return
@@ -1116,7 +1128,7 @@ function NewSession({ workspaces, preferredWorkspace, enabled, onCreated, openSc
       addFiles(event.dataTransfer.files)
     }} onSubmit={(event) => { void send(event) }}>
       {palette.open ? <CommandPalette {...palette} /> : <FileMentions state={mentions} />}
-      <textarea ref={messageField} aria-label={translate("chat.composer")} placeholder={translate("composer.sendMessage")}
+      <TextArea ref={messageField} aria-label={translate("chat.composer")} placeholder={translate("composer.sendMessage")}
         aria-controls={palette.open ? palette.id : fileOptionsOpen ? mentions.listId : undefined}
         aria-activedescendant={palette.open ? palette.activeOption : fileOptionsOpen ? mentions.activeId : undefined}
         value={draft} rows={4} readOnly={busy}
@@ -1142,7 +1154,9 @@ function NewSession({ workspaces, preferredWorkspace, enabled, onCreated, openSc
             aria-label={translate("composer.removeFile", { name: file.name })} onPress={() => setFiles(current => current.filter((_, i) => i !== index))}><X size={13} /></Button>
         </li>)}
       </ul>}
-      {uploadProgress !== undefined && <progress className="rw-upload-progress" aria-label={translate("composer.uploadingFiles")} max={100} value={uploadProgress} />}
+      {uploadProgress !== undefined && <ProgressBar className="rw-upload-progress" aria-label={translate("composer.uploadingFiles")} value={uploadProgress}>
+        <ProgressBar.Track><ProgressBar.Fill /></ProgressBar.Track>
+      </ProgressBar>}
       {!absolute && <p className="rw-muted">{translate("newThread.workspaceRequired")}</p>}
       {resolution.state === "failed" && <p className="rw-muted">{resolution.message}</p>}
       {error && <p className="rw-error" role="alert">{error}</p>}
@@ -1161,11 +1175,10 @@ function NewSession({ workspaces, preferredWorkspace, enabled, onCreated, openSc
           </Button>
           <Popover.Content placement="bottom start" shouldFlip={false} className="rw-controls-menu rw-workspace-picker">
             <Popover.Dialog aria-label={translate("new.workspace")}>
-              <label className="rw-model-search">
-                <Search size={16} aria-hidden="true" />
-                <input autoFocus autoComplete="off" spellCheck={false} aria-label={translate("new.findWorkspace")}
-                  placeholder={translate("new.findWorkspace")} value={workspaceQuery} onChange={(event) => setWorkspaceQuery(event.target.value)}
-                  onKeyDown={(event) => {
+              <SearchField autoFocus aria-label={translate("new.findWorkspace")} value={workspaceQuery} onChange={setWorkspaceQuery}>
+                <SearchField.Group>
+                  <SearchField.SearchIcon />
+                  <SearchField.Input autoComplete="off" spellCheck={false} placeholder={translate("new.findWorkspace")} onKeyDown={(event) => {
                     if (event.nativeEvent.isComposing || event.keyCode === 229) return
                     if (event.key === "Enter") {
                       event.preventDefault()
@@ -1176,7 +1189,9 @@ function NewSession({ workspaces, preferredWorkspace, enabled, onCreated, openSc
                       if (first) { event.preventDefault(); first.focus() }
                     }
                   }} />
-              </label>
+                  <SearchField.ClearButton />
+                </SearchField.Group>
+              </SearchField>
               <ListBox ref={workspaceOptions} className="rw-workspace-options" aria-label={translate("new.workspace")}
                 selectionMode="single" selectedKeys={paths.includes(directory) ? [directory] : []}
                 onSelectionChange={(keys) => {
