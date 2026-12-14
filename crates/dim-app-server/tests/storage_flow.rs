@@ -11119,32 +11119,45 @@ async fn a_format_57_store_is_migrated_by_the_title_marker_alone() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_slow_format_57_migration_still_hands_a_full_budget_to_modality() {
     struct QuickCheckGate {
-        state: std::sync::Mutex<bool>,
-        condvar: std::sync::Condvar,
+        entered: tokio::sync::Notify,
+        release: std::sync::Mutex<bool>,
+        released: std::sync::Condvar,
     }
-    fn gate() -> &'static QuickCheckGate {
+    impl QuickCheckGate {
+        fn open(&self) {
+            *self.release.lock().unwrap() = true;
+            self.released.notify_all();
+        }
+    }
+    fn quick_check_gate() -> &'static QuickCheckGate {
         static GATE: std::sync::OnceLock<QuickCheckGate> = std::sync::OnceLock::new();
         GATE.get_or_init(|| QuickCheckGate {
-            state: std::sync::Mutex::new(false),
-            condvar: std::sync::Condvar::new(),
+            entered: tokio::sync::Notify::new(),
+            release: std::sync::Mutex::new(false),
+            released: std::sync::Condvar::new(),
         })
     }
     fn stall_before_quick_check(stage: &str) -> dim_agent_runtime::Result<()> {
         if stage == "before_quick_check" {
-            let gate = gate();
-            let deadline = Instant::now() + Duration::from_millis(1500);
-            let mut entered = gate.state.lock().unwrap();
-            *entered = true;
-            while Instant::now() < deadline {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    break;
-                }
-                let (next, _) = gate.condvar.wait_timeout(entered, remaining).unwrap();
-                entered = next;
+            let gate = quick_check_gate();
+            gate.entered.notify_one();
+            let mut released = gate.release.lock().unwrap();
+            while !*released {
+                released = gate.released.wait(released).unwrap();
             }
         }
         Ok(())
+    }
+    struct SlowGate {
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+    fn slow_gate() -> &'static SlowGate {
+        static GATE: std::sync::OnceLock<SlowGate> = std::sync::OnceLock::new();
+        GATE.get_or_init(|| SlowGate {
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        })
     }
     struct SlowAfterModality {
         ran: Arc<std::sync::atomic::AtomicBool>,
@@ -11162,14 +11175,14 @@ async fn a_slow_format_57_migration_still_hands_a_full_budget_to_modality() {
         ) -> rutis::host::BoxFuture<'a, rutis::Result<rutis::host::Effect>> {
             Box::pin(async move {
                 let _ = ctx.require_at(&rutis::host::Key::<dim_modality::ModalityTasks>::of())?;
-                tokio::time::sleep(Duration::from_millis(700)).await;
+                slow_gate().entered.notify_one();
+                slow_gate().release.notified().await;
                 self.ran.store(true, std::sync::atomic::Ordering::SeqCst);
                 Ok(rutis::host::Effect::Done)
             })
         }
     }
 
-    *gate().state.lock().unwrap() = false;
     let source = Database::new();
     let source_wal = PathBuf::from(format!("{}-wal", source.0.display()));
     let (db_bytes, wal_bytes) = {
@@ -11233,17 +11246,20 @@ async fn a_slow_format_57_migration_still_hands_a_full_budget_to_modality() {
     std::fs::create_dir_all(&socket_dir).unwrap();
 
     let downstream_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let clock = dim_agent_runtime::TestStartupClock::new();
     let config = dim_app_server::ServerConfig {
         database_path: Some(database.clone()),
         product_home: Some(directory.path().join("product")),
         startup_timeout: Duration::from_secs(1),
         testing_migration_fault: Some(stall_before_quick_check),
+        testing_startup_clock: Some(clock.clone()),
         ..Default::default()
     };
     let ran = downstream_ran.clone();
-    let server = tokio::time::timeout(
-        Duration::from_secs(120),
-        launch_server::try_launch_server_with(
+    let driving_clock = clock.clone();
+    let server = tokio::time::timeout(Duration::from_secs(120), async move {
+        let clock = driving_clock;
+        let launching = tokio::spawn(launch_server::try_launch_server_with(
             launch_server::socket_dir_in(&socket_dir),
             config,
             move |builder| {
@@ -11252,18 +11268,35 @@ async fn a_slow_format_57_migration_still_hands_a_full_budget_to_modality() {
                         as Box<dyn rutis::host::DynPlugin>)
                 });
             },
-        ),
-    )
+        ));
+        quick_check_gate().entered.notified().await;
+        for _ in 0..3 {
+            clock.advance(Duration::from_millis(500));
+        }
+        quick_check_gate().open();
+        slow_gate().entered.notified().await;
+        clock.advance(Duration::from_millis(700));
+        slow_gate().release.notify_one();
+        launching
+            .await
+            .expect("the daemon startup task must not panic")
+    })
     .await
     .expect("the daemon did not finish starting in time")
     .unwrap();
     assert!(
-        *gate().state.lock().unwrap(),
-        "the v57 startup must pass through the leased installed-database quick_check"
-    );
-    assert!(
         downstream_ran.load(std::sync::atomic::Ordering::SeqCst),
         "Modality and its downstream plugin must activate with a full startup budget after the v57 migration"
+    );
+    assert!(
+        clock.count_copy_progress() >= 32,
+        "copying 32 rows of 4 MiB must yield at least 32 incremental copy progress reports, got {}",
+        clock.count_copy_progress()
+    );
+    assert!(
+        clock.elapsed() >= Duration::from_millis(2200),
+        "the startup must survive a virtual lifetime beyond one startup timeout: {:?}",
+        clock.elapsed()
     );
     assert!(
         server.unix_path.as_ref().is_some_and(|path| path.exists()),
@@ -11322,70 +11355,53 @@ async fn a_large_format_57_migration_reports_progress_until_it_finishes() {
     }
     drop(connection);
 
-    let external = ExternalProgress::testing();
-    let probe = external.clone();
-    let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
-    let sampler = std::thread::spawn(move || {
-        let mut samples: Vec<Option<tokio::time::Instant>> = Vec::new();
-        loop {
-            samples.push(probe.last());
-            match stop_rx.recv_timeout(Duration::from_millis(100)) {
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-            }
-        }
-        samples
-    });
-    struct SamplerJoin(
-        std::sync::mpsc::Sender<()>,
-        Option<std::thread::JoinHandle<Vec<Option<tokio::time::Instant>>>>,
-    );
-    impl SamplerJoin {
-        fn finish(mut self) -> Vec<Option<tokio::time::Instant>> {
-            let _ = self.0.send(());
-            self.1.take().unwrap().join().unwrap()
-        }
-    }
-    impl Drop for SamplerJoin {
-        fn drop(&mut self) {
-            let _ = self.0.send(());
-            if let Some(sampler) = self.1.take() {
-                let _ = sampler.join();
-            }
-        }
-    }
-    let sampler = SamplerJoin(stop_tx, Some(sampler));
+    let clock = dim_agent_runtime::TestStartupClock::new();
+    let external = ExternalProgress::testing_with_clock(&clock);
     migrate_store_prepare_with_fault(database.0.clone(), None, Some(external)).unwrap();
-    let finished = tokio::time::Instant::now();
-    let samples = sampler.finish();
 
-    let distinct: Vec<tokio::time::Instant> = samples
-        .iter()
-        .flatten()
-        .copied()
-        .collect::<std::collections::BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    assert!(
-        distinct.len() > 1,
-        "a migrating format-57 store must keep reporting new progress"
-    );
-    let mut worst_gap = std::time::Duration::ZERO;
-    let mut last: Option<tokio::time::Instant> = None;
-    for sample in &distinct {
-        if let Some(before) = last {
-            worst_gap = worst_gap.max(sample.duration_since(before));
+    use dim_agent_runtime::StartupTraceEvent;
+    let trace = clock.trace();
+    let mut copy_reports = 0usize;
+    let mut armed = false;
+    let mut overlapping = Vec::new();
+    for (index, event) in trace.iter().enumerate() {
+        match event {
+            StartupTraceEvent::CopyProgress { .. } => copy_reports += 1,
+            StartupTraceEvent::Report { .. } => {}
+            StartupTraceEvent::Lease { .. } => {
+                if armed {
+                    overlapping.push(index);
+                }
+                armed = true;
+            }
+            StartupTraceEvent::Release { .. } => {
+                assert!(
+                    armed,
+                    "every lease release must pair an armed lease; event {index}: {trace:?}"
+                );
+                armed = false;
+            }
         }
-        last = Some(*sample);
     }
     assert!(
-        worst_gap < std::time::Duration::from_millis(1500),
-        "no v57 migration phase may stay silent past the watchdog window; worst gap {worst_gap:?}"
+        copy_reports >= 32,
+        "copying 32 rows of 4 MiB must yield at least 32 incremental copy progress reports, got {copy_reports}"
     );
-    let final_report = last.expect("the migration reported progress");
     assert!(
-        finished.duration_since(final_report) < std::time::Duration::from_millis(1500),
-        "the v57 migration tail must still renew the watchdog; finished {finished:?} last report {final_report:?}"
+        overlapping.is_empty(),
+        "leases must never overlap; overlapping lease events at {overlapping:?}"
+    );
+    assert!(
+        !armed,
+        "every migration lease must be released before the migration ends: {trace:?}"
+    );
+    assert!(
+        matches!(
+            trace.last(),
+            Some(StartupTraceEvent::Report { .. } | StartupTraceEvent::Release { .. })
+        ),
+        "the migration tail must end on a flushed renewal, not a dangling lease: {:?}",
+        trace.last()
     );
 
     let connection = Connection::open(&database.0).unwrap();

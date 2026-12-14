@@ -79,10 +79,204 @@ fn notify_progress(report: &Mutex<Option<ProgressReport>>) {
     }
 }
 
+#[cfg(feature = "testing")]
+type StartupClockSlot = Option<TestStartupClock>;
+#[cfg(not(feature = "testing"))]
+type StartupClockSlot = ();
+
+#[cfg(feature = "testing")]
+fn empty_clock_slot() -> StartupClockSlot {
+    None
+}
+#[cfg(not(feature = "testing"))]
+fn empty_clock_slot() -> StartupClockSlot {}
+
+fn slot_now(slot: &StartupClockSlot) -> tokio::time::Instant {
+    #[cfg(feature = "testing")]
+    if let Some(clock) = slot {
+        return clock.now_instant();
+    }
+    #[cfg(not(feature = "testing"))]
+    let _ = slot;
+    tokio::time::Instant::now()
+}
+
+async fn slot_sleep_until(slot: &StartupClockSlot, wake: tokio::time::Instant) {
+    #[cfg(feature = "testing")]
+    if let Some(clock) = slot {
+        return clock.sleep_until(wake).await;
+    }
+    #[cfg(not(feature = "testing"))]
+    let _ = slot;
+    tokio::time::sleep_until(wake).await;
+}
+
+#[cfg(feature = "testing")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartupTraceEvent {
+    Report { at: Duration },
+    CopyProgress { at: Duration },
+    Lease { at: Duration, until: Duration },
+    Release { at: Duration },
+}
+
+#[cfg(feature = "testing")]
+#[derive(Debug, Default)]
+struct TestClockState {
+    elapsed: Duration,
+    ticks: u64,
+    trace: Vec<StartupTraceEvent>,
+    armed_sleepers: u64,
+}
+
+#[cfg(feature = "testing")]
+struct TestClockInner {
+    epoch: tokio::time::Instant,
+    state: Mutex<TestClockState>,
+    sync: std::sync::Condvar,
+    wake: tokio::sync::watch::Sender<u64>,
+}
+
+#[cfg(feature = "testing")]
+#[derive(Clone)]
+pub struct TestStartupClock {
+    inner: Arc<TestClockInner>,
+}
+
+#[cfg(feature = "testing")]
+impl TestStartupClock {
+    pub fn new() -> Self {
+        let (wake, _) = tokio::sync::watch::channel(0u64);
+        Self {
+            inner: Arc::new(TestClockInner {
+                epoch: tokio::time::Instant::now(),
+                state: Mutex::new(TestClockState::default()),
+                sync: std::sync::Condvar::new(),
+                wake,
+            }),
+        }
+    }
+
+    pub fn elapsed(&self) -> Duration {
+        self.inner.state.lock().unwrap().elapsed
+    }
+
+    pub fn advance(&self, step: Duration) {
+        let ticks = {
+            let mut state = self.inner.state.lock().unwrap();
+            while state.armed_sleepers == 0 {
+                state = self.inner.sync.wait(state).unwrap();
+            }
+            state.elapsed += step;
+            state.ticks += 1;
+            state.ticks
+        };
+        let _ = self.inner.wake.send(ticks);
+        self.inner.sync.notify_all();
+    }
+
+    pub fn trace(&self) -> Vec<StartupTraceEvent> {
+        self.inner.state.lock().unwrap().trace.clone()
+    }
+
+    pub fn trace_len(&self) -> usize {
+        self.inner.state.lock().unwrap().trace.len()
+    }
+
+    pub fn wait_for_trace_events(&self, len: usize, bound: Duration) -> bool {
+        let deadline = std::time::Instant::now() + bound;
+        let mut state = self.inner.state.lock().unwrap();
+        while state.trace.len() <= len {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let (next, _) = self.inner.sync.wait_timeout(state, remaining).unwrap();
+            state = next;
+        }
+        true
+    }
+
+    pub fn count_copy_progress(&self) -> usize {
+        self.inner
+            .state
+            .lock()
+            .unwrap()
+            .trace
+            .iter()
+            .filter(|event| matches!(event, StartupTraceEvent::CopyProgress { .. }))
+            .count()
+    }
+
+    pub fn record_report(&self) {
+        self.record(StartupTraceEvent::Report { at: self.elapsed() });
+    }
+
+    pub fn record_copy_progress(&self) {
+        self.record(StartupTraceEvent::CopyProgress { at: self.elapsed() });
+    }
+
+    pub fn record_lease(&self, budget: Duration) {
+        let at = self.elapsed();
+        self.record(StartupTraceEvent::Lease {
+            at,
+            until: at + budget,
+        });
+    }
+
+    pub fn record_release(&self) {
+        self.record(StartupTraceEvent::Release { at: self.elapsed() });
+    }
+
+    fn record(&self, event: StartupTraceEvent) {
+        self.inner.state.lock().unwrap().trace.push(event);
+        self.inner.sync.notify_all();
+    }
+
+    fn now_instant(&self) -> tokio::time::Instant {
+        self.inner.epoch + self.elapsed()
+    }
+
+    async fn sleep_until(&self, deadline: tokio::time::Instant) {
+        let mut rx = self.inner.wake.subscribe();
+        {
+            let mut state = self.inner.state.lock().unwrap();
+            state.armed_sleepers += 1;
+        }
+        self.inner.sync.notify_all();
+        loop {
+            if self.now_instant() >= deadline {
+                return;
+            }
+            if rx.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
+#[cfg(feature = "testing")]
+impl Default for TestStartupClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(feature = "testing")]
+impl std::fmt::Debug for TestStartupClock {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("TestStartupClock")
+            .field("elapsed", &self.elapsed())
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Default)]
 struct ExternalState {
     reported: Option<tokio::time::Instant>,
     lease_deadline: Option<tokio::time::Instant>,
+    clock: StartupClockSlot,
 }
 
 #[derive(Clone)]
@@ -91,23 +285,39 @@ pub struct ExternalProgress(Arc<Mutex<ExternalState>>);
 impl ExternalProgress {
     pub fn report(&self) {
         let mut state = self.0.lock().unwrap();
-        state.reported = Some(tokio::time::Instant::now());
+        let now = slot_now(&state.clock);
+        state.reported = Some(now);
     }
 
     pub fn lease(&self, budget: Duration) {
         let mut state = self.0.lock().unwrap();
-        state.lease_deadline = Some(tokio::time::Instant::now() + budget);
+        let now = slot_now(&state.clock);
+        state.lease_deadline = Some(now + budget);
     }
 
     pub fn release(&self) {
         let mut state = self.0.lock().unwrap();
+        let now = slot_now(&state.clock);
         state.lease_deadline = None;
-        state.reported = Some(tokio::time::Instant::now());
+        state.reported = Some(now);
     }
 
     #[cfg(feature = "testing")]
     pub fn testing() -> Self {
         Self(Arc::new(Mutex::new(ExternalState::default())))
+    }
+
+    #[cfg(feature = "testing")]
+    pub fn testing_with_clock(clock: &TestStartupClock) -> Self {
+        Self(Arc::new(Mutex::new(ExternalState {
+            clock: Some(clock.clone()),
+            ..Default::default()
+        })))
+    }
+
+    #[cfg(feature = "testing")]
+    pub fn testing_clock(&self) -> Option<TestStartupClock> {
+        self.0.lock().unwrap().clock.clone()
     }
 
     #[cfg(feature = "testing")]
@@ -122,28 +332,47 @@ pub struct StartupProgress {
     active: Arc<Mutex<HashMap<OpeningAdvanced, tokio::time::Instant>>>,
     report: Arc<Mutex<Option<ProgressReport>>>,
     external: Arc<Mutex<ExternalState>>,
+    clock: StartupClockSlot,
     listeners: Vec<rutis::Disposer>,
 }
 
 impl StartupProgress {
     pub fn new(ctx: &Ctx, timeout: Duration) -> Result<Self> {
+        Self::assemble(ctx, timeout, empty_clock_slot())
+    }
+
+    #[cfg(feature = "testing")]
+    pub fn with_testing_clock(
+        ctx: &Ctx,
+        timeout: Duration,
+        clock: &TestStartupClock,
+    ) -> Result<Self> {
+        Self::assemble(ctx, timeout, Some(clock.clone()))
+    }
+
+    fn assemble(ctx: &Ctx, timeout: Duration, clock: StartupClockSlot) -> Result<Self> {
         let active = Arc::new(Mutex::new(HashMap::new()));
         let changes = active.clone();
         let report = Arc::new(Mutex::new(None));
         let reports = report.clone();
+        let listener_clock = clock.clone();
         let listener = ctx.on_sync::<FiberStatusChanged>(move |event, _| {
             if event.to == FiberState::Active {
                 let inserted = {
                     let mut changes = changes.lock().unwrap();
                     match changes.entry(OpeningAdvanced::Plugin(event.plugin_id)) {
                         std::collections::hash_map::Entry::Vacant(entry) => {
-                            entry.insert(tokio::time::Instant::now());
+                            entry.insert(slot_now(&listener_clock));
                             true
                         }
                         std::collections::hash_map::Entry::Occupied(_) => false,
                     }
                 };
                 if inserted {
+                    #[cfg(feature = "testing")]
+                    if let Some(clock) = &listener_clock {
+                        clock.record_report();
+                    }
                     notify_progress(&reports);
                 }
             }
@@ -154,18 +383,27 @@ impl StartupProgress {
             timeout,
             active,
             report,
-            external: Arc::new(Mutex::new(ExternalState::default())),
+            external: Arc::new(Mutex::new(ExternalState {
+                clock: clock.clone(),
+                ..Default::default()
+            })),
+            clock,
             listeners: vec![listener],
         };
         let changes = progress.active.clone();
         let reports = progress.report.clone();
+        let event_clock = progress.clock.clone();
         progress
             .listeners
             .push(ctx.on_sync::<OpeningAdvanced>(move |event, _| {
                 changes
                     .lock()
                     .unwrap()
-                    .insert((*event).clone(), tokio::time::Instant::now());
+                    .insert((*event).clone(), slot_now(&event_clock));
+                #[cfg(feature = "testing")]
+                if let Some(clock) = &event_clock {
+                    clock.record_report();
+                }
                 notify_progress(&reports);
                 Ok(None)
             })?);
@@ -186,21 +424,21 @@ impl StartupProgress {
         roots: impl Fn() -> Vec<PluginId>,
     ) -> Option<F::Output> {
         tokio::pin!(future);
-        let started = tokio::time::Instant::now();
+        let started = slot_now(&self.clock);
         let mut deadline = started + self.timeout;
         loop {
-            let wake = deadline.min(tokio::time::Instant::now() + self.timeout);
+            let wake = deadline.min(slot_now(&self.clock) + self.timeout);
             tokio::select! {
                 biased;
                 result = &mut future => return Some(result),
-                _ = tokio::time::sleep_until(wake) => {}
+                _ = slot_sleep_until(&self.clock, wake) => {}
             }
             let snapshot = self.ctx.diagnostics();
             let members: HashSet<_> = roots()
                 .into_iter()
                 .flat_map(|id| subtree(&snapshot, id))
                 .collect();
-            let now = tokio::time::Instant::now();
+            let now = slot_now(&self.clock);
             let last = {
                 let active = self.active.lock().unwrap();
                 let by_plugin = members

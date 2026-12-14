@@ -122,6 +122,10 @@ impl MigrationProgress {
     pub(crate) fn report(&self) {
         if let Some(external) = &self.external {
             external.report();
+            #[cfg(feature = "testing")]
+            if let Some(clock) = external.testing_clock() {
+                clock.record_report();
+            }
         }
     }
 
@@ -139,6 +143,10 @@ impl MigrationProgress {
                     }
                     if let Some(external) = &external {
                         external.report();
+                        #[cfg(feature = "testing")]
+                        if let Some(clock) = external.testing_clock() {
+                            clock.record_report();
+                        }
                     }
                     false
                 }),
@@ -157,7 +165,12 @@ impl MigrationProgress {
 
     pub(crate) fn lease(&self, bytes: u64) -> LeaseGuard<'_> {
         if let Some(external) = &self.external {
-            external.lease(lease_budget(bytes));
+            let budget = lease_budget(bytes);
+            external.lease(budget);
+            #[cfg(feature = "testing")]
+            if let Some(clock) = external.testing_clock() {
+                clock.record_lease(budget);
+            }
         }
         LeaseGuard { progress: self }
     }
@@ -175,6 +188,10 @@ impl Drop for LeaseGuard<'_> {
     fn drop(&mut self) {
         if let Some(external) = &self.progress.external {
             external.release();
+            #[cfg(feature = "testing")]
+            if let Some(clock) = external.testing_clock() {
+                clock.record_release();
+            }
         }
     }
 }

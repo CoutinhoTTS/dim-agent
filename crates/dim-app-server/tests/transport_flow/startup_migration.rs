@@ -664,10 +664,49 @@ async fn a_large_store_with_a_fast_row_copy_still_outlives_a_small_startup_timeo
     make_v61_store_with_delta(&database, 30, |_| "x".repeat(4 * 1024 * 1024)).await;
 
     let socket_dir = tempfile::tempdir().unwrap();
+    let clock = dim_agent_runtime::TestStartupClock::new();
     let config = ServerConfig {
         database_path: Some(database),
         startup_timeout: Duration::from_secs(1),
+        testing_startup_clock: Some(clock.clone()),
         ..ServerConfig::default()
+    };
+    fn drive_virtual_time(
+        clock: dim_agent_runtime::TestStartupClock,
+        timeout: Duration,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        let step = timeout / 5;
+        let patience = Duration::from_millis(250);
+        let mut len = 0usize;
+        while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+            if clock.wait_for_trace_events(len, patience) {
+                len = clock.trace_len();
+                clock.advance(step);
+            }
+        }
+    }
+    struct DriverGuard {
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+    impl Drop for DriverGuard {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let driving_clock = clock.clone();
+    let driving_stop = stop.clone();
+    let driver = std::thread::spawn(move || {
+        drive_virtual_time(driving_clock, Duration::from_secs(1), driving_stop);
+    });
+    let _driver = DriverGuard {
+        stop,
+        thread: Some(driver),
     };
     let server = tokio::time::timeout(
         Duration::from_secs(120),
@@ -679,6 +718,16 @@ async fn a_large_store_with_a_fast_row_copy_still_outlives_a_small_startup_timeo
     assert!(
         server.unix_path.as_ref().is_some_and(|path| path.exists()),
         "the daemon must bind its socket after a migration dominated by its verify and copy phases"
+    );
+    assert!(
+        clock.elapsed() > Duration::from_secs(1),
+        "the v61 migration must keep renewing across more than one startup timeout of virtual time: {:?}",
+        clock.elapsed()
+    );
+    assert!(
+        clock.count_copy_progress() >= 30,
+        "copying 30 rows of 4 MiB must yield at least 30 incremental copy progress reports, got {}",
+        clock.count_copy_progress()
     );
     server.shutdown();
     server.join().await.unwrap();
