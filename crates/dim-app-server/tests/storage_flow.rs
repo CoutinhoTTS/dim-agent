@@ -11137,6 +11137,12 @@ async fn a_slow_format_57_migration_still_hands_a_full_budget_to_modality() {
             released: std::sync::Condvar::new(),
         })
     }
+    struct QuickCheckGateGuard;
+    impl Drop for QuickCheckGateGuard {
+        fn drop(&mut self) {
+            quick_check_gate().open();
+        }
+    }
     fn stall_before_quick_check(stage: &str) -> dim_agent_runtime::Result<()> {
         if stage == "before_quick_check" {
             let gate = quick_check_gate();
@@ -11258,6 +11264,7 @@ async fn a_slow_format_57_migration_still_hands_a_full_budget_to_modality() {
     let ran = downstream_ran.clone();
     let driving_clock = clock.clone();
     let server = tokio::time::timeout(Duration::from_secs(120), async move {
+        let _open_gate_on_exit = QuickCheckGateGuard;
         let clock = driving_clock;
         let launching = tokio::spawn(launch_server::try_launch_server_with(
             launch_server::socket_dir_in(&socket_dir),
