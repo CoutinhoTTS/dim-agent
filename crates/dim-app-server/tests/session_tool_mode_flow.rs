@@ -693,12 +693,15 @@ async fn codemode_description_names_the_only_top_level_entry_and_computed_aggreg
         ["codemode"],
         "the top level offers only the entry tool: {names:?}"
     );
+    let system = serde_json::to_string(request.system.as_ref().unwrap()).unwrap();
+    assert!(system.contains("`recall`, if available"));
     let description = &tools[0].description;
     for rule in [
         "This request declares only `codemode` at the top level",
         "plus `skill` when that tool is available",
         "call it inside the program with tools.call(name, args)",
         "fails with `Unknown tool`",
+        "return (await tools.call(name, args)).content",
         "compute the result in JavaScript",
         "named object whose fields keep each value with its source",
         "do not return a positional array of raw child results",

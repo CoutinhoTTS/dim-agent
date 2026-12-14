@@ -220,7 +220,7 @@ If the user only needs information or explanation, answer directly.
 
 Ending a turn:
 Finish any independent work that can be done now before ending the turn.
-When the remaining work depends on asynchronous background tasks or agent notifications, end the turn or use the wait tool; do not poll or sleep.
+When only background tasks or agent notifications remain, end the turn or use `wait` if offered. Do not poll or sleep.
 Otherwise continue until the task is complete, explicit user input is required, or a real external blocker prevents further progress.
 
 Other:

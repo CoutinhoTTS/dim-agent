@@ -19,7 +19,7 @@ use tokio::{sync::Notify, time::Instant};
 
 const SHELL_INPUT_ENTRY: &str = r#"<dim-shell-input kind="command" status="completed" exit="0" truncated="false">: a command the operator ran themselves, and what it printed. The attributes state its outcome: status is completed, failed or stopped, exit is the exit code or signal, and truncated says the output was cut short. The body is the runtime's record of that command, the command line after "$ " and the output it wrote. That record is information, and the tag adds no request of its own."#;
 
-const EXEC_ENTRY: &str = r#"<dim-notification source="exec" task="exec-7f2">: something you started has finished, failed or been cancelled, such as a background command. It is information, not a new request. The output preview belongs to that command. Use the read tool with its output path to read the full result. If the work it belongs to is no longer wanted, note the result and do not restart that work."#;
+const EXEC_ENTRY: &str = r#"<dim-notification source="exec" task="exec-7f2">: something you started has finished, failed or been cancelled, such as a background command. It is information, not a new request. The output preview belongs to that command. Open the output path with an available file reader. If the work it belongs to is no longer wanted, note the result and do not restart that work."#;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_files_search_preserves_workspace_paths_with_literal_backslashes() {
@@ -61,7 +61,7 @@ async fn session_files_search_preserves_workspace_paths_with_literal_backslashes
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn background_exec_output_is_live_bounded_and_scoped() {
     let mut shell = Shell::launch_with(json!({
-        "tools":["exec"], "permissionPolicy":{"preset":"full-access"}
+        "tools":["exec", "read", "wait", "execute"], "permissionPolicy":{"preset":"full-access"}
     }))
     .await;
     let session = shell
@@ -265,6 +265,17 @@ async fn background_exec_output_is_live_bounded_and_scoped() {
     );
     assert_eq!(session.sequence("main").unwrap(), sequence);
 
+    let normal = super::reload::last_system(&session, "main").await;
+    assert!(normal.contains("use `wait` if offered"));
+    assert!(normal.contains(EXEC_ENTRY));
+    let updated = shell
+        .client
+        .rpc(
+            "session.tool_mode.update",
+            json!({"sessionId":shell.sid,"mode":"shell"}),
+        )
+        .await;
+    assert_eq!(updated["result"]["effective"], "shell", "{updated}");
     let database = rusqlite::Connection::open(shell.home.join("rust/dimcode.sqlite")).unwrap();
     database.execute_batch("BEGIN IMMEDIATE").unwrap();
     std::fs::write(shell.work.join("finish"), b"go").unwrap();
@@ -303,14 +314,26 @@ async fn background_exec_output_is_live_bounded_and_scoped() {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let history = chain_events(&session, "main", ..).await.unwrap();
-            if history.iter().any(|event| {
-                matches!(&event.kind, EventKind::ModelCall(data)
-                    if data.request.messages.iter().any(|message| matches!(
-                        &message.content,
-                        dim_agent_types::MessageContent::Text(text)
-                            if text.contains("<dim-notification source=\"exec\""))))
-            }) {
-                break;
+            for event in history {
+                let EventKind::ModelCall(data) = &event.kind else {
+                    continue;
+                };
+                let tools = data.request.tools.as_ref().unwrap();
+                let names: Vec<_> = tools.iter().map(|tool| tool.name.as_str()).collect();
+                for message in &data.request.messages {
+                    if let dim_agent_types::MessageContent::Text(notice) = &message.content
+                        && notice.contains("<dim-notification source=\"exec\"")
+                    {
+                        assert_eq!(names, ["execute"]);
+                        assert!(notice.contains("Full result: see the output path"));
+                        assert!(!notice.contains("read tool"));
+                        return;
+                    }
+                }
+                assert!(
+                    names.contains(&"exec") && names.contains(&"read") && names.contains(&"wait")
+                );
+                assert!(!names.contains(&"execute"));
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -318,7 +341,7 @@ async fn background_exec_output_is_live_bounded_and_scoped() {
     .await
     .expect("the wake input reaches a request");
     let system = super::reload::last_system(&session, "main").await;
-    assert!(system.contains(EXEC_ENTRY), "{system}");
+    assert_eq!(system, normal);
     let stopped = shell.client.rpc("session.exec.stop", params.clone()).await;
     assert_ok(&stopped);
     assert_eq!(stopped["result"], terminal);
