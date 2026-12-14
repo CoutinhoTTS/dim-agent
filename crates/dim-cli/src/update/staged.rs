@@ -44,6 +44,7 @@ pub(super) fn is_installed_at_least(install: &Install, target: &str) -> bool {
 
 pub(super) async fn prepare(
     install: &Install,
+    home: Option<&Path>,
     cancel: &CancellationToken,
 ) -> Result<Prepared, String> {
     check_recovery_live(install)?;
@@ -53,7 +54,7 @@ pub(super) async fn prepare(
     let staging = root.join(format!("staging-{}", std::process::id()));
     std::fs::create_dir_all(&staging)
         .map_err(|error| format!("Cannot create {}: {error}", staging.display()))?;
-    match stage_and_verify(install, &staging, cancel).await {
+    match stage_and_verify(install, &staging, home, cancel).await {
         Ok((staged, version, commands)) => Ok(Prepared {
             kept,
             root,
@@ -144,13 +145,27 @@ fn package_at(prefix: &Path, package: &str) -> PathBuf {
 async fn stage_and_verify(
     install: &Install,
     staging: &Path,
+    home: Option<&Path>,
     cancel: &CancellationToken,
 ) -> Result<(PathBuf, String, Vec<Command>), String> {
     run_manager(install, install.staging_command(staging), cancel.clone()).await?;
     let staged = package_at(staging, &install.package);
     let version = staged_version(install, &staged)?;
     let new = staged_commands(staging, &staged)?;
-    verify_recovery(install, &staged, &version, &new)?;
+    if let Some(home) = home {
+        let database = home.join("rust/dimcode.sqlite");
+        let format = tokio::task::spawn_blocking(move || {
+            dim_app_server::storage::SqliteStorage::stored_format(&database)
+        })
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| format!("Cannot check native store compatibility: {error}"))?;
+        if let Some(format) = format {
+            verify_store_format(&staged, &version, format)?;
+        }
+    } else {
+        verify_recovery(install, &staged, &version, &new)?;
+    }
     check_ownership(install, &new)?;
     Ok((staged, version, new))
 }

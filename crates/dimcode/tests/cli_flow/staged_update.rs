@@ -855,6 +855,14 @@ fn an_interrupted_check_ends_every_process_it_started() {
     );
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn release_manifest(platform: &str, version: &str, format: u32) -> String {
+    json!({
+        "schemaVersion": 1, "platform": platform, "version": version, "storeFormats": [format]
+    })
+    .to_string()
+}
+
 #[cfg(all(
     debug_assertions,
     feature = "dev-tests",
@@ -2147,6 +2155,10 @@ printf 'Updated launcher started\n'
             .env("NO_PROXY", "127.0.0.1")
             .env("UPDATE_RESTART", &marker)
             .env("UPDATE_PLATFORM_PACKAGE", format!("dimcode-{platform}"))
+            .env(
+                "UPDATE_RELEASE_MANIFEST",
+                release_manifest(platform, &version, dim_app_server::storage::STORE_FORMAT),
+            )
             .env("UPDATE_VERSION", &version)
             .env("UPDATE_ARGS", installed.home.0.join("install-args"))
             .env("UPDATE_GATE", installed.home.0.join("gate"))
@@ -2797,6 +2809,53 @@ printf '%s\n' "$@" > "$UPDATE_RESTART"
         assert!(!marker.exists());
     }
 
+    #[test]
+    fn offline_update_checks_the_persisted_format_without_migrating_the_store() {
+        let Some(platform) = platform() else {
+            return;
+        };
+        let installed = Installed::new(CURRENT, &["dima"]);
+        installed.mock_npm();
+        installed.release();
+        let rust = installed.home.0.join("rust");
+        fs::create_dir(&rust).unwrap();
+        fs::set_permissions(&rust, fs::Permissions::from_mode(0o700)).unwrap();
+        let database = rust.join("dimcode.sqlite");
+        let future = dim_app_server::storage::STORE_FORMAT + 1;
+        rusqlite::Connection::open(&database)
+            .unwrap()
+            .execute_batch(&format!(
+                "CREATE TABLE agent_store_format (version INTEGER PRIMARY KEY);
+                 INSERT INTO agent_store_format VALUES ({future});"
+            ))
+            .unwrap();
+        let original = fs::read(&database).unwrap();
+        let version = next_version();
+        let mut command = orchestration_command(&installed, &version, &launcher_script(&version));
+        let mut update = |declared| {
+            command
+                .env(
+                    "UPDATE_RELEASE_MANIFEST",
+                    release_manifest(platform, &version, declared),
+                )
+                .output()
+                .unwrap()
+        };
+        let refused = update(future - 1);
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert!(!refused.status.success(), "{stderr}");
+        assert!(
+            stderr.contains(&format!("does not support native store v{future}")),
+            "{stderr}"
+        );
+        assert_eq!(installed.installed(), CURRENT);
+        assert_eq!(fs::read(&database).unwrap(), original);
+        let accepted = update(future);
+        assert!(accepted.status.success(), "{accepted:?}");
+        assert_eq!(installed.installed(), version);
+        assert_eq!(fs::read(&database).unwrap(), original);
+    }
+
     fn test_rpc(wire: &mut Wire, id: u64, method: &str, params: Value) -> Value {
         wire.send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}));
         loop {
@@ -2945,6 +3004,28 @@ printf '%s\n' "$@" > "$UPDATE_RESTART"
 
         let mut command = orchestration_command(&installed, &version, &launcher_script(&version));
         command.args(["--model-config", config.to_str().unwrap()]);
+        let format = dim_app_server::storage::STORE_FORMAT;
+        let manifest = |supported| release_manifest(platform().unwrap(), &version, supported);
+        for (declaration, expected) in [
+            (String::new(), "does not declare support for"),
+            (manifest(format - 1), "does not support"),
+        ] {
+            let refused = command
+                .env("UPDATE_RELEASE_MANIFEST", declaration)
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&refused.stderr);
+            assert!(!refused.status.success(), "{stderr}");
+            assert!(
+                stderr.contains(&format!("{expected} native store v{format}")),
+                "{stderr}"
+            );
+            assert!(!installed.staging().exists());
+            assert_eq!(installed.installed(), CURRENT);
+            let ping = test_rpc(&mut client, 6, "daemon.ping", json!({}));
+            assert!(ping.get("result").is_some(), "{ping}");
+        }
+        command.env("UPDATE_RELEASE_MANIFEST", manifest(format));
         let update = OwnedChild::spawn(
             command
                 .stdin(Stdio::null())
