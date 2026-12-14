@@ -183,6 +183,19 @@ export function ScheduledSettings({ page, text, open, openSession, onDirty }: {
     try {
       if (action === "run_now") {
         const version = routeVersion.current
+        let latest: ScheduledJob[]
+        try {
+          latest = await connection.client.call("schedule.list", {}, readScheduledJobs)
+        } catch (cause) {
+          setError(errorMessage(cause))
+          return
+        }
+        if (version !== routeVersion.current) return
+        if (latest.find(row => row.id === job.id)?.revision !== job.revision) {
+          setJobs(latest)
+          setError(text("The task changed or was removed. Nothing ran. Review the updated list.", "任务已更改或移除，未执行。请查看最新任务列表。"))
+          return
+        }
         const result = await connection.client.call(method, { job_id: job.id }, readScheduledRun)
         setNotice([result.state, result.detail].filter(Boolean).join(" · "))
         try {

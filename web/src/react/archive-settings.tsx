@@ -99,6 +99,7 @@ export function ArchiveSettings({ openSession }: { openSession: (id: string) => 
     const failures: Record<string, string> = {}
     try {
       for (const row of targets) {
+        if (!archive.has(row.sessionId)) continue
         try {
           await connection.client.call("session.delete", { sessionId: row.sessionId, requireInactive: true }, readAck)
           if (!archive.restore(row.sessionId)) setError(storageError)

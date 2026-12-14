@@ -16,34 +16,37 @@ export function useConfirmation(snapshot?: object) {
     setRequest(pending.current)
   }), [snapshot])
 
-  const finish = useCallback((accepted: boolean) => {
+  const finish = useCallback((request: Request | null, accepted: boolean) => {
     if (!request || pending.current !== request) return
     pending.current = null
     setRequest(null)
     request.resolve(accepted)
-  }, [request])
+  }, [])
+
+  useLayoutEffect(() => {
+    const cancel = () => finish(pending.current, false)
+    window.addEventListener("popstate", cancel, true)
+    return () => {
+      window.removeEventListener("popstate", cancel, true)
+      pending.current?.resolve(false)
+    }
+  }, [finish])
 
   useLayoutEffect(() => {
     if (!request) return
-    const cancel = () => finish(false)
+    const cancel = () => finish(request, false)
     if (request.snapshot !== snapshot) return cancel()
-    const stop = watch(readOnline, cancel)
-    window.addEventListener("popstate", cancel, true)
-    return () => {
-      stop()
-      window.removeEventListener("popstate", cancel, true)
-    }
+    return watch(readOnline, cancel)
   }, [request, finish, snapshot])
-  useLayoutEffect(() => () => pending.current?.resolve(false), [])
 
-  const dialog = request && <AlertDialog.Backdrop isOpen isKeyboardDismissDisabled={false} onOpenChange={open => { if (!open) finish(false) }}>
+  const dialog = request && <AlertDialog.Backdrop isOpen isKeyboardDismissDisabled={false} onOpenChange={open => { if (!open) finish(request, false) }}>
     <AlertDialog.Container placement="center">
       <AlertDialog.Dialog aria-describedby={description}>
         <AlertDialog.Header><AlertDialog.Heading>{translate("common.confirmAction")}</AlertDialog.Heading></AlertDialog.Header>
         <AlertDialog.Body><p id={description} className="whitespace-pre-wrap wrap-anywhere">{request.message}</p></AlertDialog.Body>
         <AlertDialog.Footer>
-          <Button type="button" variant="tertiary" autoFocus onPress={() => finish(false)}>{translate("common.cancel")}</Button>
-          <Button type="button" onPress={() => finish(true)}>{translate("common.confirm")}</Button>
+          <Button type="button" variant="tertiary" autoFocus onPress={() => finish(request, false)}>{translate("common.cancel")}</Button>
+          <Button type="button" onPress={() => finish(request, true)}>{translate("common.confirm")}</Button>
         </AlertDialog.Footer>
       </AlertDialog.Dialog>
     </AlertDialog.Container>

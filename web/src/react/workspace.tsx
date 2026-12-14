@@ -105,6 +105,10 @@ function workspaceReturnPath(): string {
   return typeof path === "string" && /^\/(?:chat\/[^?#]+(?:\?[^#]*)?)?$/.test(path) ? path : "/"
 }
 
+function historyPosition(): number {
+  return history.state?.workspacePosition ?? 0
+}
+
 export function WorkspaceApp() {
   const directory = useStoreValue(readSessions)
   const directoryError = useStoreValue(readDirectoryError)
@@ -123,7 +127,7 @@ export function WorkspaceApp() {
   const settingsIndex = route.kind === "settings" && route.page === "index"
   const settingsPage = route.kind === "settings" ? (route.page === "index" ? "appearance" : route.page) : undefined
   const settingsDirty = useRef(false)
-  const lastPathState = useRef<unknown>(history.state)
+  const lastPosition = useRef(historyPosition())
   const markSettingsDirty = useCallback((dirty: boolean) => { settingsDirty.current = dirty }, [])
   const [confirm, dialog] = useConfirmation()
   const confirmDiscard = useCallback(() => confirm(locale === "zh-CN"
@@ -140,11 +144,12 @@ export function WorkspaceApp() {
     const indexDistance = history.state?.settingsIndexDistance
     const settingsIndexDistance = path === "/settings" ? 0
       : settingsOpen && Number.isSafeInteger(indexDistance) ? indexDistance + (replace ? 0 : 1) : undefined
-    const state = inSettings ? { workspaceReturn: settingsReturn.current, settingsDepth, settingsIndexDistance } : null
+    const workspacePosition = historyPosition() + (replace ? 0 : 1)
+    const state = inSettings ? { workspacePosition, workspaceReturn: settingsReturn.current, settingsDepth, settingsIndexDistance } : { workspacePosition }
     if (replace) history.replaceState(state, "", path)
     else history.pushState(state, "", path)
     lastPath.current = path
-    lastPathState.current = state
+    lastPosition.current = workspacePosition
     settingsDirty.current = false
   }
   const active = route.kind === "session" ? route.id : undefined
@@ -177,18 +182,21 @@ export function WorkspaceApp() {
   useEffect(() => {
     async function restore() {
       const destination = location.pathname + location.search
-      if (destination === lastPath.current) return
+      const position = historyPosition()
+      if (position === lastPosition.current && destination === lastPath.current) return
       if (settingsDirty.current) {
         const accepted = await confirmDiscard()
-        if (destination !== location.pathname + location.search) return
+        if (position !== historyPosition() || destination !== location.pathname + location.search) return
         if (!accepted) {
-          history.pushState(lastPathState.current, "", lastPath.current)
+          const distance = lastPosition.current - position
+          if (distance) history.go(distance)
+          else history.replaceState({ workspaceReturn: settingsReturn.current }, "", lastPath.current)
           return
         }
       }
       settingsDirty.current = false
       lastPath.current = destination
-      lastPathState.current = history.state
+      lastPosition.current = position
       const next = currentRoute()
       if (next.kind === "settings") {
         settingsReturn.current = workspaceReturnPath()
