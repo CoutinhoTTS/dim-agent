@@ -36,6 +36,23 @@ fn chatgpt_reasoning_levels_are_filtered_and_defaulted() {
     assert!(reasoning.supported);
     assert_eq!(reasoning.effort_options.unwrap(), ["low", "high", "max"]);
     assert_eq!(reasoning.effort.as_deref(), Some("high"));
+
+    for (hint, fixed, expected) in [(json!(null), "max", "max"), (json!("ultra"), "low", "high")] {
+        let model = remote_model(json!({
+            "slug":"gpt-6.3-astra","visibility":"list",
+            "multi_agent_reasoning_effort":hint,
+            "supported_reasoning_levels":[{"effort":fixed},{"effort":"high"},{"effort":"ultra"}],
+            "default_reasoning_level":"ultra"
+        }));
+        let (capabilities, metadata) = project_remote_model(&model);
+        assert_eq!(
+            capabilities.provider_state.unwrap()["multiAgentReasoningEffort"],
+            expected
+        );
+        let reasoning = metadata.unwrap().reasoning.unwrap();
+        assert_eq!(reasoning.effort.as_deref(), Some("ultra"));
+        assert_eq!(reasoning.effort_options.unwrap(), [fixed, "high", "ultra"]);
+    }
 }
 
 #[test]
@@ -82,13 +99,15 @@ fn chatgpt_capability_fields_tolerate_wrong_types() {
             "slug":"gpt-fixture","display_name":"Fixture","visibility":"list",
             "supported_reasoning_levels":"not an array",
             "default_reasoning_level":["low"],
-            "input_modalities":{"input":["image"]}
+            "input_modalities":{"input":["image"]},
+            "context_window":"272000","max_output_tokens":-1
         }]}),
         json!({"models":[{
             "slug":"gpt-fixture","display_name":"Fixture","visibility":"list",
             "supported_reasoning_levels":null,
             "default_reasoning_level":null,
-            "input_modalities":null
+            "input_modalities":null,
+            "context_window":0,"max_output_tokens":crate::model_catalog::MAX_MODEL_TOKENS + 1
         }]}),
     ] {
         let list: ModelList = serde_json::from_value(value).unwrap();
@@ -96,6 +115,10 @@ fn chatgpt_capability_fields_tolerate_wrong_types() {
         assert_eq!(capabilities.modalities, ["text"]);
         assert!(!capabilities.vision);
         assert!(!capabilities.reasoning);
+        assert_eq!(
+            capabilities.missing_limits(),
+            ["contextWindow", "maxOutputTokens"]
+        );
         assert!(metadata.is_none());
     }
 }
@@ -536,6 +559,7 @@ async fn chatgpt_catalog_projects_declared_capabilities() {
                     "slug":"gpt-fixture-plain","display_name":"Plain","visibility":"list",
                     "supported_reasoning_levels":[{"effort":"ultra"}],
                     "default_reasoning_level":"ultra",
+                    "context_window":64000,"max_output_tokens":8192,
                     "input_modalities":["text"]
                 },
                 {
@@ -551,6 +575,17 @@ async fn chatgpt_catalog_projects_declared_capabilities() {
                     ],
                     "default_reasoning_level":"minimal",
                     "input_modalities":["text","image"]
+                },
+                {
+                    "slug":"gpt-6.3-astra","display_name":"GPT-6.3-Astra","visibility":"list",
+                    "multi_agent_reasoning_effort":"xhigh",
+                    "context_window":272000,"max_context_window":872000,
+                    "supported_reasoning_levels":[
+                        {"effort":"low"},{"effort":"medium"},{"effort":"high"},
+                        {"effort":"xhigh"},{"effort":"max"},{"effort":"ultra"},{"effort":"persistent"}
+                    ],
+                    "default_reasoning_level":"medium",
+                    "input_modalities":["text","image","audio"]
                 }
             ]}))
         }),
@@ -571,7 +606,7 @@ async fn chatgpt_catalog_projects_declared_capabilities() {
         .await
         .unwrap();
     let catalog = owner.catalog(&cancel).await.unwrap();
-    assert_eq!(catalog.models.len(), 3);
+    assert_eq!(catalog.models.len(), 4);
     let rich = catalog.models[0].entry.clone();
     assert_eq!(rich.model_id, "gpt-fixture-rich");
     assert!(rich.capabilities.reasoning);
@@ -590,7 +625,15 @@ async fn chatgpt_catalog_projects_declared_capabilities() {
     assert!(!plain.capabilities.reasoning);
     assert_eq!(plain.capabilities.modalities, ["text"]);
     assert!(!plain.capabilities.vision);
-    assert!(plain.metadata.is_none());
+    assert_eq!(plain.capabilities.context_window, Some(64_000));
+    assert_eq!(plain.capabilities.max_output_tokens, Some(8192));
+    assert!(catalog.models[1].unavailable_reason.is_none());
+    let metadata = plain.metadata.unwrap();
+    assert!(metadata.reasoning.is_none());
+    assert_eq!(
+        metadata.capability_override_fields,
+        ["contextWindow", "maxOutputTokens"]
+    );
     let sol = catalog.models[2].entry.clone();
     assert_eq!(sol.model_id, "gpt-6.2-sol");
     assert!(sol.capabilities.reasoning);
@@ -608,6 +651,31 @@ async fn chatgpt_catalog_projects_declared_capabilities() {
     assert_eq!(
         sol_reasoning.effort, None,
         "the rejected declared default is not the implicit default"
+    );
+    let mut astra = catalog.models[3].entry.clone();
+    assert_eq!(astra.model_id, "gpt-6.3-astra");
+    assert_eq!(astra.display_name, "GPT-6.3-Astra");
+    assert_eq!(astra.capabilities.missing_limits(), ["maxOutputTokens"]);
+    let bundled = crate::model_catalog::BundledCatalog::load().unwrap();
+    bundled.identify_entry(&Default::default(), &mut astra);
+    let capabilities = astra.capabilities.declared().expect("Astra is selectable");
+    assert_eq!(capabilities.context_window, 272_000);
+    assert_eq!(capabilities.max_output_tokens, 128_000);
+    assert!(capabilities.reasoning && capabilities.vision && !capabilities.audio);
+    assert_eq!(capabilities.modalities, ["text", "image"]);
+    assert_eq!(
+        capabilities.provider_state.as_ref().unwrap()["multiAgentReasoningEffort"],
+        "xhigh"
+    );
+    let metadata = astra.metadata.unwrap();
+    let filled = metadata.identification.unwrap().filled;
+    assert_eq!(filled.len(), 1);
+    assert_eq!(filled[0].field, "maxOutputTokens");
+    let reasoning = metadata.reasoning.unwrap();
+    assert_eq!(reasoning.effort.as_deref(), Some("medium"));
+    assert_eq!(
+        reasoning.effort_options.unwrap(),
+        ["low", "medium", "high", "xhigh", "max", "ultra"]
     );
     owner.close().await;
     root.shutdown().await.unwrap();

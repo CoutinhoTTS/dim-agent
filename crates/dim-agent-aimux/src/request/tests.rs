@@ -2160,7 +2160,7 @@ fn the_chatgpt_effort_offer_survives_responses_serialization() {
         .unwrap()
         .options
     };
-    for model in ["gpt-6.2-sol", "gpt-6-sol"] {
+    for model in ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6-sol"] {
         let accepted = crate::accepted_reasoning_efforts(model)
             .expect("the fixture slugs are constrained by the acceptance table");
         assert!(
@@ -2174,6 +2174,7 @@ fn the_chatgpt_effort_offer_survives_responses_serialization() {
                 false,
             )
             .unwrap();
+            assert_eq!(result.body["model"], model);
             assert_eq!(
                 result.body["reasoning"]["effort"],
                 json!(effort),

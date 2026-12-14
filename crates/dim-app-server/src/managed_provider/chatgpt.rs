@@ -6,7 +6,7 @@ use super::{
     ManagedError, ManagedModel, ProviderDescriptor, management::BrowserLogin,
 };
 use crate::model_catalog::{
-    CatalogCapabilities, ModelEntry, ModelMetadata, ModelReasoning, ModelStatus,
+    CatalogCapabilities, ModelEntry, ModelMetadata, ModelReasoning, ModelStatus, limit_valid,
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use dim_agent_capabilities::{
@@ -146,23 +146,35 @@ struct RemoteModel {
     display_name: Option<String>,
     visibility: String,
     supported_reasoning_levels: Option<serde_json::Value>,
+    multi_agent_reasoning_effort: Option<serde_json::Value>,
     default_reasoning_level: Option<serde_json::Value>,
     input_modalities: Option<serde_json::Value>,
+    context_window: Option<serde_json::Value>,
+    max_output_tokens: Option<serde_json::Value>,
 }
 
-const ACCEPTED_EFFORTS: [&str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
-
-fn declared_efforts(levels: Option<&serde_json::Value>) -> Vec<String> {
+fn declared_efforts(model: &RemoteModel) -> Vec<String> {
     let mut efforts = Vec::new();
-    let Some(items) = levels.and_then(serde_json::Value::as_array) else {
+    let Some(items) = model
+        .supported_reasoning_levels
+        .as_ref()
+        .and_then(serde_json::Value::as_array)
+    else {
         return efforts;
     };
+    let slug = model.slug.as_deref().unwrap_or_default();
+    let fixed = dim_agent_aimux::accepted_reasoning_efforts(slug);
     for item in items {
         let Some(effort) = item
             .get("effort")
             .and_then(serde_json::Value::as_str)
             .map(str::trim)
-            .filter(|effort| ACCEPTED_EFFORTS.contains(effort))
+            .filter(|effort| match *effort {
+                "ultra" => fixed.is_some(),
+                _ => fixed
+                    .unwrap_or(&["none", "minimal", "low", "medium", "high", "xhigh", "max"])
+                    .contains(effort),
+            })
         else {
             continue;
         };
@@ -178,7 +190,9 @@ fn declared_modalities(value: Option<&serde_json::Value>) -> Vec<String> {
     if let Some(items) = value.and_then(serde_json::Value::as_array) {
         for modality in items.iter().filter_map(serde_json::Value::as_str) {
             let modality = modality.trim().to_ascii_lowercase();
-            if !modality.is_empty() && !modalities.contains(&modality) {
+            if !matches!(modality.as_str(), "" | "audio" | "video")
+                && !modalities.contains(&modality)
+            {
                 modalities.push(modality);
             }
         }
@@ -190,23 +204,46 @@ fn declared_modalities(value: Option<&serde_json::Value>) -> Vec<String> {
 }
 
 fn project_remote_model(model: &RemoteModel) -> (CatalogCapabilities, Option<ModelMetadata>) {
-    let mut efforts = declared_efforts(model.supported_reasoning_levels.as_ref());
-    if let Some(accepted) = model
-        .slug
-        .as_deref()
-        .and_then(dim_agent_aimux::accepted_reasoning_efforts)
-    {
-        efforts.retain(|effort| accepted.contains(&effort.as_str()));
+    let mut efforts = declared_efforts(model);
+    let mut provider_state = None;
+    if efforts.iter().any(|effort| effort == "ultra") {
+        let declared = model
+            .multi_agent_reasoning_effort
+            .as_ref()
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim);
+        let effort = efforts
+            .iter()
+            .filter(|effort| !matches!(effort.as_str(), "ultra" | "none"))
+            .max_by_key(|effort| (Some(effort.as_str()) == declared, effort.as_str() == "max"));
+        if let Some(effort) = effort {
+            provider_state = Some(serde_json::Map::from_iter([(
+                dim_agent_aimux::MULTI_AGENT_EFFORT.into(),
+                serde_json::Value::String(effort.clone()),
+            )]));
+        } else {
+            efforts.retain(|effort| effort != "ultra");
+        }
     }
     let modalities = declared_modalities(model.input_modalities.as_ref());
+    let mut metadata: Option<ModelMetadata> = None;
+    let mut declared_limit = |field: &str, value: Option<&serde_json::Value>| {
+        let tokens = value?.as_u64().filter(|&tokens| limit_valid(tokens))?;
+        metadata
+            .get_or_insert_default()
+            .capability_override_fields
+            .push(field.into());
+        Some(tokens)
+    };
     let mut capabilities = CatalogCapabilities {
         vision: modalities.iter().any(|modality| modality == "image"),
+        provider_state,
         modalities,
+        context_window: declared_limit("contextWindow", model.context_window.as_ref()),
+        max_output_tokens: declared_limit("maxOutputTokens", model.max_output_tokens.as_ref()),
         ..Default::default()
     };
-    let metadata = if efforts.is_empty() {
-        None
-    } else {
+    if !efforts.is_empty() {
         capabilities.reasoning = true;
         let default_effort = model
             .default_reasoning_level
@@ -215,16 +252,13 @@ fn project_remote_model(model: &RemoteModel) -> (CatalogCapabilities, Option<Mod
             .map(str::trim)
             .filter(|effort| efforts.iter().any(|option| option.as_str() == *effort))
             .map(str::to_owned);
-        Some(ModelMetadata {
-            reasoning: Some(ModelReasoning {
-                supported: true,
-                effort: default_effort,
-                effort_options: Some(efforts),
-                ..Default::default()
-            }),
+        metadata.get_or_insert_default().reasoning = Some(ModelReasoning {
+            supported: true,
+            effort: default_effort,
+            effort_options: Some(efforts),
             ..Default::default()
-        })
-    };
+        });
+    }
     (capabilities, metadata)
 }
 
@@ -808,6 +842,8 @@ impl ChatGpt {
             if !ids.insert(model_id.clone()) {
                 return Err(ManagedError::InvalidResponse);
             }
+            let unavailable_reason =
+                (!capabilities.missing_limits().is_empty()).then(|| "limits_undeclared".into());
             models.push(ManagedModel {
                 entry: ModelEntry {
                     model_id,
@@ -819,7 +855,7 @@ impl ChatGpt {
                     normalized_override: false,
                 },
                 protocol: ModelProtocol::OpenaiResponses,
-                unavailable_reason: Some("limits_undeclared".into()),
+                unavailable_reason,
                 zdr: false,
             });
         }

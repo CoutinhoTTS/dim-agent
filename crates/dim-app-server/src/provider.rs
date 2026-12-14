@@ -1122,6 +1122,14 @@ fn static_entries_with_overrides(
         .collect()
 }
 
+fn managed_override_base(model: &ManagedModel) -> ModelEntry {
+    let mut entry = model.entry.clone();
+    if let Some(metadata) = &mut entry.metadata {
+        metadata.capability_override_fields.clear();
+    }
+    entry
+}
+
 fn normalize_overrides(
     before: &[ModelEntry],
     after: &[ModelEntry],
@@ -2619,11 +2627,8 @@ impl ProviderService {
                                     )
                                 },
                             );
-                            let new_rows: Vec<ModelEntry> = catalog
-                                .models
-                                .iter()
-                                .map(|model| model.entry.clone())
-                                .collect();
+                            let new_rows: Vec<ModelEntry> =
+                                catalog.models.iter().map(managed_override_base).collect();
                             let model_config_overrides =
                                 normalize_overrides(&old_rows, &new_rows, model_config_overrides);
                             let record = ProviderRecord {
