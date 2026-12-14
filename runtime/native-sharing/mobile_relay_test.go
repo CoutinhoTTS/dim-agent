@@ -522,3 +522,108 @@ func TestMobileReadCapabilitiesRequireTheFullNativeReadContract(t *testing.T) {
 		t.Fatalf("unexpected capabilities for a ready read-only host: %v", ping.Capabilities)
 	}
 }
+func TestMobileCancelledOpenReleasesLateConnection(t *testing.T) {
+	ctx, stop := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stop()
+	hostPipe, bridge := net.Pipe()
+	defer hostPipe.Close()
+	defer bridge.Close()
+	deadline, _ := ctx.Deadline()
+	_ = bridge.SetDeadline(deadline)
+	host := &mobileHostProcess{
+		writer: json.NewEncoder(hostPipe), done: make(chan struct{}),
+		pending: make(map[uint64]chan mobileRuntimeMessage),
+		grants:  make(map[string]func(context.Context, bool) (mobileAdmissionReply, error)),
+	}
+	go func() {
+		defer close(host.done)
+		host.read(ctx, hostPipe, nil)
+	}()
+	closed := make(chan error, 2)
+	var backend net.Conn
+	plugin := &mobilePlugin{
+		ctx: ctx, cancel: stop, active: make(map[string]*mobilePluginConnection),
+		admission: mobileAdmissionService{Check: func(context.Context, mobileAdmissionRequest) (mobileAdmissionReply, error) {
+			return mobileAdmissionReply{}, nil
+		}},
+		dial: func(context.Context) (io.ReadWriteCloser, error) {
+			local, app := net.Pipe()
+			backend = app
+			go mobileFixtureBackend(t, app, "paired", closed, func() {}, func() {})
+			return local, nil
+		},
+	}
+	defer plugin.shutdown(t.Context())
+	decoder := json.NewDecoder(bridge)
+	request := mobilePluginOpen{AccountID: "account", ComputerID: "host", DeviceID: "phone", GrantID: "grant", Generation: "g1"}
+	open, cancel := context.WithCancel(ctx)
+	defer cancel()
+	failed := make(chan error, 1)
+	go func() {
+		_, err := host.open(open, ctx, request, func(context.Context, bool) (mobileAdmissionReply, error) { return mobileAdmissionReply{}, nil })
+		failed <- err
+	}()
+	var call struct {
+		ID      uint64           `json:"id"`
+		Method  string           `json:"method"`
+		Request mobilePluginOpen `json:"request"`
+	}
+	if err := decoder.Decode(&call); err != nil || call.Method != "open" {
+		t.Fatalf("open: %v %+v", err, call)
+	}
+	opened, err := plugin.Open(ctx, call.Request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	select {
+	case err := <-failed:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("abandoned open: %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("host waited for an abandoned open")
+	}
+	result, _ := json.Marshal(opened)
+	if err := json.NewEncoder(bridge).Encode(mobileRuntimeMessage{Type: "reply", ID: call.ID, OK: true, Result: result}); err != nil {
+		t.Fatal(err)
+	}
+	var release struct {
+		Method  string                   `json:"method"`
+		Request mobilePluginConnectionID `json:"request"`
+	}
+	if err := decoder.Decode(&release); err != nil || release.Method != "close" || release.Request.ID != opened.ID {
+		t.Fatalf("late open was not reclaimed: %v %+v", err, release)
+	}
+	if err := plugin.Close(ctx, release.Request); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal("abandoned backend stayed open")
+	}
+	if plugin.connection(opened.ID) != nil {
+		t.Fatal("abandoned open retained its slot")
+	}
+	request.AdmissionID = "next"
+	next, err := plugin.Open(ctx, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	active := plugin.connection(next.ID)
+	if err := backend.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-active.done:
+		if plugin.connection(next.ID) != nil {
+			t.Fatal("disconnected backend retained its slot")
+		}
+	case <-ctx.Done():
+		t.Fatal("worker outlived the backend")
+	}
+}

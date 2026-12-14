@@ -186,6 +186,11 @@ func (p *mobilePlugin) Open(ctx context.Context, request mobilePluginOpen) (mobi
 	go func() {
 		defer p.work.Done()
 		defer close(connection.done)
+		defer func() {
+			p.mu.Lock()
+			delete(p.active, opened.ID)
+			p.mu.Unlock()
+		}()
 		defer close(connection.output)
 		defer cancel()
 		defer backend.conn.Close()
@@ -321,10 +326,7 @@ func (p *mobilePlugin) Next(ctx context.Context, input mobilePluginConnectionID)
 }
 
 func (p *mobilePlugin) Close(ctx context.Context, input mobilePluginConnectionID) error {
-	p.mu.Lock()
-	c := p.active[input.ID]
-	delete(p.active, input.ID)
-	p.mu.Unlock()
+	c := p.connection(input.ID)
 	if c == nil {
 		return nil
 	}

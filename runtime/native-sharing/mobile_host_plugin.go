@@ -173,7 +173,30 @@ func (h *mobileHostProcess) replyAdmission(ctx context.Context, frame mobileRunt
 	}{"admitted", frame.ID, result})
 }
 
+func (h *mobileHostProcess) sendCall(id uint64, method string, input any) error {
+	return h.send(struct {
+		Type    string `json:"type"`
+		ID      uint64 `json:"id"`
+		Method  string `json:"method"`
+		Request any    `json:"request"`
+	}{"call", id, method, input})
+}
+
+func (h *mobileHostProcess) closeUnclaimedOpen(waiter <-chan mobileRuntimeMessage) {
+	select {
+	case <-h.done:
+	case reply := <-waiter:
+		var connection mobilePluginConnectionID
+		if reply.OK && json.Unmarshal(reply.Result, &connection) == nil && connection.ID != "" {
+			_ = h.sendCall(h.nextID.Add(1), "close", connection)
+		}
+	}
+}
+
 func (h *mobileHostProcess) call(ctx context.Context, method string, input, output any) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	id := h.nextID.Add(1)
 	waiter := make(chan mobileRuntimeMessage, 1)
 	h.mu.Lock()
@@ -183,26 +206,25 @@ func (h *mobileHostProcess) call(ctx context.Context, method string, input, outp
 	}
 	h.pending[id] = waiter
 	h.mu.Unlock()
-	defer func() {
+	remove := func() {
 		h.mu.Lock()
 		delete(h.pending, id)
 		h.mu.Unlock()
-	}()
-	if err := ctx.Err(); err != nil {
-		return err
 	}
-	if err := h.send(struct {
-		Type    string `json:"type"`
-		ID      uint64 `json:"id"`
-		Method  string `json:"method"`
-		Request any    `json:"request"`
-	}{"call", id, method, input}); err != nil {
+	if err := h.sendCall(id, method, input); err != nil {
+		remove()
 		return err
 	}
 	select {
 	case <-ctx.Done():
+		if method == "open" {
+			go h.closeUnclaimedOpen(waiter)
+		} else {
+			remove()
+		}
 		return ctx.Err()
 	case <-h.done:
+		remove()
 		return errMobilePluginClosed
 	case result := <-waiter:
 		if !result.OK {
