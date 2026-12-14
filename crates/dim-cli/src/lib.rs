@@ -13,6 +13,7 @@ mod export;
 mod goal;
 mod goal_command;
 mod images;
+mod import_command;
 mod input;
 mod leaf;
 mod locale;
@@ -813,6 +814,7 @@ fn prepare() -> Result<Option<Options>> {
             Action::DaemonMigrate { .. } => Some("daemon migrate"),
             Action::Timeline { .. } => Some("export (offline Timeline)"),
             Action::Migration(_) => Some("migration"),
+            Action::Import(_) => Some("import"),
             Action::Update { .. } => Some("update"),
             Action::WebInstall => Some("web install"),
             Action::Web { off: false, .. } => Some("web"),
@@ -995,6 +997,9 @@ async fn act(root: &rutis::Ctx, mut options: Options) -> Result<i32> {
     }
     if let Action::Migration(command) = &options.action {
         return migration_command::run(root, &options, command, locale).await;
+    }
+    if let Action::Import(command) = &options.action {
+        return import_command::run(root, &options, command).await;
     }
     if let Action::Acp {
         auth_setup: Some(method),
@@ -1369,6 +1374,7 @@ async fn act(root: &rutis::Ctx, mut options: Options) -> Result<i32> {
         Action::Acp { .. }
         | Action::Share(_)
         | Action::Migration(_)
+        | Action::Import(_)
         | Action::Help
         | Action::Version
         | Action::Update { .. }

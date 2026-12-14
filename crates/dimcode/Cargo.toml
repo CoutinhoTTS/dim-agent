@@ -17,6 +17,10 @@ name = "cli_flow"
 path = "tests/cli_flow.rs"
 
 [[test]]
+name = "cli_import_flow"
+path = "tests/cli_import_flow.rs"
+
+[[test]]
 name = "cli_tui_flow"
 path = "tests/cli_tui_flow.rs"
 

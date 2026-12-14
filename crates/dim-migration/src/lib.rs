@@ -204,6 +204,30 @@ impl Migration {
         self.stopping.cancel();
     }
 
+    pub async fn import_transcripts(
+        self: &Arc<Self>,
+        transcripts: Vec<dim_import::ImportedSession>,
+    ) -> Result<Vec<(String, Outcome)>> {
+        let _task = {
+            let _guard = self.admission.lock().unwrap();
+            if self.stopping.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            self.tasks.token()
+        };
+        let target =
+            native::Native::open(self.ledger.files.clone(), &self.native_directory).await?;
+        let mut results = Vec::with_capacity(transcripts.len());
+        for transcript in transcripts {
+            if self.stopping.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            let outcome = target.import(&transcript)?;
+            results.push((transcript.source_id, outcome));
+        }
+        Ok(results)
+    }
+
     pub async fn run(
         self: &Arc<Self>,
         source_home: PathBuf,

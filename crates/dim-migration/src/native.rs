@@ -8,13 +8,12 @@ use dim_agent_capabilities::file_storage::{
 };
 use dim_agent_runtime::{BranchRecord, SessionConfig, StoredEvent};
 use dim_agent_types::*;
-use dim_app_server::storage::SqliteStorage;
+use dim_app_server::storage::{DatabaseLease, SqliteStorage};
 use rusqlite::{Connection, OptionalExtension, params};
 use rutis::{Ctx, host::CtxHost};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
-    fs::File,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -43,7 +42,7 @@ pub(crate) struct Native {
     pub files: Arc<FileStorage>,
     home: PathBuf,
     pub directory: PathBuf,
-    _lease: File,
+    _lease: DatabaseLease,
 }
 
 impl Native {
@@ -70,16 +69,13 @@ impl Native {
             ))
         })?;
         storage.close().await.map_err(failure)?;
-        let lease = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path.with_extension("sqlite.lock"))
-            .map_err(failure)?;
-        lease.try_lock().map_err(|_| {
-            Error::Target("Target store is in use; close target clients before importing".into())
-        })?;
+        let (path, lease) = DatabaseLease::try_acquire_existing(&path)
+            .map_err(failure)?
+            .ok_or_else(|| {
+                Error::Target(
+                    "Target store is in use; close target clients before importing".into(),
+                )
+            })?;
         let (checked, version) = SqliteStorage::open_read_only(path.clone()).map_err(failure)?;
         checked.close().await.map_err(failure)?;
         if version != dim_app_server::storage::STORE_FORMAT {
@@ -449,7 +445,11 @@ impl Native {
         Ok(outcome)
     }
 
-    pub fn session_receipt(&self, id: &str, digest: &str) -> Result<Option<(Outcome, String)>> {
+    pub fn session_receipt(
+        &self,
+        id: &impl serde::Serialize,
+        digest: &str,
+    ) -> Result<Option<(Outcome, String)>> {
         let key = format!("migration/session/{}", fingerprint(&id)?);
         let Some(receipt) = self.document(&key)? else {
             return Ok(None);
@@ -505,8 +505,39 @@ impl Native {
     }
 
     pub fn session(&self, data: &SessionData, digest: &str, files: &[String]) -> Result<String> {
+        let now = dim_agent_runtime::core::unix_millis();
+        let transcript = legacy_transcript(data, now)?;
+        self.write_session(&transcript, Some(data), &data.id, digest, files, now)
+    }
+
+    pub fn import(&self, transcript: &dim_import::ImportedSession) -> Result<Outcome> {
+        let identity = (&transcript.source, &transcript.source_id);
+        let digest = fingerprint(transcript)?;
+        if let Some((outcome, _)) = self.session_receipt(&identity, &digest)? {
+            return Ok(outcome);
+        }
+        self.write_session(
+            transcript,
+            None,
+            &identity,
+            &digest,
+            &[],
+            dim_agent_runtime::core::unix_millis(),
+        )?;
+        Ok(Outcome::Imported)
+    }
+
+    fn write_session(
+        &self,
+        transcript: &dim_import::ImportedSession,
+        legacy: Option<&SessionData>,
+        identity: &impl serde::Serialize,
+        digest: &str,
+        files: &[String],
+        now: u64,
+    ) -> Result<String> {
         let session = uuid::Uuid::new_v4().to_string();
-        let events = history(data)?;
+        let events = facts_for(transcript, now)?;
         let mut connection = self.db.lock().unwrap();
         let tx = connection.transaction().map_err(failure)?;
         let agent: Option<String> = tx
@@ -535,7 +566,7 @@ impl Native {
             }
         };
         let mut config = SessionConfig {
-            cwd: data.cwd.clone(),
+            cwd: transcript.cwd.clone(),
             tools: None,
             permission_policy: PermissionPolicy {
                 preset: PermissionPreset::WorkspaceWrite,
@@ -553,7 +584,7 @@ impl Native {
         let profile: AgentProfile = serde_json::from_str(&profile).map_err(failure)?;
         config.system_prompt = profile.system_prompt;
         config.tools = profile.tools;
-        if let Some(model) = &data.model {
+        if let Some(model) = legacy.and_then(|data| data.model.as_ref()) {
             config.model.provider_id = model.provider_id.clone();
             config.model.model_id = model.model_id.clone();
         } else if let Some(model) = profile.model {
@@ -579,7 +610,11 @@ impl Native {
                 session,
                 serde_json::to_string(&config).map_err(failure)?,
                 i64::try_from(now).map_err(failure)?,
-                data.origin.as_str(),
+                legacy
+                    .map_or(dim_app_server::protocol::SessionOrigin::Unknown, |data| {
+                        data.origin
+                    })
+                    .as_str(),
             ],
         )
         .map_err(failure)?;
@@ -617,7 +652,7 @@ impl Native {
         dim_app_server::storage::initialize_session_member_index(&tx, &session).map_err(failure)?;
         dim_app_server::storage::initialize_session_output_id_index(&tx, &session)
             .map_err(failure)?;
-        if let Some(title) = &data.title {
+        if let Some(title) = &transcript.title {
             tx.execute(
                 "INSERT INTO session_metadata VALUES (?1,1,?2,'manual')",
                 params![session, title],
@@ -635,7 +670,7 @@ impl Native {
         }
         Self::save_document(
             &tx,
-            &format!("migration/session/{}", fingerprint(&data.id)?),
+            &format!("migration/session/{}", fingerprint(identity)?),
             &json!({"digest":digest,"session":session}),
         )?;
         tx.commit().map_err(failure)?;
@@ -697,10 +732,8 @@ fn legacy_transcript(data: &SessionData, now: u64) -> Result<dim_import::Importe
     })
 }
 
-pub(crate) fn history(data: &SessionData) -> Result<Vec<StoredEvent>> {
-    let now = dim_agent_runtime::core::unix_millis();
-    let transcript = legacy_transcript(data, now)?;
-    let facts = dim_import::facts_at(&transcript, now).map_err(|error| {
+fn facts_for(transcript: &dim_import::ImportedSession, now: u64) -> Result<Vec<StoredEvent>> {
+    let facts = dim_import::facts_at(transcript, now).map_err(|error| {
         use dim_import::{ImportError, RefusalKind};
         let oversized = || {
             Error::Object(
@@ -862,11 +895,48 @@ mod tests {
 }
 
 #[cfg(test)]
-mod discard_tests {
+mod native_tests {
     use super::*;
     use dim_agent_capabilities::file_storage::FileStoragePlugin;
     use rutis::Ctx;
     use rutis::host::CtxHost;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn offline_writer_excludes_daemon_on_the_real_database_until_drop() {
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path().canonicalize().unwrap();
+        let database = home.join("history.db");
+        let alias = home.join("dimcode.sqlite");
+        SqliteStorage::open(database.clone())
+            .unwrap()
+            .close()
+            .await
+            .unwrap();
+        std::os::unix::fs::symlink(&database, &alias).unwrap();
+        let root = Ctx::root().unwrap();
+        let plugin = root.plugin(FileStoragePlugin::new(vec![home]));
+        (&plugin).await.unwrap();
+        let files = root.get::<FileStorage>().unwrap();
+        let writer = Native::open(files, Path::new("")).await.unwrap();
+        let Err(error) = SqliteStorage::open(database.clone()) else {
+            panic!("daemon acquired the database while the offline writer was active");
+        };
+        assert!(
+            error.to_string().contains("another process owns"),
+            "{error}"
+        );
+        drop(writer);
+        let daemon = SqliteStorage::open(database).unwrap();
+        assert!(
+            DatabaseLease::try_acquire_existing(&alias)
+                .unwrap()
+                .is_none()
+        );
+        daemon.close().await.unwrap();
+        plugin.dispose().await.unwrap();
+        root.shutdown().await.unwrap();
+    }
 
     #[tokio::test]
     async fn discard_files_uses_the_configured_target_directory() {
