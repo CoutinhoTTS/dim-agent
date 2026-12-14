@@ -6034,12 +6034,13 @@ async fn prepared_turn_is_conditional_consumed_and_deduplicated() {
     use dim_agent_capabilities::agent_loop::{AgentLoopTestExt, submit_prepared};
 
     let requests = Arc::new(Mutex::new(Vec::new()));
-    let agent = MinimalHost::start(&builder(
+    let store = Arc::new(crate::input_flow::GatedStore::default());
+    let mut builder = builder(
         Arc::new(RecordingModel(requests.clone())),
         Arc::new(MockTools),
-    ))
-    .await
-    .unwrap();
+    );
+    builder.timeline_store(TimelineStoreBinding::new(store.clone()));
+    let agent = MinimalHost::start(&builder).await.unwrap();
     let config = SessionConfig::default();
     let model = ModelId {
         provider_id: config.model.provider_id.clone(),
@@ -6051,6 +6052,14 @@ async fn prepared_turn_is_conditional_consumed_and_deduplicated() {
         .unwrap();
     let branch = String::from("main");
     let line = session.line(&branch).unwrap();
+    let mut expected = Vec::new();
+    for text in ["first context", "second context"] {
+        let event = session
+            .submit(text.into(), InputMode::Append, &branch)
+            .await
+            .unwrap();
+        expected.push(event.id.clone());
+    }
     session.idle(&branch).await.unwrap();
     let mut input = InputMessageData::text("accepted once", Some(InputMode::Queue));
     input.submission_id = Some(uuid::Uuid::new_v4().to_string());
@@ -6076,25 +6085,65 @@ async fn prepared_turn_is_conditional_consumed_and_deduplicated() {
             .unwrap()
             .is_none()
     );
-    let (left, right) = tokio::join!(submit(through, &input), submit(through, &input));
-    let (left, right) = (left.unwrap().unwrap(), right.unwrap().unwrap());
-    assert_ne!(left.written, right.written);
-    assert_eq!(left.event.id, right.event.id);
-    let accepted = if left.written { left } else { right };
+    assert_eq!(line.sequence(), through);
+    let (waiting, release) = store.hold_submission_query();
+    let (delayed, accepted) = tokio::join!(submit(through, &input), async {
+        tokio::time::timeout(FLOW_GUARD, waiting)
+            .await
+            .unwrap()
+            .unwrap();
+        let accepted = submit(through, &input)
+            .await
+            .unwrap()
+            .expect("only append inputs are pending");
+        release.send(()).unwrap();
+        accepted
+    });
+    let delayed = delayed.unwrap().unwrap();
+    assert!(accepted.written);
+    assert!(!delayed.written);
+    assert_eq!(delayed.event.id, accepted.event.id);
+    expected.push(accepted.event.id.clone());
     session.idle(&branch).await.unwrap();
+    let first = requests.lock().unwrap()[0].clone();
+    assert_eq!(
+        first.messages.as_slice(),
+        ["first context", "second context", "accepted once"]
+            .map(|text| Arc::new(Message::text(Role::User, text)))
+    );
+    let events = chain_events(&session, &branch, through + 1..)
+        .await
+        .unwrap();
+    let model_start = events
+        .iter()
+        .find(|event| matches!(event.kind, EventKind::ModelStart(_)))
+        .unwrap();
+    assert_eq!(
+        line.timeline().batch_end_at(through + 1).await.unwrap(),
+        model_start.sequence
+    );
     agent.loader().restart("Loop").await.unwrap();
     let duplicate = submit(through, &input).await.unwrap().unwrap();
     assert!(!duplicate.written);
     assert_eq!(duplicate.event.id, accepted.event.id);
-    let events = chain_events(&session, &branch, ..).await.unwrap();
-    assert_eq!(events.iter().filter(|event|matches!(&event.kind,EventKind::InputConsumed(data) if data.input_id==accepted.event.id)).count(),1);
     assert_eq!(requests.lock().unwrap().len(), 1);
-    session
+    let ordinary = session
         .submit("ordinary".into(), InputMode::Queue, &branch)
         .await
         .unwrap();
+    expected.push(ordinary.id.clone());
     session.idle(&branch).await.unwrap();
     assert_eq!(requests.lock().unwrap().len(), 2);
+    let consumed: Vec<_> = chain_events(&session, &branch, ..)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::InputConsumed(data) => Some(data.input_id.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(consumed, expected);
     let head = line.sequence();
     line.service::<AgentLoop>()
         .unwrap()

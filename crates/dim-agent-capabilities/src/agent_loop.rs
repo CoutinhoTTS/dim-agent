@@ -258,7 +258,6 @@ fn start_prepared(
         || owner.ending.load(Ordering::Acquire)
         || progress.sequence != through
         || slot.is_some()
-        || !owner.pending.lock().unwrap().is_empty()
         || owner.compaction.lock().unwrap().command.is_some()
     {
         return Ok(None);
@@ -270,19 +269,32 @@ fn start_prepared(
         turn_id: turn_id.clone(),
         request_id: request_id.clone(),
     });
-    let events = vec![
+    let mut events = vec![
         EventKind::TurnStart(TurnStartData {
             turn_id: turn_id.clone(),
         })
         .into(),
         EventDraft::from(EventKind::InputMessage(input)).with_id(input_id.clone()),
+    ];
+    for pending in owner.pending.lock().unwrap().iter() {
+        if pending.mode != InputMode::Append {
+            return Ok(None);
+        }
+        events.push(
+            EventKind::InputConsumed(InputConsumedData {
+                input_id: pending.id.clone(),
+            })
+            .into(),
+        );
+    }
+    events.extend([
         EventKind::InputConsumed(InputConsumedData { input_id }).into(),
         EventKind::ModelStart(ModelStartData {
             turn_id: turn_id.clone(),
             request_id: request_id.clone(),
         })
         .into(),
-    ];
+    ]);
     let Some(reservation) = crate::model_provider::TurnReservation::acquire(&provider) else {
         return Ok(None);
     };
