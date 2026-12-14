@@ -79,21 +79,29 @@ fn notify_progress(report: &Mutex<Option<ProgressReport>>) {
     }
 }
 
-#[cfg(feature = "testing")]
-type StartupClockSlot = Option<TestStartupClock>;
-#[cfg(not(feature = "testing"))]
-type StartupClockSlot = ();
-
-#[cfg(feature = "testing")]
-fn empty_clock_slot() -> StartupClockSlot {
-    None
+#[derive(Clone, Default)]
+struct StartupClockSlot {
+    #[cfg(feature = "testing")]
+    clock: Option<TestStartupClock>,
 }
-#[cfg(not(feature = "testing"))]
-fn empty_clock_slot() -> StartupClockSlot {}
+
+impl StartupClockSlot {
+    #[cfg(feature = "testing")]
+    fn testing(clock: &TestStartupClock) -> Self {
+        Self {
+            clock: Some(clock.clone()),
+        }
+    }
+
+    #[cfg(feature = "testing")]
+    fn test_clock(&self) -> Option<&TestStartupClock> {
+        self.clock.as_ref()
+    }
+}
 
 fn slot_now(slot: &StartupClockSlot) -> tokio::time::Instant {
     #[cfg(feature = "testing")]
-    if let Some(clock) = slot {
+    if let Some(clock) = slot.test_clock() {
         return clock.now_instant();
     }
     #[cfg(not(feature = "testing"))]
@@ -103,7 +111,7 @@ fn slot_now(slot: &StartupClockSlot) -> tokio::time::Instant {
 
 fn slot_finish_judgment(slot: &StartupClockSlot) {
     #[cfg(feature = "testing")]
-    if let Some(clock) = slot {
+    if let Some(clock) = slot.test_clock() {
         clock.finish_judgment();
     }
     #[cfg(not(feature = "testing"))]
@@ -112,7 +120,7 @@ fn slot_finish_judgment(slot: &StartupClockSlot) {
 
 fn slot_waiter_done(slot: &StartupClockSlot) {
     #[cfg(feature = "testing")]
-    if let Some(clock) = slot {
+    if let Some(clock) = slot.test_clock() {
         clock.waiter_done();
     }
     #[cfg(not(feature = "testing"))]
@@ -121,7 +129,7 @@ fn slot_waiter_done(slot: &StartupClockSlot) {
 
 async fn slot_sleep_until(slot: &StartupClockSlot, wake: tokio::time::Instant) {
     #[cfg(feature = "testing")]
-    if let Some(clock) = slot {
+    if let Some(clock) = slot.test_clock() {
         return clock.sleep_until(wake).await;
     }
     #[cfg(not(feature = "testing"))]
@@ -370,14 +378,14 @@ impl ExternalProgress {
     #[cfg(feature = "testing")]
     pub fn testing_with_clock(clock: &TestStartupClock) -> Self {
         Self(Arc::new(Mutex::new(ExternalState {
-            clock: Some(clock.clone()),
+            clock: StartupClockSlot::testing(clock),
             ..Default::default()
         })))
     }
 
     #[cfg(feature = "testing")]
     pub fn testing_clock(&self) -> Option<TestStartupClock> {
-        self.0.lock().unwrap().clock.clone()
+        self.0.lock().unwrap().clock.test_clock().cloned()
     }
 
     #[cfg(feature = "testing")]
@@ -398,7 +406,7 @@ pub struct StartupProgress {
 
 impl StartupProgress {
     pub fn new(ctx: &Ctx, timeout: Duration) -> Result<Self> {
-        Self::assemble(ctx, timeout, empty_clock_slot())
+        Self::assemble(ctx, timeout, StartupClockSlot::default())
     }
 
     #[cfg(feature = "testing")]
@@ -407,7 +415,7 @@ impl StartupProgress {
         timeout: Duration,
         clock: &TestStartupClock,
     ) -> Result<Self> {
-        Self::assemble(ctx, timeout, Some(clock.clone()))
+        Self::assemble(ctx, timeout, StartupClockSlot::testing(clock))
     }
 
     fn assemble(ctx: &Ctx, timeout: Duration, clock: StartupClockSlot) -> Result<Self> {
@@ -430,7 +438,7 @@ impl StartupProgress {
                 };
                 if inserted {
                     #[cfg(feature = "testing")]
-                    if let Some(clock) = &listener_clock {
+                    if let Some(clock) = listener_clock.test_clock() {
                         clock.record_report();
                     }
                     notify_progress(&reports);
@@ -461,7 +469,7 @@ impl StartupProgress {
                     .unwrap()
                     .insert((*event).clone(), slot_now(&event_clock));
                 #[cfg(feature = "testing")]
-                if let Some(clock) = &event_clock {
+                if let Some(clock) = event_clock.test_clock() {
                     clock.record_report();
                 }
                 notify_progress(&reports);
