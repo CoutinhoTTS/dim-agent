@@ -676,10 +676,17 @@ async fn a_large_store_with_a_fast_row_copy_still_outlives_a_small_startup_timeo
         timeout: Duration,
         stop: Arc<std::sync::atomic::AtomicBool>,
     ) {
-        let step = timeout / 5;
+        let step = timeout / 20;
+        let mut seen = 0u64;
         while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+            if clock.waiting_elapsed().is_some() {
+                return;
+            }
+            if !clock.wait_for_copy_progress(seen + 1, Duration::from_secs(30)) {
+                return;
+            }
+            seen += 1;
             clock.advance(step);
-            std::thread::sleep(step);
         }
     }
     struct DriverGuard {
@@ -716,9 +723,11 @@ async fn a_large_store_with_a_fast_row_copy_still_outlives_a_small_startup_timeo
         "the daemon must bind its socket after a migration dominated by its verify and copy phases"
     );
     assert!(
-        clock.elapsed() > Duration::from_secs(1),
-        "the v61 migration must keep renewing across more than one startup timeout of virtual time: {:?}",
-        clock.elapsed()
+        clock
+            .waiting_elapsed()
+            .is_some_and(|elapsed| { elapsed > Duration::from_secs(1) }),
+        "the virtual clock must cross one startup timeout while the watchdog is still waiting: {:?}",
+        clock.waiting_elapsed()
     );
     assert!(
         clock.count_copy_progress() >= 30,

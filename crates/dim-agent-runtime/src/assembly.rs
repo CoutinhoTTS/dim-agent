@@ -154,6 +154,8 @@ struct TestClockState {
     judged: u64,
     subscribed: u64,
     waiter_done: bool,
+    waiting_elapsed: Option<Duration>,
+    copy_progress: u64,
     trace: Vec<StartupTraceEvent>,
 }
 
@@ -201,7 +203,6 @@ impl TestStartupClock {
                 remaining = SYNC_BOUND.saturating_sub(started.elapsed());
             }
             if state.waiter_done {
-                state.elapsed += step;
                 return;
             }
             state.elapsed += step;
@@ -226,8 +227,15 @@ impl TestStartupClock {
 
     fn waiter_done(&self) {
         let mut state = self.inner.state.lock().unwrap();
+        if state.waiting_elapsed.is_none() {
+            state.waiting_elapsed = Some(state.elapsed);
+        }
         state.waiter_done = true;
         self.inner.sync.notify_all();
+    }
+
+    pub fn waiting_elapsed(&self) -> Option<Duration> {
+        self.inner.state.lock().unwrap().waiting_elapsed
     }
 
     fn finish_judgment(&self) {
@@ -259,14 +267,21 @@ impl TestStartupClock {
     }
 
     pub fn count_copy_progress(&self) -> usize {
-        self.inner
-            .state
-            .lock()
-            .unwrap()
-            .trace
-            .iter()
-            .filter(|event| matches!(event, StartupTraceEvent::CopyProgress { .. }))
-            .count()
+        self.inner.state.lock().unwrap().copy_progress as usize
+    }
+
+    pub fn wait_for_copy_progress(&self, count: u64, bound: Duration) -> bool {
+        let deadline = std::time::Instant::now() + bound;
+        let mut state = self.inner.state.lock().unwrap();
+        while state.copy_progress < count && !state.waiter_done {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let (next, _) = self.inner.sync.wait_timeout(state, remaining).unwrap();
+            state = next;
+        }
+        state.copy_progress >= count
     }
 
     pub fn record_report(&self) {
@@ -290,7 +305,11 @@ impl TestStartupClock {
     }
 
     fn record(&self, event: StartupTraceEvent) {
-        self.inner.state.lock().unwrap().trace.push(event);
+        let mut state = self.inner.state.lock().unwrap();
+        if matches!(event, StartupTraceEvent::CopyProgress { .. }) {
+            state.copy_progress += 1;
+        }
+        state.trace.push(event);
         self.inner.sync.notify_all();
     }
 
