@@ -675,6 +675,7 @@ async fn a_large_store_with_a_fast_row_copy_still_outlives_a_small_startup_timeo
         clock: dim_agent_runtime::TestStartupClock,
         timeout: Duration,
         stop: Arc<std::sync::atomic::AtomicBool>,
+        crossing: Arc<std::sync::Mutex<Option<(bool, Duration, Option<Duration>)>>>,
     ) {
         let step = timeout / 20;
         let mut seen = 0u64;
@@ -686,6 +687,10 @@ async fn a_large_store_with_a_fast_row_copy_still_outlives_a_small_startup_timeo
                 return;
             }
             seen += 1;
+            if seen == 25 {
+                *crossing.lock().unwrap() =
+                    Some((clock.is_leased(), clock.elapsed(), clock.waiting_elapsed()));
+            }
             clock.advance(step);
         }
     }
@@ -702,10 +707,18 @@ async fn a_large_store_with_a_fast_row_copy_still_outlives_a_small_startup_timeo
         }
     }
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let crossing = Arc::new(std::sync::Mutex::new(None));
+    clock.wait_for_copy_progress(0, Duration::ZERO);
     let driving_clock = clock.clone();
     let driving_stop = stop.clone();
+    let driving_crossing = crossing.clone();
     let driver = std::thread::spawn(move || {
-        drive_virtual_time(driving_clock, Duration::from_secs(1), driving_stop);
+        drive_virtual_time(
+            driving_clock,
+            Duration::from_secs(1),
+            driving_stop,
+            driving_crossing,
+        );
     });
     let _driver = DriverGuard {
         stop,
@@ -721,6 +734,22 @@ async fn a_large_store_with_a_fast_row_copy_still_outlives_a_small_startup_timeo
     assert!(
         server.unix_path.as_ref().is_some_and(|path| path.exists()),
         "the daemon must bind its socket after a migration dominated by its verify and copy phases"
+    );
+    let (leased, elapsed_at_crossing, waiting_at_crossing) = crossing
+        .lock()
+        .unwrap()
+        .expect("the driver must reach the twenty-fifth copy milestone before the wait ends");
+    assert!(
+        !leased,
+        "the migration must still be copying outside any lease when virtual time crosses the startup budget"
+    );
+    assert!(
+        elapsed_at_crossing > Duration::from_secs(1),
+        "the copy must still be underway after virtual time crosses one startup timeout: {elapsed_at_crossing:?}"
+    );
+    assert_eq!(
+        waiting_at_crossing, None,
+        "the startup wait must still be active when the copy crosses the startup budget"
     );
     assert!(
         clock
