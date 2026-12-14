@@ -1476,6 +1476,12 @@ async function exerciseStandaloneMobilePlugin(t, product) {
   }), { mode: 0o600 });
 
   let writesAllowed = true;
+  const storePolicy = {
+    owner: 'fixture-owner',
+    providerId: 'dimcode-api-oauth',
+    clientPolicy: { name: 'ios_store_v1', issuer: 'https://account.example.test', subject: 'fixture' },
+    allowedModels: ['fixture-model'],
+  };
   async function plugin() {
     const child = start(['mobile-remote', manifest], path.join(bin, 'dim-terminal-transport' + suffix));
     const closed = once(child, 'close');
@@ -1495,9 +1501,10 @@ async function exerciseStandaloneMobilePlugin(t, product) {
       for await (const line of { [Symbol.asyncIterator]: () => lines }) {
         const frame = JSON.parse(line);
         if (frame.type === 'check') {
-          const allowed = frame.request.admissionId === 'test-admission' &&
-            (!frame.request.write || writesAllowed);
-          const result = { allowed };
+          const store = frame.request.admissionId === 'store-admission';
+          const allowed = (store || frame.request.admissionId === 'test-admission') &&
+            (!frame.request.write || !store && writesAllowed);
+          const result = allowed ? { eligibility: store ? storePolicy : null } : null;
           write({ type: 'admitted', id: frame.id, result });
           continue;
         }
@@ -1785,8 +1792,38 @@ async function exerciseStandaloneMobilePlugin(t, product) {
   assert.deepEqual(rejectedCheckpoint, { kind: 'reset', reason: 'checkpoint_invalid' });
   await second.call('close', { connectionId: replacement.connectionId });
 
-  for (const input of [false, true]) {
-    await assert.rejects(second.call('open', { ...admission, admissionId: 'denied', input }), /Rutis open failed/);
+  const storeAdmission = { ...admission, admissionId: 'store-admission', input: false };
+  if (native.hello.features.includes('provider.models.query')) {
+    const store = await second.call('open', storeAdmission);
+    assert.ok(!store.ping.capabilities.includes('input_accepted_v1'));
+    assert.ok(!store.ping.capabilities.includes('attachment_slot_resume_v1'));
+    assert.ok(!store.ping.capabilities.includes('approval_withdraw_v1'));
+    assert.ok(!store.ping.capabilities.includes('question_replay_v1'));
+    assert.ok(!store.ping.capabilities.includes('session_fork_v1'));
+    const storeRead = await reply(second, store.connectionId,
+      await receive(second, store.connectionId, 'session.load', { sessionId }));
+    assert.ok(storeRead.messages.some(message => message.role === 'user'));
+    const storeSend = await receive(second, store.connectionId, 'session.send_input', {
+      ...intent, clientMessageId: randomUUID(),
+    });
+    for (;;) {
+      const message = await second.call('next', { connectionId: store.connectionId });
+      if (message.frame.id !== storeSend) continue;
+      assert.equal(message.frame.error.code, -32601);
+      break;
+    }
+    await second.call('close', { connectionId: store.connectionId });
+    const storeWithInput = await second.call('open', { ...storeAdmission, input: true });
+    assert.ok(storeWithInput.ping.capabilities.includes('permission_preset_read_v1'));
+    await reply(second, storeWithInput.connectionId,
+      await receive(second, storeWithInput.connectionId, 'session.load', { sessionId }));
+    const storeSettings = await reply(second, storeWithInput.connectionId,
+      await receive(second, storeWithInput.connectionId, 'model.list', { sessionId }));
+    assert.equal(storeSettings.permissionPreset, permissionPreset);
+    assert.deepEqual(storeSettings.providers, []);
+    await second.call('close', { connectionId: storeWithInput.connectionId });
+  } else {
+    await assert.rejects(second.call('open', storeAdmission), /Rutis open failed/);
   }
   await second.call('close', { connectionId: secondLink.connectionId });
   assert.deepEqual(await second.call('next', { connectionId: secondLink.connectionId }), { ended: true });

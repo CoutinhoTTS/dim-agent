@@ -77,8 +77,26 @@ pub struct MobileAdmissionRequest {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MobileAdmissionReply {
-    allowed: bool,
+    eligibility: Option<MobileEligibility>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct MobileEligibility {
+    owner: String,
+    provider_id: String,
+    client_policy: MobileClientPolicy,
+    allowed_models: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MobileClientPolicy {
+    name: String,
+    issuer: String,
+    subject: String,
 }
 
 type Checks = Arc<Mutex<HashMap<u64, oneshot::Sender<Option<MobileAdmissionReply>>>>>;

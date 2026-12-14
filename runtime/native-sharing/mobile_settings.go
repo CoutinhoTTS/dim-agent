@@ -200,7 +200,7 @@ func (b *mobileBusiness) setGoalMode(ctx context.Context, raw json.RawMessage) (
 		len(request.Objective) > 4096 || request.Objective != strings.TrimSpace(request.Objective) {
 		return nil, errMobileDirectoryParams
 	}
-	if !b.hasControlTarget(request.v4MobileTarget) || b.inputAuthorize(ctx) != nil {
+	if b.eligibility != nil || !b.hasControlTarget(request.v4MobileTarget) || b.inputAuthorize(ctx) != nil {
 		return nil, errMobileControlDenied
 	}
 	current, err := b.readGoal(ctx)

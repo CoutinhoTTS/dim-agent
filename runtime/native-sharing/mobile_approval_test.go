@@ -46,15 +46,26 @@ func TestMobileApprovalUsesThePendingBranchAndFirstTerminal(t *testing.T) {
 	}
 	offer := []string{mobileApprovalCapability, mobileAttachmentCapability}
 	features := []string{"session.attach.mobile.approvals", mobileNativeUploadMethod}
-	if got := negotiateMobileControls(offer, features, false); len(got) != 0 {
-		t.Fatalf("read-only link obtained controls: %v", got)
+	storePolicy := &accountIOSPolicy{Name: iosStorePolicy}
+	if got := negotiateMobileControls(offer, features, storePolicy, false); len(got) != 0 {
+		t.Fatalf("read-only Store link obtained controls: %v", got)
 	}
-	if got := negotiateMobileControls(offer, features[1:], true); !slices.Equal(got, []string{mobileAttachmentCapability}) {
-		t.Fatalf("link obtained approval without native replay: %v", got)
+	if got := negotiateMobileControls(offer, features[1:], storePolicy, true); len(got) != 0 {
+		t.Fatalf("Store link obtained approval without native replay: %v", got)
 	}
-	b.controls = negotiateMobileControls(offer, features, true)
-	if !slices.Equal(b.controls, []string{mobileAttachmentCapability, mobileApprovalCapability}) {
-		t.Fatalf("unexpected input capabilities: %v", b.controls)
+	if got := negotiateMobileControls(offer, features, &accountIOSPolicy{Name: "ios_nano_v1"}, true); len(got) != 0 {
+		t.Fatalf("Nano link obtained controls: %v", got)
+	}
+	b.controls = negotiateMobileControls(offer, features, storePolicy, true)
+	if !slices.Equal(b.controls, []string{mobileApprovalCapability}) {
+		t.Fatalf("wrong Store capabilities: %v", b.controls)
+	}
+	current := append(features, mobileIOSAttachmentFeature)
+	if got := negotiateMobileControls(offer, current, storePolicy, true); !slices.Equal(got, []string{mobileAttachmentCapability, mobileApprovalCapability}) {
+		t.Fatalf("Store attachment was not negotiated with the current App Server: %v", got)
+	}
+	if got := negotiateMobileControls(offer, current, storePolicy, false); len(got) != 0 {
+		t.Fatalf("read-only Store link obtained attachment controls: %v", got)
 	}
 	push("approval.request", requested)
 	push("approval.request", requested)

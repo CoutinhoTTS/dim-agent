@@ -86,7 +86,10 @@ pub struct Request {
 #[derive(Debug)]
 pub enum Call {
     Hello(Hello),
-    Contributed { method: String, params: Value },
+    Contributed {
+        method: String,
+        params: Value,
+    },
     Ping,
     Shutdown(Shutdown),
     Create(Box<Create>),
@@ -101,7 +104,10 @@ pub enum Call {
     WorkspaceSummaries(WorkspaceSummaries),
     Attach(Attach),
     Detach(SessionId),
-    Submit(Submit),
+    Submit(
+        Submit,
+        Option<crate::managed_provider::StoreExecutionIdentity>,
+    ),
     InputLookup(InputLookup),
     History(History),
     HistoryDisplay(History, DisplayOptions),
@@ -169,7 +175,7 @@ impl Call {
         )
     }
     pub(crate) fn defaults_to_the_default_branch(&self) -> bool {
-        matches!(self, Self::Submit(_) | Self::Stop(_) | Self::Idle(_))
+        matches!(self, Self::Submit(_, _) | Self::Stop(_) | Self::Idle(_))
     }
     pub(crate) fn is_ui_host(&self) -> bool {
         matches!(
@@ -831,6 +837,23 @@ pub struct Submit {
     #[serde(default)]
     pub references: Vec<dim_agent_types::InputReference>,
 }
+pub(crate) const STORE_SUBMIT_METHOD: &str = "session.submit.store";
+pub(crate) const STORE_SUBMIT_ATTACHMENTS_FEATURE: &str = "session.submit.store.attachments";
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct StoreSubmit {
+    session_id: String,
+    branch_id: String,
+    #[serde(deserialize_with = "submission_id")]
+    submission_id: String,
+    #[serde(default, deserialize_with = "optional_non_null")]
+    text: Option<String>,
+    #[serde(default, deserialize_with = "optional_non_null")]
+    user: Option<UserInput>,
+    identity: crate::managed_provider::StoreExecutionIdentity,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct InputLookup {
@@ -1066,7 +1089,26 @@ pub fn decode(bytes: &[u8]) -> Result<Request, (Option<RequestId>, RpcError)> {
             "session.workspace.summaries" => Call::WorkspaceSummaries(params(raw_params)?),
             "session.attach" => Call::Attach(params(raw_params)?),
             "session.detach" => Call::Detach(params(raw_params)?),
-            "session.submit" => Call::Submit(params(raw_params)?),
+            "session.submit" => Call::Submit(params(raw_params)?, None),
+            STORE_SUBMIT_METHOD => {
+                let input: StoreSubmit = params(raw_params)?;
+                if input.text.is_some() == input.user.is_some() {
+                    return Err(RpcError::invalid("Specify exactly one of text or user"));
+                }
+                Call::Submit(
+                    Submit {
+                        session_id: input.session_id,
+                        submission_id: Some(input.submission_id),
+                        branch_id: Some(input.branch_id),
+                        text: input.text,
+                        user: input.user,
+                        mode: Some(InputMode::Queue),
+                        web_search: None,
+                        references: Vec::new(),
+                    },
+                    Some(input.identity),
+                )
+            }
             "session.input_lookup" => Call::InputLookup(params(raw_params)?),
             "session.history" => Call::History(params(raw_params)?),
             "session.history.display" => {
@@ -1587,6 +1629,11 @@ pub struct SubmitResult {
 #[serde(tag = "status", rename_all = "lowercase")]
 pub enum InputLookupResult {
     Accepted {
+        #[serde(
+            rename = "executionAuthorized",
+            skip_serializing_if = "std::ops::Not::not"
+        )]
+        execution_authorized: bool,
         event: crate::tree_protocol::ProductEvent,
     },
     Unknown,

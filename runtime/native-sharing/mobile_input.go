@@ -13,8 +13,11 @@ import (
 )
 
 const (
-	mobileInputCapability       = "input_accepted_v1"
-	mobileInputResumeCapability = "input_resume_v1"
+	mobileInputCapability        = "input_accepted_v1"
+	mobileInputResumeCapability  = "input_resume_v1"
+	mobileIOSExecutionCapability = "ios_execution_policy_v1"
+	mobileIOSSubmitMethod        = "session.submit.store"
+	mobileIOSAttachmentFeature   = "session.submit.store.attachments"
 )
 
 type mobileInputTarget struct {
@@ -86,9 +89,22 @@ type v4MobileSubmit struct {
 	User *v4MobileUserInput `json:"user,omitempty"`
 }
 
+type v4MobileStoreSubmit struct {
+	v4MobileInputLookup
+	Text     string             `json:"text,omitempty"`
+	User     *v4MobileUserInput `json:"user,omitempty"`
+	Identity struct {
+		Owner   string `json:"owner"`
+		Issuer  string `json:"issuer"`
+		Subject string `json:"subject"`
+	} `json:"identity"`
+}
+
 type v4MobileInputReceipt struct {
-	Status string `json:"status"`
-	Event  struct {
+	Status              string `json:"status"`
+	ExecutionAuthorized bool   `json:"executionAuthorized"`
+	ExecutionRejection  string `json:"executionRejection"`
+	Event               struct {
 		ID   string `json:"id"`
 		Type string `json:"type"`
 		Name string `json:"name"`
@@ -197,8 +213,9 @@ func (b *mobileBusiness) submitPhoneInput(ctx context.Context, id string, target
 		}
 		defer unlock()
 	}
-	canResume := !steer && b.control(mobileInputResumeCapability)
-	if !hasFiles && (canResume || target.WorkspaceID != "") {
+	store := b.eligibility != nil && b.eligibility.ClientPolicy.Name == iosStorePolicy
+	canResume := b.control(mobileInputResumeCapability)
+	if store || (!hasFiles && target.WorkspaceID != "") {
 		lock, err := b.input.lockDispatch(ctx)
 		if err != nil {
 			return record.reply(id), nil
@@ -224,7 +241,7 @@ func (b *mobileBusiness) submitPhoneInput(ctx context.Context, id string, target
 				return prior.reply(id), nil
 			}
 			reply, absent := b.inputReceipt(ctx, prior, id)
-			if !absent || !(hasFiles || canResume) {
+			if !absent || !(store || hasFiles || resumeFirst) {
 				return reply, nil
 			}
 		}
@@ -260,6 +277,12 @@ func (b *mobileBusiness) submitPhoneInput(ctx context.Context, id string, target
 			if canResume {
 				launch.LaunchID = "mobile-" + nativeID.String()
 				record.Launch = launch
+			}
+		}
+		if b.eligibility != nil {
+			launch.Model = b.selectIOSInputModel(ctx, launch.Model)
+			if launch.Model == nil {
+				return failed("execution_authorization_unavailable"), nil
 			}
 		}
 	} else if target.WorkspaceID == "" && (b.active == nil || b.active.v4MobileTarget != record.Target) {
@@ -367,16 +390,24 @@ func (b *mobileBusiness) attachCreatedInput(ctx context.Context, record *mobileI
 func (b *mobileBusiness) submitInput(ctx context.Context, record mobileInputRecord, text string, user *v4MobileUserInput, recovering bool) mobileInputReply {
 	lookup := v4MobileInputLookup{record.Target, record.NativeID.String()}
 	var receipt v4MobileInputReceipt
+	method := "session.submit"
 	mode := "queue"
 	if record.Steer {
 		mode = "steer"
 	}
-	nativeParams := v4MobileSubmit{lookup, mode, text, user}
-	if err := b.call(ctx, "session.submit", nativeParams, &receipt); err != nil {
+	var nativeParams any = v4MobileSubmit{lookup, mode, text, user}
+	if policy := b.eligibility; policy != nil {
+		input := v4MobileStoreSubmit{v4MobileInputLookup: lookup, Text: text, User: user}
+		input.Identity.Owner = policy.Owner
+		input.Identity.Issuer = policy.ClientPolicy.Issuer
+		input.Identity.Subject = policy.ClientPolicy.Subject
+		method, nativeParams = mobileIOSSubmitMethod, input
+	}
+	if err := b.call(ctx, method, nativeParams, &receipt); err != nil {
 		var failure *mobileBackendError
 		if errors.As(err, &failure) {
 			switch failure.Data.Kind {
-			case "invalid_params", "session_invalid_input", "session_closed", "session_build_failed", "service_reloading", "unknown_method", "input_blocked":
+			case "invalid_params", "session_invalid_input", "session_closed", "session_build_failed", "service_reloading", "unknown_method", "input_blocked", "execution_authorization_denied", "execution_authorization_unavailable":
 				if !recovering {
 					return b.inputRejected(record, failure.Data.Kind)
 				}
@@ -391,10 +422,33 @@ func (b *mobileBusiness) submitInput(ctx context.Context, record mobileInputReco
 		return record.reply(record.ID)
 	}
 	if receipt.matches(record.NativeID) {
+		if b.eligibility != nil {
+			reply, _ := b.inputReceipt(ctx, record, record.ID)
+			return reply
+		}
 		record.Phase, record.Event = inputAccepted, receipt.Event.ID
 		_ = b.input.save(record)
 	}
 	return record.reply(record.ID)
+}
+
+func (b *mobileBusiness) selectIOSInputModel(ctx context.Context, selected *v4MobileCreateModel) *v4MobileCreateModel {
+	if selected != nil && !b.eligibility.allowsModel(selected.Provider, selected.Model) {
+		return nil
+	}
+	catalog, err := b.modelList(ctx, nil)
+	if err != nil {
+		return nil
+	}
+	for _, provider := range catalog.Providers {
+		for _, id := range provider.EnabledModelIDs {
+			model := v4MobileCreateModel{provider.ID, id}
+			if selected == nil || *selected == model {
+				return &model
+			}
+		}
+	}
+	return nil
 }
 
 func (b *mobileBusiness) inputRejected(record mobileInputRecord, reason string) mobileInputReply {
@@ -437,15 +491,38 @@ func (b *mobileBusiness) inputReceipt(ctx context.Context, record mobileInputRec
 		if errors.As(err, &failure) && failure.Data.Kind == "submission_ambiguous" {
 			return mobileInputReply{State: "conflict", ID: id, Reason: "input_ambiguous"}, false
 		}
-		if err == nil && receipt.Status == "unknown" && receipt.Event.ID == "" {
+		if err == nil && receipt.Status == "unknown" && receipt.Event.ID == "" &&
+			!receipt.ExecutionAuthorized && receipt.ExecutionRejection == "" {
 			return record.reply(id), true
 		}
 		if err == nil && receipt.Status == "accepted" && receipt.matches(record.NativeID) {
-			record.Phase, record.Event = inputAccepted, receipt.Event.ID
-			_ = b.input.save(record)
+			if b.eligibility == nil {
+				record.Phase, record.Event = inputAccepted, receipt.Event.ID
+				_ = b.input.save(record)
+			} else {
+				switch {
+				case receipt.ExecutionAuthorized && receipt.ExecutionRejection == "":
+					record.Phase = inputAccepted
+				case !receipt.ExecutionAuthorized && isTerminalExecutionRejection(receipt.ExecutionRejection):
+					record.Phase, record.Reason = inputExecutionRejected, receipt.ExecutionRejection
+				default:
+					return record.reply(id), false
+				}
+				record.Event = receipt.Event.ID
+				_ = b.input.save(record)
+			}
 		}
 	}
 	return record.reply(id), false
+}
+
+func isTerminalExecutionRejection(reason string) bool {
+	switch reason {
+	case "execution_authorization_unavailable", "execution_authorization_denied", "input_withdrawn":
+		return true
+	default:
+		return false
+	}
 }
 
 func (r v4MobileInputReceipt) matches(id uuid.UUID) bool {
@@ -457,6 +534,9 @@ func (r mobileInputRecord) reply(id string) mobileInputReply {
 	switch r.Phase {
 	case inputAccepted:
 		result.State, result.Event = "accepted", r.Event
+		result.Session, result.Branch = r.Target.SessionID, r.Target.BranchID
+	case inputExecutionRejected:
+		result.State, result.Event, result.Reason = "executionRejected", r.Event, r.Reason
 		result.Session, result.Branch = r.Target.SessionID, r.Target.BranchID
 	case inputNotWritten:
 		result.State, result.Reason = "notWritten", r.Reason

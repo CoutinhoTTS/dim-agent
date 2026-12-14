@@ -198,18 +198,22 @@ func TestMobileInputConcurrentRetryRecoversTheOriginalBranch(t *testing.T) {
 	}
 }
 
-func TestMobileInputRecoveryIsScopedToTheAuthorizationGeneration(t *testing.T) {
+func TestMobileInputRecoveryIsScopedToTheTicketPolicy(t *testing.T) {
 	ticket := accountTicket{AccountID: "owner", ComputerID: "host", ClientDeviceID: "phone", AuthorizedClientID: "grant", Generation: "g1"}
 	dir := t.TempDir()
 	params := fmt.Sprintf(`{"target":{"sessionId":"s","branchId":"real-branch"},"clientMessageId":%q,"message":"a scoped input"}`, fixtureInputID)
 	status := fmt.Sprintf(`{"clientMessageId":%q}`, fixtureInputID)
 	var nativeIDs []string
-	for i, generation := range []string{"g1", "g2"} {
+	for i, policy := range []*accountIOSPolicy{
+		nil,
+		{Name: iosStorePolicy, Issuer: "https://accounts.example.test", Subject: "owner"},
+	} {
 		scope := ticket
-		scope.Generation = generation
+		scope.ClientPolicy = policy
 		store := newMobileInputStore(dir, scope)
-		if i == 0 {
-			store = mobileInputStore{dir: dir, scope: "6f81b448ef3f9f9cf971fe54929a4b3358c69834c616e8a32658af3727072ca6"}
+		if policy == nil {
+			const prePolicyScope = "6f81b448ef3f9f9cf971fe54929a4b3358c69834c616e8a32658af3727072ca6"
+			store = mobileInputStore{dir: dir, scope: prePolicyScope}
 		}
 		var nativeID string
 		business := inputTestBusiness(t, store, func(request mobileInputTestRequest) string {
@@ -240,28 +244,114 @@ func TestMobileInputRecoveryIsScopedToTheAuthorizationGeneration(t *testing.T) {
 	}
 }
 
-func TestMobileInputResumesAfterJournaledSubmitLosesTheNativeConnection(t *testing.T) {
+func TestRestrictedMobileInputRecoversTheExecutionDecision(t *testing.T) {
+	for _, scenario := range []struct {
+		name   string
+		policy string
+		reason string
+	}{
+		{"Store approval", iosStorePolicy, ""},
+		{"Store denial", iosStorePolicy, "execution_authorization_denied"},
+		{"Store withdrawal", iosStorePolicy, "input_withdrawn"},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			policy := accountIOSPolicy{Name: scenario.policy, Issuer: "https://accounts.example.test", Subject: "owner"}
+			ticket := accountTicket{
+				AccountID: "owner", ComputerID: "host", ClientDeviceID: "phone",
+				AuthorizedClientID: "grant", Generation: "g1", ClientPolicy: &policy,
+			}
+			dir := t.TempDir()
+			store := newMobileInputStore(dir, ticket)
+			nativeID := store.nativeID(uuid.MustParse(fixtureInputID)).String()
+			event := fmt.Sprintf(`"event":{"id":"saved","type":"input","name":"message","data":{"submission_id":%q}}`, nativeID)
+			eligibility := &accountIOSEligibility{Owner: "credential-epoch/4", ClientPolicy: policy}
+			wantLookup := v4MobileInputLookup{v4MobileTarget{"s", "real-branch"}, nativeID}
+			var submissions atomic.Int32
+			var decided atomic.Bool
+			handle := func(request mobileInputTestRequest) string {
+				switch request.Method {
+				case mobileIOSSubmitMethod:
+					var params v4MobileStoreSubmit
+					if json.Unmarshal(request.Params, &params) != nil || params.v4MobileInputLookup != wantLookup ||
+						params.Identity.Owner != eligibility.Owner || (params.Identity.Issuer != policy.Issuer || params.Identity.Subject != policy.Subject) ||
+						params.Text != "keep this draft" || submissions.Add(1) != 1 {
+						t.Errorf("invalid or duplicate restricted submission: %s", request.Params)
+						return ""
+					}
+					return "{" + event + "}"
+				case "session.input_lookup":
+					var params v4MobileInputLookup
+					if json.Unmarshal(request.Params, &params) != nil || params != wantLookup {
+						t.Errorf("looked up a different input: %s", request.Params)
+						return ""
+					}
+					decision := ""
+					if decided.Load() {
+						if scenario.reason != "" {
+							decision = fmt.Sprintf(`,"executionRejection":%q`, scenario.reason)
+						} else {
+							decision = `,"executionAuthorized":true`
+						}
+					}
+					return `{"status":"accepted",` + event + decision + "}"
+				default:
+					t.Errorf("unexpected method %s", request.Method)
+					return ""
+				}
+			}
+			params := fmt.Sprintf(`{"target":{"sessionId":"s","branchId":"real-branch"},"clientMessageId":%q,"message":"keep this draft"}`, fixtureInputID)
+			status := fmt.Sprintf(`{"clientMessageId":%q}`, fixtureInputID)
+			b := inputTestBusiness(t, store, handle)
+			b.eligibility = eligibility
+			if got := inputTestCall(t, b, "session.send_input", params); got != (mobileInputReply{State: "unknown", ID: fixtureInputID}) {
+				t.Fatalf("saving an input settled its execution: %+v", got)
+			}
+			decided.Store(true)
+			ticket.ID = "new-ticket"
+			reconnected := inputTestBusiness(t, newMobileInputStore(dir, ticket), handle)
+			reconnected.eligibility = eligibility
+			want := mobileInputReply{State: "accepted", ID: fixtureInputID, Session: "s", Branch: "real-branch", Event: "saved"}
+			if scenario.reason != "" {
+				want.State, want.Reason = "executionRejected", scenario.reason
+			}
+			if got := inputTestCall(t, reconnected, "session.send_status", status); got != want {
+				t.Fatalf("reopened connection lost the execution decision: %+v", got)
+			}
+			reopened := inputTestBusiness(t, newMobileInputStore(dir, ticket), func(request mobileInputTestRequest) string {
+				t.Errorf("settled input reached the App Server: %s", request.Method)
+				return ""
+			})
+			reopened.eligibility = eligibility
+			if got := inputTestCall(t, reopened, "session.send_input", params); got != want {
+				t.Fatalf("retry lost the terminal execution decision: %+v", got)
+			}
+		})
+	}
+}
+
+func TestStoreInputResumesAfterJournaledSubmitLosesTheNativeConnection(t *testing.T) {
+	policy := accountIOSPolicy{Name: iosStorePolicy, Issuer: "https://accounts.example.test", Subject: "owner"}
 	ticket := accountTicket{
 		AccountID: "owner", ComputerID: "host", ClientDeviceID: "phone",
-		AuthorizedClientID: "grant", Generation: "g1",
+		AuthorizedClientID: "grant", Generation: "g1", ClientPolicy: &policy,
 	}
 	store := newMobileInputStore(t.TempDir(), ticket)
 	id := store.nativeID(uuid.MustParse(fixtureInputID))
 	target := v4MobileTarget{SessionID: "s", BranchID: "real-branch"}
 	lookup := v4MobileInputLookup{target, id.String()}
-	params := fmt.Sprintf(`{"target":{"sessionId":"s","branchId":"real-branch"},"clientMessageId":%q,"message":"restore the original text"}`, fixtureInputID)
+	params := fmt.Sprintf(`{"target":{"sessionId":"s","branchId":"real-branch"},"clientMessageId":%q,"message":"restore the original Store text"}`, fixtureInputID)
 	status := fmt.Sprintf(`{"clientMessageId":%q}`, fixtureInputID)
 	unknown := mobileInputReply{State: "unknown", ID: fixtureInputID}
 	accepted := mobileInputReply{State: "accepted", ID: fixtureInputID, Session: "s", Branch: "real-branch", Event: "original-event"}
 	event := fmt.Sprintf(`"event":{"id":"original-event","type":"input","name":"message","data":{"submission_id":%q}}`, id)
 
 	original := inputTestBusiness(t, store, func(request mobileInputTestRequest) string {
-		if request.Method != "session.submit" {
+		if request.Method != mobileIOSSubmitMethod {
 			t.Errorf("unexpected original request: %s", request.Method)
 		}
 		return ""
 	})
-	original.controls = []string{mobileInputResumeCapability}
+	original.eligibility = &accountIOSEligibility{Owner: "epoch/1", ClientPolicy: policy}
 	if got := inputTestCall(t, original, "session.send_input", params); got != unknown {
 		t.Fatalf("interrupted submit settled unexpectedly: %+v", got)
 	}
@@ -278,6 +368,7 @@ func TestMobileInputResumesAfterJournaledSubmitLosesTheNativeConnection(t *testi
 		{name: "unavailable native lookup", lookupResult: `{"code":-32000,"data":{"appError":"service_reloading"}}`},
 		{name: "different active branch", lookupResult: `{"status":"unknown"}`, changedBranch: true},
 		{name: "revocation during lookup", lookupResult: `{"status":"unknown"}`, revoked: true},
+		{name: "native input awaiting execution authorization", lookupResult: `{"status":"accepted",` + event + "}"},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
 			var lookedUp atomic.Bool
@@ -289,7 +380,7 @@ func TestMobileInputResumesAfterJournaledSubmitLosesTheNativeConnection(t *testi
 				lookedUp.Store(true)
 				return scenario.lookupResult
 			})
-			reopened.controls = []string{mobileInputResumeCapability}
+			reopened.eligibility = &accountIOSEligibility{Owner: "epoch/2", ClientPolicy: policy}
 			reopened.inputAuthorize = func(context.Context) error {
 				if scenario.revoked && lookedUp.Load() {
 					return errors.New("the authorization was revoked")
@@ -321,11 +412,12 @@ func TestMobileInputResumesAfterJournaledSubmitLosesTheNativeConnection(t *testi
 			if submissions.Load() == 0 {
 				return `{"status":"unknown"}`
 			}
-			return `{"status":"accepted",` + event + "}"
-		case "session.submit":
-			var received v4MobileSubmit
+			return `{"status":"accepted","executionAuthorized":true,` + event + "}"
+		case mobileIOSSubmitMethod:
+			var received v4MobileStoreSubmit
 			if json.Unmarshal(request.Params, &received) != nil || received.v4MobileInputLookup != lookup ||
-				received.Text != "restore the original text" || submissions.Add(1) != 1 {
+				received.Identity.Owner != "epoch/2" || (received.Identity.Issuer != policy.Issuer || received.Identity.Subject != policy.Subject) ||
+				received.Text != "restore the original Store text" || submissions.Add(1) != 1 {
 				t.Errorf("recovery changed or repeated the authorized native input: %s", request.Params)
 				return ""
 			}
@@ -341,11 +433,11 @@ func TestMobileInputResumesAfterJournaledSubmitLosesTheNativeConnection(t *testi
 			return ""
 		}
 	})
-	reconnected.controls = []string{mobileInputResumeCapability}
+	reconnected.eligibility = &accountIOSEligibility{Owner: "epoch/2", ClientPolicy: policy}
 	if got := inputTestCall(t, reconnected, "session.send_status", status); got != unknown || submissions.Load() != 0 {
 		t.Fatalf("a status request dispatched the input: %+v", got)
 	}
-	changed := strings.Replace(params, "restore the original text", "other text", 1)
+	changed := strings.Replace(params, "restore the original Store text", "other text", 1)
 	if got := inputTestCall(t, reconnected, "session.send_input", changed); got.State != "conflict" || submissions.Load() != 0 {
 		t.Fatalf("the original input UUID accepted another intent: %+v", got)
 	}
@@ -354,13 +446,13 @@ func TestMobileInputResumesAfterJournaledSubmitLosesTheNativeConnection(t *testi
 	select {
 	case <-recoveryStarted:
 	case <-time.After(2 * time.Second):
-		t.Fatal("the original input did not resume after reconnection")
+		t.Fatal("the original Store input did not resume after reconnection")
 	}
 	concurrent := inputTestBusiness(t, store, func(request mobileInputTestRequest) string {
-		t.Errorf("concurrent recovery reached the App Server: %s", request.Method)
+		t.Errorf("concurrent Store recovery reached the App Server: %s", request.Method)
 		return ""
 	})
-	concurrent.controls = []string{mobileInputResumeCapability}
+	concurrent.eligibility = reconnected.eligibility
 	short, cancel := context.WithTimeout(t.Context(), 80*time.Millisecond)
 	got, err := concurrent.sendInput(short, json.RawMessage(params))
 	cancel()
@@ -369,15 +461,116 @@ func TestMobileInputResumesAfterJournaledSubmitLosesTheNativeConnection(t *testi
 	}
 	release()
 	if got := <-recovered; got != accepted {
-		t.Fatalf("the original input did not resume: %+v", got)
+		t.Fatalf("the original Store input did not resume: %+v", got)
 	}
 	if got := inputTestCall(t, reconnected, "session.send_input", params); got != accepted || submissions.Load() != 1 {
 		t.Fatalf("the settled input did not preserve its original receipt: %+v", got)
 	}
 }
 
-func TestMobileFirstInputResumesTheKnownSessionWithoutCreatingAgain(t *testing.T) {
-	ticket := accountTicket{AccountID: "owner", Generation: "g1"}
+func TestRestrictedMobileFirstInputCreatesWithAnEligibleModel(t *testing.T) {
+	t.Run("Store launch receipt lost", func(t *testing.T) { checkMobileRestrictedCreation(t, iosStorePolicy) })
+}
+
+func checkMobileRestrictedCreation(t *testing.T, policy string) {
+	ticket := accountTicket{AccountID: "owner", Generation: "g1", ClientPolicy: &accountIOSPolicy{Name: policy, Issuer: "account", Subject: "owner"}}
+	dir := t.TempDir()
+	workspace := filepath.Join(dir, "project")
+	hash, _ := mobileWorkspaceIdentity(workspace)
+	store := newMobileInputStore(dir, ticket)
+	nativeID := store.nativeID(uuid.MustParse(fixtureInputID)).String()
+	event := fmt.Sprintf(`"event":{"id":"saved","type":"input","name":"message","data":{"submission_id":%q}}`, nativeID)
+	var calls, launches atomic.Int32
+	handle := func(request mobileInputTestRequest) string {
+		calls.Add(1)
+		switch request.Method {
+		case mobileModelQuery:
+			if launches.Load() > 0 {
+				return `{"models":[{"providerId":"dimcode-api-oauth","providerName":"Official","model":{"id":"other","name":"Other"}},{"providerId":"dimcode-api-oauth","providerName":"Official","model":{"id":"allowed","name":"Allowed"}}],"next":null}`
+			}
+			return `{"models":[{"providerId":"dimcode-api-oauth","providerName":"Official","model":{"id":"denied","name":"Denied"}},{"providerId":"dimcode-api-oauth","providerName":"Official","model":{"id":"allowed","name":"Allowed"}}],"next":null}`
+		case "session.create":
+			var params v4MobileCreate
+			if json.Unmarshal(request.Params, &params) != nil || params.Cwd != workspace || !params.Interactive ||
+				params.Model == nil || *params.Model != (v4MobileCreateModel{"dimcode-api-oauth", "allowed"}) {
+				t.Errorf("created with a non-eligible model: %s", request.Params)
+				return ""
+			}
+			if policy == iosStorePolicy {
+				if params.LaunchID != "mobile-"+nativeID {
+					t.Errorf("lost the scoped launch id: %s", request.Params)
+				}
+				if launches.Add(1) == 1 {
+					return ""
+				}
+			} else if params.LaunchID != "" {
+				t.Errorf("unnegotiated launchId: %s", request.Params)
+			}
+			return `{"sessionId":"created"}`
+		case "session.catalog":
+			return fmt.Sprintf(`{"sessions":[{"sessionId":"created","cwd":%q,"createdAt":1720000000000,"updatedAt":1720000000000,"closed":false,"running":false,"pendingApprovalCount":0,"pendingQuestionCount":0}]}`, workspace)
+		case "session.detach":
+			return "{}"
+		case "session.attach":
+			return fmt.Sprintf(`{"sessionId":"created","cwd":%q,"defaultBranch":{"branchId":"created-branch","sequence":0}}`, workspace)
+		case "session.history.mobile":
+			return `{"items":[],"through":0,"nextAfter":0,"done":true,"historySource":"live_owner","execution":"idle"}`
+		case mobileIOSSubmitMethod:
+			var params v4MobileStoreSubmit
+			if json.Unmarshal(request.Params, &params) != nil ||
+				params.v4MobileInputLookup != (v4MobileInputLookup{v4MobileTarget{"created", "created-branch"}, nativeID}) ||
+				(params.Identity.Issuer != ticket.ClientPolicy.Issuer || params.Identity.Subject != ticket.ClientPolicy.Subject) {
+				t.Errorf("first input lost its created target or ticket policy: %s", request.Params)
+				return ""
+			}
+			return "{" + event + "}"
+		case "session.input_lookup":
+			return `{"status":"accepted","executionAuthorized":true,` + event + "}"
+		default:
+			t.Errorf("unexpected backend method: %s", request.Method)
+			return ""
+		}
+	}
+	open := func() *mobileBusiness {
+		b := inputTestBusiness(t, store, handle)
+		b.eligibility = &accountIOSEligibility{
+			Owner: "epoch/1", ClientPolicy: *ticket.ClientPolicy,
+			ProviderID: "dimcode-api-oauth", AllowedModels: []string{"allowed", "other"},
+		}
+		b.directory.workspace = map[string]string{hash: workspace}
+		b.controls = negotiateMobileControls([]string{"input_resume_v1"}, []string{"session.create.launchId"}, ticket.ClientPolicy, true)
+		return b
+	}
+	b := open()
+	params := fmt.Sprintf(`{"target":{"workspaceId":%q,"model":{"providerId":"dimcode-api-oauth","modelId":"denied"}},"clientMessageId":%q,"message":"first"}`, hash, fixtureInputID)
+	if reply := inputTestCall(t, b, "session.send_input", params); reply.State != "notWritten" || calls.Load() != 0 {
+		t.Fatalf("an ineligible choice reached the backend: %+v", reply)
+	}
+	params = fmt.Sprintf(`{"target":{"workspaceId":%q},"clientMessageId":%q,"message":"first"}`, hash, fixtureInputID)
+	if policy == iosStorePolicy {
+		if got := inputTestCall(t, b, "session.send_input", params); got.State != "unknown" || launches.Load() != 1 {
+			t.Fatalf("lost creation was settled prematurely: %+v", got)
+		}
+		b = open()
+		b.eligibility.AllowedModels = []string{"other"}
+		if got := inputTestCall(t, b, "session.send_input", params); got.State != "unknown" || launches.Load() != 1 {
+			t.Fatalf("resume substituted a different eligible model: %+v", got)
+		}
+		b = open()
+	}
+	want := mobileInputReply{State: "accepted", ID: fixtureInputID, Session: "created", Branch: "created-branch", Event: "saved"}
+	if reply := inputTestCall(t, b, "session.send_input", params); reply != want {
+		t.Fatalf("restricted first input did not use the newly created target: %+v", reply)
+	}
+	before := calls.Load()
+	if reply := inputTestCall(t, b, "session.send_input", params); reply != want || calls.Load() != before {
+		t.Fatalf("repeating a restricted first input reached the backend: %+v", reply)
+	}
+}
+
+func TestStoreFirstInputResumesTheKnownSessionWithoutCreatingAgain(t *testing.T) {
+	policy := accountIOSPolicy{Name: iosStorePolicy, Issuer: "https://accounts.example.test", Subject: "owner"}
+	ticket := accountTicket{AccountID: "owner", Generation: "g1", ClientPolicy: &policy}
 	store := newMobileInputStore(t.TempDir(), ticket)
 	nativeID := store.nativeID(uuid.MustParse(fixtureInputID))
 	target := v4MobileTarget{SessionID: "s", BranchID: "real-branch"}
@@ -405,9 +598,9 @@ func TestMobileFirstInputResumesTheKnownSessionWithoutCreatingAgain(t *testing.T
 			if writes.Load() == 0 {
 				return `{"status":"unknown"}`
 			}
-			return `{"status":"accepted",` + event + "}"
-		case "session.submit":
-			var received v4MobileSubmit
+			return `{"status":"accepted","executionAuthorized":true,` + event + "}"
+		case mobileIOSSubmitMethod:
+			var received v4MobileStoreSubmit
 			if json.Unmarshal(request.Params, &received) != nil ||
 				received.v4MobileInputLookup != (v4MobileInputLookup{target, nativeID.String()}) ||
 				received.Text != "original first input" || writes.Add(1) != 1 {
@@ -420,7 +613,7 @@ func TestMobileFirstInputResumesTheKnownSessionWithoutCreatingAgain(t *testing.T
 			return ""
 		}
 	})
-	b.controls = []string{mobileInputResumeCapability}
+	b.eligibility = &accountIOSEligibility{Owner: "epoch/1", ClientPolicy: policy}
 	b.active.BranchID = "different"
 	pending := mobileInputReply{State: "created", ID: fixtureInputID, Session: target.SessionID, Branch: target.BranchID, Input: "unknown"}
 	if got := inputTestCall(t, b, "session.send_input", params); got != pending || writes.Load() != 0 {

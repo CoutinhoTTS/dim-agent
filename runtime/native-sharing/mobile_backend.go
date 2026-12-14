@@ -22,6 +22,7 @@ type mobileBackend struct {
 	modelQuery  bool
 	features    []string
 	mobileInput bool
+	iosInput    bool
 }
 
 type mobileBackendPipe struct {
@@ -135,6 +136,7 @@ func openMobileBackend(ctx context.Context, dial func(context.Context) (io.ReadW
 		mobileInput: canRead && slices.Contains(reply.Result.Features, "session.create") &&
 			slices.Contains(reply.Result.Features, "session.submit") && slices.Contains(reply.Result.Features, "session.input_lookup"),
 		features: reply.Result.Features,
+		iosInput: slices.Contains(reply.Result.Features, mobileIOSSubmitMethod),
 	}, nil
 }
 

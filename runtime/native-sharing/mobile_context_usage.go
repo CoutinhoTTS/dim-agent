@@ -69,7 +69,7 @@ func (b *mobileBusiness) contextUsage(ctx context.Context, raw json.RawMessage) 
 	if err != nil {
 		return nil, errMobileUsageRead
 	}
-	if model == nil {
+	if model == nil || b.eligibility != nil && !b.eligibility.allowsModel(model.ProviderID, model.ModelID) {
 		return reply, nil
 	}
 	reply.Snapshot = &mobileUsageSnapshot{model.mobileModelTarget, used, window, true}

@@ -111,6 +111,9 @@ func (b *mobileBusiness) setModel(ctx context.Context, raw json.RawMessage) (mob
 	if !b.hasControlTarget(params.v4MobileTarget) || b.inputAuthorize(ctx) != nil {
 		return mobileModelUpdateReply{}, errMobileModelDenied
 	}
+	if b.eligibility != nil && !b.eligibility.allowsModel(params.ProviderID, params.ModelID) {
+		return mobileModelUpdateReply{}, errMobileModelRejected
+	}
 	_, err := b.updateModel(ctx, params.v4MobileTarget, params.mobileModelTarget, params)
 	return mobileModelUpdateReply{OK: err == nil}, err
 }
@@ -125,7 +128,8 @@ func (b *mobileBusiness) setEffort(ctx context.Context, raw json.RawMessage) (*m
 	if readMobileParams(raw, &params) != nil || params.ExpectedThrough == nil || !mobileReasoningKnown(params.Effort) {
 		return nil, errMobileDirectoryParams
 	}
-	if !b.hasControlTarget(params.v4MobileTarget) || b.inputAuthorize(ctx) != nil {
+	if !b.hasControlTarget(params.v4MobileTarget) || b.inputAuthorize(ctx) != nil ||
+		b.eligibility != nil && !b.eligibility.allowsModel(params.ProviderID, params.ModelID) {
 		return nil, errMobileModelDenied
 	}
 	selected, err := b.adoptedModel(ctx, params.v4MobileTarget, nil)

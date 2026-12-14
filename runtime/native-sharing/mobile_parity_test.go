@@ -9,6 +9,19 @@ import (
 	"testing"
 )
 
+func TestMobileParityRestrictedGrantsDoNotGainOperations(t *testing.T) {
+	offers := []string{
+		mobileCreatePreferencesCapability, mobileCreateWorktreeCapability, mobileSessionToolsCapability,
+		mobileAttentionCapability, mobileDirectoriesCapability,
+	}
+	for _, policy := range []*accountIOSPolicy{{Name: iosStorePolicy}, {Name: "ios_nano_v1"}} {
+		if got := negotiateMobileControls(offers, nil, policy, true); len(got) != 0 {
+			t.Fatalf("restricted grant received %v", got)
+		}
+	}
+
+}
+
 func TestMobileQueueNeverReturnsOrWithdrawsAnotherGrantsInput(t *testing.T) {
 	store := newMobileInputStore(t.TempDir(), accountTicket{AuthorizedClientID: "regular"})
 	id, err := mobileClientUUID(fixtureInputID)

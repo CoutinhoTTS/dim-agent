@@ -5,18 +5,27 @@ import (
 	"errors"
 )
 
-func probeMobileBackend(ctx context.Context, endpoint string) bool {
+func probeMobileBackend(ctx context.Context, endpoint string) (bool, bool) {
 	probe, cancel := context.WithTimeout(ctx, accountCheckTimeout)
 	defer cancel()
 	backend, err := openMobileBackend(probe, mobileBackendDialer(probe, endpoint))
 	if err != nil {
-		return false
+		return false, false
 	}
 	backend.conn.Close()
-	return true
+	return true, backend.mobileRead && backend.modelQuery
 }
 
 func mountMobileHostTicket(lifetime, startup context.Context, dir, owner string, t accountTicket, login accountOwner, peers *accountPeers, plugin *mobileHostProcess) error {
+	var checkPolicy mobilePolicyCheck
+	if t.ClientPolicy != nil {
+		checkPolicy = func(ctx context.Context) (accountIOSEligibility, error) {
+			return readIOSMobileEligibility(ctx, dir, owner, t)
+		}
+		if _, err := checkPolicy(startup); err != nil {
+			return err
+		}
+	}
 	key, err := deviceExchangeKey(dir)
 	if err != nil {
 		return err
@@ -37,6 +46,7 @@ func mountMobileHostTicket(lifetime, startup context.Context, dir, owner string,
 		}
 		return nil
 	}
+	mobile.allowInput = t.ClientPolicy == nil || t.ClientPolicy.Name == iosStorePolicy
 	ctx, stop := context.WithCancel(lifetime)
 	link := &linkHost{stop: stop, done: make(chan struct{})}
 	peer := accountPeer{link: link, mobile: mobile, owner: owner, computer: t.ComputerID, generation: t.Generation, clientID: t.ClientDeviceID, ticket: t.ID, expires: t.ExpiresAt}
@@ -64,11 +74,13 @@ func mountMobileHostTicket(lifetime, startup context.Context, dir, owner string,
 					defer cancel()
 					stop := context.AfterFunc(ctx, cancel)
 					defer stop()
-					if err := authorize(check, true); err != nil {
-						return mobileAdmissionReply{}, err
-					}
+					return mobileAdmissionReply{}, authorize(check, true)
 				}
-				return mobileAdmissionReply{Allowed: true}, nil
+				if checkPolicy == nil {
+					return mobileAdmissionReply{}, nil
+				}
+				eligible, err := checkPolicy(check)
+				return mobileAdmissionReply{Eligibility: &eligible}, err
 			})
 		}, func(firstPing func() error) error {
 			return peers.promote(t.AuthorizedClientID, peer, firstPing)

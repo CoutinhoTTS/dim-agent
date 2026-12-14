@@ -10,6 +10,7 @@ import (
 )
 
 const mobileBusinessWait = 12 * time.Second
+const mobilePolicyRefresh = 15 * time.Second
 
 type mobileBackendMessage struct {
 	Version string          `json:"jsonrpc"`
@@ -42,6 +43,7 @@ type mobileBusiness struct {
 	historyTokens    *mobileHistoryTokens
 	historyAuthorize func(context.Context) error
 	inputAuthorize   func(context.Context) error
+	eligibility      *accountIOSEligibility
 	endpointID       string
 	active           *mobileSubscription
 	attaching        string
@@ -264,7 +266,7 @@ type mobilePing struct {
 	Capabilities    []string `json:"capabilities"`
 }
 
-func mobileBusinessPing(read, input bool) mobilePing {
+func mobileBusinessPing(read, input, restricted bool) mobilePing {
 	capabilities := []string{"dim.app-server.v4"}
 	if read {
 		capabilities = append(capabilities,
@@ -275,6 +277,9 @@ func mobileBusinessPing(read, input bool) mobilePing {
 	}
 	if input {
 		capabilities = append(capabilities, mobileInputCapability)
+		if restricted {
+			capabilities = append(capabilities, mobileIOSExecutionCapability)
+		}
 	}
 	return mobilePing{true, time.Now().UnixMilli(), mobileRCPVersion, capabilities}
 }

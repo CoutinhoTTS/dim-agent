@@ -36,6 +36,7 @@ type mobileRelay struct {
 	key            cipher.AEAD
 	attached       atomic.Bool
 	writeMu        sync.Mutex
+	allowInput     bool
 	paired         bool
 	pairedInput    bool
 	pairedControls []string
@@ -145,8 +146,9 @@ func (r *mobileRelay) pair(data []byte) error {
 	}
 	if !r.paired {
 		r.paired = true
-		r.pairedInput = slices.Contains(params.Capabilities, mobileInputCapability)
-		r.pairedControls = negotiateMobileControls(params.Capabilities, nil, r.pairedInput)
+		r.pairedInput = r.allowInput && slices.Contains(params.Capabilities, mobileInputCapability) &&
+			(r.ticket.ClientPolicy == nil || slices.Contains(params.Capabilities, mobileIOSExecutionCapability))
+		r.pairedControls = negotiateMobileControls(params.Capabilities, nil, r.ticket.ClientPolicy, r.pairedInput)
 	}
 	result := struct {
 		OK           bool     `json:"ok"`
@@ -154,6 +156,9 @@ func (r *mobileRelay) pair(data []byte) error {
 	}{OK: true}
 	if r.pairedInput {
 		result.Capabilities = []string{mobileInputCapability}
+		if r.ticket.ClientPolicy != nil {
+			result.Capabilities = append(result.Capabilities, mobileIOSExecutionCapability)
+		}
 	}
 	result.Capabilities = append(result.Capabilities, r.pairedControls...)
 	return r.write(mobileResponse{Version: "2.0", ID: request.ID, Result: result}, r.ticket.ExpiresAt)

@@ -49,7 +49,7 @@ func TestAccountRelayAddressUsesTicketScheme(t *testing.T) {
 }
 
 func TestMobileRelayTicketHandshake(t *testing.T) {
-	for _, name := range []string{"paired", "other key", "invalid encryption", "non-ping first request", "revoked", "incompatible App Server", "re-paired during hello", "cancelled during final authorization"} {
+	for _, name := range []string{"paired", iosStorePolicy, "ineligible after hello", "incomplete restricted App Server", "other key", "invalid encryption", "non-ping first request", "revoked", "incompatible App Server", "re-paired during hello", "cancelled during final authorization"} {
 		t.Run(name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
@@ -78,7 +78,23 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 				t.Fatal(err)
 			}
 			ticket := accountTicket{ID: "fixed-mobile-ticket", AccountID: "owner", ComputerID: "computer", AuthorizedClientID: "grant", ClientDeviceID: "installation", Generation: "g2", ClientKey: phone.PublicKey().Bytes(), HostKey: host.PublicKey().Bytes(), Relay: "ws" + strings.TrimPrefix(server.URL, "http") + "/relay", ExpiresAt: time.Now().Add(5 * time.Second)}
-			paired := name == "paired"
+			restricted := knownIOSPolicy(name) || name == "ineligible after hello" || name == "incomplete restricted App Server"
+			var checkPolicy mobilePolicyCheck
+			var policyRevoked atomic.Bool
+			if restricted {
+				policy := name
+				if !knownIOSPolicy(policy) {
+					policy = iosStorePolicy
+				}
+				ticket.ClientPolicy = &accountIOSPolicy{Name: policy, Issuer: "https://accounts.example.test", Subject: "owner"}
+				checkPolicy = func(context.Context) (accountIOSEligibility, error) {
+					if name == "ineligible after hello" || policyRevoked.Load() {
+						return accountIOSEligibility{}, errIOSMobilePolicy
+					}
+					return accountIOSEligibility{ProviderID: "dimcode-api-oauth", AllowedModels: []string{"m1"}}, nil
+				}
+			}
+			paired := name == "paired" || knownIOSPolicy(name)
 			receiver, err := mountMobileRelay(ctx, ticket, host)
 			if err != nil {
 				t.Fatal(err)
@@ -145,7 +161,11 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 			plugin := &mobilePlugin{
 				ctx: pluginContext, cancel: stopPlugin, active: make(map[string]*mobilePluginConnection), dial: dial,
 				admission: mobileAdmissionService{Check: func(check context.Context, _ mobileAdmissionRequest) (mobileAdmissionReply, error) {
-					return mobileAdmissionReply{Allowed: true}, nil
+					if checkPolicy == nil {
+						return mobileAdmissionReply{}, nil
+					}
+					eligible, err := checkPolicy(check)
+					return mobileAdmissionReply{Eligibility: &eligible}, err
 				}},
 			}
 			go func() {
@@ -191,6 +211,9 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 			}()
 
 			pair := mobileFixturePair
+			if name == iosStorePolicy {
+				pair = strings.Replace(pair, `"input_accepted_v1"`, `"input_accepted_v1","ios_execution_policy_v1"`, 1)
+			}
 			if name == "other key" {
 				pair = strings.Replace(pair, "D6po", "A6po", 1)
 			}
@@ -198,14 +221,14 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 				t.Fatal(err)
 			}
 			if name != "other key" {
-				if reply := read(); reply != `{"jsonrpc":"2.0","id":0,"result":{"ok":true,"capabilities":["input_accepted_v1"]}}` {
+				if reply := read(); reply != `{"jsonrpc":"2.0","id":0,"result":{"ok":true}}` {
 					t.Fatalf("unexpected pair reply %s", reply)
 				}
 				if name == "paired" {
 					if err := ws.WriteMessage(websocket.TextMessage, []byte(pair)); err != nil {
 						t.Fatal(err)
 					}
-					if reply := read(); reply != `{"jsonrpc":"2.0","id":0,"result":{"ok":true,"capabilities":["input_accepted_v1"]}}` {
+					if reply := read(); reply != `{"jsonrpc":"2.0","id":0,"result":{"ok":true}}` {
 						t.Fatalf("unexpected pair retry reply %s", reply)
 					}
 				}
@@ -251,7 +274,7 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 						Capabilities    []string
 					}
 				}
-				if err := json.Unmarshal([]byte(read()), &ping); err != nil || ping.ID != 3 || !ping.Result.OK || ping.Result.HostTimeMs <= 0 || ping.Result.ProtocolVersion != 2 || !slices.Equal(ping.Result.Capabilities, mobileBusinessPing(false, false).Capabilities) {
+				if err := json.Unmarshal([]byte(read()), &ping); err != nil || ping.ID != 3 || !ping.Result.OK || ping.Result.HostTimeMs <= 0 || ping.Result.ProtocolVersion != 2 || !slices.Equal(ping.Result.Capabilities, mobileBusinessPing(restricted, false, false).Capabilities) {
 					t.Fatalf("unexpected authenticated ping: %+v %v", ping, err)
 				}
 				prefix := []byte{0, 0, 0, 12, 0x11, 0x22, 0x33, 0x44, 0, 0, 0, 0, 0, 0, 0, 0}
@@ -283,6 +306,15 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 					t.Fatalf("encrypted workspace list: %+v %v", workspaces, err)
 				}
 				root := workspaces.Result.Workspaces[0]
+				if name == iosStorePolicy {
+					const id = "a6a285e6-2b40-4cd8-88f5-a64fce7d9e8e"
+					params := fmt.Sprintf(`{"clientMessageId":%q,"message":"keep this draft","target":{"workspaceId":%q}}`, id, root.ID)
+					var reply mobileResponse
+					if err := json.Unmarshal(call(14, "session.send_input", params), &reply); err != nil ||
+						reply.Error == nil || reply.Error.Code != -32601 || reply.Result != nil {
+						t.Fatalf("Store write was not rejected before dispatch: %+v %v", reply, err)
+					}
+				}
 				var sessions struct {
 					ID     int
 					Result mobileSessionList
@@ -315,7 +347,12 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 				if err := json.Unmarshal(modelWire, &models); err != nil || models.ID != 11 || bytes.Contains(modelWire, []byte("owner-only")) {
 					t.Fatalf("encrypted model catalog: %+v %v", models, err)
 				}
-				if len(models.Result.Providers) != 2 || !slices.Equal(models.Result.Providers[0].EnabledModelIDs, []string{"m1", "m2"}) {
+				if restricted {
+					if len(models.Result.Providers) != 1 || models.Result.Providers[0].ID != "dimcode-api-oauth" ||
+						!slices.Equal(models.Result.Providers[0].EnabledModelIDs, []string{"m1"}) {
+						t.Fatalf("restricted catalog exposed an unentitled model or provider: %+v", models)
+					}
+				} else if len(models.Result.Providers) != 2 || !slices.Equal(models.Result.Providers[0].EnabledModelIDs, []string{"m1", "m2"}) {
 					t.Fatalf("unrestricted catalog lost provider or model rows: %+v", models)
 				}
 				var wrongWorkspace mobileResponse
@@ -337,9 +374,14 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 						t.Fatalf("%s response did not confirm a pre-write rejection: %+v %v", method, rejection, err)
 					}
 				}
-				cancel()
+				if restricted {
+					policyRevoked.Store(true)
+					send(15, "workspace.list", `{}`)
+				} else {
+					cancel()
+				}
 			}
-			if !paired {
+			if !paired || restricted {
 				ws.SetReadDeadline(time.Now().Add(time.Second))
 				_, _, err := ws.ReadMessage()
 				var timeout net.Error
@@ -354,10 +396,10 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 			}
 			wantChecked, wantOpened := int32(0), int32(0)
 			switch name {
-			case "paired", "re-paired during hello", "cancelled during final authorization":
+			case "paired", iosStorePolicy, "re-paired during hello", "cancelled during final authorization":
 				wantOpened = 1
 				wantChecked = 2
-			case "incompatible App Server":
+			case "incompatible App Server", "ineligible after hello", "incomplete restricted App Server":
 				wantOpened = 1
 				wantChecked = 1
 			case "revoked":
@@ -407,6 +449,12 @@ func mobileFixtureBackend(t *testing.T, conn net.Conn, name string, closed chan<
 	}
 	duringHello()
 	reply := `{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":4,"instanceId":"local","features":["provider.models.query"]}}`
+	if knownIOSPolicy(name) || name == "ineligible after hello" {
+		reply = strings.Replace(reply, `["provider.models.query"]`, `["provider.models.query","session.history.mobile","session.catalog","session.catalog.sessionIds","session.workspace.summaries","session.attach.expectedCwd"]`, 1)
+	}
+	if name == iosStorePolicy {
+		reply = strings.Replace(reply, `"session.attach.expectedCwd"]`, `"session.attach.expectedCwd","session.create","session.submit","session.input_lookup"]`, 1)
+	}
 	if name == "incompatible App Server" {
 		reply = strings.Replace(reply, `"protocolVersion":4`, `"protocolVersion":3`, 1)
 	}
@@ -419,7 +467,7 @@ func mobileFixtureBackend(t *testing.T, conn net.Conn, name string, closed chan<
 		closed <- err
 		return
 	}
-	paired := name == "paired"
+	paired := name == "paired" || knownIOSPolicy(name)
 	for {
 		var request struct {
 			ID     int
@@ -463,13 +511,13 @@ func TestMobileReadCapabilitiesRequireTheFullNativeReadContract(t *testing.T) {
 	for i, missing := range features {
 		t.Run(missing, func(t *testing.T) {
 			partial := append(append([]string{}, features[:i]...), features[i+1:]...)
-			ping := mobileBusinessPing(mobileBackendCanRead(partial), false)
+			ping := mobileBusinessPing(mobileBackendCanRead(partial), false, false)
 			if len(ping.Capabilities) != 1 || ping.Capabilities[0] != "dim.app-server.v4" {
 				t.Fatalf("missing %s, but ping enabled reads: %v", missing, ping.Capabilities)
 			}
 		})
 	}
-	ping := mobileBusinessPing(mobileBackendCanRead(features), false)
+	ping := mobileBusinessPing(mobileBackendCanRead(features), false, false)
 	if strings.Join(ping.Capabilities, ",") != "dim.app-server.v4,workspace_catalog_v1,workspace_catalog_page_v1,workspace_terminal_sessions_v1,session_catalog_page_v1,session_load_summary_v1,workspace_root_path_v1" {
 		t.Fatalf("unexpected capabilities for a ready read-only host: %v", ping.Capabilities)
 	}

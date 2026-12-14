@@ -12,16 +12,19 @@ func TestMobileContextUsageUsesTheModelAtTheUsageCutoff(t *testing.T) {
 	const empty = `{"sessionId":"s"}`
 	for _, test := range []struct {
 		name, usage, read, want string
+		policy                  *accountIOSEligibility
 	}{
-		{"exact integers", known, model, estimate},
-		{"same branch but different cutoff", known, `{"branchId":"real-branch","through":30,"configuration":{"model":{"providerId":"else","modelId":"m"}}}`, empty},
-		{"same cutoff on a different branch", known, `{"branchId":"different","through":29,"configuration":{"model":{"providerId":"else","modelId":"m"}}}`, empty},
-		{"missing adopted configuration", known, `{"branchId":"real-branch","through":29,"configuration":null}`, empty},
-		{"fractional estimate rounds like the native TUI", `{"through":29,"contextWindow":10000,"estimatedInputTokens":74.6}`, model, estimate},
-		{"negative estimate", `{"through":29,"contextWindow":10000,"estimatedInputTokens":-0.3}`, "", empty},
-		{"unsafe integer", `{"through":29,"contextWindow":1e16,"estimatedInputTokens":0}`, "", empty},
-		{"zero context window", `{"through":29,"contextWindow":0,"estimatedInputTokens":0}`, "", empty},
-		{"no usage yet", `{"code":-32000,"data":{"appError":"context_usage_unavailable"}}`, "", empty},
+		{"exact integers", known, model, estimate, nil},
+		{"restricted eligible catalog identity", known, model, estimate, &accountIOSEligibility{ProviderID: "catalog", AllowedModels: []string{"m"}}},
+		{"restricted unentitled catalog identity", known, model, empty, &accountIOSEligibility{ProviderID: "route", AllowedModels: []string{"m"}}},
+		{"same branch but different cutoff", known, `{"branchId":"real-branch","through":30,"configuration":{"model":{"providerId":"else","modelId":"m"}}}`, empty, nil},
+		{"same cutoff on a different branch", known, `{"branchId":"different","through":29,"configuration":{"model":{"providerId":"else","modelId":"m"}}}`, empty, nil},
+		{"missing adopted configuration", known, `{"branchId":"real-branch","through":29,"configuration":null}`, empty, nil},
+		{"fractional estimate rounds like the native TUI", `{"through":29,"contextWindow":10000,"estimatedInputTokens":74.6}`, model, estimate, nil},
+		{"negative estimate", `{"through":29,"contextWindow":10000,"estimatedInputTokens":-0.3}`, "", empty, nil},
+		{"unsafe integer", `{"through":29,"contextWindow":1e16,"estimatedInputTokens":0}`, "", empty, nil},
+		{"zero context window", `{"through":29,"contextWindow":0,"estimatedInputTokens":0}`, "", empty, nil},
+		{"no usage yet", `{"code":-32000,"data":{"appError":"context_usage_unavailable"}}`, "", empty, nil},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			b := inputTestBusiness(t, mobileInputStore{}, func(request mobileInputTestRequest) string {
@@ -45,6 +48,7 @@ func TestMobileContextUsageUsesTheModelAtTheUsageCutoff(t *testing.T) {
 					return ""
 				}
 			})
+			b.eligibility = test.policy
 			result, err := b.contextUsage(t.Context(), json.RawMessage(`{"sessionId":"s"}`))
 			wire, marshalErr := json.Marshal(result)
 			if err != nil || marshalErr != nil || string(wire) != test.want {

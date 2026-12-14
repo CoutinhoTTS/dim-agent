@@ -50,7 +50,12 @@ impl Connection {
             })
     }
 
-    pub(super) async fn submit(&self, rpc: &RpcService, params: Submit) -> Result<Reply, RpcError> {
+    pub(super) async fn submit(
+        &self,
+        rpc: &RpcService,
+        params: Submit,
+        identity: Option<crate::managed_provider::StoreExecutionIdentity>,
+    ) -> Result<Reply, RpcError> {
         if params.text.is_some() && params.user.is_some() {
             return Err(RpcError::invalid("text and user are mutually exclusive"));
         }
@@ -59,13 +64,48 @@ impl Connection {
             Some(branch) => branch,
             None => self.unnamed_branch(&session).map_err(RpcError::from)?,
         };
-        let publication = self
-            .line_ended_aware(&session, &branch)
-            .map(|line| line.publication())?;
-        let adopted = session
-            .line(&branch)
-            .map(|owner| owner.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>())?
-            .and_then(|state| state.configuration);
+        let line = self.line_ended_aware(&session, &branch)?;
+        let publication = line.publication();
+        let unavailable = || {
+            RpcError::app(
+                -32000,
+                "execution_authorization_unavailable",
+                "The selected execution context is no longer available",
+            )
+        };
+        let (adopted, guard) = if let Some(identity) = identity {
+            let id = params.submission_id.as_ref().ok_or_else(unavailable)?;
+            if let Some(event) = line.context().lookup(id.clone()).await? {
+                return Ok(Reply::Submit(SubmitResult {
+                    event: wire::ProductEvent::input_message(
+                        event,
+                        self.protocol_version(),
+                        self.web_search_input(),
+                        self.thread_ref_input(),
+                    ),
+                    warnings: Vec::new(),
+                }));
+            }
+            let prompt = line.service::<dim_agent_capabilities::prompt::Prompt>()?;
+            let (config, through) =
+                dim_agent_capabilities::prompt::adopted_configuration(&prompt).await?;
+            let config = config.ok_or_else(unavailable)?;
+            if config
+                .metadata
+                .as_ref()
+                .and_then(|m| m.startup.as_ref())
+                .is_some_and(|v| v.connection.is_some())
+            {
+                return Err(unavailable());
+            }
+            (Some(config), Some((through, identity)))
+        } else {
+            (
+                line.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>()
+                    .and_then(|state| state.configuration),
+                None,
+            )
+        };
         let selected = &session.config().model;
         let (provider_id, model_id, metadata, snapshot) = match &adopted {
             Some(model) => (
@@ -254,12 +294,52 @@ impl Connection {
                 "Server is draining for shutdown",
             ));
         }
-        let written = self
-            .line_ended_aware(&session, &branch)?
-            .context()
-            .input(data)
-            .await
-            .map_err(RpcError::from)?;
+        let written = if let Some((through, identity)) = guard {
+            use dim_agent_capabilities::host::{HostError, HostErrorKind};
+            let target = dim_agent_types::ModelId {
+                provider_id: provider_id.clone(),
+                model_id: model_id.clone(),
+            };
+            let provider = rpc
+                .ctx
+                .get::<crate::provider::ProviderService>()
+                .ok_or_else(unavailable)?;
+            let cancel = rpc.unloading.child_token();
+            let _drop = cancel.clone().drop_guard();
+            let connection = tokio::select! {
+                biased;
+                _ = self.closed.cancelled() => return Err(unavailable()),
+                _ = cancel.cancelled() => return Err(unavailable()),
+                result = provider.prepare_store(&target, &identity, &cancel) => result,
+            }
+            .map_err(|error| match error {
+                HostError::Failed {
+                    kind: HostErrorKind::InvalidRequest,
+                    ..
+                } => RpcError::app(
+                    -32000,
+                    "execution_authorization_denied",
+                    "The selected model is unavailable for this Store input",
+                ),
+                _ => unavailable(),
+            })?;
+            if rpc.index.is_draining() || self.closed.is_cancelled() || cancel.is_cancelled() {
+                return Err(unavailable());
+            }
+            match dim_agent_capabilities::agent_loop::submit_prepared(
+                &line, through, data, target, connection,
+            )
+            .await?
+            {
+                Some(written) => written,
+                None => return Err(unavailable()),
+            }
+        } else {
+            self.line_ended_aware(&session, &branch)?
+                .context()
+                .input(data)
+                .await?
+        };
         let (event, commit) = (
             written.event,
             if written.written {
@@ -330,6 +410,10 @@ impl Connection {
                 .map_err(RpcError::from)?
             {
                 Some(event) => InputLookupResult::Accepted {
+                    execution_authorized: matches!(
+                        &event.kind,
+                        EventKind::InputMessage(data) if data.handover.is_some()
+                    ),
                     event: wire::ProductEvent::input_message(
                         event,
                         self.protocol_version(),

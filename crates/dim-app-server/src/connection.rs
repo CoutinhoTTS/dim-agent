@@ -872,8 +872,15 @@ impl Connection {
                                                 if self.entry == Entry::Local
                                                     && params.protocol_version == 4
                                                 {
-                                                    features
-                                                        .push("session.model.update.expectedModel");
+                                                    use crate::protocol::{
+                                                        STORE_SUBMIT_ATTACHMENTS_FEATURE,
+                                                        STORE_SUBMIT_METHOD,
+                                                    };
+                                                    features.extend([
+                                                        "session.model.update.expectedModel",
+                                                        STORE_SUBMIT_METHOD,
+                                                        STORE_SUBMIT_ATTACHMENTS_FEATURE,
+                                                    ]);
                                                 }
                                             }
                                             if self.hub.config().database_path.is_some()
@@ -1431,7 +1438,7 @@ impl Connection {
                     | Call::Fork(_)
                     | Call::AgentCreate(_)
                     | Call::Attach(_)
-                    | Call::Submit(_)
+                    | Call::Submit(..)
                     | Call::BranchCreate(_)
                     | Call::WebOpen(_)
                     | Call::WebToggle(_)
@@ -1549,7 +1556,18 @@ impl Connection {
             ));
         }
         let (session_id, branch) = match call {
-            Call::Submit(p) => {
+            Call::Submit(p, identity) => {
+                if identity.is_some()
+                    && (self.entry != Entry::Local
+                        || self.protocol_version() != 4
+                        || rpc.config.product_home.is_none())
+                {
+                    return Err(RpcError::app(
+                        -32601,
+                        "unknown_method",
+                        "Store submission requires a local v4 product connection",
+                    ));
+                }
                 if p.submission_id.is_some() && self.protocol_version() < 3 {
                     return Err(RpcError::invalid("submissionId requires protocol v3"));
                 }
@@ -3678,7 +3696,7 @@ impl RpcService {
             return Some(connection.ui(call).await);
         }
         let session_id = match &call {
-            Call::Submit(p) => Some(&p.session_id),
+            Call::Submit(p, _) => Some(&p.session_id),
             Call::InputLookup(p) => Some(&p.session_id),
             Call::History(p) | Call::HistoryDisplay(p, ..) => Some(&p.session_id),
             Call::HistoryDetail(p) => Some(&p.session_id),
@@ -4114,7 +4132,7 @@ impl RpcService {
                 }
                 Ok(Reply::empty())
             }
-            Call::Submit(params) => connection.submit(self, params).await,
+            Call::Submit(params, identity) => connection.submit(self, params, identity).await,
             Call::InputLookup(params) => connection.input_lookup(self, params).await,
             Call::History(params) => {
                 connection

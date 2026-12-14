@@ -9,7 +9,7 @@ import (
 	"testing"
 )
 
-func TestMobileModelSettingsReportTheAdoptedBranchAndRejectStaleChanges(t *testing.T) {
+func TestMobileModelSettingsReportTheAdoptedBranchAndRejectIneligibleChanges(t *testing.T) {
 	current := "first"
 	b := inputTestBusiness(t, mobileInputStore{}, func(request mobileInputTestRequest) string {
 		switch request.Method {
@@ -17,7 +17,7 @@ func TestMobileModelSettingsReportTheAdoptedBranchAndRejectStaleChanges(t *testi
 			return `{"models":[
 				{"providerId":"catalog","providerName":"Dim","model":{"id":"first","name":"First","metadata":{"serviceTier":{"supported":true,"default":"priority","options":["priority","flex","custom","priority"]}}}},
 				{"providerId":"catalog","providerName":"Dim","model":{"id":"second","name":"Second","metadata":{"serviceTier":{"supported":false,"options":["priority"]}}}},
-				{"providerId":"catalog","providerName":"Dim","model":{"id":"third","name":"Third","metadata":{"serviceTier":{"supported":true,"options":["priority"]}}}}
+				{"providerId":"catalog","providerName":"Dim","model":{"id":"excluded","name":"Excluded","metadata":{"serviceTier":{"supported":true,"options":["priority"]}}}}
 			]}`
 		case mobileNativeModelGet:
 			preferences := `{"reasoningEffort":"high","serviceTier":"priority"}`
@@ -27,7 +27,7 @@ func TestMobileModelSettingsReportTheAdoptedBranchAndRejectStaleChanges(t *testi
 			return fmt.Sprintf(`{"branchId":"real-branch","through":32,"configuration":{"model":{"providerId":"route","modelId":%q},"catalogProviderId":"catalog","modelPreferences":%s}}`, current, preferences)
 		case mobileNativeModelUpdate:
 			if string(request.Params) != `{"sessionId":"s","branchId":"real-branch","providerId":"catalog","modelId":"second"}` {
-				t.Error("a model change escaped its original branch")
+				t.Error("a model change escaped its original branch or the Store catalog")
 				return ""
 			}
 			current = "second"
@@ -38,6 +38,7 @@ func TestMobileModelSettingsReportTheAdoptedBranchAndRejectStaleChanges(t *testi
 		}
 	})
 	b.modelQuery, b.controls = true, []string{mobileModelSelectCapability}
+	b.eligibility = &accountIOSEligibility{ProviderID: "catalog", AllowedModels: []string{"first", "second"}}
 	call := func(method, params string) mobileResponse {
 		return b.respond(t.Context(), mobileRequest{Version: "2.0", ID: json.RawMessage("1"), Method: method, Params: json.RawMessage(params)})
 	}
@@ -53,8 +54,8 @@ func TestMobileModelSettingsReportTheAdoptedBranchAndRejectStaleChanges(t *testi
 			t.Fatalf("unexpected providers: %+v", list.Providers)
 		}
 		models := list.Providers[0].Models
-		if len(models) != 3 || models[1].ServiceTier != nil {
-			t.Fatalf("native selectable models or tiers were lost: %+v", models)
+		if len(models) != 2 || models[1].ServiceTier != nil {
+			t.Fatalf("ineligible or unsupported service tier reached the catalog: %+v", models)
 		}
 		declared := models[0].ServiceTier
 		if declared == nil || declared.Default != "priority" || !slices.Equal(declared.Options, []string{"priority", "flex"}) {
@@ -64,9 +65,10 @@ func TestMobileModelSettingsReportTheAdoptedBranchAndRejectStaleChanges(t *testi
 	expectSelection("first", "high", "priority")
 	for _, request := range []string{
 		`{"sessionId":"s","branchId":"stale-branch","providerId":"catalog","modelId":"second"}`,
+		`{"sessionId":"s","branchId":"real-branch","providerId":"other","modelId":"first"}`,
 	} {
 		if response := call("session.set_model", request); response.Error == nil {
-			t.Fatal("model mutation accepted outside the active branch")
+			t.Fatal("model mutation accepted outside the active, entitled branch")
 		}
 	}
 	if response := call("session.set_model", `{"sessionId":"s","branchId":"real-branch","providerId":"catalog","modelId":"second"}`); response.Error != nil {
@@ -78,7 +80,7 @@ func TestMobileModelSettingsReportTheAdoptedBranchAndRejectStaleChanges(t *testi
 func TestMobileEffortUsesAdoptedOptionsAndAConditionalPreferenceUpdate(t *testing.T) {
 	requested := []string{mobileModelSelectCapability, mobileEffortCapability}
 	features := []string{mobileModelQuery, mobileNativeModelGet, mobileNativeModelUpdate}
-	controls := negotiateMobileControls(requested, features, true)
+	controls := negotiateMobileControls(requested, features, nil, true)
 	if slices.Contains(controls, mobileEffortCapability) {
 		t.Fatal("unconditional native update cannot safely change effort")
 	}
@@ -103,7 +105,8 @@ func TestMobileEffortUsesAdoptedOptionsAndAConditionalPreferenceUpdate(t *testin
 	if reply := callMobileControl(t, b, method, params); reply.Error == nil || reply.Error.Code != -32601 {
 		t.Fatal("old backend allowed a preference update")
 	}
-	b.controls = negotiateMobileControls(requested, append(features, "session.model.update.expectedModel"), true)
+	b.controls = negotiateMobileControls(requested, append(features, "session.model.update.expectedModel"), nil, true)
+	b.eligibility = &accountIOSEligibility{ProviderID: "p", AllowedModels: []string{"m"}}
 	reply := callMobileControl(t, b, "model.list", `{"sessionId":"s"}`)
 	model := reply.Result.(mobileModelList).Selection
 	if model.EffortControl == nil || model.EffortControl.Through != 32 || !slices.Equal(model.EffortControl.Options, []string{"low", "high"}) {

@@ -41,13 +41,29 @@ func mobileAttachmentTestCall(t *testing.T, b *mobileBusiness, payload string) (
 }
 
 func TestMobileAttachmentResumesOnOriginalTargetAndSettlesOneNativeImport(t *testing.T) {
+	t.Run("ordinary", func(t *testing.T) {
+		checkMobileAttachmentRecovery(t, nil)
+	})
+	t.Run("Store", func(t *testing.T) {
+		checkMobileAttachmentRecovery(t, &accountIOSPolicy{Name: iosStorePolicy, Issuer: "https://issuer.test", Subject: "owner"})
+	})
+}
+
+func checkMobileAttachmentRecovery(t *testing.T, policy *accountIOSPolicy) {
+	t.Helper()
 	dir := t.TempDir()
-	ticket := accountTicket{AccountID: "owner", ComputerID: "host", ClientDeviceID: "phone", AuthorizedClientID: "grant", Generation: "g1"}
+	ticket := accountTicket{AccountID: "owner", ComputerID: "host", ClientDeviceID: "phone", AuthorizedClientID: "grant", Generation: "g1", ClientPolicy: policy}
 	data := []byte{0, 10, 255, 128, 9}
 	var imports, sends, attempts atomic.Int32
 	var lookupUnavailable atomic.Bool
 	nativeID := newMobileInputStore(dir, ticket).nativeID(uuid.MustParse(fixtureInputID)).String()
 	expectReceipt := fmt.Sprintf(`{"status":"accepted","event":{"id":"written","type":"input","name":"message","data":{"submission_id":%q}}}`, nativeID)
+	authorizedReceipt := strings.Replace(expectReceipt, `"status":"accepted"`, `"status":"accepted","executionAuthorized":true`, 1)
+	var authorized atomic.Bool
+	dispatch := "session.submit"
+	if policy != nil {
+		dispatch = mobileIOSSubmitMethod
+	}
 	handle := func(request mobileInputTestRequest) string {
 		if request.Method == "session.input_lookup" {
 			var lookup v4MobileInputLookup
@@ -62,14 +78,21 @@ func TestMobileAttachmentResumesOnOriginalTargetAndSettlesOneNativeImport(t *tes
 			if sends.Load() == 0 {
 				return `{"status":"unknown"}`
 			}
+			if authorized.Load() {
+				return authorizedReceipt
+			}
 			return expectReceipt
 		}
-		var input v4MobileSubmit
-		if request.Method != "session.submit" || json.Unmarshal(request.Params, &input) != nil ||
+		var input v4MobileStoreSubmit
+		if request.Method != dispatch || json.Unmarshal(request.Params, &input) != nil ||
 			input.SessionID != "s" || input.BranchID != "real-branch" || input.UUID != nativeID ||
 			input.Text != "" || input.User == nil || len(input.User.Content) != 1 ||
 			input.User.Content[0].Source == nil || input.User.Content[0].Source.FileID != "native-image" {
 			t.Errorf("unexpected native input: %s %s", request.Method, request.Params)
+			return ""
+		}
+		if policy != nil && (input.Identity.Owner != "credential/1" || input.Identity.Issuer != policy.Issuer || input.Identity.Subject != policy.Subject) {
+			t.Errorf("Store attachment lost its execution authority: %+v", input.Identity)
 			return ""
 		}
 		if attempts.Add(1) == 1 {
@@ -81,6 +104,9 @@ func TestMobileAttachmentResumesOnOriginalTargetAndSettlesOneNativeImport(t *tes
 	configure := func(ticket accountTicket) *mobileBusiness {
 		b := inputTestBusiness(t, newMobileInputStore(dir, ticket), handle)
 		b.attachments = &mobileAttachmentStore{dir}
+		if policy != nil {
+			b.eligibility = &accountIOSEligibility{Owner: "credential/1", ClientPolicy: *policy}
+		}
 		b.fileImport = func(_ context.Context, header mobileNativeUploadHeader, input io.Reader, _ func(context.Context) error) (mobileNativeFile, bool, error) {
 			got, err := io.ReadAll(input)
 			if err != nil || !bytes.Equal(got, data) || header != (mobileNativeUploadHeader{"s", "image.png", int64(len(data)), true}) {
@@ -167,6 +193,13 @@ func TestMobileAttachmentResumesOnOriginalTargetAndSettlesOneNativeImport(t *tes
 	lookupUnavailable.Store(false)
 	if got := inputTestCall(t, replaced, "session.send_input", params); got.State != "unknown" || attempts.Load() != 1 {
 		t.Fatalf("retried on another branch: %+v", got)
+	}
+	if policy != nil {
+		if got := inputTestCall(t, reconnected, "session.send_input", params); got.State != "unknown" {
+			t.Fatalf("Store attachment was acknowledged before authorization: %+v", got)
+		}
+		authorized.Store(true)
+		reconnected = configure(ticket)
 	}
 	for range 2 {
 		if got := inputTestCall(t, reconnected, "session.send_input", params); got.State != "accepted" || got.Event != "written" {

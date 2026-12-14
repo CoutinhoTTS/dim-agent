@@ -71,12 +71,12 @@ func TestMobilePermissionUpdatesKeepTheHostLimitAndOwnerRules(t *testing.T) {
 	}
 }
 
-func TestMobileGoalUsesNativeGoalOperationsOnlyWithInput(t *testing.T) {
+func TestMobileGoalUsesNativeGoalOperationsOnlyOnUnrestrictedGrants(t *testing.T) {
 	nativeMethods := `{"methods":[{"name":"session.goal.get","mutating":false},{"name":"session.goal.set","mutating":true},{"name":"session.goal.pause","mutating":true},{"name":"session.goal.resume","mutating":true}]}`
 	offers := []string{mobileGoalCapability}
 	features := []string{mobileModelQuery, "session.methods"}
-	if len(negotiateMobileControls(offers, features, false)) != 0 {
-		t.Fatal("read-only link advertised a Goal mutation")
+	if len(negotiateMobileControls(offers, features, &accountIOSPolicy{Name: iosStorePolicy}, true)) != 0 {
+		t.Fatal("Store advertised an unguarded native Goal operation")
 	}
 	state := ""
 	b := inputTestBusiness(t, mobileInputStore{}, func(req mobileInputTestRequest) string {
@@ -104,7 +104,7 @@ func TestMobileGoalUsesNativeGoalOperationsOnlyWithInput(t *testing.T) {
 		}
 		return `{"sequence":5}`
 	})
-	b.controls = negotiateMobileControls(offers, features, true)
+	b.controls = negotiateMobileControls(offers, features, nil, true)
 	b.inputAuthorize = func(context.Context) error { return nil }
 	call := func(params string, want string) {
 		t.Helper()
@@ -113,7 +113,7 @@ func TestMobileGoalUsesNativeGoalOperationsOnlyWithInput(t *testing.T) {
 		})
 		if want == "" {
 			if reply.Error == nil {
-				t.Fatal("stale goal mutation was accepted")
+				t.Fatal("stale or policy-restricted goal mutation was accepted")
 			}
 			return
 		}
@@ -127,5 +127,8 @@ func TestMobileGoalUsesNativeGoalOperationsOnlyWithInput(t *testing.T) {
 	call(start, "")
 	call(`{"sessionId":"s","branchId":"real-branch","status":"active","currentGoal":"finish","mode":"agent"}`, "paused")
 	resume := `{"sessionId":"s","branchId":"real-branch","status":"paused","currentGoal":"finish","mode":"goal","objective":"finish"}`
+	b.eligibility = &accountIOSEligibility{}
+	call(resume, "")
+	b.eligibility = nil
 	call(resume, "active")
 }
