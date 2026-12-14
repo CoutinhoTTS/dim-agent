@@ -44,16 +44,16 @@ pub async fn invoke<S: Send + RetryObserver, T>(
     host: &ModelHost,
     request: &Arc<ModelRequest>,
     context: RecoveryContext<'_>,
-    resolved: ResolvedModelConnection,
+    mut resolved: impl std::borrow::BorrowMut<ResolvedModelConnection> + Send,
     cancel: &CancellationToken,
     state: &mut S,
     consume: Consume<S, T>,
 ) -> Result<T, HostError> {
     let ResolvedModelConnection {
-        mut connection,
+        connection,
         failure_policy: policy,
-        mut recovery,
-    } = resolved;
+        recovery,
+    } = resolved.borrow_mut();
     let mut recovery_state = RecoveryState::default();
     if let RecoveryContext::Conversation(Some(chain)) = context {
         recovery_state.attempts = chain.attempts;
@@ -70,6 +70,13 @@ pub async fn invoke<S: Send + RetryObserver, T>(
             recovery_state.attempts += 1;
             let attempt = cancel.child_token();
             let mut replay_safe = true;
+            if let Some(authorization) = recovery
+                .as_ref()
+                .and_then(|owner| owner.authorize_attempt(&request, attempt.clone()))
+            {
+                authorization.await?;
+                check_cancel(cancel)?;
+            }
             let result = match host
                 .0
                 .invoke(request.clone(), connection.clone(), attempt.clone())
@@ -168,8 +175,8 @@ pub async fn invoke<S: Send + RetryObserver, T>(
                     Ok(recovered) => recovered,
                     Err(error) => break Err(error),
                 };
-                connection = recovered.connection;
-                recovery = Some(recovered.recovery);
+                *connection = recovered.connection;
+                *recovery = Some(recovered.recovery);
                 recovery_state.phase = CredentialRecoveryPhase::Recovered;
                 state.retrying();
             }

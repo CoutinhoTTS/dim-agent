@@ -30,6 +30,7 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 #[derive(Default)]
 struct ModelState {
+    prepared: Option<(String, ModelId, ResolvedModelConnection)>,
     current: Option<CancellationToken>,
     interrupted: Option<String>,
     stop_reason: Option<String>,
@@ -113,7 +114,49 @@ pub struct ModelProvider {
     unloading: CancellationToken,
     progress: Arc<StateCell<ModelProgress>>,
 }
+
+pub(crate) struct TurnReservation<'a>(std::sync::MutexGuard<'a, ModelState>);
+
+impl<'a> TurnReservation<'a> {
+    pub(crate) fn acquire(provider: &'a ModelProvider) -> Option<Self> {
+        let state = provider.state.lock().unwrap();
+        if state.closed || state.current.is_some() || state.prepared.is_some() {
+            return None;
+        }
+        Some(Self(state))
+    }
+
+    pub(crate) fn bind(
+        mut self,
+        turn: String,
+        model: ModelId,
+        connection: ResolvedModelConnection,
+    ) {
+        self.0.prepared = Some((turn, model, connection));
+    }
+}
+
 impl ModelProvider {
+    fn prepared_connection(
+        &self,
+        call: &ModelCallData,
+    ) -> Result<Option<ResolvedModelConnection>, HostError> {
+        let state = self.state.lock().unwrap();
+        let Some((turn, model, prepared)) = &state.prepared else {
+            return Ok(None);
+        };
+        if turn != &call.turn_id
+            || model.provider_id != call.request.provider_id
+            || model.model_id != call.request.model_id
+        {
+            return Err(HostError::classified(
+                HostErrorKind::InvalidRequest,
+                "Prepared model changed",
+            ));
+        }
+        Ok(Some(prepared.clone()))
+    }
+
     fn complete(
         &self,
         turn_id: &str,
@@ -210,7 +253,12 @@ impl ModelProvider {
                     ],
                 }),
                 select: QuerySelect::Fields {
-                    fields: vec!["kind".into(), "data.reason".into()],
+                    fields: vec![
+                        "kind".into(),
+                        "data.reason".into(),
+                        "data.turn_id".into(),
+                        "position.sequence".into(),
+                    ],
                 },
                 group_by: Vec::new(),
                 pick: Some(QueryPick::Last),
@@ -225,39 +273,64 @@ impl ModelProvider {
         let QueryOutput::Rows { rows } = control.result else {
             unreachable!("model recovery selects control fields")
         };
-        let interrupted = if let Some(row) = rows.into_iter().next() {
-            let mut values = row.values.into_iter();
-            match (values.next(), values.next()) {
-                (
-                    Some(QueryValue::Value {
-                        value: serde_json::Value::String(kind),
-                    }),
-                    Some(reason),
-                ) => {
-                    if kind == "stop/interrupt" {
-                        let QueryValue::Value {
-                            value: serde_json::Value::String(reason),
-                        } = reason
-                        else {
-                            return Err(AgentError::fault(
-                                "ModelProvider",
-                                "an interrupt has no reason",
-                            ));
-                        };
-                        Some(reason)
-                    } else {
-                        None
-                    }
-                }
-                _ => {
-                    return Err(AgentError::fault(
-                        "ModelProvider",
-                        "a control event has no kind",
-                    ));
+        use QueryValue::Value as Field;
+        use serde_json::Value::String as Text;
+        let interrupted = match rows.first().map(|row| row.values.as_slice()) {
+            Some(
+                [
+                    Field { value: Text(kind) },
+                    Field {
+                        value: Text(reason),
+                    },
+                    ..,
+                ],
+            ) if kind == "stop/interrupt" => Some(reason.clone()),
+            Some(
+                [
+                    Field { value: Text(kind) },
+                    _,
+                    Field { value: Text(turn) },
+                    Field { value: sequence },
+                ],
+            ) if kind == "turn/start" => {
+                let start = sequence.as_u64().expect("turn start position");
+                let end = self.timeline.batch_end_at(start).await?;
+                if end > start {
+                    let mut handover = request.clone();
+                    handover.from = Some(TimelinePosition {
+                        branch_id: self.timeline.branch_id(),
+                        sequence: start + 1,
+                    });
+                    handover.through = Some(end);
+                    handover.query.filter = Some(QueryFilter::Compare {
+                        left: QueryOperand::Field {
+                            path: "data.handover.turn_id".into(),
+                        },
+                        comparison: QueryComparison::Eq,
+                        right: QueryOperand::Value {
+                            value: turn.clone().into(),
+                        },
+                    });
+                    handover.query.select = QuerySelect::Fields {
+                        fields: vec!["kind".into()],
+                    };
+                    let QueryOutput::Rows { rows } = self.timeline.query(handover).await?.result
+                    else {
+                        unreachable!("turn handover query selects kinds")
+                    };
+                    (!rows.is_empty()).then(|| CAPABILITY_RELOADING.to_owned())
+                } else {
+                    None
                 }
             }
-        } else {
-            None
+            None => None,
+            Some([Field { value: Text(kind) }, ..]) if kind == "turn/end" => None,
+            _ => {
+                return Err(AgentError::fault(
+                    "ModelProvider",
+                    "missing control event fields",
+                ));
+            }
         };
         self.state.lock().unwrap().interrupted = interrupted;
 
@@ -518,14 +591,15 @@ impl ModelProvider {
         } else {
             let result = AssertUnwindSafe(async {
                 crate::context_policy::check_cancel(&cancel)?;
-                let resolved = match &self.resolver {
-                    Some(resolver) => {
+                let mut resolved = match (self.prepared_connection(&call)?, &self.resolver) {
+                    (Some(prepared), _) => prepared,
+                    (None, Some(resolver)) => {
                         resolver
                             .0
                             .resolve(call.request.clone(), cancel.clone())
                             .await?
                     }
-                    None => ResolvedModelConnection {
+                    (None, None) => ResolvedModelConnection {
                         connection: ModelConnection::Local,
                         failure_policy: None,
                         recovery: None,
@@ -538,18 +612,24 @@ impl ModelProvider {
                 self.context
                     .validate(&call.request_id, request.clone(), cancel.clone())
                     .await?;
-                recovery::invoke(
+                let outcome = recovery::invoke(
                     &self.host,
                     &request,
                     RecoveryContext::Conversation(call.failure_chain.as_ref()),
-                    resolved,
+                    &mut resolved,
                     &cancel,
                     &mut output,
                     |stream, output, attempt, replay_safe| {
                         Box::pin(consume_output(stream, output, attempt, replay_safe))
                     },
                 )
-                .await
+                .await;
+                if let Some((turn, _, connection)) = self.state.lock().unwrap().prepared.as_mut()
+                    && turn == &call.turn_id
+                {
+                    *connection = resolved;
+                }
+                outcome
             })
             .catch_unwind()
             .await;
@@ -764,7 +844,16 @@ impl DynPlugin for ModelProviderPlugin {
                             }
                             if matches!(event.kind, EventKind::TurnStart(_) | EventKind::TurnEnd(_))
                             {
-                                owner.state.lock().unwrap().interrupted = None;
+                                let mut state = owner.state.lock().unwrap();
+                                state.interrupted = None;
+                                if let EventKind::TurnEnd(end) = &event.kind
+                                    && state
+                                        .prepared
+                                        .as_ref()
+                                        .is_some_and(|(turn, _, _)| turn == &end.turn_id)
+                                {
+                                    state.prepared = None;
+                                }
                                 return Ok(());
                             }
                             let EventKind::ModelCall(call) = &event.kind else {
