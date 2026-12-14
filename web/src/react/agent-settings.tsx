@@ -1,4 +1,5 @@
 import { FieldSelect } from "./field-select"
+import { useConfirmation } from "./confirmation"
 import { Button } from "@heroui/react"
 import { useEffect, useRef, useState, type FormEvent } from "react"
 import {
@@ -43,10 +44,11 @@ export function AgentSettings({ text, onDirty }: {
   const dirty = defaults !== undefined && (modelChanged || policyChanged || shellChanged)
 
   useDirtyGuard(dirty, onDirty)
+  const [confirm, dialog] = useConfirmation()
 
   async function load(path = cwd) {
     if (working.current || !connected) return
-    if (dirty && !window.confirm(text("Discard unsaved defaults?", "放弃未保存的默认设置？"))) return
+    if (dirty && !await confirm(text("Discard unsaved defaults?", "放弃未保存的默认设置？"))) return
     const id = ++request.current
     working.current = true
     setBusy(true)
@@ -122,6 +124,7 @@ export function AgentSettings({ text, onDirty }: {
   const fixedModel = policy.mode === "fixed" ? policy.model : undefined
   const shell = defaults?.shell
   return <article className="rw-settings">
+    {dialog}
     <h1>{text("Agent", "代理")}</h1>
     <section className="rw-settings-card">
       <div className="rw-select-field">

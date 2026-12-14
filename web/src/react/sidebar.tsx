@@ -1,6 +1,6 @@
-import { Button, Dropdown, Popover } from "@heroui/react"
-import { Archive, ArrowDownUp, ChevronRight, Ellipsis, Folder, GitFork, Plus, Search, Settings, X } from "lucide-react"
-import { useCallback, useEffect, useId, useRef, useState, type KeyboardEvent } from "react"
+import { Button, Checkbox, Chip, Disclosure, Dropdown, Label, Popover, Radio, RadioGroup, ScrollShadow, SearchField } from "@heroui/react"
+import { Archive, ArrowDownUp, ChevronRight, Ellipsis, Folder, GitFork, Plus, Settings, X } from "lucide-react"
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react"
 import { sortKey } from "../components/sidebar-sort"
 import { ROOT_BRANCH_ID, type SessionSummary } from "../rpc/protocol"
 import { lineDisplayName, type LineView } from "../lines"
@@ -66,9 +66,13 @@ type DirectoryRow = { session: SessionSummary; directory?: BranchDirectory; bran
 export function SessionDirectory({ workspaces, active, phase, loaded, error, query, setQuery, runningOnly, setRunningOnly, select, newSession, archiveSession, openArchive, openSettings, settingsLabel, activeSurface = true, ...branchProps }: SessionDirectoryProps) {
   const sort = useStoreValue(readSort)
   const hiddenBranches = useStoreValue(readHiddenBranches)
-  const list = useRef<HTMLElement>(null)
+  const list = useRef<HTMLDivElement>(null)
   const searchField = useRef<HTMLInputElement>(null)
   const search = query.trim().toLocaleLowerCase()
+  useLayoutEffect(() => {
+    list.current!.scrollTop = 0
+  }, [search, runningOnly, sort])
+
   const includes = (text: string | undefined) => text?.toLocaleLowerCase().includes(search) ?? false
   const bySort = (left: SessionSummary, right: SessionSummary) => sortKey(right, sort) - sortKey(left, sort)
   const visible = workspaces.flatMap((workspace) => {
@@ -108,42 +112,56 @@ export function SessionDirectory({ workspaces, active, phase, loaded, error, que
 
   return <>
     <div className="rw-directory-controls">
-      <label className="rw-directory-search">
-        <Search size={15} aria-hidden="true" />
-        <input ref={searchField} type="search" aria-label={translate("sidebar.searchPlaceholder")} placeholder={translate("sidebar.searchPlaceholder")} value={query} onChange={(event) => setQuery(event.target.value)} onKeyDown={moveFocus} />
-      </label>
+      <SearchField className="rw-directory-search" aria-label={translate("sidebar.searchPlaceholder")} value={query} onChange={setQuery}>
+        <SearchField.Group>
+          <SearchField.SearchIcon />
+          <SearchField.Input ref={searchField} placeholder={translate("sidebar.searchPlaceholder")} onKeyDown={moveFocus} />
+          <SearchField.ClearButton />
+        </SearchField.Group>
+      </SearchField>
       <Popover>
         <Button className="rw-sidebar-icon" variant="tertiary" isIconOnly aria-label={translate("sidebar.sortFilters")}><ArrowDownUp size={15} aria-hidden="true" /></Button>
         <Popover.Content placement="bottom end" className="rw-directory-filter">
           <Popover.Dialog aria-label={translate("sidebar.sortFilters")}>
-            <fieldset>
-              <legend>{translate("sidebar.sort")}</legend>
-              <label><input type="radio" name="workspace-sort" checked={sort === "recentActive"} onChange={() => { ui.sidebarSortBy = "recentActive" }} /> {translate("sidebar.recentActive")}</label>
-              <label><input type="radio" name="workspace-sort" checked={sort === "recentCreated"} onChange={() => { ui.sidebarSortBy = "recentCreated" }} /> {translate("sidebar.recentCreated")}</label>
-            </fieldset>
-            <label><input type="checkbox" checked={runningOnly} onChange={(event) => setRunningOnly(event.target.checked)} /> {translate("sidebar.runningOnly")}</label>
+            <RadioGroup value={sort} onChange={(value) => {
+              if (value === "recentActive" || value === "recentCreated") ui.sidebarSortBy = value
+            }}>
+              <Label>{translate("sidebar.sort")}</Label>
+              {(["recentActive", "recentCreated"] as const).map(value => <Radio key={value} value={value}>
+                <Radio.Content>
+                  <Radio.Control><Radio.Indicator /></Radio.Control>
+                  <Label>{translate(`sidebar.${value}`)}</Label>
+                </Radio.Content>
+              </Radio>)}
+            </RadioGroup>
+            <Checkbox isSelected={runningOnly} onChange={setRunningOnly}>
+              <Checkbox.Content>
+                <Checkbox.Control><Checkbox.Indicator /></Checkbox.Control>
+                <Label>{translate("sidebar.runningOnly")}</Label>
+              </Checkbox.Content>
+            </Checkbox>
           </Popover.Dialog>
         </Popover.Content>
       </Popover>
     </div>
-    {runningOnly && <button className="rw-running-filter" type="button" aria-label={translate("sidebar.clearRunningFilter")} onClick={() => {
+    {runningOnly && <Button className="rw-running-filter" variant="ghost" size="sm" aria-label={translate("sidebar.clearRunningFilter")} onPress={() => {
       setRunningOnly(false); searchField.current?.focus()
-    }}><span className="rw-live" aria-hidden="true" />{translate("sidebar.runningOnly")}<X size={13} aria-hidden="true" /></button>}
-    <nav ref={list} className="rw-workspaces" aria-label={translate("sidebar.workspaces")} onKeyDown={moveFocus}>
+    }}><Chip color="accent"><span className="rw-live" aria-hidden="true" /><Chip.Label>{translate("sidebar.runningOnly")}</Chip.Label><X size={13} aria-hidden="true" /></Chip></Button>}
+    <ScrollShadow ref={list} role="navigation" size={16} className="rw-workspaces" aria-label={translate("sidebar.workspaces")} onKeyDown={moveFocus}>
       {phase !== "connected" && <p className="rw-muted" role="status">{translate(phase === "reconnecting" ? "connection.reconnecting" : "connection.connecting")}</p>}
       {error && <p className="rw-error" role="alert">{error}</p>}
       {loaded && visible.length === 0 && <p className="rw-directory-empty">{translate(search || runningOnly ? "sidebar.noMatches" : "sidebar.noWorkspaces")}</p>}
       {visible.map(({ workspace, rows }) => <SessionGroup key={workspace.cwd} workspace={workspace} rows={rows} active={active}
         filtered={search !== "" || runningOnly} phase={phase} activeSurface={activeSurface} {...branchProps}
         select={select} newSession={newSession} archiveSession={archiveSession} />)}
-    </nav>
+    </ScrollShadow>
     <footer className="rw-directory-footer">
-      <button type="button" className="rw-sidebar-action" onClick={openArchive}>
+      <Button variant="ghost" size="sm" className="rw-sidebar-action" onPress={openArchive}>
         <Archive size={15} aria-hidden="true" /> {translate("sidebar.archived")}
-      </button>
-      <button type="button" className="rw-sidebar-action" onClick={openSettings}>
+      </Button>
+      <Button variant="ghost" size="sm" className="rw-sidebar-action" onPress={openSettings}>
         <Settings size={15} aria-hidden="true" /> {settingsLabel}
-      </button>
+      </Button>
     </footer>
   </>
 }
@@ -197,23 +215,22 @@ function SessionGroup({ workspace, rows, active, filtered, phase, activeSurface,
       }
     }
   }, [fetchSignature, branchErrors, loadBranches, loadForkMarker, filtered, collapsedSessions, loadBranchName])
-  return <section className="rw-directory-group" aria-label={workspace.name}>
+  return <Disclosure className="rw-directory-group" aria-label={workspace.name} isExpanded={open}
+    onExpandedChange={() => { if (!filtered) ui.toggleWorkspace(workspace.cwd) }}>
     <div className="rw-group-heading">
-      <button className="rw-group-toggle" type="button" aria-expanded={open} aria-controls={listId} aria-disabled={filtered || undefined} title={workspace.cwd}
-        onClick={() => { if (!filtered) ui.toggleWorkspace(workspace.cwd) }}>
+      <Disclosure.Trigger className="rw-group-toggle" isDisabled={filtered}>
         <ChevronRight className="rw-group-chevron" size={14} aria-hidden="true" />
         <Folder size={14} aria-hidden="true" />
-        <span>{workspace.name}</span>
+        <span title={workspace.cwd}>{workspace.name}</span>
         {activeWork && <span className="rw-live" role="img" aria-label="Running session" />}
-      </button>
-      {!open && <button type="button" className="rw-group-count" aria-label={`Expand ${workspace.name}, ${rows.length} ${rows.length === 1 ? "session" : "sessions"}`}
-        aria-controls={listId} aria-expanded={false} onClick={() => ui.toggleWorkspace(workspace.cwd)}>{rows.length}</button>}
-      <button type="button" className="rw-sidebar-icon" aria-label={translate("sidebar.newInWorkspace", { name: workspace.name })}
-        onClick={() => newSession(workspace.cwd)}><Plus size={15} aria-hidden="true" /></button>
+      </Disclosure.Trigger>
+      {!open && <Button variant="ghost" size="sm" className="rw-group-count" aria-label={`Expand ${workspace.name}, ${rows.length} ${rows.length === 1 ? "session" : "sessions"}`}
+        aria-controls={listId} aria-expanded={false} onPress={() => ui.toggleWorkspace(workspace.cwd)}>{rows.length}</Button>}
+      <Button variant="ghost" isIconOnly className="rw-sidebar-icon" aria-label={translate("sidebar.newInWorkspace", { name: workspace.name })}
+        onPress={() => newSession(workspace.cwd)}><Plus size={15} aria-hidden="true" /></Button>
     </div>
-    <div id={listId} className="rw-session-slide" data-open={open} inert={!open}>
-      <div className="rw-session-clip">
-        <ul>
+    <Disclosure.Content className="rw-session-clip" inert={!open}>
+      <ul id={listId}>
         {visible.map(({ session, directory, branches }) => {
           const title = titleFor(session)
           const sessionId = session.sessionId
@@ -224,18 +241,18 @@ function SessionGroup({ workspace, rows, active, filtered, phase, activeSurface,
           const actionsLabel = translate("sidebar.sessionActions", { name: title })
           return <li key={session.sessionId}>
             <div className="rw-directory-row-main">
-              <button className="rw-directory-session" type="button" aria-label={title} aria-description={[forkLabel, session.running ? "Running" : undefined].filter(Boolean).join(" · ") || undefined}
-                aria-current={active === sessionId && activeBranch === undefined ? "page" : undefined} onClick={() => select(sessionId)}>
+              <Button className="rw-directory-session" variant="ghost" size="sm" aria-label={title} aria-description={[forkLabel, session.running ? "Running" : undefined].filter(Boolean).join(" · ") || undefined}
+                aria-current={active === sessionId && activeBranch === undefined ? "page" : undefined} onPress={() => select(sessionId)}>
                 {forkLabel && <span className="rw-session-fork" title={forkLabel} aria-hidden="true"><GitFork size={14} /></span>}
                 <span className="rw-session-copy">{title}</span>
                 {session.running && <span className="rw-live" aria-hidden="true" />}
-              </button>
+              </Button>
               <div className="rw-directory-row-actions">
-                {hasChildren && !filtered && <button type="button" className="rw-sidebar-icon rw-member-toggle"
+                {hasChildren && !filtered && <Button variant="ghost" isIconOnly className="rw-sidebar-icon rw-member-toggle"
                   aria-label={translate(childrenOpen ? "sidebar.hideChildren" : "sidebar.showChildren", { name: title })} aria-expanded={childrenOpen}
-                  aria-controls={`${listId}-children-${sessionId}`} onClick={() => toggleSession(sessionId)}>
+                  aria-controls={`${listId}-children-${sessionId}`} onPress={() => toggleSession(sessionId)}>
                   <ChevronRight size={14} aria-hidden="true" />
-                </button>}
+                </Button>}
                 {!session.running && <Dropdown>
                   <Dropdown.Trigger className="rw-sidebar-icon rw-row-menu" aria-label={actionsLabel}>
                     <Ellipsis size={15} aria-hidden="true" />
@@ -254,12 +271,12 @@ function SessionGroup({ workspace, rows, active, filtered, phase, activeSurface,
                 const name = isRoot ? translate("lines.rootBranch") : sidebarLineName(line, branchNames.get(sessionId)) || translate("lines.untitledBranch")
                 const running = line.state.kind === "working"
                 return <li key={line.id} className="rw-branch-row" style={{ marginInlineStart: `${Math.max(0, Math.min(line.depth - 1, 3)) * .65}rem` }}>
-                  <button type="button" className="rw-directory-session rw-directory-member" aria-label={name} aria-description={running ? "Running" : undefined}
+                  <Button variant="ghost" size="sm" className="rw-directory-session rw-directory-member" aria-label={name} aria-description={running ? "Running" : undefined}
                     aria-current={active === sessionId && activeBranch === line.id ? "page" : undefined}
-                    disabled={line.state.kind === "creation-failed"} onClick={() => openBranch(sessionId, line.id)}>
+                    isDisabled={line.state.kind === "creation-failed"} onPress={() => openBranch(sessionId, line.id)}>
                     <span className="rw-session-copy">{name}</span>
                     <span className={running ? "rw-live rw-branch-breathing" : "rw-live invisible"} aria-hidden="true" />
-                  </button>
+                  </Button>
                   {!isRoot && <Dropdown>
                     <Dropdown.Trigger className="rw-sidebar-icon rw-row-menu" aria-label={translate("sidebar.sessionActions", { name })}>
                       <Ellipsis size={15} aria-hidden="true" />
@@ -273,17 +290,16 @@ function SessionGroup({ workspace, rows, active, filtered, phase, activeSurface,
                 </li>
               })}
               {discoveryError && <li className="rw-branch-discovery">
-                <small role="alert">{discoveryError}</small><button type="button" disabled={phase !== "connected"} onClick={() => loadBranches(sessionId)}>Retry</button>
+                <small role="alert">{discoveryError}</small><Button variant="ghost" size="sm" isDisabled={phase !== "connected"} onPress={() => loadBranches(sessionId)}>Retry</Button>
               </li>}
             </ul>}
           </li>
         })}
         {!filtered && rows.length > initialRows && <li>
-          <button type="button" className="rw-sidebar-action rw-directory-more"
-            onClick={() => setLimit(hasMore ? limit + additionalRows : initialRows)}>{translate(hasMore ? "sidebar.showMore" : "sidebar.showLess")}</button>
+          <Button variant="ghost" size="sm" className="rw-sidebar-action rw-directory-more"
+            onPress={() => setLimit(hasMore ? limit + additionalRows : initialRows)}>{translate(hasMore ? "sidebar.showMore" : "sidebar.showLess")}</Button>
         </li>}
-        </ul>
-      </div>
-    </div>
-  </section>
+      </ul>
+    </Disclosure.Content>
+  </Disclosure>
 }

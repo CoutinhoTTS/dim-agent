@@ -1,4 +1,4 @@
-import { Button, Popover } from "@heroui/react"
+import { Button, Modal, Popover } from "@heroui/react"
 import { ChevronRight, Puzzle, X } from "lucide-react"
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from "react"
 import { watch } from "@vue/reactivity"
@@ -91,14 +91,8 @@ export function ExtensionMenu({ sessionId, directory, directoryError, connected,
 
 function PanelSurface({ title, children, close }: { title: string; children: ReactNode; close: () => void }) {
   const compact = useMediaQuery(compactQuery)
-  const dialog = useRef<HTMLDialogElement>(null)
   const section = useRef<HTMLElement>(null)
   useLayoutEffect(() => {
-    const element = dialog.current
-    if (element) {
-      if (!element.open) element.showModal()
-      return () => { element.close() }
-    }
     section.current?.focus()
   }, [compact])
   useEffect(() => {
@@ -119,7 +113,12 @@ function PanelSurface({ title, children, close }: { title: string; children: Rea
     close()
   }
   return compact
-    ? <dialog ref={dialog} className="rw-extension-panel" aria-label={title} onKeyDown={stop} onCancel={(event) => { event.preventDefault(); close() }}>{children}</dialog>
+    ? <Modal.Backdrop isOpen isDismissable={false} onOpenChange={open => { if (!open) close() }}>
+        <Modal.Container size="full">
+          <Modal.Dialog className="rw-extension-panel p-0" aria-label={title}
+            render={props => <section {...props} onKeyDown={stop} />}>{children}</Modal.Dialog>
+        </Modal.Container>
+      </Modal.Backdrop>
     : <section ref={section} className="rw-extension-panel" aria-label={title} tabIndex={-1} onKeyDown={stop}>{children}</section>
 }
 

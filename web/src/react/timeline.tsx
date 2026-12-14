@@ -1,4 +1,4 @@
-import { Button, Popover } from "@heroui/react"
+import { Button, Disclosure, Popover, SearchField } from "@heroui/react"
 import { useVirtualizer } from "@tanstack/react-virtual"
 import { ArrowDown, Bot, Brain, Check, ChevronDown, ChevronRight, ChevronUp, Copy, Eye, GitBranch, GitFork, Globe, Hammer, List, Quote, RefreshCw, Search, SquarePen, Terminal, Wrench, X } from "lucide-react"
 import { lazy, Suspense, type ReactNode, type Ref, useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react"
@@ -443,14 +443,19 @@ export function Timeline({ ref, sessionId, lines, rows, queued, active, working,
 
   return (
     <>
-      {findOpen && <div className="rw-find" role="search" aria-label={translate("chat.findMessages")} onKeyDown={(event) => {
+      {findOpen && <div className="rw-find" role="search" aria-label={translate("chat.findMessages")} onKeyDownCapture={(event) => {
         if (event.key === "Escape" && !event.nativeEvent.isComposing) { event.preventDefault(); event.stopPropagation(); closeFind() }
+        if (event.target === findInput.current && event.key === "Enter" && !event.nativeEvent.isComposing) {
+          event.preventDefault(); stepMatch(event.shiftKey ? -1 : 1)
+        }
       }}>
-        <input ref={findInput} type="search" value={query} aria-label={translate("chat.findMessages")} placeholder={translate("chat.findMessages")}
-          maxLength={200} autoComplete="off" onChange={(event) => { setQuery(event.target.value); setSelectedMatch(undefined) }}
-          onKeyDown={(event) => {
-            if (event.key === "Enter" && !event.nativeEvent.isComposing) { event.preventDefault(); stepMatch(event.shiftKey ? -1 : 1) }
-          }} />
+        <SearchField className="min-w-0 flex-1" value={query} aria-label={translate("chat.findMessages")} maxLength={200}
+          autoComplete="off" onChange={(value) => { setQuery(value); setSelectedMatch(undefined) }}>
+          <SearchField.Group>
+            <SearchField.Input ref={findInput} placeholder={translate("chat.findMessages")} />
+            <SearchField.ClearButton />
+          </SearchField.Group>
+        </SearchField>
         <span role="status">{query.trim() ? matches.length ? `${matchIndex + 1} / ${matches.length}` : translate("chat.noMatches") : ""}</span>
         <Button size="sm" variant="ghost" isIconOnly isDisabled={!matches.length} aria-label={translate("chat.previousMatch")} onPress={() => stepMatch(-1)}><ChevronUp size={15} /></Button>
         <Button size="sm" variant="ghost" isIconOnly isDisabled={!matches.length} aria-label={translate("chat.nextMatch")} onPress={() => stepMatch(1)}><ChevronDown size={15} /></Button>
@@ -522,7 +527,7 @@ export function Timeline({ ref, sessionId, lines, rows, queued, active, working,
               <Popover.Dialog aria-label="Conversation outline">
                 <ol>
                   {markers.map(({ row, index }) => <li key={row.key}>
-                    <button type="button" onClick={() => jumpToTurn(index)}>{row.text.trim() || "Attachment"}</button>
+                    <Button size="sm" variant="ghost" onPress={() => jumpToTurn(index)}>{row.text.trim() || "Attachment"}</Button>
                   </li>)}
                 </ol>
               </Popover.Dialog>
@@ -545,10 +550,10 @@ function WorkedDisclosure({ item, open, toggle }: { item: Worked; open: boolean;
   const minutes = Math.floor(seconds / 60) % 60
   const duration = [hours ? `${hours}h` : "", minutes ? `${minutes}m` : "", `${seconds % 60}s`].filter(Boolean).join(" ")
   return <div className="rw-worked">
-    <button type="button" aria-expanded={open} onClick={toggle}>
+    <Button variant="ghost" className="h-auto p-0 [font:inherit] text-inherit" aria-expanded={open} onPress={toggle}>
       {item.elapsed === undefined ? translate("chat.workContinued") : translate("chat.workedFor", { duration })}
       <ChevronRight className="rw-disclosure-chevron" size={13} aria-hidden="true" />
-    </button>
+    </Button>
     {item.at !== undefined && <MessageTime at={item.at} />}
   </div>
 }
@@ -590,9 +595,8 @@ function TurnMinimap({ markers, items, firstVisible, lastVisible, following, jum
   const label = target?.row.text.trim() || translate("chat.you")
   function select(index: number) { setPreviewKey(markers[index]?.row.key) }
   function jumpTo(index: number) { const marker = markers[index]; if (marker) jump(marker.index) }
-  function pointerTurn(rail: HTMLElement, y: number) {
-    const { top, height } = rail.getBoundingClientRect()
-    return Math.max(0, Math.min(markers.length - 1, Math.floor((y - top) / height * markers.length)))
+  function pointerTurn(rail: Element, offset: number) {
+    return Math.max(0, Math.min(markers.length - 1, Math.floor(offset / rail.getBoundingClientRect().height * markers.length)))
   }
 
   const nav = useRef<HTMLElement>(null)
@@ -609,14 +613,18 @@ function TurnMinimap({ markers, items, firstVisible, lastVisible, following, jum
     return () => node.removeEventListener("wheel", wheel)
   }, [viewport])
 
-  return <nav className="rw-minimap" aria-label={translate("chat.turnNavigation")} ref={nav}>
+  return <nav className="rw-minimap" aria-label={translate("chat.turnNavigation")} ref={nav}
+    onPointerMove={(event) => {
+      const rail = event.target
+      if (!event.buttons && rail instanceof Element && rail.matches(".rw-minimap-rail")) select(pointerTurn(rail, event.nativeEvent.offsetY))
+    }}>
     <Button size="sm" variant="ghost" isIconOnly aria-label={translate("chat.previousTurn")} isDisabled={currentTurn === 0}
       onPress={() => jumpTo(currentTurn - 1)}><ChevronUp size={15} /></Button>
-    <button type="button" className="rw-minimap-rail" aria-label={target ? label.slice(0, 160) : translate("chat.turnNavigation")}
+    <Button variant="ghost" className="rw-minimap-rail p-0 whitespace-normal" aria-label={target ? label.slice(0, 160) : translate("chat.turnNavigation")}
       style={{ blockSize: Math.min(markers.length * 9, 310) }} ref={observeRail}
-      onFocus={() => select(currentTurn)} onBlur={() => select(-1)} onPointerLeave={() => select(-1)}
-      onPointerMove={(event) => { if (!event.buttons) select(pointerTurn(event.currentTarget, event.clientY)) }}
-      onClick={(event) => jumpTo(event.detail ? pointerTurn(event.currentTarget, event.clientY) : preview < 0 ? currentTurn : preview)}
+      onFocus={() => select(currentTurn)} onBlur={() => select(-1)} onHoverEnd={() => select(-1)}
+      onPress={(event) => jumpTo(event.pointerType === "keyboard" || event.pointerType === "virtual"
+        ? preview < 0 ? currentTurn : preview : pointerTurn(event.target, event.y))}
       onKeyDown={(event) => {
         const index = preview < 0 ? currentTurn : preview
         if (event.key === "ArrowUp") select(Math.max(0, index - 1))
@@ -624,9 +632,8 @@ function TurnMinimap({ markers, items, firstVisible, lastVisible, following, jum
         else if (event.key === "Home") select(0)
         else if (event.key === "End") select(markers.length - 1)
         else if (event.key === "Escape" && target) select(-1)
-        else return
+        else return event.continuePropagation()
         event.preventDefault()
-        event.stopPropagation()
       }}>
       {marks.map(({ from, to }, index) => <span key={index} className="rw-minimap-tick" aria-hidden="true"
         data-current={from <= currentTurn && currentTurn < to || markers[from]!.index <= lastVisible && markers[to - 1]!.index >= firstVisible || undefined}
@@ -637,7 +644,7 @@ function TurnMinimap({ markers, items, firstVisible, lastVisible, following, jum
           {response && <span><MarkdownPreview text={response} /></span>}
         </Suspense>
       </span>}
-    </button>
+    </Button>
     <Button size="sm" variant="ghost" isIconOnly aria-label={translate("chat.nextTurn")} isDisabled={currentTurn >= markers.length - 1}
       onPress={() => jumpTo(currentTurn + 1)}><ChevronDown size={15} /></Button>
   </nav>
@@ -651,15 +658,15 @@ function Reasoning({ row, open, onToggle }: {
   const excerpt = row.text.trim().split(/\n/, 1)[0]?.replace(/^#+\s+|\*\*|__/g, "").trim()
   const seconds = row.elapsedMs === undefined ? undefined : Math.floor(row.elapsedMs / 1000)
   const time = seconds === undefined ? null : seconds === 0 ? "<1 second" : `${seconds} ${seconds === 1 ? "second" : "seconds"}`
-  return <details className="rw-reasoning" open={open} onToggle={(event) => onToggle(event.currentTarget.open)}>
-    <summary>
+  return <Disclosure className="rw-reasoning" isExpanded={open} onExpandedChange={onToggle}>
+    <Disclosure.Trigger>
       <Brain size={16} aria-hidden="true" />
       <span className="rw-activity-label" data-shimmer={row.streaming || undefined} title={excerpt}>{excerpt || "Reasoning"}</span>
       {(row.streaming || time) && <small>· {row.streaming ? "Thinking" : time}</small>}
       <ChevronRight className="rw-disclosure-chevron" size={14} aria-hidden="true" />
-    </summary>
-    {open && <div className="rw-reasoning-body"><Markdown text={row.text} streaming={row.streaming} /></div>}
-  </details>
+    </Disclosure.Trigger>
+    <Disclosure.Content>{open && <div className="rw-reasoning-body"><Markdown text={row.text} streaming={row.streaming} /></div>}</Disclosure.Content>
+  </Disclosure>
 }
 
 const activityCounts = {
@@ -750,10 +757,10 @@ function CommandDetails({ step, command }: { step: ToolRow; command: string }) {
         {translate(full ? "tool.collapseOutput" : "tool.expandOutput", { count: lines.length })}
       </Button>}
     </CommandText>}
-    <details className="rw-command-args">
-      <summary><ChevronRight size={13} aria-hidden="true" />{translate("tool.rawArguments")}</summary>
-      <pre tabIndex={0}>{JSON.stringify(step.input, null, 2)}</pre>
-    </details>
+    <Disclosure className="rw-command-args">
+      <Disclosure.Trigger><ChevronRight className="rw-disclosure-chevron" size={13} aria-hidden="true" />{translate("tool.rawArguments")}</Disclosure.Trigger>
+      <Disclosure.Content><pre tabIndex={0}>{JSON.stringify(step.input, null, 2)}</pre></Disclosure.Content>
+    </Disclosure>
   </div>
 }
 
@@ -778,22 +785,20 @@ function Execution({ item, sessionId, expanded, toggle }: {
   }
   const firstToolIcon = descriptions[0]?.icon
   const GroupIcon = !firstToolIcon ? Brain : thoughts === 0 && descriptions.every(({ icon }) => icon === firstToolIcon) ? firstToolIcon : Hammer
-  return <details className="rw-execution" open={open} onToggle={(event) => {
-    if (event.target === event.currentTarget) toggle(item.key, event.currentTarget.open)
-  }}>
-    <summary>
+  return <Disclosure className="rw-execution" isExpanded={open} onExpandedChange={(value) => toggle(item.key, value)}>
+    <Disclosure.Trigger>
       <GroupIcon size={16} aria-hidden="true" />
       <span className="rw-activity-label" data-shimmer={running && !open || undefined}>{[thoughts > 0 && "Reasoning", summary].filter(Boolean).join(" · ")}</span>
       <ChevronRight className="rw-disclosure-chevron" size={15} aria-hidden="true" />
       {running ? <small>Running</small> : failed && <small className="rw-error">Failed</small>}
-    </summary>
-    {open && <ol className="rw-execution-body">
+    </Disclosure.Trigger>
+    <Disclosure.Content>{open && <ol className="rw-execution-body">
       {item.steps.map((step) => {
         if (step.kind === "thinking") return <li key={step.key}><Reasoning row={step} open={expanded.has(step.key)} onToggle={(open) => toggle(step.key, open)} /></li>
         const { icon: ToolIcon, verb, target, range, command, title, delegation } = describeTool(step)
         return <li key={step.key}>
-        <details className="rw-tool" open={expanded.has(step.key)} onToggle={(event) => toggle(step.key, event.currentTarget.open)}>
-          <summary>
+        <Disclosure className="rw-tool" isExpanded={expanded.has(step.key)} onExpandedChange={(value) => toggle(step.key, value)}>
+          <Disclosure.Trigger>
             <ToolIcon size={16} aria-hidden="true" />
             {(delegation || !title || step.input.runInBackground === true) && <span data-shimmer={step.pending && !target || undefined}>{verb}</span>}
             {target && (command && !title
@@ -802,19 +807,19 @@ function Execution({ item, sessionId, expanded, toggle }: {
             {range && <small>{range}</small>}
             {step.pending ? <small>Running</small> : step.result?.isError && <small className="rw-error">Failed</small>}
             <ChevronRight className="rw-disclosure-chevron" size={13} aria-hidden="true" />
-          </summary>
-          {expanded.has(step.key) && <div className="rw-tool-output">
+          </Disclosure.Trigger>
+          <Disclosure.Content>{expanded.has(step.key) && <div className="rw-tool-output">
             {command ? <CommandDetails step={step} command={command} /> : <>
               {Object.keys(step.input).length > 0 && <pre>{JSON.stringify(step.input, null, 2)}</pre>}
               {step.result?.text && <pre>{step.result.text}</pre>}
             </>}
             {step.result?.diff && <Suspense fallback={<pre>{step.result.diff}</pre>}><ToolDiff patch={step.result.diff} /></Suspense>}
             {step.result?.images?.length ? <Attachments images={step.result.images} sessionId={sessionId} /> : null}
-          </div>}
-        </details>
+          </div>}</Disclosure.Content>
+        </Disclosure>
       </li>})}
-    </ol>}
-  </details>
+    </ol>}</Disclosure.Content>
+  </Disclosure>
 }
 
 function sessionImages(sessionId: string, images: readonly ImageBlock[]) {
@@ -865,8 +870,8 @@ function UserMessageBody({ row, sessionId, expanded, toggle }: {
       onFocusCapture={() => { if (foldable && !expanded) toggle(true) }}>
       <div ref={content}><Markdown text={text} sessionId={sessionId} user /></div>
     </div>
-    {foldable && <button className="rw-user-fold" type="button" aria-controls={id} aria-expanded={expanded}
-      onClick={() => toggle(!expanded)}>{translate(expanded ? "chat.showLess" : "chat.showFullMessage")}</button>}
+    {foldable && <Button className="rw-user-fold h-auto" variant="ghost" aria-controls={id} aria-expanded={expanded}
+      onPress={() => toggle(!expanded)}>{translate(expanded ? "chat.showLess" : "chat.showFullMessage")}</Button>}
   </div>
 }
 
@@ -956,10 +961,10 @@ function TranscriptRow({ row, sessionId, linesById, actions, expanded, toggle, p
     </article>
     case "error": return <>{row.presentation ? <PlanFailure row={row} presentation={row.presentation} usage={planUsage} readOnly={readOnly} /> : <div className="rw-error" role="alert">
       <p>{row.text}</p>
-      {row.details && <details className="rw-failure-details">
-        <summary>{translate("failure.seeDetails")}</summary>
-        <ul>{failureDetails(row.details).map((line, index) => <li key={index}>{line}</li>)}</ul>
-      </details>}
+      {row.details && <Disclosure className="rw-failure-details">
+        <Disclosure.Trigger className="flex items-center gap-1"><Disclosure.Indicator />{translate("failure.seeDetails")}</Disclosure.Trigger>
+        <Disclosure.Content><ul>{failureDetails(row.details).map((line, index) => <li key={index}>{line}</li>)}</ul></Disclosure.Content>
+      </Disclosure>}
     </div>}
       {row.failure && actions?.report && <Button size="sm" variant="tertiary" onPress={() => {
         if (row.failure) actions.report?.({ failure: row.failure, description: row.text })
@@ -971,7 +976,7 @@ function TranscriptRow({ row, sessionId, linesById, actions, expanded, toggle, p
       const name = title || lineDisplayName(row) || translate("lines.untitledBranch")
       const openLine = row.failed ? undefined : actions?.openLine
       return <><p className="rw-notice">{row.failed ? "Line failed" : "Line opened"} · {openLine
-        ? <button className="rw-line-link" type="button" onClick={() => openLine(row.branchId)}>{name}</button>
+        ? <Button className="rw-line-link inline-block h-auto max-w-full p-0 whitespace-normal [font:inherit]" variant="ghost" onPress={() => openLine(row.branchId)}>{name}</Button>
         : name}</p>
         {row.failure && actions?.report && <Button size="sm" variant="tertiary" onPress={() => {
           if (row.failure) actions.report?.({ failure: row.failure, description: row.failure.message })

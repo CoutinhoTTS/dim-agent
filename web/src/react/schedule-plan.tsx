@@ -1,3 +1,4 @@
+import { Checkbox, Input, Label } from "@heroui/react"
 import { useState } from "react"
 import type { Schedule } from "../rpc/scheduler"
 import { FieldSelect } from "./field-select"
@@ -107,7 +108,7 @@ export function SchedulePlan({ initial, text, disabled = false, onChange }: {
   }
 
   const advanced = plan.kind === "interval" || plan.kind === "cron"
-  return <section className="rw-settings-card rw-settings-fields rw-schedule-fields">
+  return <section className="rw-settings-card rw-schedule-fields">
     <h2>{text("When to run", "运行计划")}</h2>
     <ScheduleSelect<Plan["kind"]> label={text("Schedule type", "计划类型")} value={plan.kind} disabled={disabled}
       options={[
@@ -118,36 +119,38 @@ export function SchedulePlan({ initial, text, disabled = false, onChange }: {
         { id: "cron", label: text("Advanced · Custom Cron", "高级 · 自定义 Cron") },
       ]} onChange={(kind) => change({ kind, instant: "" })} />
     {plan.kind === "once" && <>
-      <label>{text("Date and time", "运行日期和时间")}
-        <input type="datetime-local" value={plan.once} onChange={(event) => change({ once: event.target.value, instant: "" })} />
-      </label>
+      <Label className="grid w-full gap-1">{text("Date and time", "运行日期和时间")}
+        <Input fullWidth type="datetime-local" value={plan.once} onChange={(event) => change({ once: event.target.value, instant: "" })} />
+      </Label>
       <p>{text("Browser time zone", "浏览器时区")} · {browserTimeZone}</p>
-      {ambiguous && <label>{text("Exact instant with UTC offset", "带 UTC 偏移的明确时间")}
-        <input value={plan.instant} placeholder="2026-11-01T01:30:00-05:00" onChange={(event) => change({ instant: event.target.value })} />
-      </label>}
+      {ambiguous && <Label className="grid w-full gap-1">{text("Exact instant with UTC offset", "带 UTC 偏移的明确时间")}
+        <Input fullWidth value={plan.instant} placeholder="2026-11-01T01:30:00-05:00" onChange={(event) => change({ instant: event.target.value })} />
+      </Label>}
     </>}
-    {!advanced && plan.kind !== "once" && <label>{text("Run time", "运行时间")}
-      <input type="time" value={plan.time} onChange={(event) => change({ time: event.target.value })} />
-    </label>}
+    {!advanced && plan.kind !== "once" && <Label className="grid w-full gap-1">{text("Run time", "运行时间")}
+      <Input fullWidth type="time" value={plan.time} onChange={(event) => change({ time: event.target.value })} />
+    </Label>}
     {plan.kind === "weekly" && <div className="rw-setting-options">
       {[text("Sun", "周日"), text("Mon", "周一"), text("Tue", "周二"), text("Wed", "周三"), text("Thu", "周四"), text("Fri", "周五"), text("Sat", "周六")].map((label, day) =>
-        <label className="rw-recording-toggle" key={day}><input type="checkbox" checked={plan.days.includes(day)} onChange={(event) => {
-          change({ days: event.target.checked ? [...plan.days, day] : plan.days.filter((value) => value !== day) })
-        }} />{label}</label>)}
+        <Checkbox key={day} isDisabled={disabled} isSelected={plan.days.includes(day)} onChange={(selected) => {
+          change({ days: selected ? [...plan.days, day] : plan.days.filter((value) => value !== day) })
+        }}>
+          <Checkbox.Content><Checkbox.Control><Checkbox.Indicator /></Checkbox.Control><Label>{label}</Label></Checkbox.Content>
+        </Checkbox>)}
     </div>}
     {plan.kind === "interval" && <>
-      <label>{text("Interval in minutes", "间隔分钟数")}
-        <input type="number" min="1" max={maximum} value={plan.minutes} onChange={(event) => change({ minutes: event.target.value })} />
-      </label>
+      <Label className="grid w-full gap-1">{text("Interval in minutes", "间隔分钟数")}
+        <Input fullWidth type="number" min="1" max={maximum} value={plan.minutes} onChange={(event) => change({ minutes: event.target.value })} />
+      </Label>
       <p>{text("The interval starts when the host enables or resumes the task.", "间隔从主机启用或恢复任务时开始计算。")}</p>
     </>}
-    {plan.kind === "cron" && <label>{text("Cron · minute hour day month weekday", "Cron · 分 时 日 月 周")}
-      <input value={plan.cron} onChange={(event) => change({ cron: event.target.value })} />
-    </label>}
+    {plan.kind === "cron" && <Label className="grid w-full gap-1">{text("Cron · minute hour day month weekday", "Cron · 分 时 日 月 周")}
+      <Input fullWidth value={plan.cron} onChange={(event) => change({ cron: event.target.value })} />
+    </Label>}
     {(plan.kind === "cron" || plan.kind === "daily" || plan.kind === "weekly") && <>
-      <label>{text("Execution time zone", "执行时区")}
-        <input value={plan.timezone} placeholder={browserTimeZone} onChange={(event) => change({ timezone: event.target.value })} />
-      </label>
+      <Label className="grid w-full gap-1">{text("Execution time zone", "执行时区")}
+        <Input fullWidth value={plan.timezone} placeholder={browserTimeZone} onChange={(event) => change({ timezone: event.target.value })} />
+      </Label>
       <p>{text("Blank uses the CLI host’s time zone.", "留空使用 CLI 主机时区。")}</p>
     </>}
     {error && <p role="alert" className="rw-error">{error}</p>}

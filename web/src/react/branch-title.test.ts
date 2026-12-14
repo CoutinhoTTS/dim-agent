@@ -607,10 +607,13 @@ describe("branch title UI", () => {
     expect(sidebarAfterOpen).toEqual(["CI watch", rawExpected, "Untitled branch"])
     expect(branchGetCalls.sort()).toEqual(["b-legacy-fail", "b-legacy-ok"])
 
+    const directory = container.querySelector<HTMLElement>(".rw-workspaces")!
+    directory.scrollTop = 120
     const searchInput = container.querySelector<HTMLInputElement>('.rw-directory-search input[type="search"]')!
     await act(async () => {
       setInputValue(searchInput, "CI watch")
     })
+    expect(directory.scrollTop).toBe(0)
     const filteredButtons = [...container.querySelectorAll<HTMLButtonElement>(".rw-directory-member")]
     expect(filteredButtons.map((button) => button.textContent?.trim())).toEqual(["CI watch"])
   })
@@ -873,8 +876,8 @@ describe("branch title UI", () => {
 
     expect(container.querySelector(".rw-centered-line span")?.textContent).toBe("CI watch")
     expect(container.querySelector(".rw-centered-line")?.getAttribute("aria-label")).toContain("CI watch")
-    const shortcuts = [...container.querySelectorAll<HTMLButtonElement>(".rw-branch-shortcut")]
-    expect(shortcuts.map((button) => [button.title, button.querySelector("span")?.textContent])).toEqual([
+    const shortcuts = [...container.querySelectorAll<HTMLSpanElement>(".rw-branch-shortcut span")]
+    expect(shortcuts.map((label) => [label.title, label.textContent])).toEqual([
       ["Root branch", "Root branch"],
       ["CI watch", "CI watch"],
       ["Known purpose line", "Known purpose line"],

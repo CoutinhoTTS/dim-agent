@@ -1,9 +1,11 @@
+import { ListBox } from "@heroui/react"
 import { File, Folder } from "lucide-react"
 import { useEffect, useId, useState } from "react"
 import { mentionTrigger, type FileMention, type MentionTrigger } from "../mentions"
 import { RpcError } from "../rpc/client"
 import type { FileCandidate } from "../rpc/protocol"
 import { readFileCandidates } from "../rpc/read"
+import { candidateListProps, renderCandidate } from "./composer-controls"
 import { translate } from "./i18n"
 import type { PromptEditorHandle, PromptSelection } from "./prompt-editor"
 import { chat, connection } from "./stores"
@@ -110,12 +112,12 @@ export function FileMentions({ state }: { state: ReturnType<typeof useFileMentio
   return <>
     {state.error && <p className="rw-error" role="status">{state.error}</p>}
     {state.searching && <p className="rw-muted" role="status">{translate("composer.searchingFiles")}</p>}
-    {!state.searching && state.options.length > 0 && <ul className="rw-file-mentions" id={state.listId} role="listbox" aria-label="Workspace files">
-      {state.options.map((candidate, index) => <li key={candidate.absolutePath} id={`${state.listId}-${index}`}
-        role="option" aria-selected={state.active === index} onMouseDown={(event) => event.preventDefault()}
-        onClick={() => state.choose(candidate)}>
+    {!state.searching && state.options.length > 0 && <ListBox className="rw-file-mentions" id={state.listId} aria-label="Workspace files"
+      {...candidateListProps} selectedKeys={[state.active]}>
+      {state.options.map((candidate, index) => <ListBox.Item key={index} id={index} textValue={candidate.relativePath}
+        render={renderCandidate(`${state.listId}-${index}`)} onPress={() => state.choose(candidate)}>
         {candidate.dir ? <Folder size={15} /> : <File size={15} />}<span>{candidate.relativePath}{candidate.dir ? "/" : ""}</span>
-      </li>)}
-    </ul>}
+      </ListBox.Item>)}
+    </ListBox>}
   </>
 }

@@ -1,5 +1,6 @@
 import { FieldSelect } from "./field-select"
-import { Button } from "@heroui/react"
+import { useConfirmation } from "./confirmation"
+import { Button, Input, Label, Link, SearchField } from "@heroui/react"
 import { useEffect, useRef, useState, type FormEvent } from "react"
 import { blankMcpDraft, configuration, draftFromEntry, patch, type Draft } from "../features/settings/mcp-form"
 import { RpcError } from "../rpc/client"
@@ -56,6 +57,7 @@ export function McpSettings({ text, detail, onDirty }: {
   const target = ({ id, source }: Entry) => ({ ...scope, id, source })
 
   useDirtyGuard(dirty || authDirty || importDirty, onDirty)
+  const [confirm, dialog] = useConfirmation(loaded)
 
   useEffect(() => {
     mounted.current = true
@@ -102,7 +104,7 @@ export function McpSettings({ text, detail, onDirty }: {
 
   async function load(path = cwd) {
     const discardsImport = path !== cwd && importDirty
-    if ((dirty || authDirty || discardsImport) && !window.confirm(discardsImport
+    if ((dirty || authDirty || discardsImport) && !await confirm(discardsImport
       ? text("Discard the MCP import preview and any unsaved MCP changes?", "放弃 MCP 导入预览及所有未保存的 MCP 更改？")
       : text("Discard unsaved MCP configuration and authentication?", "放弃未保存的 MCP 配置和认证？"))) return
     await operate(async () => {
@@ -161,7 +163,7 @@ export function McpSettings({ text, detail, onDirty }: {
   }
 
   const editorForm = useRef<HTMLDivElement>(null)
-  function save(event: FormEvent<HTMLFormElement>) {
+  async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     if (!editor || !dirty || conflict || !validDraft(event.currentTarget, editor.draft)) return
     const { draft, revision: expectedVersion } = editor
@@ -170,7 +172,7 @@ export function McpSettings({ text, detail, onDirty }: {
       setError(text("A server already uses this ID.", "已有服务器使用此 ID。"))
       return
     }
-    if (!editing && draft.source === "user" && draft.enabled && !window.confirm(text(
+    if (!editing && draft.source === "user" && draft.enabled && !await confirm(text(
       "Enable this server after saving? Its configured command or network connection can run.",
       "保存后启用此服务器？这会允许运行其配置的命令或网络连接。",
     ))) return
@@ -187,7 +189,7 @@ export function McpSettings({ text, detail, onDirty }: {
     })
   }
 
-  function test(server?: McpEntry) {
+  async function test(server?: McpEntry) {
     let params
     if (server) params = target(server)
     else {
@@ -196,7 +198,7 @@ export function McpSettings({ text, detail, onDirty }: {
       params = { ...target(editor.draft), id: editor.draft.id.trim(),
         ...(editing ? { patch: patch(editor.draft) } : { configuration: configuration(editor.draft) }) }
     }
-    if (!window.confirm(text(
+    if (!await confirm(text(
       "Open a temporary connection to list tools? This executes the configured command or contacts its endpoint.",
       "打开临时连接以列出工具？这会执行配置的命令或连接端点。",
     ))) return
@@ -207,16 +209,16 @@ export function McpSettings({ text, detail, onDirty }: {
     })
   }
 
-  function inspect(server: McpEntry) {
-    if (clientSecret && !window.confirm(text("Discard the entered OAuth secret?", "放弃输入的 OAuth 密钥？"))) return
+  async function inspect(server: McpEntry) {
+    if (clientSecret && !await confirm(text("Discard the entered OAuth secret?", "放弃输入的 OAuth 密钥？"))) return
     void operate(async () => {
       setInspection({ server, result: await connection.client.call("mcp.inspect", target(server), readMcpInspection) })
       setClientSecret("")
     })
   }
 
-  function toggle(server: McpEntry & Editable) {
-    if (!server.enabled && !window.confirm(text("Enable this server to run its configured command or network connection?", "启用此服务器运行其配置的命令或网络连接？"))) return
+  async function toggle(server: McpEntry & Editable) {
+    if (!server.enabled && !await confirm(text("Enable this server to run its configured command or network connection?", "启用此服务器运行其配置的命令或网络连接？"))) return
     void operate(async () => {
       await connection.client.call("mcp.set_enabled", { ...target(server), expectedVersion: revision(server.source), enabled: !server.enabled }, readAck)
       await loadCatalog()
@@ -224,8 +226,8 @@ export function McpSettings({ text, detail, onDirty }: {
     })
   }
 
-  function remove(server: Editable) {
-    if (!window.confirm(text("Remove this server configuration?", "移除此服务器配置？"))) return
+  async function remove(server: Editable) {
+    if (!await confirm(text("Remove this server configuration?", "移除此服务器配置？"))) return
     void operate(async () => {
       await connection.client.call("mcp.remove", { ...target(server), expectedVersion: revision(server.source) }, readAck)
       await loadCatalog()
@@ -233,11 +235,11 @@ export function McpSettings({ text, detail, onDirty }: {
     })
   }
 
-  function move(server: Editable, editDestination = false) {
+  async function move(server: Editable, editDestination = false) {
     const from = server.source
     const to = from === "user" ? "project" : "user"
-    if (!cwd || (dirty && !window.confirm(text("Discard unsaved MCP configuration?", "放弃未保存的 MCP 配置？")))) return
-    if (!window.confirm(to === "project"
+    if (!cwd || (dirty && !await confirm(text("Discard unsaved MCP configuration?", "放弃未保存的 MCP 配置？")))) return
+    if (!await confirm(to === "project"
       ? text(`Move “${server.id}” to ${cwd}? The workspace receives public configuration. Withheld values stay in your user configuration and the moved server starts disabled.`,
         `将「${server.id}」移至 ${cwd}？工作区只接收公开配置。隐藏值留在用户配置中，迁移后服务器默认禁用。`)
       : text(`Move “${server.id}” from ${cwd} to user configuration? The server keeps its enablement.`,
@@ -293,6 +295,7 @@ export function McpSettings({ text, detail, onDirty }: {
   }
 
   return <article className="rw-settings">
+    {dialog}
     <h1>MCP</h1>
     <section className="rw-settings-card">
       <div className="rw-select-field">
@@ -309,9 +312,10 @@ export function McpSettings({ text, detail, onDirty }: {
         <Button size="sm" isDisabled={!catalog || !!editor || !permitted("mcp.save")} onPress={create}>{text("Add server", "添加服务器")}</Button>
       </div>
     </section>
-    <label className="rw-setting-language">{text("Search servers", "搜索服务器")}
-      <input type="search" value={query} onChange={(event) => setQuery(event.target.value)} />
-    </label>
+    <SearchField value={query} onChange={setQuery}>
+      <Label>{text("Search servers", "搜索服务器")}</Label>
+      <SearchField.Group><SearchField.SearchIcon /><SearchField.Input /><SearchField.ClearButton /></SearchField.Group>
+    </SearchField>
     {error && <p className="rw-error" role="alert">{error}</p>}
     {conflict && <p>{text("The source changed. Refresh before saving again. Your draft is still here.", "来源已更改，请刷新后再保存。当前草稿已保留。")}</p>}
     {status && <p role="status">{status}</p>}
@@ -321,8 +325,8 @@ export function McpSettings({ text, detail, onDirty }: {
     {editor && <div ref={editorForm}><McpEditor draft={editor.draft} dirty={dirty} editing={editing} workspace={cwd}
       enabled={online && !busy} canTest={permitted("mcp.test")} canSave={!conflict && permitted(editing ? "mcp.update" : "mcp.save")} text={text}
       update={(fields) => { setEditor({ ...editor, draft: { ...editor.draft, ...fields } }); setProbe(undefined) }}
-      save={save} test={() => test()} cancel={() => {
-        if (!dirty || window.confirm(text("Discard unsaved MCP configuration?", "放弃未保存的 MCP 配置？"))) {
+      save={save} test={() => test()} cancel={async () => {
+        if (!dirty || await confirm(text("Discard unsaved MCP configuration?", "放弃未保存的 MCP 配置？"))) {
           setEditor(undefined)
           setConflict(false)
           setWithheld(false)
@@ -331,7 +335,7 @@ export function McpSettings({ text, detail, onDirty }: {
       {withheld && !editor.draft.secretsInUserScope && <Button size="sm" variant="secondary" isDisabled={!permitted("mcp.move")}
         onPress={() => move(editor.draft, true)}>{text("Move to user to edit", "移到用户范围编辑")}</Button>}
     </div>}
-    {inspection && <section className="rw-settings-card rw-settings-fields">
+    {inspection && <section className="rw-settings-card">
       <h2>{inspection.server.id} · {text("Details", "详情")}</h2>
       <p>{inspection.server.source} · {inspection.result.configuration.type}</p>
       {inspection.result.configuration.type === "stdio" ? <>
@@ -356,12 +360,12 @@ export function McpSettings({ text, detail, onDirty }: {
         <p>{state}</p>
         {tools?.map(({ name, description }) => <p key={name}><strong>{name}</strong>{description && <> · {description}</>}</p>)}
       </div>)}
-      {inspection.result.configuration.type !== "stdio" && permitted("mcp.auth.start") && <label>
+      {inspection.result.configuration.type !== "stdio" && permitted("mcp.auth.start") && <Label className="grid w-full gap-1">
         {text("OAuth client secret (optional, write-only)", "OAuth 客户端密钥（可选，只写）")}
-        <input type="password" autoComplete="new-password" value={clientSecret} onChange={(event) => setClientSecret(event.target.value)} />
-      </label>}
-      <Button size="sm" variant="secondary" isDisabled={busy} onPress={() => {
-        if (clientSecret && !window.confirm(text("Discard the entered OAuth secret?", "放弃输入的 OAuth 密钥？"))) return
+        <Input fullWidth type="password" autoComplete="new-password" value={clientSecret} onChange={(event) => setClientSecret(event.target.value)} />
+      </Label>}
+      <Button size="sm" variant="secondary" isDisabled={busy} onPress={async () => {
+        if (clientSecret && !await confirm(text("Discard the entered OAuth secret?", "放弃输入的 OAuth 密钥？"))) return
         setInspection(undefined)
         setClientSecret("")
       }}>{text("Close details", "关闭详情")}</Button>
@@ -374,14 +378,14 @@ export function McpSettings({ text, detail, onDirty }: {
       {probe.result.missingScopes?.length ? <p>{text("Additional scopes", "额外权限范围")} · {probe.result.missingScopes.join(", ")}</p> : null}
       {probe.result.tools?.map(({ name, description }) => <p key={name}><strong>{name}</strong>{description && <> · {description}</>}</p>)}
     </section>}
-    {authorization && <form className="rw-settings-card rw-settings-fields" autoComplete="off" onSubmit={(event) => { event.preventDefault(); finishAuth(false) }}>
+    {authorization && <form className="rw-settings-card" autoComplete="off" onSubmit={(event) => { event.preventDefault(); finishAuth(false) }}>
       <h2>{text("Authorize MCP", "授权 MCP")} · {authorization.server}</h2>
       <p>{text("Callback", "回调")} · <code>{authorization.redirectUri}</code></p>
       <p>{text("Expires", "过期时间")} · {new Date(authorization.expiresAt).toLocaleString(locale)}</p>
-      <a className="rw-settings-link" href={authorization.authorizationUrl} target="_blank" rel="noopener noreferrer">{text("Open authorization page", "打开授权页面")}</a>
-      <label>{text("Full callback URL", "完整回调 URL")}
-        <input type="password" autoComplete="new-password" required value={callback} disabled={busy} onChange={(event) => setCallback(event.target.value)} />
-      </label>
+      <Link href={authorization.authorizationUrl} target="_blank" rel="noopener noreferrer">{text("Open authorization page", "打开授权页面")}</Link>
+      <Label className="grid w-full gap-1">{text("Full callback URL", "完整回调 URL")}
+        <Input fullWidth type="password" autoComplete="new-password" required value={callback} disabled={busy} onChange={(event) => setCallback(event.target.value)} />
+      </Label>
       <div className="rw-setting-options">
         <Button size="sm" type="submit" isDisabled={!callback.trim() || !permitted("mcp.auth.complete")}>{text("Complete sign-in", "完成登录")}</Button>
         <Button size="sm" type="button" variant="secondary" isDisabled={!permitted("mcp.auth.cancel")} onPress={() => finishAuth(true)}>{text("Cancel sign-in", "取消登录")}</Button>

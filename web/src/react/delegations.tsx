@@ -230,10 +230,10 @@ export function useDelegations({ sessionId, session, active, connected, openMemb
       const Icon = "prompt" in task ? Bot : Terminal
       const line = taskLine(task)
       return <li key={`${"prompt" in task}:${task.branchId}:${task.id}`}>
-        <button className="rw-delegation-row" type="button" onClick={() => setPanel({ area, task, overview })}>
+        <Button className="rw-delegation-row h-auto whitespace-normal" variant="ghost" onPress={() => setPanel({ area, task, overview })}>
           <Icon size={15} aria-hidden="true" /><span>{task.title || text.task}{line && <small>{line}</small>}</span>
           <small data-live={isLive(task) || undefined}>{text[task.state]}</small><ChevronRight size={14} aria-hidden="true" />
-        </button>
+        </Button>
       </li>
     })}</ul>
   }
@@ -280,11 +280,11 @@ export function useDelegations({ sessionId, session, active, connected, openMemb
   const dialogTitle = dialogTask ? dialogTask.title || text.task : overview && text[overview.area]
   return {
     overview: active && overviewGroups.length > 0 ? overviewGroups.map(({ area, tasks }) =>
-      <button key={area} type="button" className="rw-overview-task" aria-haspopup="dialog"
-        onClick={() => setPanel({ area, overview: true })}>
+      <Button key={area} variant="ghost" className="rw-overview-task h-auto justify-start rounded-none whitespace-normal" aria-haspopup="dialog"
+        onPress={() => setPanel({ area, overview: true })}>
         {text[area]} {tasks && <span className="rw-queue-count">{tasks.length}</span>}
         <ChevronRight size={14} aria-hidden="true" />
-      </button>) : undefined,
+      </Button>) : undefined,
     dialog: active && dialogTitle && <Modal isOpen onOpenChange={(open) => { if (!open) setPanel(undefined) }}>
       <Modal.Backdrop>
         <Modal.Container placement="center" scroll="inside" size="lg">
@@ -309,13 +309,13 @@ export function useDelegations({ sessionId, session, active, connected, openMemb
         const branchId = job.target.kind === "session" ? job.target.branch_id : undefined
         const targetLine = branchId && branchId !== ROOT_BRANCH_ID ? session?.lines.find(({ id }) => id === branchId) : undefined
         const line = branchId && branchId !== ROOT_BRANCH_ID ? (targetLine && lineDisplayName(targetLine)) || branchId : undefined
-        return <li key={job.id}><button className="rw-delegation-row" type="button" onClick={() => {
+        return <li key={job.id}><Button className="rw-delegation-row h-auto whitespace-normal" variant="ghost" onPress={() => {
           setPanel(undefined); openSettings(`/settings/scheduled/${encodeURIComponent(job.id)}`)
         }}>
           <CalendarClock size={15} aria-hidden="true" /><span>{job.name}{line && <small>{line}</small>}
             {job.next_window && <small><time dateTime={job.next_window}>{new Date(job.next_window).toLocaleString(locale)}</time></small>}</span>
           <small>{job.schedule_error ? text.invalid : text.enabled}</small><ChevronRight size={14} aria-hidden="true" />
-        </button></li>
+        </Button></li>
       })}</ul>, jobs.length)}
     </> : undefined,
     reference: active && (references.size > 0 || members.size > 0) ? reference : undefined,

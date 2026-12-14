@@ -1,6 +1,7 @@
-import { Button } from "@heroui/react"
+import { Button, Checkbox, Label, SearchField } from "@heroui/react"
 import { RefreshCw } from "lucide-react"
 import { useEffect, useState, type FormEvent } from "react"
+import { useConfirmation } from "./confirmation"
 import { readModelRecording, readPing, type ModelRecording } from "../rpc/general-settings"
 import { connection, errorMessage, readPhase, useDirtyGuard, useStoreValue } from "./stores"
 
@@ -25,10 +26,11 @@ export function DiagnosticsSettings({ text, onDirty }: {
   const features = hello?.features.filter((method) => method.toLowerCase().includes(search.trim().toLowerCase())).sort() ?? []
 
   useDirtyGuard(dirty, onDirty)
+  const [confirm, dialog] = useConfirmation()
 
   async function refresh() {
     if (busy || phase !== "connected") return
-    if (dirty && !window.confirm(text("Discard unsaved recording settings?", "放弃未保存的录制设置？"))) return
+    if (dirty && !await confirm(text("Discard unsaved recording settings?", "放弃未保存的录制设置？"))) return
     setBusy(true)
     setError("")
     setSaved(false)
@@ -57,7 +59,7 @@ export function DiagnosticsSettings({ text, onDirty }: {
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     if (!recording || !dirty || busy || !canSave) return
-    if (enabled && !window.confirm(text(
+    if (enabled && !await confirm(text(
       "Record model requests and responses? Recordings include prompts, source code and tool output. Custom headers may contain secrets. The file has no automatic rotation.",
       "录制模型请求和响应？录制包含提示词、源代码和工具输出。自定义请求头可能包含机密。文件不会自动轮换。",
     ))) return
@@ -82,6 +84,7 @@ export function DiagnosticsSettings({ text, onDirty }: {
   }
 
   return <article className="rw-settings">
+    {dialog}
     <h1>{text("Diagnostics", "诊断")}</h1>
     {error && <p className="rw-error" role="alert">{error}</p>}
     {saved && !dirty && <p role="status">{text("Recording settings saved.", "录制设置已保存。")}</p>}
@@ -107,10 +110,9 @@ export function DiagnosticsSettings({ text, onDirty }: {
         "Changes apply to new requests. The daemon writes prompts, source code and tool output to its private model-log/recordings.jsonl file. Custom headers may contain secrets. The file has no automatic size limit or rotation.",
         "更改适用于新请求。守护进程将提示词、源代码和工具输出写入私有的 model-log/recordings.jsonl 文件。自定义请求头可能包含机密。该文件没有自动大小限制或轮换。",
       )}</p>
-      <label className="rw-recording-toggle">
-        <input type="checkbox" checked={enabled} disabled={busy || !canSave} onChange={(event) => setEnabled(event.target.checked)} />
-        {text("Record model requests and responses", "录制模型请求和响应")}
-      </label>
+      <Checkbox isSelected={enabled} isDisabled={busy || !canSave} onChange={setEnabled}>
+        <Checkbox.Content><Checkbox.Control><Checkbox.Indicator /></Checkbox.Control><Label>{text("Record model requests and responses", "录制模型请求和响应")}</Label></Checkbox.Content>
+      </Checkbox>
       <Button type="submit" variant="primary" isDisabled={busy || !dirty || !canSave}>{text("Save recording settings", "保存录制设置")}</Button>
     </form>}
     <section className="rw-settings-card">
@@ -123,10 +125,10 @@ export function DiagnosticsSettings({ text, onDirty }: {
     </section>
     <section className="rw-settings-card">
       <h2>{text("Advertised methods", "已声明的方法")} ({hello?.features.length ?? 0})</h2>
-      <label className="rw-setting-language">
-        {text("Filter methods", "筛选方法")}
-        <input type="search" value={search} onChange={(event) => setSearch(event.target.value)} />
-      </label>
+      <SearchField value={search} onChange={setSearch}>
+        <Label>{text("Filter methods", "筛选方法")}</Label>
+        <SearchField.Group><SearchField.SearchIcon /><SearchField.Input /><SearchField.ClearButton /></SearchField.Group>
+      </SearchField>
       {features.length > 0
         ? <ul className="rw-diagnostics-methods">{features.map((method) => <li key={method}><code>{method}</code></li>)}</ul>
         : <p>{text("No matching methods.", "没有匹配的方法。")}</p>}

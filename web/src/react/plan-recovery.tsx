@@ -1,4 +1,4 @@
-import { buttonVariants } from "@heroui/react"
+import { Disclosure, Link, ProgressBar, buttonVariants } from "@heroui/react"
 import { useEffect, useState } from "react"
 import { failureDetails } from "../failures"
 import type { TimelineRow } from "../projection"
@@ -75,11 +75,16 @@ export function PlanFailure({ row, presentation, usage, readOnly }: {
   ]
   return <div className="rw-plan-failure">
     <div className="rw-plan-terminal" role="status">
-      <details><summary>{text("Run failed", "运行失败")}{summary && ` · ${summary}`}</summary>
-        <ul aria-label={translate("failure.seeDetails")}>{details.map((line, index) => <li key={index}>{line}</li>)}</ul>
-      </details>
-      {actionable && !card && pricingUrl && <a className={buttonVariants({ size: "sm", variant: "secondary" })} href={pricingUrl}
-        target="_blank" rel="noopener noreferrer">{text("Renew or upgrade", "续订 / 升级")}</a>}
+      <Disclosure className="min-w-0">
+        <Disclosure.Heading><Disclosure.Trigger>
+          <Disclosure.Indicator />{text("Run failed", "运行失败")}{summary && ` · ${summary}`}
+        </Disclosure.Trigger></Disclosure.Heading>
+        <Disclosure.Content><Disclosure.Body>
+          <ul aria-label={translate("failure.seeDetails")}>{details.map((line, index) => <li key={index}>{line}</li>)}</ul>
+        </Disclosure.Body></Disclosure.Content>
+      </Disclosure>
+      {actionable && !card && pricingUrl && <Link className={buttonVariants({ size: "sm", variant: "secondary" })} href={pricingUrl}
+        target="_blank" rel="noopener noreferrer">{text("Renew or upgrade", "续订 / 升级")}</Link>}
     </div>
     {card && <section className="rw-plan-recovery" aria-label={summary}>
       <div className="rw-plan-recovery-head">
@@ -88,13 +93,15 @@ export function PlanFailure({ row, presentation, usage, readOnly }: {
           <span>{plan?.name}</span>
           {meter && <span>{meter.amount}</span>}
         </div>}
-        {meter && <progress max={100} value={meter.percent} aria-label={summary} />}
+        {meter && <ProgressBar size="sm" color="danger" value={meter.percent} aria-label={summary}>
+          <ProgressBar.Track><ProgressBar.Fill /></ProgressBar.Track>
+        </ProgressBar>}
         {exhausted && reset && Number.isFinite(reset.getTime()) && <small>{text("Resets", "重置于")} · {reset.toLocaleString(locale, { dateStyle: "medium", timeStyle: "short" })}</small>}
       </div>
       {entries.map(({ label, action, href }, index) => <div className="rw-plan-recovery-entry" key={label}>
         <span>{label}</span>
-        {href ? <a className={buttonVariants({ size: "sm", variant: index === 0 ? "primary" : "secondary" })} href={href} target="_blank" rel="noopener noreferrer">{action}</a>
-          : <span className={buttonVariants({ size: "sm", variant: index === 0 ? "primary" : "secondary" })} aria-disabled="true">{action}</span>}
+        <Link className={buttonVariants({ size: "sm", variant: index === 0 ? "primary" : "secondary" })} href={href} isDisabled={!href}
+          target="_blank" rel="noopener noreferrer">{action}</Link>
       </div>)}
     </section>}
   </div>

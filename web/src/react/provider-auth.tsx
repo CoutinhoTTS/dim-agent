@@ -1,5 +1,5 @@
 import { FieldSelect } from "./field-select"
-import { Button } from "@heroui/react"
+import { Button, Input, Label, Link } from "@heroui/react"
 import { useEffect, useRef, useState, type FormEvent } from "react"
 import { copyText } from "../clipboard"
 import { readAccountDescriptors, readLoginAttempt, readLoginStatus, type LoginAttempt, type ManagementInfo } from "../rpc/management"
@@ -166,7 +166,7 @@ export function ProviderAuth({ provider, text, onFinished, onDirty }: {
     }
   }
 
-  return <form className="rw-settings-fields rw-auth-form" autoComplete="off" onSubmit={submit}>
+  return <form className="rw-auth-form" autoComplete="off" onSubmit={submit}>
     {!attempt ? <>
       {managed && <div className="rw-select-field">{text("Region", "地区")}
         <FieldSelect label={text("Region", "地区")} value={directory} disabled={busy} required
@@ -184,9 +184,9 @@ export function ProviderAuth({ provider, text, onFinished, onDirty }: {
             { value: "device", label: text("Device code", "设备验证码") },
           ]} />
       </div>}
-      {enterprise && <label>{text("Enterprise email", "企业邮箱")}
-        <input type="email" autoComplete="email" required disabled={busy} value={email} onChange={(event) => setEmail(event.target.value)} />
-      </label>}
+      {enterprise && <Label className="grid w-full gap-1">{text("Enterprise email", "企业邮箱")}
+        <Input fullWidth type="email" autoComplete="email" required disabled={busy} value={email} onChange={(event) => setEmail(event.target.value)} />
+      </Label>}
       <div className="rw-setting-options">
         <Button size="sm" type="submit" isPending={busy} isDisabled={!online || !loginMethods.includes(mode) || !connection.supports(beginMethod)
           || (managed && !directory)}>{text("Sign in", "登录")}</Button>
@@ -198,16 +198,16 @@ export function ProviderAuth({ provider, text, onFinished, onDirty }: {
       {attempt.userCode && <code>{attempt.userCode}</code>}
       <p>{text("Expires", "过期时间")} · {new Date(attempt.expiresAt).toLocaleTimeString(locale)}</p>
       {url && <div className="rw-setting-options">
-        <a className="rw-settings-link" href={url} target="_blank" rel="noopener noreferrer">{text("Open authorization page", "打开授权页面")}</a>
+        <Link href={url} target="_blank" rel="noopener noreferrer">{text("Open authorization page", "打开授权页面")}</Link>
         <Button size="sm" type="button" variant="secondary" onPress={async () => {
           try { await copyText(url); setCopyStatus(text("Copied link.", "已复制链接。")) }
           catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)) }
         }}>{text("Copy link", "复制链接")}</Button>
       </div>}
       {copyStatus && <p role="status">{copyStatus}</p>}
-      {attempt.mode === "browser" && <label>{text("Full callback URL", "完整回调 URL")}
-        <input type="password" autoComplete="new-password" spellCheck={false} value={callback} disabled={busy} onChange={(event) => setCallback(event.target.value)} />
-      </label>}
+      {attempt.mode === "browser" && <Label className="grid w-full gap-1">{text("Full callback URL", "完整回调 URL")}
+        <Input fullWidth type="password" autoComplete="new-password" spellCheck={false} value={callback} disabled={busy} onChange={(event) => setCallback(event.target.value)} />
+      </Label>}
       <div className="rw-setting-options">
         {attempt.mode === "browser" && <Button size="sm" type="submit" isDisabled={!online || busy || !callback.trim() || !connection.supports(completeMethod)}>
           {text("Complete sign-in", "完成登录")}

@@ -1,3 +1,4 @@
+import { Button, Tooltip } from "@heroui/react"
 import { Code, Workflow } from "lucide-react"
 import { renderAsync } from "pele/lazy"
 import { type ReactNode, useEffect, useState } from "react"
@@ -37,16 +38,19 @@ export default function MermaidDiagram({ code, source, title, wrap, copy }: {
   return <div className="rw-code-fence rw-mermaid" data-citation-ignore>
     <div className="rw-code-header">
       <span>{title ?? "mermaid"}</span>
-      {diagram?.src && <button type="button" aria-label={label} title={label} aria-pressed={showCode} onClick={() => setShowCode(!showCode)}>
-        {showCode ? <Workflow size={16} /> : <Code size={16} />}
-      </button>}
+      {diagram?.src && <Tooltip>
+        <Button size="sm" variant="ghost" isIconOnly aria-label={label} aria-pressed={showCode} onPress={() => setShowCode(!showCode)}>
+          {showCode ? <Workflow size={16} /> : <Code size={16} />}
+        </Button>
+        <Tooltip.Content>{label}</Tooltip.Content>
+      </Tooltip>}
       {(showCode || !diagram?.src) && wrap}{copy}
     </div>
     {!showCode && diagram?.src
       ? <ImagePreview src={diagram.src} label={translate("chat.mermaidDiagram")} openLabel={translate("chat.mermaidOpen")} />
       : <>{diagram?.src === null && <div className="rw-mermaid-error" role="status">
         {translate("chat.mermaidFallback")}
-        <button type="button" onClick={() => { setResult(undefined); setAttempt(attempt + 1) }}>{translate("chat.mermaidRetry")}</button>
+        <Button size="sm" variant="ghost" onPress={() => { setResult(undefined); setAttempt(attempt + 1) }}>{translate("chat.mermaidRetry")}</Button>
       </div>}{source}</>}
   </div>
 }

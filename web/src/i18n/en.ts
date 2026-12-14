@@ -85,6 +85,8 @@ const en = {
   "report.expired": "The report draft has expired. Refresh the preview for this error.",
   "common.dismiss": "Dismiss",
   "common.cancel": "Cancel",
+  "common.confirmAction": "Confirm action",
+  "common.confirm": "Confirm",
   "common.close": "Close",
   "common.loading": "Loading…",
   "common.search": "Search",
