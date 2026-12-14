@@ -5,7 +5,7 @@ import { mentionTrigger, type FileMention, type MentionTrigger } from "../mentio
 import { RpcError } from "../rpc/client"
 import type { FileCandidate } from "../rpc/protocol"
 import { readFileCandidates } from "../rpc/read"
-import { candidateListProps } from "./composer-controls"
+import { candidateListProps, renderCandidate } from "./composer-controls"
 import { translate } from "./i18n"
 import type { PromptEditorHandle, PromptSelection } from "./prompt-editor"
 import { chat, connection } from "./stores"
@@ -115,7 +115,7 @@ export function FileMentions({ state }: { state: ReturnType<typeof useFileMentio
     {!state.searching && state.options.length > 0 && <ListBox className="rw-file-mentions" id={state.listId} aria-label="Workspace files"
       {...candidateListProps} selectedKeys={[state.active]}>
       {state.options.map((candidate, index) => <ListBox.Item key={index} id={index} textValue={candidate.relativePath}
-        render={(props) => <span {...props} id={`${state.listId}-${index}`} />} onPress={() => state.choose(candidate)}>
+        render={renderCandidate(`${state.listId}-${index}`)} onPress={() => state.choose(candidate)}>
         {candidate.dir ? <Folder size={15} /> : <File size={15} />}<span>{candidate.relativePath}{candidate.dir ? "/" : ""}</span>
       </ListBox.Item>)}
     </ListBox>}

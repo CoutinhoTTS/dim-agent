@@ -1,18 +1,20 @@
 import { AlertDialog, Button } from "@heroui/react"
+import { watch } from "@vue/reactivity"
 import { useCallback, useId, useLayoutEffect, useRef, useState } from "react"
 import { translate } from "./i18n"
+import { readOnline } from "./stores"
 
-type Request = { message: string; resolve: (accepted: boolean) => void }
+type Request = { message: string; snapshot: object | undefined; resolve: (accepted: boolean) => void }
 
-export function useConfirmation() {
+export function useConfirmation(snapshot?: object) {
   const description = useId()
   const pending = useRef<Request | null>(null)
   const [request, setRequest] = useState<Request | null>(null)
   const confirm = useCallback((message: string) => new Promise<boolean>((resolve) => {
     if (pending.current) return resolve(false)
-    pending.current = { message, resolve }
+    pending.current = { message, snapshot, resolve }
     setRequest(pending.current)
-  }), [])
+  }), [snapshot])
 
   const finish = useCallback((accepted: boolean) => {
     if (!request || pending.current !== request) return
@@ -24,9 +26,14 @@ export function useConfirmation() {
   useLayoutEffect(() => {
     if (!request) return
     const cancel = () => finish(false)
+    if (request.snapshot !== snapshot) return cancel()
+    const stop = watch(readOnline, cancel)
     window.addEventListener("popstate", cancel, true)
-    return () => window.removeEventListener("popstate", cancel, true)
-  }, [request, finish])
+    return () => {
+      stop()
+      window.removeEventListener("popstate", cancel, true)
+    }
+  }, [request, finish, snapshot])
   useLayoutEffect(() => () => pending.current?.resolve(false), [])
 
   const dialog = request && <AlertDialog.Backdrop isOpen isKeyboardDismissDisabled={false} onOpenChange={open => { if (!open) finish(false) }}>

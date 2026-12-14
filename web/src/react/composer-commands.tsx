@@ -4,7 +4,7 @@ import { goalCall, goalObjective, parseGoalRequest } from "../goal"
 import { translate } from "./i18n"
 import { intervalSeconds, loopReport, parseLoopRequest } from "../loop"
 import { namesSkillToken, SKILL_TOKEN_PREFIX, skillCommandQuery } from "../skill-token"
-import { candidateListProps } from "./composer-controls"
+import { candidateListProps, renderCandidate } from "./composer-controls"
 import type { PromptSelection } from "./prompt-editor"
 import { chat } from "./stores"
 
@@ -99,7 +99,7 @@ export function CommandPalette({ id, choices, selected, skillsOnly, choose }: {
         const name = skillsOnly ? choice.name : `${choice.skill ? SKILL_TOKEN_PREFIX : "/"}${choice.name}`
         const description = choice.skill ? choice.description : translate(`composer.command.${choice.name}`)
         return <ListBox.Item key={index} id={index} textValue={name} ref={selected === index ? active : undefined}
-          render={(props) => <span {...props} id={`${id}-${index}`} />} onPress={() => choose(index)}>
+          render={renderCandidate(`${id}-${index}`)} onPress={() => choose(index)}>
           <code title={name}>{name}</code>
           <span title={description}>{description}</span>
         </ListBox.Item>

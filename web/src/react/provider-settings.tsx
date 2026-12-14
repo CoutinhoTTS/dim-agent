@@ -44,7 +44,7 @@ export function ProviderSettings({ detail, onDirty, open, text }: {
   const supported = online && connection.supports("provider.management.list")
 
   useDirtyGuard(dirty, onDirty)
-  const [confirm, dialog] = useConfirmation()
+  const [confirm, dialog] = useConfirmation(provider)
 
   async function load(more = false) {
     if (!supported) return

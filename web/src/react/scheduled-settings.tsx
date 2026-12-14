@@ -40,7 +40,6 @@ export function ScheduledSettings({ page, text, open, openSession, onDirty }: {
   onDirty: (dirty: boolean) => void
 }) {
   const online = useStoreValue(readOnline)
-  const [confirm, dialog] = useConfirmation()
   const knownWorkspaces = useStoreValue(readWorkspaces)
   const lastCwd = useStoreValue(readLastCwd)
   const [filters, setFilters] = useState(() => {
@@ -48,6 +47,7 @@ export function ScheduledSettings({ page, text, open, openSession, onDirty }: {
     return { q: params.get("q") ?? "", state: params.get("state") ?? "all", workspace: params.get("workspace") ?? "" }
   })
   const [jobs, setJobs] = useState<ScheduledJob[]>()
+  const [confirm, dialog] = useConfirmation(jobs)
   const [runs, setRuns] = useState<ScheduledRun[]>()
   const [loading, setLoading] = useState(false)
   const [busy, setBusy] = useState(false)

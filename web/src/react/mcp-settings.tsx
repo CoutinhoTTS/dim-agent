@@ -57,7 +57,7 @@ export function McpSettings({ text, detail, onDirty }: {
   const target = ({ id, source }: Entry) => ({ ...scope, id, source })
 
   useDirtyGuard(dirty || authDirty || importDirty, onDirty)
-  const [confirm, dialog] = useConfirmation()
+  const [confirm, dialog] = useConfirmation(loaded)
 
   useEffect(() => {
     mounted.current = true

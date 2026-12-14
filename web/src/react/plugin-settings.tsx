@@ -37,7 +37,7 @@ export function PluginSettings({ text, detail, onDirty }: {
   const permitted = (method: string) => online && !busy && connection.supports(method)
 
   useDirtyGuard(dirty, onDirty)
-  const [confirm, dialog] = useConfirmation()
+  const [confirm, dialog] = useConfirmation(plugins)
 
   useEffect(() => setQuery(detail ?? ""), [detail])
 

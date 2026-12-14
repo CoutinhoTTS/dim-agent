@@ -290,7 +290,7 @@ export function AccountSettings({ text, onDirty }: { text: Text; onDirty: (dirty
         <div className="rw-setting-options rw-account-actions">
           {subscriptionUrl && <Link className={buttonVariants({ size: "sm", variant: "secondary" })} href={subscriptionUrl} target="_blank" rel="noopener noreferrer">
             <ExternalLink size={14} />{text("View plan", "查看套餐")}</Link>}
-          <Modal key={identity?.subject ?? provider.providerId}>
+          <Modal key={online ? identity?.subject ?? provider.providerId : null}>
             <Button size="sm" variant="ghost" isDisabled={!permitted("account.logout")}>{text("Sign out", "退出登录")}</Button>
             <Modal.Backdrop><Modal.Container size="sm"><Modal.Dialog>
               <Modal.Header><Modal.Heading>{text("Sign out of this account?", "退出此账户？")}</Modal.Heading></Modal.Header>

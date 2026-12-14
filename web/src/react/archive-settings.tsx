@@ -19,7 +19,7 @@ export function ArchiveSettings({ openSession }: { openSession: (id: string) => 
   const hiddenBranches = useStoreValue(readHiddenBranches)
   const connected = useStoreValue(readOnline)
   const locale = useStoreValue(readLocale)
-  const [confirm, dialog] = useConfirmation()
+  const [confirm, dialog] = useConfirmation(hidden)
   const text = (en: string, zh: string) => locale === "zh-CN" ? zh : en
   const storageError = text("This browser cannot store the archive list.", "此浏览器无法保存归档列表。")
   const [rows, setRows] = useState<SessionSummary[]>([])

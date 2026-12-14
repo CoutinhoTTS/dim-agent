@@ -88,7 +88,7 @@ export function ProviderModels({ providerId, online, refreshCount, text, onDirty
   const can = (method: string) => !unavailable && connection.supports(method)
 
   useDirtyGuard(dirty, onDirty)
-  const [confirm, dialog] = useConfirmation()
+  const [confirm, dialog] = useConfirmation(catalog)
 
   async function load(more = false) {
     if (!online || !connection.supports("provider.management")) return false

@@ -1,12 +1,16 @@
-import { Button, Popover, SearchField } from "@heroui/react"
+import { Button, type ListBox, Popover, SearchField } from "@heroui/react"
 import { Boxes, Check, ChevronsUpDown, Shield } from "lucide-react"
-import { useCallback, useEffect, useImperativeHandle, useRef, useState, type Ref } from "react"
+import { useCallback, useEffect, useImperativeHandle, useRef, useState, type ComponentProps, type Ref } from "react"
 import { translate } from "./i18n"
 import type { ModelId, PermissionPolicy, PermissionPreset } from "../rpc/protocol"
 import { useModels } from "../stores/models"
 import { useStoreValue } from "./stores"
 
 export const candidateListProps = { shouldUseVirtualFocus: true, selectionMode: "single" } as const
+
+export function renderCandidate(id: string): ComponentProps<typeof ListBox.Item>["render"] {
+  return props => "href" in props ? <a {...props} id={id} /> : <div {...props} id={id} />
+}
 
 const presets: PermissionPreset[] = ["read-only", "workspace-write", "full-access"]
 

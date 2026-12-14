@@ -101,7 +101,7 @@ export function ProviderConnection({ provider, drivers, online, text, onDirty, o
     && (provider ? provider.actions.includes("update") && dirty : !!draft.auth && !!draft.driver)
   const usesStoredKeyAtNewUrl = provider?.connection?.credentialConfigured && draft.baseUrl !== initial.baseUrl && !credential(draft)
   useDirtyGuard(dirty, onDirty)
-  const [confirm, dialog] = useConfirmation()
+  const [confirm, dialog] = useConfirmation(provider)
 
   function edit(changes: Partial<Draft>) {
     setDraft((current) => ({ ...current, ...changes }))
