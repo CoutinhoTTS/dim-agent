@@ -52,6 +52,17 @@ async fn offline_import_is_idempotent_and_restorable() {
         assert!(!database.exists());
     }
     fs::create_dir(&workspace).unwrap();
+    let mut chats: Vec<Value> = serde_json::from_str(EXPORT).unwrap();
+    let mut unsupported = chats[0].clone();
+    unsupported["id"] = json!("chat-with-file");
+    unsupported["chat"]["history"]["messages"]["m1"]["files"] = json!([{"name": "photo.png"}]);
+    chats.push(unsupported);
+    fs::write(&export, serde_json::to_vec(&chats).unwrap()).unwrap();
+    let rejected = import(&workspace);
+    assert!(!rejected.status.success(), "{rejected:?}");
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("chat-with-file"));
+    assert!(!database.exists(), "parse the whole export before writing");
+    fs::write(&export, EXPORT).unwrap();
     let alias = root.join("alias");
     std::os::unix::fs::symlink(&workspace, &alias).unwrap();
     for outcome in ["Imported", "AlreadyImported", "Conflict"] {

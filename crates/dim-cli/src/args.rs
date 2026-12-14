@@ -216,7 +216,11 @@ Commands:
                                   with backup; --database defaults to the
                                   home's rust/dimcode.sqlite
   import openwebui EXPORT WORKSPACE
-    Import chats offline into an existing absolute workspace. Stop the daemon first.
+                                  Stop the daemon first. Use an absolute
+                                  path to an existing workspace directory.
+                                  A parse error skips the entire export.
+                                  Each chat commits separately, so a later
+                                  write failure leaves earlier chats intact.
   migration [run|inspect] [--source OLD_HOME]
                                   Import or inspect Global and CN separately;
                                   Global stays in ~/.dim, CN in ~/.dimcode;
