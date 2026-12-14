@@ -21,6 +21,35 @@ pub struct VersionReply {
     pub version: u32,
 }
 
+fn validate_effort_options(
+    edit: Option<&ModelEdit>,
+    chatgpt: Option<&ModelEntry>,
+) -> Result<(), ProviderError> {
+    let Some(options) = edit
+        .and_then(|edit| edit.reasoning.as_ref())
+        .and_then(|reasoning| reasoning.effort_options.as_ref())
+    else {
+        return Ok(());
+    };
+    for option in options {
+        let valid = match option.as_str() {
+            "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" => true,
+            "ultra" | "persistent" => chatgpt
+                .and_then(|model| model.metadata.as_ref())
+                .and_then(|metadata| metadata.reasoning.as_ref())
+                .and_then(|reasoning| reasoning.effort_options.as_ref())
+                .is_some_and(|offered| offered.contains(option)),
+            _ => false,
+        };
+        if !valid {
+            return Err(ProviderError::InvalidConfig(
+                "Invalid reasoning effort option".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn validate_context_window(
     requested: u64,
     maximum: Option<u64>,
@@ -735,23 +764,6 @@ impl ProviderService {
                 "Model limits must be positive safe JSON integers".into(),
             ));
         }
-        if edit
-            .as_ref()
-            .and_then(|edit| edit.reasoning.as_ref())
-            .and_then(|reasoning| reasoning.effort_options.as_ref())
-            .is_some_and(|options| {
-                options.iter().any(|option| {
-                    !matches!(
-                        option.as_str(),
-                        "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
-                    )
-                })
-            })
-        {
-            return Err(ProviderError::InvalidConfig(
-                "Invalid reasoning effort option".into(),
-            ));
-        }
         let endpoint = edit.as_mut().and_then(|edit| edit.endpoint.take());
         let alias = edit.as_mut().and_then(|edit| edit.alias.take());
         let named = edit.as_ref().is_some_and(|edit| {
@@ -766,6 +778,7 @@ impl ProviderService {
         });
         let descriptor = edit.is_some() && (named || (endpoint.is_none() && alias.is_none()));
         if !self.oauth.contains(&provider_id, cancel).await? {
+            validate_effort_options(edit.as_ref(), None)?;
             let available = self.account_available(&provider_id, cancel).await?;
             let bundled = self.bundled.clone();
             let id = provider_id.clone();
@@ -947,6 +960,11 @@ impl ProviderService {
                                     .iter()
                                     .find(|entry| entry.entry.model_id == model_id)
                                     .ok_or(ProviderError::NotFound)?;
+                                validate_effort_options(
+                                    edit.as_ref(),
+                                    (provider_id == crate::managed_provider::chatgpt::ID)
+                                        .then_some(&default.entry),
+                                )?;
                                 if let Some(alias) = alias {
                                     match alias {
                                         FieldUpdate::Set { value } => {

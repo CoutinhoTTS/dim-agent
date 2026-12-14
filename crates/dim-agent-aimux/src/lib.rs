@@ -1,3 +1,4 @@
+mod chatgpt;
 pub mod config;
 mod driver;
 mod face;
@@ -16,6 +17,8 @@ pub use identity::{ModelIdentity, environment_user_agent};
 pub use identity::ENVIRONMENT_VARIABLE;
 
 pub use driver::MediaTransport;
+
+pub const MULTI_AGENT_EFFORT: &str = "multiAgentReasoningEffort";
 
 use aimux_provider::AiMuxError;
 use dim_agent_capabilities::host::HostError;

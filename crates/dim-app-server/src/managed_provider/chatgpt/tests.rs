@@ -36,6 +36,23 @@ fn chatgpt_reasoning_levels_are_filtered_and_defaulted() {
     assert!(reasoning.supported);
     assert_eq!(reasoning.effort_options.unwrap(), ["low", "high", "max"]);
     assert_eq!(reasoning.effort.as_deref(), Some("high"));
+
+    for (hint, fixed, expected) in [(json!(null), "max", "max"), (json!("ultra"), "low", "high")] {
+        let model = remote_model(json!({
+            "slug":"gpt-6.3-astra","visibility":"list",
+            "multi_agent_reasoning_effort":hint,
+            "supported_reasoning_levels":[{"effort":fixed},{"effort":"high"},{"effort":"ultra"}],
+            "default_reasoning_level":"ultra"
+        }));
+        let (capabilities, metadata) = project_remote_model(&model);
+        assert_eq!(
+            capabilities.provider_state.unwrap()["multiAgentReasoningEffort"],
+            expected
+        );
+        let reasoning = metadata.unwrap().reasoning.unwrap();
+        assert_eq!(reasoning.effort.as_deref(), Some("ultra"));
+        assert_eq!(reasoning.effort_options.unwrap(), [fixed, "high", "ultra"]);
+    }
 }
 
 #[test]
@@ -561,6 +578,7 @@ async fn chatgpt_catalog_projects_declared_capabilities() {
                 },
                 {
                     "slug":"gpt-6.3-astra","display_name":"GPT-6.3-Astra","visibility":"list",
+                    "multi_agent_reasoning_effort":"xhigh",
                     "context_window":272000,"max_context_window":872000,
                     "supported_reasoning_levels":[
                         {"effort":"low"},{"effort":"medium"},{"effort":"high"},
@@ -643,8 +661,12 @@ async fn chatgpt_catalog_projects_declared_capabilities() {
     let capabilities = astra.capabilities.declared().expect("Astra is selectable");
     assert_eq!(capabilities.context_window, 272_000);
     assert_eq!(capabilities.max_output_tokens, 128_000);
-    assert!(capabilities.reasoning && capabilities.vision && capabilities.audio);
-    assert_eq!(capabilities.modalities, ["text", "image", "audio"]);
+    assert!(capabilities.reasoning && capabilities.vision && !capabilities.audio);
+    assert_eq!(capabilities.modalities, ["text", "image"]);
+    assert_eq!(
+        capabilities.provider_state.as_ref().unwrap()["multiAgentReasoningEffort"],
+        "xhigh"
+    );
     let metadata = astra.metadata.unwrap();
     let filled = metadata.identification.unwrap().filled;
     assert_eq!(filled.len(), 1);
@@ -653,7 +675,15 @@ async fn chatgpt_catalog_projects_declared_capabilities() {
     assert_eq!(reasoning.effort.as_deref(), Some("medium"));
     assert_eq!(
         reasoning.effort_options.unwrap(),
-        ["low", "medium", "high", "xhigh", "max"]
+        [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max",
+            "ultra",
+            "persistent"
+        ]
     );
     owner.close().await;
     root.shutdown().await.unwrap();
