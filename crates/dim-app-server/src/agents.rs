@@ -262,6 +262,7 @@ pub enum AgentOpError {
 #[derive(Default)]
 struct SessionSlot {
     gate: Arc<tokio::sync::Mutex<()>>,
+    model_updates: Arc<tokio::sync::Mutex<()>>,
     uses: AtomicUsize,
     acquired: AtomicU64,
     closing: AtomicBool,
@@ -1274,6 +1275,10 @@ impl AgentIndex {
             None => Ok(None),
         }
     }
+    pub(crate) async fn model_update(&self, id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        self.slot(id).model_updates.clone().lock_owned().await
+    }
+
     fn slot(&self, id: &str) -> Arc<SessionSlot> {
         self.directory
             .inner
@@ -2615,6 +2620,30 @@ impl AgentIndex {
             }
         }
     }
+    pub(crate) async fn resolve_fork_point(
+        &self,
+        source: &str,
+        anchor: Option<&crate::protocol::ForkAnchor>,
+    ) -> Result<u64, RpcError> {
+        let usage = self.acquire(source).await?;
+        if usage.session.config().collaboration_role == CollaborationRole::Member {
+            return Err(
+                AgentError::InvalidInput("a member conversation cannot be forked".into()).into(),
+            );
+        }
+        let root = self.line(source, ROOT_BRANCH_ID)?;
+        let through = root.sequence();
+        let at = match anchor {
+            Some(anchor) => fork::message_cut(&root, through, anchor).await?,
+            None => through,
+        };
+        fork::validate_cut(&root, at).await?;
+        if usage.session.is_closing() {
+            return Err(AgentError::Closed(source.into()).into());
+        }
+        Ok(at)
+    }
+
     pub(crate) async fn fork(
         &self,
         source: &str,
@@ -2640,16 +2669,8 @@ impl AgentIndex {
                 AgentError::InvalidInput("a member conversation cannot be forked".into()).into(),
             );
         }
-        let checked = async {
-            dim_agent_capabilities::history::validate_context_boundary_at(
-                self.line(source, ROOT_BRANCH_ID)?.timeline(),
-                at,
-            )
-            .await?
-            .map_err(AgentError::InvalidInput)?;
-            fork::validate_rest_point(&self.line(source, ROOT_BRANCH_ID)?, at).await
-        }
-        .await;
+        let checked =
+            async { fork::validate_cut(&self.line(source, ROOT_BRANCH_ID)?, at).await }.await;
         if session.is_closing() {
             return Err(AgentError::Closed(source.into()).into());
         }

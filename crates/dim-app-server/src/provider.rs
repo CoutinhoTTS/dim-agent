@@ -3227,6 +3227,7 @@ impl ProviderService {
 }
 #[derive(Clone, Copy)]
 enum ConnectionUse<'a> {
+    Store(&'a crate::managed_provider::StoreExecutionIdentity),
     Chat(&'a ModelRequest),
     Modality { operation: &'a str },
 }
@@ -3238,7 +3239,7 @@ impl ConnectionUse<'_> {
         model_id: &str,
     ) -> Result<&'a ProviderModel, HostError> {
         match self {
-            Self::Chat(_) => catalog.selectable(model_id).ok_or_else(|| {
+            Self::Chat(_) | Self::Store(_) => catalog.selectable(model_id).ok_or_else(|| {
                 let message = catalog
                     .models
                     .iter()
@@ -3338,6 +3339,30 @@ impl ProviderService {
         .flatten()
     }
 
+    pub(crate) async fn prepare_store(
+        self: &Arc<Self>,
+        target: &dim_agent_types::ModelId,
+        identity: &crate::managed_provider::StoreExecutionIdentity,
+        cancel: &CancellationToken,
+    ) -> Result<ResolvedModelConnection, HostError> {
+        if target.provider_id != "dimcode-api-oauth" {
+            return Err(HostError::classified(
+                HostErrorKind::InvalidRequest,
+                "Store input requires the official managed provider",
+            ));
+        }
+        self.check(cancel)?;
+        let resolved = self
+            .resolve_connection(
+                &target.provider_id,
+                &target.model_id,
+                ConnectionUse::Store(identity),
+                cancel,
+            )
+            .await?;
+        Ok(resolved.connection)
+    }
+
     async fn resolve_connection(
         self: &Arc<Self>,
         provider_id: &str,
@@ -3351,6 +3376,9 @@ impl ProviderService {
             .await
             .map_err(failure)?
         {
+            if matches!(use_, ConnectionUse::Store(_)) {
+                return Err(failure("Managed provider unavailable"));
+            }
             let lookup = provider_id.to_owned();
             let target = model_id.to_owned();
             let db = self.db.clone();
@@ -3571,13 +3599,31 @@ impl ProviderService {
         {
             return Err(failure("Managed account or model route changed"));
         }
+        let store = if let ConnectionUse::Store(identity) = use_ {
+            let target = dim_agent_types::ModelId {
+                provider_id: provider_id.into(),
+                model_id: model_id.into(),
+            };
+            self.oauth
+                .authorize_store_execution(&lease, &target, identity, cancel)
+                .await
+                .map_err(store_error)?;
+            self.check(cancel)?;
+            Some(Arc::new(StorePermit {
+                identity: identity.clone(),
+                first: true.into(),
+            }))
+        } else {
+            None
+        };
         let failure_policy = (provider_id == "dimcode-api-oauth"
-            && matches!(use_, ConnectionUse::Chat(_)))
+            && matches!(use_, ConnectionUse::Chat(_) | ConnectionUse::Store(_)))
         .then(|| Arc::new(DimRelayPlanRecovery) as Arc<dyn ModelFailurePolicy>);
         let protocol = lease.protocol;
         let recovered = plugin_connection(
             self.clone(),
             lease,
+            store,
             match provider_id {
                 crate::managed_provider::chatgpt::ID => Some(crate::managed_provider::chatgpt::ID),
                 crate::managed_oauth::google::ID => Some(crate::managed_oauth::google::ID),
@@ -3985,7 +4031,26 @@ impl RecoverModelConnection for ManagedRecovery {
     }
 }
 
+fn store_error(error: crate::managed_provider::ManagedProviderError) -> HostError {
+    match error.code {
+        "execution_authorization_denied"
+        | "account_changed"
+        | "account_required"
+        | "account_identity_rejected" => {
+            HostError::classified(HostErrorKind::InvalidRequest, error.message)
+        }
+        "account_cancelled" => HostError::Cancelled(error.message.into()),
+        _ => failure(error),
+    }
+}
+
+struct StorePermit {
+    identity: crate::managed_provider::StoreExecutionIdentity,
+    first: std::sync::atomic::AtomicBool,
+}
+
 struct PluginRecovery {
+    store: Option<Arc<StorePermit>>,
     owner: Arc<ProviderService>,
     lease: CredentialLease,
     preset: Option<&'static str>,
@@ -3993,6 +4058,7 @@ struct PluginRecovery {
 fn plugin_connection(
     owner: Arc<ProviderService>,
     lease: CredentialLease,
+    store: Option<Arc<StorePermit>>,
     preset: Option<&'static str>,
 ) -> RecoveredModelConnection {
     RecoveredModelConnection {
@@ -4006,6 +4072,7 @@ fn plugin_connection(
             preset: preset.map(str::to_owned),
         }),
         recovery: Arc::new(PluginRecovery {
+            store,
             owner,
             lease,
             preset,
@@ -4013,6 +4080,31 @@ fn plugin_connection(
     }
 }
 impl RecoverModelConnection for PluginRecovery {
+    fn authorize_attempt<'a>(
+        &'a self,
+        request: &'a ModelRequest,
+        cancel: CancellationToken,
+    ) -> Option<HostFuture<'a, ()>> {
+        let permit = self.store.as_ref()?;
+        if permit
+            .first
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            return None;
+        }
+        let identity = &permit.identity;
+        Some(Box::pin(async move {
+            let target = dim_agent_types::ModelId {
+                provider_id: request.provider_id.clone(),
+                model_id: request.model_id.clone(),
+            };
+            self.owner
+                .oauth
+                .authorize_store_execution(&self.lease, &target, identity, &cancel)
+                .await
+                .map_err(store_error)
+        }))
+    }
     fn rejection(&self, error: &HostError, phase: CredentialRecoveryPhase) -> CredentialRejection {
         if self.preset == Some(crate::managed_provider::chatgpt::ID)
             && matches!(phase, CredentialRecoveryPhase::Recovered)
@@ -4032,7 +4124,12 @@ impl RecoverModelConnection for PluginRecovery {
                 .await
                 .map_err(failure)?;
             self.owner.check(&cancel)?;
-            Ok(plugin_connection(self.owner.clone(), lease, self.preset))
+            Ok(plugin_connection(
+                self.owner.clone(),
+                lease,
+                self.store.clone(),
+                self.preset,
+            ))
         })
     }
     fn finish_rejected(&self, cancel: CancellationToken) -> HostFuture<'_, ()> {

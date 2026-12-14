@@ -869,6 +869,19 @@ impl Connection {
                                             if self.hub.config().product_home.is_some() {
                                                 features
                                                     .push("session.create.clearModelPreferences");
+                                                if self.entry == Entry::Local
+                                                    && params.protocol_version == 4
+                                                {
+                                                    use crate::protocol::{
+                                                        STORE_SUBMIT_ATTACHMENTS_FEATURE,
+                                                        STORE_SUBMIT_METHOD,
+                                                    };
+                                                    features.extend([
+                                                        "session.model.update.expectedModel",
+                                                        STORE_SUBMIT_METHOD,
+                                                        STORE_SUBMIT_ATTACHMENTS_FEATURE,
+                                                    ]);
+                                                }
                                             }
                                             if self.hub.config().database_path.is_some()
                                                 && self.hub.config().product_home.is_some()
@@ -908,6 +921,18 @@ impl Connection {
                                                         .push("session.history.display.transcript");
                                                     features
                                                         .push("session.history.display.entries");
+                                                    if local && params.protocol_version == 4 {
+                                                        features.push("session.history.mobile");
+                                                        features.push("session.fork.resolve");
+                                                        features
+                                                            .push("session.history.mobile.forward");
+                                                        features.push(
+                                                            "session.attach.mobile.approvals",
+                                                        );
+                                                        features.push(
+                                                            "session.attach.mobile.questions",
+                                                        );
+                                                    }
                                                 }
                                             }
                                         }
@@ -927,7 +952,8 @@ impl Connection {
                                         }
                                         if local {
                                             if params.protocol_version == PROTOCOL_VERSION
-                                                && self.hub.config().session_execution
+                                                && self.hub.config().local_execution()
+                                                && self.hub.config().database_path.is_some()
                                             {
                                                 features
                                                     .push(dim_agent_types::native_files::UPLOAD);
@@ -1412,7 +1438,7 @@ impl Connection {
                     | Call::Fork(_)
                     | Call::AgentCreate(_)
                     | Call::Attach(_)
-                    | Call::Submit(_)
+                    | Call::Submit(..)
                     | Call::BranchCreate(_)
                     | Call::WebOpen(_)
                     | Call::WebToggle(_)
@@ -1475,6 +1501,16 @@ impl Connection {
         {
             return Err(integration_pending());
         }
+        if matches!(
+            call,
+            Call::HistoryDisplay(_, crate::protocol::DisplayOptions { mobile: true, .. })
+                | Call::Attach(Attach { mobile: true, .. })
+        ) && (self.protocol_version() != 4 || self.entry != Entry::Local)
+        {
+            return Err(RpcError::invalid(
+                "Mobile projection requires a local v4 connection",
+            ));
+        }
         if self.protocol_version() < 3
             && matches!(
                 call,
@@ -1520,7 +1556,18 @@ impl Connection {
             ));
         }
         let (session_id, branch) = match call {
-            Call::Submit(p) => {
+            Call::Submit(p, identity) => {
+                if identity.is_some()
+                    && (self.entry != Entry::Local
+                        || self.protocol_version() != 4
+                        || rpc.config.product_home.is_none())
+                {
+                    return Err(RpcError::app(
+                        -32601,
+                        "unknown_method",
+                        "Store submission requires a local v4 product connection",
+                    ));
+                }
                 if p.submission_id.is_some() && self.protocol_version() < 3 {
                     return Err(RpcError::invalid("submissionId requires protocol v3"));
                 }
@@ -1630,6 +1677,24 @@ impl Connection {
                         -32601,
                         "unknown_method",
                         "Method requires native storage",
+                    ));
+                }
+                (Some(&p.session_id), None)
+            }
+            Call::ForkPoint(p) => {
+                if rpc.config.database_path.is_none()
+                    || self.protocol_version() != 4
+                    || self.entry != Entry::Local
+                {
+                    return Err(RpcError::app(
+                        -32601,
+                        "unknown_method",
+                        "Fork resolution requires a local v4 connection with native storage",
+                    ));
+                }
+                if p.branch_id != ROOT_BRANCH_ID || !self.is_attached(&p.session_id) {
+                    return Err(RpcError::invalid(
+                        "The fork position must belong to an attached root branch",
                     ));
                 }
                 (Some(&p.session_id), None)
@@ -1912,17 +1977,48 @@ impl Connection {
                 Reply::SessionSkills(SessionSkillsResult { skills })
             }
             Call::ModelUpdate(p) => {
+                if p.expected_model.is_some()
+                    && (self.entry != Entry::Local
+                        || self.protocol_version() != 4
+                        || rpc.config.product_home.is_none()
+                        || p.branch_id.is_none()
+                        || p.provider_id.is_some()
+                        || p.model_id.is_some()
+                        || p.startup.is_some()
+                        || p.model_preferences.is_empty())
+                {
+                    return Err(RpcError::invalid(
+                        "expectedModel requires a local v4 branch preference update",
+                    ));
+                }
                 let branch = match p.branch_id {
                     Some(branch) => branch,
                     None => self.unnamed_branch(session).map_err(RpcError::from)?,
                 };
                 let route_owner = rpc.ctx.get::<crate::provider::ProviderService>();
-                let current = session
-                    .line(&branch)
-                    .map(|owner| {
-                        owner.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>()
-                    })?
-                    .and_then(|state| state.configuration);
+                let _update = rpc.index.model_update(session.id()).await;
+                let current = if let Some(expected) = &p.expected_model {
+                    use dim_agent_capabilities::prompt::{Prompt, adopted_configuration};
+                    let prompt = session.line(&branch)?.service::<Prompt>()?;
+                    let (adopted, through) = adopted_configuration(&prompt).await?;
+                    if through != expected.through
+                        || !adopted.as_ref().is_some_and(|model| {
+                            model.provider_id == expected.provider_id
+                                && model.model_id == expected.model_id
+                        })
+                    {
+                        return Err(RpcError::service(
+                            "configuration_superseded",
+                            "The branch or model has changed",
+                        ));
+                    }
+                    adopted
+                } else {
+                    session
+                        .line(&branch)?
+                        .get::<dim_agent_capabilities::prompt_state::PromptSnapshot>()
+                        .and_then(|state| state.configuration)
+                };
                 let scoped_target = p.startup.is_none() && p.provider_id.is_some();
                 if p.require_expired_route
                     && (self.entry != Entry::Local || !scoped_target || p.model_id.is_none())
@@ -2142,12 +2238,16 @@ impl Connection {
                                 ),
                             ));
                         }
-                        use dim_agent_capabilities::prompt_state::PromptSnapshot;
-                        let state = session
-                            .line(&branch)?
-                            .get::<PromptSnapshot>()
-                            .ok_or_else(RpcError::reloading)?;
-                        let current = state.configuration.ok_or_else(|| {
+                        let current = if p.expected_model.is_some() {
+                            current.clone()
+                        } else {
+                            session
+                                .line(&branch)?
+                                .get::<dim_agent_capabilities::prompt_state::PromptSnapshot>()
+                                .ok_or_else(RpcError::reloading)?
+                                .configuration
+                        }
+                        .ok_or_else(|| {
                             RpcError::invalid(
                                 "No model configuration is adopted; supply providerId and modelId",
                             )
@@ -3596,7 +3696,7 @@ impl RpcService {
             return Some(connection.ui(call).await);
         }
         let session_id = match &call {
-            Call::Submit(p) => Some(&p.session_id),
+            Call::Submit(p, _) => Some(&p.session_id),
             Call::InputLookup(p) => Some(&p.session_id),
             Call::History(p) | Call::HistoryDisplay(p, ..) => Some(&p.session_id),
             Call::HistoryDetail(p) => Some(&p.session_id),
@@ -4032,7 +4132,7 @@ impl RpcService {
                 }
                 Ok(Reply::empty())
             }
-            Call::Submit(params) => connection.submit(self, params).await,
+            Call::Submit(params, identity) => connection.submit(self, params, identity).await,
             Call::InputLookup(params) => connection.input_lookup(self, params).await,
             Call::History(params) => {
                 connection
@@ -4176,6 +4276,11 @@ impl RpcService {
                     }),
                 Err(error) => Err(error),
             },
+            Call::ForkPoint(params) => self
+                .index
+                .resolve_fork_point(&params.session_id, params.anchor.as_ref())
+                .await
+                .map(|at| Reply::ForkPoint(ForkPointResult { at })),
             Call::ApprovalRespond(params) => {
                 let branch = params
                     .branch_id
