@@ -208,14 +208,22 @@ impl<'a> CopyHeartbeat<'a> {
         }
     }
 
+    fn flush(&mut self) -> Result<()> {
+        if self.rows == 0 {
+            return Ok(());
+        }
+        self.progress.cancel().checkpoint()?;
+        self.progress.report_copy();
+        self.rows = 0;
+        self.bytes = 0;
+        Ok(())
+    }
+
     pub(crate) fn row(&mut self, bytes: usize) -> Result<()> {
         self.rows += 1;
         self.bytes = self.bytes.saturating_add(bytes);
         if self.rows >= COPY_REPORT_ROWS || self.bytes >= COPY_REPORT_BYTES {
-            self.progress.cancel().checkpoint()?;
-            self.progress.report_copy();
-            self.rows = 0;
-            self.bytes = 0;
+            self.flush()?;
         }
         Ok(())
     }
@@ -223,9 +231,7 @@ impl<'a> CopyHeartbeat<'a> {
 
 impl Drop for CopyHeartbeat<'_> {
     fn drop(&mut self) {
-        if self.rows > 0 {
-            self.progress.report_copy();
-        }
+        let _ = self.flush();
     }
 }
 
