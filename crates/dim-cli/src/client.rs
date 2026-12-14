@@ -13,6 +13,7 @@ use std::{
 };
 
 pub(crate) const STARTUP_RETRY: &str = "DIMCODE_STARTUP_RETRY";
+pub(crate) const SERVER_BINARY_ENV: &str = "DIMCODE_SERVER_BINARY";
 
 #[derive(Clone, Debug)]
 pub(crate) struct NewerStore {
@@ -32,10 +33,84 @@ pub use dim_client::{
     Client, ConnectionConfig, DaemonProfile, Message, RequestTooLarge, RpcError, Server, app_error,
 };
 
+pub(crate) const RECONNECT_INITIAL_DELAY: Duration = Duration::from_millis(250);
+pub(crate) const RECONNECT_MAX_DELAY: Duration = Duration::from_secs(2);
+const RECONNECT_BUDGET: Duration = Duration::from_secs(60);
+
+pub(crate) fn reconnect_budget() -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(millis) = std::env::var_os("DIM_TEST_RECONNECT_TIMEOUT_MS")
+        .and_then(|value| value.to_str().and_then(|value| value.parse().ok()))
+    {
+        return Duration::from_millis(millis);
+    }
+    RECONNECT_BUDGET
+}
+
+pub(crate) fn is_shutdown_rpc_error(error: &dim_client::RpcError) -> bool {
+    error
+        .data
+        .as_ref()
+        .and_then(|data| data.get("appError"))
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|code| matches!(code, "daemon_draining" | "service_reloading"))
+        || (error.code == -32603 && error.message == "Server is shutting down")
+}
+
+pub(crate) fn is_reconnectable_error(error: &crate::Error) -> bool {
+    error.downcast_ref::<io::Error>().is_some()
+        || error
+            .downcast_ref::<dim_client::RpcError>()
+            .is_some_and(is_shutdown_rpc_error)
+}
+
+pub(crate) fn is_endpoint_unavailable(error: &crate::Error) -> bool {
+    error.downcast_ref::<io::Error>().is_some_and(|io| {
+        matches!(
+            io.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+        )
+    })
+}
+
+pub(crate) async fn reconnect_client(
+    config: &ConnectionConfig,
+    features: &[&str],
+) -> Result<Client> {
+    let mut config = config.clone();
+    loop {
+        let mut client = Client::open(&config, false).await?;
+        let id = client.greet_with_features(features).await?;
+        let greeting = match client
+            .response(id)
+            .await
+            .and_then(|reply| client.complete_hello(reply))
+        {
+            Err(error) if hello_invalid_params(&error) => {
+                let id = client.greet_without_features().await?;
+                client
+                    .response(id)
+                    .await
+                    .and_then(|reply| client.complete_hello(reply))
+            }
+            other => other,
+        };
+        match greeting {
+            Ok(_) => return Ok(client),
+            Err(error)
+                if protocol_refused(&error) && config.protocol_version > CLIENT_PROTOCOL_FLOOR =>
+            {
+                config.protocol_version -= 1;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 pub fn server(options: &Options) -> Result<Server> {
     let Some(path) = &options.server else {
         return Ok(Server {
-            program: std::env::current_exe()?,
+            program: crate::update::launch_exe()?,
             embedded: true,
         });
     };
@@ -54,10 +129,10 @@ pub fn server(options: &Options) -> Result<Server> {
 }
 
 fn is_this_executable(path: &Path) -> bool {
-    std::env::current_exe().is_ok_and(|executable| same_file(path, &executable))
+    crate::update::launch_exe().is_ok_and(|executable| same_file(path, &executable))
 }
 
-fn same_file(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -164,6 +239,10 @@ pub(crate) fn startup_note_for(database: &Path) -> std::path::PathBuf {
 
 fn daemon_start_timeout() -> Duration {
     test_timeout("DIM_TEST_DAEMON_START_TIMEOUT_MS").unwrap_or(DAEMON_START_TIMEOUT)
+}
+
+fn daemon_shutdown_timeout() -> Duration {
+    test_timeout("DIM_TEST_DAEMON_SHUTDOWN_TIMEOUT_MS").unwrap_or(DAEMON_SHUTDOWN_TIMEOUT)
 }
 
 fn start_lock_timeout() -> Duration {
@@ -546,7 +625,7 @@ pub async fn shutdown(mut client: Client) -> Result<()> {
     if !client.offers("daemon.shutdown.completed") {
         return Err("Daemon does not support verified shutdown completion; stop the older daemon with its matching CLI before restarting".into());
     }
-    tokio::time::timeout(DAEMON_SHUTDOWN_TIMEOUT, async {
+    tokio::time::timeout(daemon_shutdown_timeout(), async {
         client.rpc("daemon.shutdown", json!({})).await?;
         client.wait_closed().await?;
         Ok::<_, crate::Error>(())
@@ -602,10 +681,11 @@ fn busy_counts(error: &crate::Error) -> Option<BusyCounts> {
     })
 }
 
-async fn shutdown_if_idle(client: &mut Client) -> Result<IdleShutdown> {
-    tokio::time::timeout(DAEMON_SHUTDOWN_TIMEOUT, async {
+async fn shutdown_if_idle(client: &mut Client, accepted: &mut bool) -> Result<IdleShutdown> {
+    tokio::time::timeout(daemon_shutdown_timeout(), async {
         match client.rpc("daemon.shutdown", json!({"ifIdle": true})).await {
             Ok(_) => {
+                *accepted = true;
                 client.wait_closed().await?;
                 Ok(IdleShutdown::Stopped)
             }
@@ -619,40 +699,222 @@ async fn shutdown_if_idle(client: &mut Client) -> Result<IdleShutdown> {
     .map_err(|_| "Daemon shutdown timed out; it is still settling and was not force-killed")?
 }
 
-pub async fn stop_idle_for_update(
+pub enum StopOutcome {
+    NoDaemon,
+    AlreadyCurrent,
+    Stopped,
+    Cancelled {
+        needs_daemon: bool,
+    },
+    Failed {
+        error: crate::Error,
+        needs_daemon: bool,
+    },
+}
+
+#[derive(Default)]
+struct DrainProgress {
+    accepted: bool,
+}
+
+async fn shutdown_draining(
+    client: &mut Client,
+    drain_timeout: Duration,
+    progress: &mut DrainProgress,
+) -> Result<()> {
+    let timeout_ms = u64::try_from(drain_timeout.as_millis()).unwrap_or(u64::MAX);
+    tokio::time::timeout(
+        drain_timeout.saturating_add(daemon_shutdown_timeout()),
+        async {
+            client
+                .rpc(
+                    "daemon.shutdown",
+                    json!({"drain": true, "drainTimeoutMs": timeout_ms}),
+                )
+                .await?;
+            progress.accepted = true;
+            client.wait_closed().await?;
+            Ok::<_, crate::Error>(())
+        },
+    )
+    .await
+    .map_err(|_| "Daemon shutdown timed out; it is still settling and was not force-killed")?
+}
+
+async fn daemon_alive_after_drain(options: &Options, locale: crate::locale::Locale) -> bool {
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+    loop {
+        match connect_inner(options, false, locale).await {
+            Ok(Some(_)) => return true,
+            Ok(None) => return false,
+            Err(error) if app_error(&error) == Some("daemon_draining") => {
+                if tokio::time::Instant::now() >= deadline {
+                    return false;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            Err(_) => return false,
+        }
+    }
+}
+
+pub async fn stop_for_update(
     options: &Options,
     locale: crate::locale::Locale,
-) -> Result<bool> {
+    drain_timeout: Duration,
+    target_version: Option<&str>,
+    signals: &mut crate::plugins::Signals,
+) -> StopOutcome {
     let command = invocation(options);
-    let mut options = options.clone();
-    options.action = crate::args::Action::DaemonStop;
-    let Some(Link { mut client, .. }) = connect_inner(&options, false, locale).await? else {
-        return Ok(false);
+    let mut stop_options = options.clone();
+    stop_options.action = crate::args::Action::DaemonStop;
+    let linked = tokio::select! {
+        biased;
+        () = signals.received() => return StopOutcome::Cancelled { needs_daemon: false },
+        linked = connect_inner(&stop_options, false, locale) => match linked {
+            Ok(linked) => linked,
+            Err(error) => {
+                return StopOutcome::Failed {
+                    error,
+                    needs_daemon: false,
+                };
+            }
+        },
     };
+    let Some(Link { mut client, .. }) = linked else {
+        return StopOutcome::NoDaemon;
+    };
+    if let Some(target) = target_version {
+        let daemon_version = client.server_version();
+        if daemon_version == target || crate::update::newer(target, daemon_version) {
+            return StopOutcome::AlreadyCurrent;
+        }
+    }
+    if client.offers("daemon.shutdown.drain") {
+        enum DrainWait {
+            Stopped,
+            Cancelled,
+            Failed(crate::Error),
+        }
+        let mut stderr = std::io::stderr();
+        let interactive = stderr.is_terminal() && !drain_timeout.is_zero();
+        let mut progress = DrainProgress::default();
+        let wait = {
+            let draining = shutdown_draining(&mut client, drain_timeout, &mut progress);
+            tokio::pin!(draining);
+            let started = tokio::time::Instant::now();
+            let mut interval = tokio::time::interval(Duration::from_millis(120));
+            let mut drew = false;
+            let wait = loop {
+                tokio::select! {
+                    biased;
+                    () = signals.received() => break DrainWait::Cancelled,
+                    result = &mut draining => break match result {
+                        Ok(()) => DrainWait::Stopped,
+                        Err(error) => DrainWait::Failed(error),
+                    },
+                    _ = interval.tick(), if interactive => {
+                        let elapsed = started.elapsed();
+                        if elapsed < Duration::from_millis(250) {
+                            continue;
+                        }
+                        let frame = ['|', '/', '-', '\\'][(elapsed.as_millis() / 120 % 4) as usize];
+                        let text = format!(
+                            "{frame} Draining active work ({}s / {}s)",
+                            elapsed.as_secs(),
+                            drain_timeout.as_secs()
+                        );
+                        if crossterm::execute!(
+                            stderr,
+                            crossterm::cursor::MoveToColumn(0),
+                            crossterm::terminal::Clear(crossterm::terminal::ClearType::CurrentLine),
+                            crossterm::style::Print(text),
+                        ).is_ok() {
+                            drew = true;
+                        }
+                    }
+                }
+            };
+            if drew {
+                let _ = crossterm::execute!(
+                    stderr,
+                    crossterm::cursor::MoveToColumn(0),
+                    crossterm::terminal::Clear(crossterm::terminal::ClearType::CurrentLine),
+                );
+            }
+            wait
+        };
+        drop(client);
+        return match wait {
+            DrainWait::Stopped => StopOutcome::Stopped,
+            DrainWait::Cancelled => StopOutcome::Cancelled {
+                needs_daemon: progress.accepted
+                    || !daemon_alive_after_drain(&stop_options, locale).await,
+            },
+            DrainWait::Failed(error) => StopOutcome::Failed {
+                error,
+                needs_daemon: progress.accepted
+                    || !daemon_alive_after_drain(&stop_options, locale).await,
+            },
+        };
+    }
     if !client.offers("daemon.shutdown.ifIdle") {
-        return Err(format!(
-            "The running server is too old to stop safely.\nClose all DimCode windows, run `{command} daemon stop`, then run: {command} update"
-        )
-        .into());
+        return StopOutcome::Failed {
+            error: format!(
+                "The running server is too old to stop safely.\nClose all DimCode windows, run `{command} daemon stop`, then run: {command} update"
+            )
+            .into(),
+            needs_daemon: false,
+        };
     }
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     loop {
-        match shutdown_if_idle(&mut client).await? {
-            IdleShutdown::Stopped => return Ok(true),
-            IdleShutdown::Busy(_) if tokio::time::Instant::now() < deadline => {
-                tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut accepted = false;
+        let step = tokio::select! {
+            biased;
+            () = signals.received() => Some(Err(None)),
+            step = shutdown_if_idle(&mut client, &mut accepted) => Some(step.map_err(Some)),
+        };
+        match step.expect("select yields a branch") {
+            Ok(IdleShutdown::Stopped) => return StopOutcome::Stopped,
+            Ok(IdleShutdown::Busy(_)) if tokio::time::Instant::now() < deadline => {
+                tokio::select! {
+                    biased;
+                    () = signals.received() => {
+                        return StopOutcome::Cancelled { needs_daemon: false };
+                    }
+                    () = tokio::time::sleep(Duration::from_millis(100)) => {}
+                }
             }
-            IdleShutdown::Busy(counts) => {
+            Ok(IdleShutdown::Busy(counts)) => {
                 let detail = counts.map_or_else(String::new, |counts| {
                     format!(
                         " (clients: {}, attached sessions: {}, running turns: {})",
                         counts.connections, counts.attached_sessions, counts.running
                     )
                 });
-                return Err(format!(
-                    "Other DimCode windows or tasks are using the server{detail}.\nClose them or let them finish, then run: {command} update"
-                )
-                .into());
+                return StopOutcome::Failed {
+                    error: format!(
+                        "Other DimCode windows or tasks are using the server{detail}.\nClose them or let them finish, then run: {command} update"
+                    )
+                    .into(),
+                    needs_daemon: false,
+                };
+            }
+            Err(None) => {
+                drop(client);
+                return StopOutcome::Cancelled {
+                    needs_daemon: accepted,
+                };
+            }
+            Err(Some(error)) => {
+                drop(client);
+                let needs_daemon =
+                    accepted || !daemon_alive_after_drain(&stop_options, locale).await;
+                return StopOutcome::Failed {
+                    error,
+                    needs_daemon,
+                };
             }
         }
     }
@@ -751,6 +1013,13 @@ async fn adopt(
             notice: None,
         }));
     }
+    if crate::update::newer(env!("CARGO_PKG_VERSION"), &version) && protocol >= desired {
+        let _ = std::fs::remove_file(startup_note);
+        return Ok(Some(Link {
+            client,
+            notice: None,
+        }));
+    }
     if version == env!("CARGO_PKG_VERSION") && protocol >= desired {
         let _ = std::fs::remove_file(startup_note);
         let kind = match (dim_agent_capabilities::build::build_id(), client.build_id()) {
@@ -779,7 +1048,8 @@ async fn adopt(
         }));
     }
     let counts = if client.offers("daemon.shutdown.ifIdle") {
-        match shutdown_if_idle(&mut client).await? {
+        let mut accepted = false;
+        match shutdown_if_idle(&mut client, &mut accepted).await? {
             IdleShutdown::Busy(counts) => counts,
             IdleShutdown::Stopped => return Ok(None),
         }
@@ -839,17 +1109,43 @@ async fn connect_negotiating(
     negotiate: bool,
     wait: &mut StartupWait<'_>,
 ) -> Result<Option<Client>> {
-    connect_negotiating_with_features(config, starting, negotiate, wait, &[]).await
+    connect_negotiating_with_features(config, starting, negotiate, false, wait, &[]).await
+}
+
+fn is_hello_shutdown_rpc_error(error: &crate::Error) -> bool {
+    app_error(error) == Some("daemon_draining")
+        || error
+            .downcast_ref::<RpcError>()
+            .is_some_and(|rpc| rpc.code == -32603 && rpc.message == "Server is shutting down")
+}
+
+fn is_transient_disconnect_error(error: &crate::Error) -> bool {
+    error.downcast_ref::<io::Error>().is_some_and(|io| {
+        matches!(
+            io.kind(),
+            io::ErrorKind::UnexpectedEof
+                | io::ErrorKind::BrokenPipe
+                | io::ErrorKind::ConnectionReset
+                | io::ErrorKind::ConnectionAborted
+        )
+    })
+}
+
+fn is_transient_closing_error(error: &crate::Error, saw_shutdown: bool) -> bool {
+    is_hello_shutdown_rpc_error(error) || (saw_shutdown && is_transient_disconnect_error(error))
 }
 
 async fn connect_negotiating_with_features(
     config: &ConnectionConfig,
     starting: bool,
     negotiate: bool,
+    wait_on_closing: bool,
     wait: &mut StartupWait<'_>,
     features: &[&str],
 ) -> Result<Option<Client>> {
     let mut config = config.clone();
+    let mut closing_extended = false;
+    let mut saw_shutdown = false;
     loop {
         let mut client = match Client::open(&config, starting).await {
             Ok(client) => client,
@@ -861,16 +1157,23 @@ async fn connect_negotiating_with_features(
             }
             Err(error) => return Err(error.into()),
         };
-        let id = client.greet_with_features(features).await?;
-        let greeting = wait.reply(&mut client, id).await;
-        let greeting = match greeting.and_then(|reply| client.complete_hello(reply)) {
-            Err(error) if hello_invalid_params(&error) => {
-                let id = client.greet_without_features().await?;
-                wait.reply(&mut client, id)
-                    .await
-                    .and_then(|reply| client.complete_hello(reply))
+        let greeting = match client.greet_with_features(features).await {
+            Ok(id) => {
+                let greeting = wait.reply(&mut client, id).await;
+                match greeting.and_then(|reply| client.complete_hello(reply)) {
+                    Err(error) if hello_invalid_params(&error) => {
+                        match client.greet_without_features().await {
+                            Ok(id) => wait
+                                .reply(&mut client, id)
+                                .await
+                                .and_then(|reply| client.complete_hello(reply)),
+                            Err(error) => Err(error),
+                        }
+                    }
+                    other => other,
+                }
             }
-            other => other,
+            Err(error) => Err(error),
         };
         match greeting {
             Ok(_) => return Ok(Some(client)),
@@ -880,6 +1183,26 @@ async fn connect_negotiating_with_features(
                     && config.protocol_version > CLIENT_PROTOCOL_FLOOR =>
             {
                 config.protocol_version -= 1;
+            }
+            Err(error) if wait_on_closing && is_transient_closing_error(&error, saw_shutdown) => {
+                saw_shutdown = true;
+                if !closing_extended && test_timeout("DIM_TEST_DAEMON_START_TIMEOUT_MS").is_none() {
+                    wait.rebind(daemon_shutdown_timeout().saturating_add(DAEMON_START_TIMEOUT));
+                    closing_extended = true;
+                }
+                if wait.expired() {
+                    return Err(error);
+                }
+                tokio::time::sleep(STARTUP_POLL).await;
+            }
+            Err(error)
+                if wait_on_closing
+                    && cfg!(unix)
+                    && is_transient_disconnect_error(&error)
+                    && std::fs::symlink_metadata(&config.endpoint)
+                        .is_err_and(|err| err.kind() == io::ErrorKind::NotFound) =>
+            {
+                return Ok(None);
             }
             Err(error) => return Err(error),
         }
@@ -1039,9 +1362,15 @@ pub(crate) async fn connect_local_with_features(
     } else {
         None
     };
-    let found =
-        connect_negotiating_with_features(&connection, false, negotiate, &mut wait, features)
-            .await?;
+    let found = connect_negotiating_with_features(
+        &connection,
+        false,
+        negotiate,
+        start,
+        &mut wait,
+        features,
+    )
+    .await?;
     if let Some(client) = found
         && let Some(link) = adopt(
             client,
@@ -1098,6 +1427,7 @@ pub(crate) async fn connect_local_with_features(
     let mut command = Command::new(&program);
     command.args(server.subcommand());
     if server.embedded {
+        command.env(SERVER_BINARY_ENV, binary);
         command.args(["--offline-migration-from", "unconfirmed"]);
         let helper = binary.with_file_name(format!("dim-sharing{}", std::env::consts::EXE_SUFFIX));
         if helper.is_file() {
@@ -1164,9 +1494,15 @@ pub(crate) async fn connect_local_with_features(
     let mut child: Option<std::process::Child> = None;
     let mut poll = Duration::from_millis(5);
     loop {
-        if let Some(client) =
-            connect_negotiating_with_features(&connection, true, negotiate, &mut wait, features)
-                .await?
+        if let Some(client) = connect_negotiating_with_features(
+            &connection,
+            true,
+            negotiate,
+            false,
+            &mut wait,
+            features,
+        )
+        .await?
         {
             match adopt(
                 client,
@@ -1655,5 +1991,288 @@ mod hello_fallback_tests {
         assert!(client.offers("session.approval.tool"));
         drop(client);
         server.await.unwrap();
+    }
+}
+
+#[cfg(all(test, unix))]
+mod closing_retry_tests {
+    use super::{
+        ConnectionConfig, RpcError, Server, StartupWait, connect_negotiating_with_features,
+        is_transient_closing_error,
+    };
+    use crate::locale::Locale;
+    use serde_json::{Value, json};
+    use std::{io, os::unix::fs::PermissionsExt, path::PathBuf, time::Duration};
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+        net::UnixListener,
+    };
+
+    fn test_config(endpoint: PathBuf) -> ConnectionConfig {
+        ConnectionConfig {
+            endpoint,
+            server: Server {
+                program: PathBuf::from("dimcode"),
+                embedded: false,
+            },
+            profile: None,
+            client_kind: "cli",
+            client_name: "dimcode",
+            protocol_version: 4,
+        }
+    }
+
+    #[test]
+    fn closing_error_classifier_excludes_service_reloading() {
+        let draining: crate::Error = Box::new(RpcError {
+            code: -32000,
+            message: "Server is draining for shutdown".into(),
+            data: Some(json!({"appError": "daemon_draining"})),
+        });
+        assert!(is_transient_closing_error(&draining, false));
+        assert!(is_transient_closing_error(&draining, true));
+
+        let shutting_down: crate::Error = Box::new(RpcError {
+            code: -32603,
+            message: "Server is shutting down".into(),
+            data: None,
+        });
+        assert!(is_transient_closing_error(&shutting_down, false));
+        assert!(is_transient_closing_error(&shutting_down, true));
+
+        for kind in [
+            io::ErrorKind::UnexpectedEof,
+            io::ErrorKind::BrokenPipe,
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::ConnectionAborted,
+        ] {
+            let err: crate::Error = Box::new(io::Error::new(kind, "disconnect"));
+            assert!(!is_transient_closing_error(&err, false));
+            assert!(is_transient_closing_error(&err, true));
+        }
+
+        for kind in [
+            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::InvalidData,
+            io::ErrorKind::TimedOut,
+            io::ErrorKind::Other,
+        ] {
+            let err: crate::Error = Box::new(io::Error::new(kind, "non-disconnect"));
+            assert!(!is_transient_closing_error(&err, false));
+            assert!(!is_transient_closing_error(&err, true));
+        }
+
+        let reloading: crate::Error = Box::new(RpcError {
+            code: -32000,
+            message: "The App Server is reloading".into(),
+            data: Some(json!({"appError": "service_reloading"})),
+        });
+        assert!(!is_transient_closing_error(&reloading, false));
+        assert!(!is_transient_closing_error(&reloading, true));
+
+        let protocol: crate::Error = Box::new(RpcError {
+            code: -32000,
+            message: "Unsupported protocol version".into(),
+            data: Some(json!({"appError": "protocol_version"})),
+        });
+        assert!(!is_transient_closing_error(&protocol, false));
+
+        let internal: crate::Error = Box::new(RpcError {
+            code: -32603,
+            message: "Internal error".into(),
+            data: None,
+        });
+        assert!(!is_transient_closing_error(&internal, false));
+    }
+
+    #[tokio::test]
+    async fn hello_retries_transient_closing_errors_and_recovers() {
+        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let endpoint = home.path().join("daemon.sock");
+        let listener = UnixListener::bind(&endpoint).unwrap();
+        std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let server = tokio::spawn(async move {
+            let responses = [
+                Some(json!({
+                    "code": -32000,
+                    "message": "Server is draining for shutdown",
+                    "data": {"appError": "daemon_draining"}
+                })),
+                Some(json!({
+                    "code": -32603,
+                    "message": "Server is shutting down"
+                })),
+                None,
+            ];
+            for response in responses {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (read, mut write) = stream.into_split();
+                let mut read = BufReader::new(read).lines();
+                let hello: Value =
+                    serde_json::from_str(&read.next_line().await.unwrap().unwrap()).unwrap();
+                if let Some(error) = response {
+                    let frame = json!({"jsonrpc":"2.0","id":hello["id"],"error":error});
+                    write
+                        .write_all(format!("{frame}\n").as_bytes())
+                        .await
+                        .unwrap();
+                }
+            }
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let mut read = BufReader::new(read).lines();
+            let hello: Value =
+                serde_json::from_str(&read.next_line().await.unwrap().unwrap()).unwrap();
+            let reply = json!({
+                "jsonrpc": "2.0",
+                "id": hello["id"],
+                "result": {
+                    "instanceId": "fixture",
+                    "serverVersion": "fixture",
+                    "protocolVersion": 4,
+                    "daemonProfile": {"kind": "product"},
+                    "features": ["session.create", "session.history"]
+                }
+            });
+            write
+                .write_all(format!("{reply}\n").as_bytes())
+                .await
+                .unwrap();
+        });
+        let config = test_config(endpoint);
+        let startup_note = home.path().join("dimcode.sqlite.startup");
+        let mut wait = StartupWait::new(&startup_note, Duration::from_secs(5), Locale::En);
+        let client = connect_negotiating_with_features(&config, false, true, true, &mut wait, &[])
+            .await
+            .unwrap()
+            .expect("the daemon recovers after transient closing errors");
+        assert_eq!(client.server_version(), "fixture");
+        drop(client);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn hello_returns_none_when_draining_daemon_exits() {
+        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let endpoint = home.path().join("daemon.sock");
+        let listener = UnixListener::bind(&endpoint).unwrap();
+        std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let sock_path = endpoint.clone();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let mut read = BufReader::new(read).lines();
+            let hello: Value =
+                serde_json::from_str(&read.next_line().await.unwrap().unwrap()).unwrap();
+            let frame = json!({
+                "jsonrpc": "2.0",
+                "id": hello["id"],
+                "error": {
+                    "code": -32000,
+                    "message": "Server is draining for shutdown",
+                    "data": {"appError": "daemon_draining"}
+                }
+            });
+            write
+                .write_all(format!("{frame}\n").as_bytes())
+                .await
+                .unwrap();
+            drop(write);
+            drop(read);
+            drop(listener);
+            std::fs::remove_file(&sock_path).unwrap();
+        });
+        let config = test_config(endpoint);
+        let startup_note = home.path().join("dimcode.sqlite.startup");
+        let mut wait = StartupWait::new(&startup_note, Duration::from_secs(5), Locale::En);
+        let client = connect_negotiating_with_features(&config, false, true, true, &mut wait, &[])
+            .await
+            .unwrap();
+        assert!(client.is_none());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn hello_does_not_retry_service_reloading() {
+        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let endpoint = home.path().join("daemon.sock");
+        let listener = UnixListener::bind(&endpoint).unwrap();
+        std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let config = test_config(endpoint);
+        let startup_note = home.path().join("dimcode.sqlite.startup");
+        let mut wait = StartupWait::new(&startup_note, Duration::from_secs(5), Locale::En);
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let mut read = BufReader::new(read).lines();
+            let hello: Value =
+                serde_json::from_str(&read.next_line().await.unwrap().unwrap()).unwrap();
+            let frame = json!({
+                "jsonrpc": "2.0",
+                "id": hello["id"],
+                "error": {
+                    "code": -32000,
+                    "message": "The App Server is reloading",
+                    "data": {"appError": "service_reloading"}
+                }
+            });
+            write
+                .write_all(format!("{frame}\n").as_bytes())
+                .await
+                .unwrap();
+            assert!(read.next_line().await.unwrap().is_none());
+            listener
+        });
+        let error =
+            match connect_negotiating_with_features(&config, false, true, true, &mut wait, &[])
+                .await
+            {
+                Ok(_) => panic!("service_reloading on hello must fail"),
+                Err(error) => error,
+            };
+        assert_eq!(crate::client::app_error(&error), Some("service_reloading"));
+        let listener = server.await.unwrap().into_std().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        assert!(matches!(
+            listener.accept(),
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock
+        ));
+    }
+
+    #[tokio::test]
+    async fn hello_does_not_retry_mid_greeting_disconnect_without_shutdown() {
+        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let endpoint = home.path().join("daemon.sock");
+        let listener = UnixListener::bind(&endpoint).unwrap();
+        std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let config = test_config(endpoint);
+        let startup_note = home.path().join("dimcode.sqlite.startup");
+        let mut wait = StartupWait::new(&startup_note, Duration::from_secs(5), Locale::En);
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, write) = stream.into_split();
+            let mut read = BufReader::new(read).lines();
+            let _hello = read.next_line().await.unwrap().unwrap();
+            drop(write);
+            drop(read);
+            listener
+        });
+        let error =
+            match connect_negotiating_with_features(&config, false, true, true, &mut wait, &[])
+                .await
+            {
+                Ok(_) => panic!("mid-greeting EOF without shutdown must fail fast"),
+                Err(error) => error,
+            };
+        assert_eq!(
+            error.downcast_ref::<io::Error>().map(io::Error::kind),
+            Some(io::ErrorKind::UnexpectedEof)
+        );
+        let listener = server.await.unwrap().into_std().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        assert!(matches!(
+            listener.accept(),
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock
+        ));
     }
 }

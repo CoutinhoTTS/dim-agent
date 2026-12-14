@@ -461,6 +461,7 @@ pub(crate) struct AgentDirectory {
     inner: Mutex<Inner>,
     settings: Mutex<Weak<Settings>>,
     finished: AtomicBool,
+    draining: AtomicBool,
     pub(crate) paused: Mutex<Vec<dim_agent_runtime::SessionPause>>,
     ctx: Ctx,
     default_agent_id: OnceLock<String>,
@@ -580,6 +581,7 @@ impl Plugin for AgentDirectoryPlugin {
             inner: Mutex::new(Inner::default()),
             settings: Mutex::new(Weak::new()),
             finished: AtomicBool::new(false),
+            draining: AtomicBool::new(false),
             paused: Mutex::new(Vec::new()),
             ctx: ctx.clone(),
             default_agent_id: OnceLock::new(),
@@ -806,6 +808,9 @@ fn history_page_query(branch: &str, from: u64, through: u64, limit: usize) -> Ti
 impl AgentIndex {
     pub(crate) fn selects_models(&self) -> bool {
         self.selects_models
+    }
+    pub(crate) fn is_stopping(&self) -> bool {
+        self.stopping.is_cancelled()
     }
     pub(crate) fn provider_service(&self) -> Option<Arc<ProviderService>> {
         self.selects_models
@@ -1057,6 +1062,18 @@ impl AgentIndex {
             .flat_map(|host| host.agent.sessions())
             .filter(|session| session.in_use().is_some())
             .count()
+    }
+
+    pub(crate) fn begin_drain(&self) {
+        self.directory.draining.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn abort_drain(&self) {
+        self.directory.draining.store(false, Ordering::Release);
+    }
+
+    pub(crate) fn is_draining(&self) -> bool {
+        self.directory.draining.load(Ordering::Acquire)
     }
 
     pub(crate) fn quiesce(&self) {
@@ -2214,6 +2231,9 @@ impl AgentIndex {
         worktree: Option<PreparedWorktree>,
         launch: Option<LaunchKeyInput>,
     ) -> dim_agent_runtime::Result<Session> {
+        if self.is_draining() {
+            return Err(AgentError::Reloading("daemon draining".into()));
+        }
         ProcessActivity::keep_typed(&self.activity, self.admission_ctx(), || async {
             let mut config = config;
             config.exclude_codemode_below(version);
@@ -2602,6 +2622,13 @@ impl AgentIndex {
         expected: Option<&dim_agent_types::SessionConfigExpectation>,
         scope: Option<(&crate::provider::ProviderService, &str)>,
     ) -> Result<Session, RpcError> {
+        if self.is_draining() {
+            return Err(RpcError::app(
+                -32000,
+                "daemon_draining",
+                "Server is draining for shutdown",
+            ));
+        }
         let store = self
             .session_store
             .clone()

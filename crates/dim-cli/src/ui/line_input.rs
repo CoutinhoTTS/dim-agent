@@ -8,9 +8,17 @@ pub struct LineInput {
 
 impl LineInput {
     pub fn new(text: &str) -> Self {
+        Self::with_cursor(text, text.len())
+    }
+
+    pub fn with_cursor(text: &str, cursor: usize) -> Self {
         let mut area = TextArea::new();
         area.set_text(text);
-        area.set_cursor(text.len());
+        let mut at = cursor.min(text.len());
+        while at > 0 && !text.is_char_boundary(at) {
+            at -= 1;
+        }
+        area.set_cursor(at);
         Self { area }
     }
 

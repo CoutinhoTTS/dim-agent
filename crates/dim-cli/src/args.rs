@@ -9,7 +9,8 @@ pub const HELP: &str = r#"dimcode [OPTIONS]
 Pure Rust scrollback client. With redirected stdin, run one prompt and exit.
 
 Commands:
-  update                          Install the latest version on this channel
+  update [--drain-timeout SECONDS] [--no-wait]
+                                  Install the latest version on this channel
   tui [-p TEXT] [--image PATH ...]
                                   Open the interactive scrollback client;
                                   -p sends TEXT as its first message
@@ -390,7 +391,10 @@ pub enum Action {
     Chat,
     Tui,
     Exec,
-    Update,
+    Update {
+        drain_timeout: Option<std::time::Duration>,
+        no_wait: bool,
+    },
     Share(Vec<String>),
     Migration(crate::migration_command::Command),
     Acp {
@@ -719,12 +723,42 @@ impl Options {
                     }
                     options.modality.out = Some(PathBuf::from(value(&mut args)?));
                 }
-                "--no-wait" => {
-                    let Action::Modality(crate::modality::Command::Ocr { .. }) = &options.action
+                "--no-wait" => match &mut options.action {
+                    Action::Modality(crate::modality::Command::Ocr { .. }) => {
+                        options.modality.no_wait = true;
+                    }
+                    Action::Update {
+                        drain_timeout,
+                        no_wait,
+                    } => {
+                        if drain_timeout.is_some() {
+                            return Err("Cannot combine --no-wait and --drain-timeout".into());
+                        }
+                        *no_wait = true;
+                    }
+                    _ => return Err("--no-wait requires a submission, ocr or update".into()),
+                },
+                "--drain-timeout" => {
+                    let Action::Update {
+                        drain_timeout,
+                        no_wait,
+                    } = &mut options.action
                     else {
-                        return Err("--no-wait requires a submission or ocr".into());
+                        return Err("--drain-timeout requires update".into());
                     };
-                    options.modality.no_wait = true;
+                    if *no_wait {
+                        return Err("Cannot combine --no-wait and --drain-timeout".into());
+                    }
+                    let raw = value(&mut args)?;
+                    let seconds: u64 = raw.parse().map_err(|_| {
+                        format!("--drain-timeout expects a non-negative integer number of seconds, not {raw}")
+                    })?;
+                    if drain_timeout
+                        .replace(std::time::Duration::from_secs(seconds))
+                        .is_some()
+                    {
+                        return Err("Supply --drain-timeout only once".into());
+                    }
                 }
                 "--output-mode" => {
                     let Action::Modality(crate::modality::Command::Ocr { .. }) = &options.action
@@ -997,7 +1031,10 @@ impl Options {
                 "tui" if matches!(options.action, Action::Chat) => options.action = Action::Tui,
                 "exec" if matches!(options.action, Action::Chat) => options.action = Action::Exec,
                 "update" if matches!(options.action, Action::Chat) => {
-                    options.action = Action::Update
+                    options.action = Action::Update {
+                        drain_timeout: None,
+                        no_wait: false,
+                    }
                 }
                 "resume" if matches!(options.action, Action::Exec) => {
                     if options.resume.replace(value(&mut args)?).is_some() {
@@ -2200,7 +2237,7 @@ impl Options {
             | Action::RuntimeList
             | Action::RuntimeInstall(_)
             | Action::RuntimeConfig { .. }
-            | Action::Update
+            | Action::Update { .. }
             | Action::DaemonStart
             | Action::DaemonStop
             | Action::Web { .. }

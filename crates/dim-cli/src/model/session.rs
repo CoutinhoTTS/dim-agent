@@ -1088,6 +1088,14 @@ pub enum Update {
         format: crate::export::Format,
         path: std::path::PathBuf,
     },
+    DaemonCapabilities {
+        can_drain: bool,
+    },
+    Reconnecting,
+    Reconnected {
+        same_instance: bool,
+        interrupted: bool,
+    },
     Ready(Configuration),
     NoModel,
     ModelFeatures {

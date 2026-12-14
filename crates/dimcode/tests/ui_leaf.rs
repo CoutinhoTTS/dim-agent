@@ -98,8 +98,15 @@ impl Pty {
     }
 
     fn read_until(&self, needle: &str) -> String {
+        self.read_until_after(String::new(), needle)
+    }
+
+    fn read_until_after(&self, initial: String, needle: &str) -> String {
+        let mut output = initial.into_bytes();
+        if String::from_utf8_lossy(&output).contains(needle) {
+            return String::from_utf8_lossy_owned(output);
+        }
         let deadline = Instant::now() + Duration::from_secs(20);
-        let mut output = Vec::new();
         while Instant::now() < deadline {
             let mut poll = libc::pollfd {
                 fd: self.master,
@@ -321,14 +328,19 @@ fn instances(rpc: &mut Rpc) -> Vec<Value> {
 }
 
 fn wait_new_online(rpc: &mut Rpc, pty: &Pty, known: &[String]) -> Value {
+    wait_new_online_with_output(rpc, pty, known).0
+}
+
+fn wait_new_online_with_output(rpc: &mut Rpc, pty: &Pty, known: &[String]) -> (Value, String) {
     let deadline = Instant::now() + Duration::from_secs(20);
+    let mut output = String::new();
     loop {
-        pty.drain(Duration::from_millis(25));
+        output.push_str(&pty.drain(Duration::from_millis(25)));
         if let Some(found) = instances(rpc)
             .into_iter()
             .find(|i| i["state"] == "online" && !known.iter().any(|id| i["uiId"] == id.as_str()))
         {
-            return found;
+            return (found, output);
         }
         assert!(Instant::now() < deadline, "no new leaf came online");
     }
@@ -530,7 +542,10 @@ fn the_daemon_closes_leaves_and_restores_their_terminals() {
     wait_new_online(&mut rpc, &third_pty, &[first_id, second_id]);
     assert_raw(&third_pty);
     let _ = rpc.call("daemon.shutdown", json!({}));
-    wait_exit(&mut third, &third_pty);
+    third_pty.read_until("Reconnecting to App Server");
+    third_pty.write(b"\x03");
+    let shown = wait_exit(&mut third, &third_pty);
+    assert!(shown.contains("SHELL-RETURNED:130"), "{shown:?}");
     assert_restored(&third_pty);
 }
 
@@ -578,4 +593,61 @@ fn exiting_home_leaves_no_session_or_ui_registration() {
         assert!(instances(&mut rpc).is_empty());
         let _ = rpc.call("daemon.shutdown", json!({}));
     }
+}
+
+#[test]
+fn a_reconnected_tui_registers_a_fresh_leaf_after_daemon_restart() {
+    let home = Home::new("leaf-reconnect");
+    let pty = Pty::new();
+    let mut child = home.dimcode(&pty, &[]);
+    pty.read_until("Welcome to DIM");
+    let mut rpc = home.rpc();
+    pty.write(b"before restart\r");
+    let first_leaf = wait_new_online(&mut rpc, &pty, &[]);
+    let first_id = first_leaf["uiId"].as_str().unwrap().to_owned();
+    let session_id = first_leaf["sessionId"].as_str().unwrap().to_owned();
+
+    let shutdown = rpc.call(
+        "daemon.shutdown",
+        json!({"drain": true, "drainTimeoutMs": 5000}),
+    );
+    assert!(shutdown.get("error").is_none(), "{shutdown}");
+    pty.read_until("Reconnecting to App Server");
+
+    let binary = Path::new(env!("CARGO_BIN_EXE_dimcode"));
+    let model_config =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../dim-agent-aimux/examples/offline.json");
+    let started = Command::new(binary)
+        .args([
+            "--home",
+            home.home.to_str().unwrap(),
+            "--model-config",
+            model_config.to_str().unwrap(),
+            "daemon",
+            "start",
+        ])
+        .env("DIMCODE_WEB_ASSETS", &home.assets)
+        .env("DIMCODE_UPDATE_CHECK", "0")
+        .output()
+        .expect("start replacement daemon");
+    assert!(
+        started.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&started.stdout),
+        String::from_utf8_lossy(&started.stderr)
+    );
+
+    let mut rpc2 = home.rpc();
+    let (second_leaf, drained) = wait_new_online_with_output(&mut rpc2, &pty, &[first_id]);
+    assert_eq!(second_leaf["sessionId"], session_id);
+    pty.read_until_after(drained, "Reconnected to App Server");
+
+    pty.drain(Duration::from_millis(200));
+    pty.write(b"/exit");
+    pty.read_until("/exit");
+    pty.write(b"\r");
+    let shown = wait_exit(&mut child, &pty);
+    assert!(shown.contains("SHELL-RETURNED:0"), "{shown:?}");
+    assert_restored(&pty);
+    let _ = rpc2.call("daemon.shutdown", json!({}));
 }

@@ -735,3 +735,49 @@ mod build_identity {
         }
     }
 }
+
+#[test]
+fn a_newer_idle_daemon_is_reused_without_downgrading() {
+    let newer = if env!("CARGO_PKG_VERSION").contains("-alpha.") {
+        "99.0.0-alpha.0"
+    } else if env!("CARGO_PKG_VERSION").contains("-beta.") {
+        "99.0.0-beta.0"
+    } else {
+        "99.0.0"
+    };
+    let home = Home::new();
+    let daemon = home.daemon(move |wire| {
+        let hello = wire.read("hello");
+        wire.reply(
+            &hello,
+            json!({
+                "instanceId": "newer-instance",
+                "serverVersion": newer,
+                "protocolVersion": 4,
+                "daemonProfile": {"kind": "product"},
+                "features": [
+                    "session.create",
+                    "session.history",
+                    "session.summaries",
+                    "daemon.shutdown.completed",
+                    "daemon.shutdown.ifIdle",
+                    "daemon.shutdown.drain"
+                ]
+            }),
+        );
+        let catalog = wire.read("provider.catalog");
+        wire.reply(&catalog, json!({"catalog": null}));
+    });
+    let output = home.command().args(["models", "fixture"]).output().unwrap();
+    daemon.join().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        describe_client(&home, &output)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stderr.contains("The App Server is still"),
+        "reusing a newer daemon must not emit a busy warning: {stderr}"
+    );
+}

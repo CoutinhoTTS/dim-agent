@@ -478,6 +478,10 @@ pub struct Shutdown {
     pub force: bool,
     #[serde(default)]
     pub if_idle: bool,
+    #[serde(default)]
+    pub drain: bool,
+    #[serde(default, deserialize_with = "optional_non_null")]
+    pub drain_timeout_ms: Option<u64>,
 }
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

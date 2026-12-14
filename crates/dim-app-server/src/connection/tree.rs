@@ -247,6 +247,13 @@ impl Connection {
         data.user = checked.user;
         data.references = checked.references;
         let checked = checked.warnings;
+        if rpc.index.is_draining() {
+            return Err(RpcError::app(
+                -32000,
+                "daemon_draining",
+                "Server is draining for shutdown",
+            ));
+        }
         let written = self
             .line_ended_aware(&session, &branch)?
             .context()

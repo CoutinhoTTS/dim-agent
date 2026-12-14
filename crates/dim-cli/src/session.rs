@@ -170,6 +170,98 @@ fn shell_result(value: Value, run_id: &str, display: &mut Display) -> Result<()>
     Ok(())
 }
 
+enum LineReconnect {
+    Restored { same_instance: bool },
+    Interrupted,
+}
+
+async fn reconnect_line(
+    client: &mut Client,
+    session_id: &str,
+    conversation: &str,
+    display: &mut Display,
+    questions: &mut Questions,
+    interrupts: &mut Interrupts,
+    cause: crate::Error,
+) -> Result<LineReconnect> {
+    display.close_reply()?;
+    display.finish_text()?;
+    display.failed = false;
+    let old_instance = client.instance_id().to_owned();
+    let config = client.connection_config().clone();
+    display.record("[reconnecting] App Server connection lost; reconnecting...")?;
+    let budget = crate::client::reconnect_budget();
+    let deadline = tokio::time::Instant::now() + budget;
+    let mut delay = crate::client::RECONNECT_INITIAL_DELAY.min(budget);
+    let mut next_attempt = tokio::time::Instant::now() + delay;
+    let mut last_error = cause;
+    loop {
+        if tokio::time::Instant::now() >= deadline {
+            return Err(last_error);
+        }
+        let wake = next_attempt.min(deadline);
+        tokio::select! {
+            biased;
+            _ = interrupts.recv() => return Ok(LineReconnect::Interrupted),
+            () = tokio::time::sleep_until(wake) => {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(last_error);
+                }
+                match crate::client::reconnect_client(&config, &[]).await {
+                    Ok(mut fresh) => {
+                        let same_instance = fresh.instance_id() == old_instance;
+                        let restored: Result<()> = async {
+                            attach(&mut fresh, session_id, display.json).await?;
+                            let summaries = !display.json
+                                && fresh.offers("session.history.display")
+                                && fresh.offers("session.history.detail");
+                            display.cursor = read_history_mode(
+                                &mut fresh,
+                                session_id,
+                                conversation,
+                                display.cursor,
+                                &mut |value| display.event(serde_json::from_value(value)?, true),
+                                summaries,
+                            )
+                            .await?;
+                            if same_instance {
+                                questions.reconnect(&mut fresh, session_id, conversation).await?;
+                            } else {
+                                *questions = Questions::default();
+                            }
+                            Ok(())
+                        }
+                        .await;
+                        match restored {
+                            Ok(()) => {
+                                *client = fresh;
+                                display.record(if same_instance {
+                                    "[reconnected] App Server connection restored."
+                                } else {
+                                    "[reconnected] App Server restarted; previous turn interrupted. Continue below."
+                                })?;
+                                return Ok(LineReconnect::Restored { same_instance });
+                            }
+                            Err(error) if crate::client::is_reconnectable_error(&error) => {
+                                last_error = error;
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    }
+                    Err(error) if crate::client::is_reconnectable_error(&error) => {
+                        if !crate::client::is_endpoint_unavailable(&error) {
+                            last_error = error;
+                        }
+                    }
+                    Err(error) => return Err(error),
+                }
+                delay = (delay * 2).min(crate::client::RECONNECT_MAX_DELAY);
+                next_attempt = tokio::time::Instant::now() + delay;
+            }
+        }
+    }
+}
+
 async fn attach(client: &mut Client, session_id: &str, json: bool) -> Result<Attached> {
     #[derive(serde::Serialize)]
     #[serde(rename_all = "camelCase")]
@@ -385,18 +477,45 @@ pub async fn chat(
         questions.start(client, &session_id, &conversation).await?;
         display.failed = false;
         display.muted = false;
-        let mut code = wait_turn(
-            client,
-            &session_id,
-            &conversation,
-            None,
-            &mut display,
-            &mut input,
-            &mut interrupts,
-            &mut questions,
-            None,
-        )
-        .await?;
+        let mut code = loop {
+            match wait_turn(
+                client,
+                &session_id,
+                &conversation,
+                None,
+                &mut display,
+                &mut input,
+                &mut interrupts,
+                &mut questions,
+                None,
+            )
+            .await
+            {
+                Ok(code) => break code,
+                Err(error) if interactive && crate::client::is_reconnectable_error(&error) => {
+                    match reconnect_line(
+                        client,
+                        &session_id,
+                        &conversation,
+                        &mut display,
+                        &mut questions,
+                        &mut interrupts,
+                        error,
+                    )
+                    .await?
+                    {
+                        LineReconnect::Restored {
+                            same_instance: true,
+                        } => continue,
+                        LineReconnect::Restored {
+                            same_instance: false,
+                        } => break 0,
+                        LineReconnect::Interrupted => return Ok(130),
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        };
         if code != 0 || interactive && input.is_none() {
             return Ok(code);
         }
@@ -659,7 +778,7 @@ pub async fn chat(
                 }
             };
             display.failed = false;
-            code = match wait_turn(
+            let mut result = wait_turn(
                 client,
                 &session_id,
                 &conversation,
@@ -670,24 +789,67 @@ pub async fn chat(
                 &mut questions,
                 Some(&mut draft),
             )
-            .await
-            {
-                Ok(code) => code,
-                Err(error) if draft.pending.is_some() => {
-                    notice = Some(if submission::refused(error.as_ref()) {
-                        draft.pending = None;
-                        tf("{reason}; draft retained", &[("reason", &error.to_string())])
-                    } else {
-                        tf("Delivery unconfirmed: {reason}. Enter to check and retry, Ctrl+C to exit", &[("reason", &error.to_string())])
-                    });
-                    continue;
+            .await;
+            let outcome = loop {
+                match result {
+                    Ok(code) => break Ok(Some(code)),
+                    Err(error) if draft.pending.is_some() => {
+                        notice = Some(if submission::refused(error.as_ref()) {
+                            draft.pending = None;
+                            tf("{reason}; draft retained", &[("reason", &error.to_string())])
+                        } else {
+                            tf("Delivery unconfirmed: {reason}. Enter to check and retry, Ctrl+C to exit", &[("reason", &error.to_string())])
+                        });
+                        break Ok(None);
+                    }
+                    Err(error) if error.is::<RequestTooLarge>() => {
+                        notice = Some(format!("{error}. Draft retained"));
+                        break Ok(None);
+                    }
+                    Err(error) if crate::client::is_reconnectable_error(&error) => {
+                        match reconnect_line(
+                            client,
+                            &session_id,
+                            &conversation,
+                            &mut display,
+                            &mut questions,
+                            &mut interrupts,
+                            error,
+                        )
+                        .await?
+                        {
+                            LineReconnect::Restored {
+                                same_instance: true,
+                            } => {
+                                result = wait_turn(
+                                    client,
+                                    &session_id,
+                                    &conversation,
+                                    None,
+                                    &mut display,
+                                    &mut input,
+                                    &mut interrupts,
+                                    &mut questions,
+                                    None,
+                                )
+                                .await;
+                            }
+                            LineReconnect::Restored {
+                                same_instance: false,
+                            } => {
+                                notice = Some("Reconnected to App Server.".to_owned());
+                                break Ok(None);
+                            }
+                            LineReconnect::Interrupted => return Ok(130),
+                        }
+                    }
+                    Err(error) => break Err(error),
                 }
-                Err(error) if error.is::<RequestTooLarge>() => {
-                    notice = Some(format!("{error}. Draft retained"));
-                    continue;
-                }
-                Err(error) => return Err(error),
+            }?;
+            let Some(returned_code) = outcome else {
+                continue;
             };
+            code = returned_code;
             if input.is_none() {
                 break;
             }
@@ -1252,8 +1414,11 @@ async fn wait_turn(
                 let written: crate::wire::SubmissionReceipt = match result {
                     Ok(written) => serde_json::from_value(written)
                         .map_err(|error| format!("Invalid submission receipt: {error}"))?,
-                    Err(error) if submission::refused(&error) ||
-                        draft.as_ref().is_some_and(|draft| draft.pending.is_some()) => {
+                    Err(error)
+                        if submission::refused(&error)
+                            || crate::client::is_shutdown_rpc_error(&error)
+                            || draft.as_ref().is_some_and(|draft| draft.pending.is_some()) =>
+                    {
                         return Err(error.into());
                     }
                     Err(error) => return Err(format!("Submission outcome could not be confirmed: {error}. The input may already be queued; resume the session instead of sending it again").into()),
