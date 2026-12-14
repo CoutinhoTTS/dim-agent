@@ -572,7 +572,7 @@ pub async fn run_orchestrated(
             };
             let prepared = match run_with_progress(&package, tag, true, signals, |cancel| {
                 let installation = installation.clone();
-                async move { staged::prepare(&installation, &cancel).await }
+                async move { staged::prepare(&installation, Some(&options.home), &cancel).await }
             })
             .await
             {
@@ -1010,7 +1010,7 @@ async fn install_exclusive(
         #[cfg(unix)]
         Manager::Staged => {
             let staging_lock = lease_file(install, STAGING_LOCK_FILE, invocation, &cancel).await?;
-            let prepared = match staged::prepare(install, &cancel).await {
+            let prepared = match staged::prepare(install, None, &cancel).await {
                 Ok(prepared) => prepared,
                 Err(error) => {
                     drop(staging_lock);

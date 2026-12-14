@@ -1364,6 +1364,7 @@ dependencies = [
  "dim-acp",
  "dim-agent-capabilities",
  "dim-agent-types",
+ "dim-app-server",
  "dim-client",
  "dim-migration",
  "flate2",
