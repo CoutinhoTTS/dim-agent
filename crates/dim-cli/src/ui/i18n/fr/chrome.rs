@@ -397,6 +397,15 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "The App Server closed this interface: {reason}" => {
             "L'App Server a fermé l'interface: {reason}"
         }
+        "Could not open this Session; draft kept. Exit and run: {command}" => {
+            "Impossible d'ouvrir cette session; brouillon conservé. Quitter et lancer: {command}"
+        }
+        "Could not open this Session; draft kept. Exit and resume this Session." => {
+            "Impossible d'ouvrir cette session; brouillon conservé. Quitter et reprendre la session."
+        }
+        "Could not open this Session · draft kept" => {
+            "Impossible d'ouvrir cette session · brouillon conservé"
+        }
         "Disconnected; draft kept. Exit and resume this Session." => {
             "Déconnecté; brouillon conservé. Quitter et reprendre la session."
         }

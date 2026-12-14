@@ -216,6 +216,44 @@ pub fn resume_can_succeed(error: &crate::Error) -> bool {
     app_error(error) != Some("session_protocol_version")
 }
 
+pub fn startup_failure_text(error: &crate::Error) -> String {
+    let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(error.as_ref());
+    while let Some(current) = cause {
+        if let Some(io) = current.downcast_ref::<std::io::Error>()
+            && let Some((what, advice)) = socket_failure(io)
+        {
+            return format!("Cannot reach the App Server: {what}. {advice} ({io})");
+        }
+        cause = current.source();
+    }
+    error.to_string()
+}
+
+fn socket_failure(error: &std::io::Error) -> Option<(&'static str, &'static str)> {
+    let retry = "Run the command again.";
+    let check_network = "Check the network adapter or VPN state and run the command again.";
+    match error.raw_os_error()? {
+        10055 => Some((
+            "the Windows network stack could not allocate a socket buffer (WSAENOBUFS)",
+            check_network,
+        )),
+        10053 | 10054 => Some((
+            "the connection to the local server was reset (WSAECONNABORTED/WSAECONNRESET)",
+            retry,
+        )),
+        10060 => Some((
+            "the connection to the local server timed out (WSAETIMEDOUT)",
+            retry,
+        )),
+        10061 => Some(("nothing accepted the connection (WSAECONNREFUSED)", retry)),
+        10050 | 10051 | 10065 => Some((
+            "the network is down or unreachable (WSAENETDOWN/WSAENETUNREACH/WSAEHOSTUNREACH)",
+            check_network,
+        )),
+        _ => None,
+    }
+}
+
 pub const SERVER_NAME: &str = if cfg!(windows) {
     "dimcode-server.exe"
 } else {
@@ -2274,5 +2312,50 @@ mod closing_retry_tests {
             listener.accept(),
             Err(err) if err.kind() == io::ErrorKind::WouldBlock
         ));
+    }
+}
+
+#[cfg(test)]
+mod startup_failure_tests {
+    use super::*;
+
+    #[test]
+    fn a_windows_socket_code_becomes_a_cause_with_the_os_text_kept() {
+        let error: crate::Error = io::Error::from_raw_os_error(10055).into();
+        let text = startup_failure_text(&error);
+        assert!(text.starts_with("Cannot reach the App Server: "), "{text}");
+        assert!(text.contains("WSAENOBUFS"), "{text}");
+        assert!(text.contains("os error 10055"), "{text}");
+    }
+
+    #[test]
+    fn a_socket_error_behind_another_error_is_still_named() {
+        #[derive(Debug)]
+        struct Attach(std::io::Error);
+        impl std::fmt::Display for Attach {
+            fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("attach failed")
+            }
+        }
+        impl std::error::Error for Attach {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.0)
+            }
+        }
+        let error: crate::Error = Box::new(Attach(io::Error::from_raw_os_error(10061)));
+        let text = startup_failure_text(&error);
+        assert!(
+            text.contains("WSAECONNREFUSED") && text.contains("10061"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn any_other_startup_error_reads_as_itself() {
+        let error: crate::Error = "Session was created by protocol version 5".into();
+        assert_eq!(
+            startup_failure_text(&error),
+            "Session was created by protocol version 5"
+        );
     }
 }

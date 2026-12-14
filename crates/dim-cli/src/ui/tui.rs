@@ -1373,6 +1373,7 @@ struct App {
     label: Option<ModelLabel>,
     failure: Option<String>,
     failure_resumable: bool,
+    failure_at_startup: bool,
     reconnecting: bool,
     exit_code: Option<i32>,
     failure_committed: bool,
@@ -1891,6 +1892,7 @@ impl App {
             label: None,
             failure: None,
             failure_resumable: true,
+            failure_at_startup: false,
             reconnecting: false,
             exit_code: None,
             failure_committed: false,
@@ -4181,6 +4183,7 @@ impl App {
                 self.switches.clear();
                 self.restore_unsent();
                 self.failure = Some(message);
+                self.failure_at_startup = false;
                 self.run_started = None;
                 if self.target.as_ref().is_some_and(|t| t.address.is_some()) {
                     if let Some(Prompt::Devices(panel)) = &mut self.prompt {
@@ -4292,6 +4295,7 @@ impl App {
                 self.switches.clear();
                 self.failure = Some(message);
                 self.failure_resumable = resumable;
+                self.failure_at_startup = true;
                 self.startup_session = None;
                 if self.initial.is_some() || self.unsent.is_some() || self.preparing_draft.is_some()
                 {
@@ -4531,7 +4535,11 @@ impl App {
             }
             if key.code == KeyCode::Enter {
                 self.set_notice(if self.failure_resumable {
-                    t("Disconnected; draft kept. Exit and resume this Session.")
+                    t(if self.failure_at_startup {
+                        "Could not open this Session; draft kept. Exit and resume this Session."
+                    } else {
+                        "Disconnected; draft kept. Exit and resume this Session."
+                    })
                 } else {
                     t("Cannot open this Session; draft kept.")
                 });
@@ -7757,14 +7765,19 @@ impl App {
             self.record(Block::Failure(message));
             frame.commits.push(text);
             let status = if self.failure_resumable {
+                let program = crate::client::shell_word(&crate::update::entry_command());
                 let resume = if self.session_id.is_empty() {
-                    "dimcode".to_owned()
+                    program
                 } else {
-                    format!("dimcode --resume {}", self.session_id)
+                    format!("{program} --resume {}", self.session_id)
                 };
                 Block::Status {
                     text: tf(
-                        "Disconnected; draft kept. Exit and run: {command}",
+                        if self.failure_at_startup {
+                            "Could not open this Session; draft kept. Exit and run: {command}"
+                        } else {
+                            "Disconnected; draft kept. Exit and run: {command}"
+                        },
                         &[("command", &resume)],
                     ),
                     tone: Tone::Muted,
@@ -10716,7 +10729,14 @@ impl App {
         match &self.notice {
             Some((text, _)) => Some(text.clone()),
             None if self.reconnecting => Some(t("Reconnecting to App Server…").to_owned()),
-            None if self.failure.is_some() => Some(t("Disconnected · draft kept").to_owned()),
+            None if self.failure.is_some() => Some(
+                t(if self.failure_at_startup {
+                    "Could not open this Session · draft kept"
+                } else {
+                    "Disconnected · draft kept"
+                })
+                .to_owned(),
+            ),
             None => match &self.snapshot {
                 Some(s) if !s.questions.is_empty() => Some(t("answer required").to_owned()),
                 Some(s) if !s.approvals.is_empty() => Some(t("permission required").to_owned()),
@@ -30236,7 +30256,7 @@ mod tests {
     #[test]
     fn a_refused_protocol_version_offers_no_resume_command() {
         for (resumable, offered) in [(true, true), (false, false)] {
-            let mut drawn = Drawn::new((100, 40), None, true);
+            let mut drawn = Drawn::new((400, 40), None, true);
             drawn.app.switch_session("s1".into(), SwitchKind::Resumed);
             drawn.app.apply(Update::StartupFailed {
                 message: "Session was created by protocol version 5; this connection speaks 4"
@@ -30246,7 +30266,18 @@ mod tests {
             drawn.draw();
             let shown = drawn_text(&mut drawn);
             assert_eq!(shown.contains("Exit and run:"), offered, "{shown}");
-            assert_eq!(shown.contains("dimcode --resume s1"), offered, "{shown}");
+            assert_eq!(
+                shown.contains("Could not open this Session; draft kept. Exit and run:"),
+                offered,
+                "{shown}"
+            );
+            assert!(!shown.contains("Disconnected;"), "{shown}");
+            let program = crate::client::shell_word(&crate::update::entry_command());
+            assert_eq!(
+                shown.contains(&format!("{program} --resume s1")),
+                offered,
+                "{shown}"
+            );
             drawn.key(KeyCode::Enter);
             let notice = drawn_text(&mut drawn);
             assert_eq!(

@@ -360,6 +360,13 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "Disconnected · draft kept" => "连接已断开 · 草稿已保留",
         "The App Server closed this interface: {reason}" => "App Server 关闭了此界面：{reason}",
+        "Could not open this Session; draft kept. Exit and run: {command}" => {
+            "无法打开此会话，草稿已保留。请退出后运行：{command}"
+        }
+        "Could not open this Session; draft kept. Exit and resume this Session." => {
+            "无法打开此会话，草稿已保留。请退出后恢复此会话。"
+        }
+        "Could not open this Session · draft kept" => "无法打开此会话 · 草稿已保留",
         "Disconnected; draft kept. Exit and resume this Session." => {
             "连接已断开，草稿已保留。请退出后恢复此会话。"
         }

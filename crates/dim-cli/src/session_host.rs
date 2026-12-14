@@ -640,7 +640,7 @@ async fn run(
     })));
     if let Err(error) = worker.open().await {
         let _ = updates.send(Update::StartupFailed {
-            message: error.to_string(),
+            message: client::startup_failure_text(&error),
             resumable: client::resume_can_succeed(&error),
         });
         return;
@@ -730,7 +730,7 @@ async fn run(
                     }
                     if !worker.session_id.is_empty() {
                         worker.send(Update::StartupFailed {
-                            message: error.to_string(),
+                            message: client::startup_failure_text(&error),
                             resumable: client::resume_can_succeed(&error),
                         });
                         break;
