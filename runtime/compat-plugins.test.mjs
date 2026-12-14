@@ -1,0 +1,528 @@
+import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import { existsSync } from 'node:fs'
+import fs from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
+import test from 'node:test'
+
+import compatPlugins from './plugins/compat-plugins/index.mts'
+import { checkBundleUpdate, installBundle, removeOwnedBundle } from './plugins/compat-plugins/installer.mts'
+import { discoverBundles, readManifest } from './plugins/compat-plugins/manifest.mts'
+import { MarketplaceRegistry } from './plugins/compat-plugins/marketplace.mts'
+import { translateHooksConfig, translateMcpConfig } from './plugins/compat-plugins/translate.mts'
+
+async function withTempDir(fn) {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'dim-compat-test-'))
+  try {
+    return await fn(dir)
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+}
+
+async function writeJson(filePath, value) {
+  await fs.mkdir(path.dirname(filePath), { recursive: true })
+  await fs.writeFile(filePath, `${JSON.stringify(value, null, 2)}\n`, 'utf8')
+}
+
+function git(cwd, args) {
+  execFileSync('git', args, {
+    cwd,
+    stdio: 'pipe',
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: 'Test',
+      GIT_AUTHOR_EMAIL: 'test@example.com',
+      GIT_COMMITTER_NAME: 'Test',
+      GIT_COMMITTER_EMAIL: 'test@example.com',
+    },
+  })
+}
+
+function createMemoryMarketplaceStore() {
+  let current = { version: 1, marketplaces: {} }
+  return {
+    async read() {
+      return structuredClone(current)
+    },
+    async update(change) {
+      const result = await change(structuredClone(current))
+      current = result.state
+      return result.value
+    },
+  }
+}
+
+test('manifest precedence favors codex over claude and validates paths', async () => {
+  await withTempDir(async tmp => {
+    const dir = path.join(tmp, 'dual')
+    await writeJson(path.join(dir, '.codex-plugin', 'plugin.json'), {
+      name: 'dual-kit',
+      version: '1.2.3',
+      interface: { displayName: 'Dual Kit', shortDescription: 'Codex wins' },
+    })
+    await writeJson(path.join(dir, '.claude-plugin', 'plugin.json'), {
+      name: 'claude-shadowed',
+      description: 'Claude loses',
+    })
+    const manifest = await readManifest(dir)
+    assert.equal(manifest.format, 'codex')
+    assert.equal(manifest.name, 'dual-kit')
+    assert.equal(manifest.description, 'Codex wins')
+    assert.equal(manifest.interface?.displayName, 'Dual Kit')
+
+    const claudeOnly = path.join(tmp, 'claude-only')
+    await writeJson(path.join(claudeOnly, '.claude-plugin', 'plugin.json'), {
+      name: 'claude-kit',
+      description: 'From Claude',
+    })
+    const claudeManifest = await readManifest(claudeOnly)
+    assert.equal(claudeManifest.format, 'claude')
+    assert.equal(claudeManifest.name, 'claude-kit')
+  })
+})
+
+test('discovery scans owned root ahead of read-only shared root and shadows duplicates', async () => {
+  await withTempDir(async tmp => {
+    const owned = path.join(tmp, 'owned')
+    const shared = path.join(tmp, 'shared')
+
+    await writeJson(path.join(owned, 'alpha', '.codex-plugin', 'plugin.json'), {
+      name: 'alpha',
+      version: '2.0.0',
+    })
+    await writeJson(path.join(shared, 'alpha', '.claude-plugin', 'plugin.json'), {
+      name: 'alpha',
+      version: '1.0.0',
+    })
+    await writeJson(path.join(shared, 'beta', '.claude-plugin', 'plugin.json'), {
+      name: 'beta',
+      version: '0.5.0',
+    })
+    await fs.mkdir(path.join(shared, '.installing-temp', '.codex-plugin'), { recursive: true })
+    await writeJson(path.join(shared, '.installing-temp', '.codex-plugin', 'plugin.json'), {
+      name: 'ignored-staging',
+    })
+
+    const result = await discoverBundles([
+      { dir: owned, origin: 'installed', readOnly: false },
+      { dir: shared, origin: 'shared', readOnly: true },
+    ])
+    assert.deepEqual(
+      result.bundles.map(b => [b.name, b.origin, b.readOnly, b.manifest.version]),
+      [
+        ['alpha', 'installed', false, '2.0.0'],
+        ['beta', 'shared', true, '0.5.0'],
+      ],
+    )
+    await assert.rejects(
+      () => removeOwnedBundle(owned, result.bundles[1]),
+      err => err.code === 'read_only_plugin',
+    )
+  })
+})
+
+test('interrupted removal keeps a previously enabled shared copy inactive on restart', async () => {
+  await withTempDir(async home => {
+    const shared = path.join(home, '.agents', 'plugins', 'kit')
+    const source = path.join(home, 'source')
+    for (const dir of [shared, source]) {
+      await writeJson(path.join(dir, '.codex-plugin', 'plugin.json'), { name: 'kit' })
+    }
+    await fs.mkdir(path.join(shared, 'bin'))
+    const state = new Map()
+    let interruptAfterRemoval
+    let active = false
+    const start = async () => {
+      let dispatch
+      const services = {
+        hostPlatform: { info: async () => ({ home }) },
+        managementMethods: {
+          register(namespace, _, handler) {
+            if (namespace === 'compat_plugin') dispatch = handler
+          },
+        },
+        pluginFiles: {
+          async createDirectory({ name }) {
+            const dir = path.join(home, name)
+            await fs.mkdir(dir, { recursive: true })
+            return dir
+          },
+          async withLock({ name }, change) {
+            if (interruptAfterRemoval && !existsSync(interruptAfterRemoval)) {
+              throw new Error('interrupted after deletion')
+            }
+            const { text, value } = await change(state.get(name) ?? null)
+            if (text !== undefined) state.set(name, text)
+            return value
+          },
+        },
+        toolchainSourceHost: {
+          async registerRuntime() { active = true },
+          async withdrawRuntime() { active = false },
+        },
+      }
+      await compatPlugins.apply({ use: name => services[name] })
+      return (action, params = {}) => dispatch({ method: `compat_plugin.${action}`, params })
+    }
+    const call = await start()
+    assert.equal((await call('enable', { name: 'kit' })).value.enabled, true)
+    assert.equal(active, true)
+    assert.equal((await call('remove', { name: 'kit' })).code, 'read_only_plugin')
+    assert.equal(active, true)
+    const installed = await call('install', { source, enable: false })
+    assert.equal(installed.value.plugin.origin, 'installed')
+    assert.equal(active, false)
+    interruptAfterRemoval = installed.value.plugin.root
+    const removed = await call('remove', { name: 'kit' })
+    assert.equal(removed.message, 'interrupted after deletion')
+    interruptAfterRemoval = undefined
+    const restarted = await start()
+    const [fallback] = (await restarted('list')).value.plugins
+    assert.equal(fallback.origin, 'shared')
+    assert.equal(fallback.enabled, false)
+    assert.equal(active, false)
+  })
+})
+
+test('MCP translator applies compat transforms with per-server fault isolation', async () => {
+  await withTempDir(async tmp => {
+    const root = await fs.realpath(tmp)
+    const sub = path.join(root, 'srv')
+    await fs.mkdir(sub, { recursive: true })
+    const mcpPath = path.join(root, '.mcp.json')
+    await writeJson(mcpPath, {
+      mcpServers: {
+        stdioOk: {
+          command: '${CLAUDE_PLUGIN_ROOT}/bin/tool',
+          args: ['--root', '${CODEX_PLUGIN_ROOT}', '--data', '${CLAUDE_PLUGIN_DATA}'],
+          cwd: 'srv',
+          env: {
+            PLUGIN_DIR: '${CLAUDE_PLUGIN_ROOT}',
+            DATA_DIR: '${CLAUDE_PLUGIN_DATA}',
+          },
+        },
+        httpInferred: {
+          url: 'https://example.com/mcp',
+          http_headers: { Authorization: 'Bearer tok' },
+          oauth_resource: 'https://example.com/resource',
+        },
+        headerConflict: {
+          url: 'https://example.com/conflict',
+          headers: { A: '1' },
+          http_headers: { B: '2' },
+        },
+        badOauth: {
+          url: 'https://example.com/bad',
+          oauth_resource: 'not-a-url',
+        },
+        escapingCwd: {
+          command: 'node',
+          cwd: '../..',
+        },
+      },
+    })
+
+    const dataDir = path.join(root, 'plugin-data')
+    const translated = await translateMcpConfig(mcpPath, root, dataDir)
+    assert.ok(translated.document)
+    assert.deepEqual(Object.keys(translated.document.mcpServers).sort(), ['httpInferred', 'stdioOk'])
+    assert.deepEqual(translated.document.mcpServers.stdioOk, {
+      type: 'stdio',
+      command: `${root}/bin/tool`,
+      args: ['--root', root, '--data', dataDir],
+      env: { PLUGIN_DIR: root, DATA_DIR: dataDir },
+      cwd: 'srv',
+    })
+    assert.deepEqual(translated.document.mcpServers.httpInferred, {
+      type: 'http',
+      url: 'https://example.com/mcp',
+      headers: { Authorization: 'Bearer tok' },
+    })
+    assert.equal(translated.warnings.length, 3)
+
+    const bareMcpPath = path.join(root, '.bare-mcp.json')
+    await writeJson(bareMcpPath, {
+      'nowledge-mem': {
+        type: 'http',
+        url: 'http://127.0.0.1:14242/mcp',
+        headers: { APP: 'DimAgent' },
+      },
+    })
+    const bareTranslated = await translateMcpConfig(bareMcpPath, root)
+    assert.ok(bareTranslated.document)
+    assert.equal(bareTranslated.warnings.length, 0)
+    assert.deepEqual(bareTranslated.document.mcpServers['nowledge-mem'], {
+      type: 'http',
+      url: 'http://127.0.0.1:14242/mcp',
+      headers: { APP: 'DimAgent' },
+    })
+  })
+})
+
+test('Hooks translator exports quoted POSIX root/data env without fragile splicing, substitutes on win32, and isolates invalid entries', async () => {
+  await withTempDir(async tmp => {
+    const trickyRoot = path.join(tmp, "bundle$HOME'dir")
+    const trickyData = path.join(tmp, 'data$USER')
+    await fs.mkdir(trickyRoot, { recursive: true })
+    await fs.mkdir(trickyData, { recursive: true })
+    const root = await fs.realpath(trickyRoot)
+    const dataDir = await fs.realpath(trickyData)
+    const hooksPath = path.join(root, 'hooks.json')
+    await writeJson(hooksPath, {
+      hooks: {
+        PreToolUse: [
+          {
+            matcher: 'exec',
+            hooks: [
+              {
+                command: 'printf "%s|%s|%s" "$CLAUDE_PLUGIN_ROOT" "${CODEX_PLUGIN_ROOT}" "$CLAUDE_PLUGIN_DATA"',
+                commandWindows: '"%CLAUDE_PLUGIN_ROOT%\\bin\\check.cmd" "$env:PLUGIN_ROOT" "%CLAUDE_PLUGIN_DATA%"',
+                timeout: 1.2,
+                onFailure: 'block',
+              },
+              {
+                type: 'command',
+                command: 'echo bad',
+                timeout: -5,
+              },
+            ],
+          },
+        ],
+      },
+    })
+    const posixTranslated = await translateHooksConfig(hooksPath, root, {
+      platform: 'darwin',
+      dataDir,
+    })
+    assert.ok(posixTranslated.document)
+    assert.equal(posixTranslated.warnings.length, 1)
+    const quotedRoot = `'${root.replaceAll("'", "'\\''")}'`
+    const quotedData = `'${dataDir.replaceAll("'", "'\\''")}'`
+    const expectedPosixCmd =
+      `export CLAUDE_PLUGIN_ROOT=${quotedRoot} CODEX_PLUGIN_ROOT=${quotedRoot} PLUGIN_ROOT=${quotedRoot} CLAUDE_PLUGIN_DATA=${quotedData}; ` +
+      'printf "%s|%s|%s" "$CLAUDE_PLUGIN_ROOT" "${CODEX_PLUGIN_ROOT}" "$CLAUDE_PLUGIN_DATA"'
+    assert.deepEqual(posixTranslated.document.hooks.PreToolUse, [
+      {
+        matcher: 'exec',
+        hooks: [
+          {
+            type: 'command',
+            command: expectedPosixCmd,
+            commandWindows: `"${root}\\bin\\check.cmd" "${root}" "${dataDir}"`,
+            timeout: 2,
+            onFailure: 'block',
+          },
+        ],
+      },
+    ])
+
+    if (process.platform !== 'win32') {
+      const rendered = execFileSync('/bin/sh', ['-c', expectedPosixCmd], { encoding: 'utf8' })
+      assert.equal(rendered, `${root}|${root}|${dataDir}`)
+    }
+
+    const winTranslated = await translateHooksConfig(hooksPath, root, {
+      platform: 'win32',
+      dataDir,
+    })
+    assert.ok(winTranslated.document)
+    assert.equal(
+      winTranslated.document.hooks.PreToolUse[0].hooks[0].command,
+      `printf "%s|%s|%s" "${root}" "${root}" "${dataDir}"`,
+    )
+  })
+})
+
+test('Git installer installs bundle, sets bin +x, records provenance, and checks updates', async () => {
+  await withTempDir(async tmp => {
+    const repoDir = path.join(tmp, 'remote-repo')
+    const ownedDir = path.join(tmp, 'owned')
+    await writeJson(path.join(repoDir, '.codex-plugin', 'plugin.json'), {
+      name: 'git-kit',
+      version: '0.1.0',
+    })
+    await fs.mkdir(path.join(repoDir, 'bin'), { recursive: true })
+    await fs.writeFile(path.join(repoDir, 'bin', 'hello'), '#!/bin/sh\necho hi\n', { mode: 0o644 })
+    git(repoDir, ['init', '-b', 'main'])
+    git(repoDir, ['add', '.'])
+    git(repoDir, ['commit', '-m', 'init'])
+
+    const installed = await installBundle({
+      ownedDir,
+      source: `file://${repoDir}`,
+    })
+    assert.equal(installed.name, 'git-kit')
+    assert.ok(installed.provenance?.resolvedRevision)
+    assert.ok(installed.binDir)
+    if (process.platform !== 'win32') {
+      const binStat = await fs.stat(path.join(installed.binDir, 'hello'))
+      assert.ok((binStat.mode & 0o111) !== 0)
+    }
+
+    const currentCheck = await checkBundleUpdate(installed)
+    assert.equal(currentCheck.status, 'current')
+
+    await writeJson(path.join(repoDir, '.codex-plugin', 'plugin.json'), {
+      name: 'git-kit',
+      version: '0.2.0',
+    })
+    git(repoDir, ['add', '.'])
+    git(repoDir, ['commit', '-m', 'bump'])
+
+    const outdatedCheck = await checkBundleUpdate(installed)
+    assert.equal(outdatedCheck.status, 'outdated')
+    assert.notEqual(outdatedCheck.currentRevision, outdatedCheck.latestRevision)
+  })
+})
+
+test('MarketplaceRegistry parses Codex/Claude catalogs, synthesizes loose skills, and rejects npm install', async () => {
+  await withTempDir(async tmp => {
+    const mktDir = path.join(tmp, 'local-market')
+    const cacheDir = path.join(tmp, 'marketplaces')
+    const ownedDir = path.join(tmp, 'owned')
+
+    await writeJson(path.join(mktDir, '.claude-plugin', 'marketplace.json'), {
+      name: 'acme',
+      description: 'Acme catalog',
+      plugins: [
+        {
+          name: 'bundle-one',
+          description: 'Regular local bundle',
+          source: './plugins/bundle-one',
+          category: 'dev',
+        },
+        {
+          name: 'loose-pack',
+          description: 'Loose skill synthesis',
+          strict: false,
+          skills: ['./loose/skill-a', './loose/skill-b'],
+          category: 'skills',
+        },
+        {
+          name: 'npm-only',
+          source: { source: 'npm', package: '@acme/tool' },
+        },
+      ],
+    })
+    await writeJson(path.join(mktDir, 'plugins', 'bundle-one', '.claude-plugin', 'plugin.json'), {
+      name: 'bundle-one',
+      version: '1.0.0',
+    })
+    await fs.mkdir(path.join(mktDir, 'loose', 'skill-a'), { recursive: true })
+    await fs.writeFile(
+      path.join(mktDir, 'loose', 'skill-a', 'SKILL.md'),
+      '---\nname: skill-a\ndescription: Skill A\n---\nBody A\n',
+    )
+    await fs.mkdir(path.join(mktDir, 'loose', 'skill-b'), { recursive: true })
+    await fs.writeFile(
+      path.join(mktDir, 'loose', 'skill-b', 'SKILL.md'),
+      '---\nname: skill-b\ndescription: Skill B\n---\nBody B\n',
+    )
+
+    const registry = new MarketplaceRegistry({
+      store: createMemoryMarketplaceStore(),
+      marketplacesDir: cacheDir,
+      ownedBundlesDir: ownedDir,
+    })
+
+    const added = await registry.add({
+      source: path.join(mktDir, '.claude-plugin', 'marketplace.json'),
+    })
+    assert.equal(added.marketplace.name, 'acme')
+    assert.equal(added.itemCount, 3)
+
+    const items = await registry.items({ marketplace: 'acme' })
+    assert.equal(items.length, 3)
+    assert.equal(items.find(i => i.name === 'npm-only')?.installable, false)
+
+    const installedRegular = await registry.install({ target: 'bundle-one@acme' })
+    assert.equal(installedRegular.name, 'bundle-one')
+    assert.equal(installedRegular.provenance?.marketplace, 'acme')
+
+    const installedLoose = await registry.install({ target: 'loose-pack@acme' })
+    assert.equal(installedLoose.name, 'loose-pack')
+    assert.equal(installedLoose.provenance?.generated, true)
+    assert.ok(installedLoose.skillsDir)
+    const skillDirs = (await fs.readdir(installedLoose.skillsDir)).sort()
+    assert.deepEqual(skillDirs, ['skill-a', 'skill-b'])
+
+    await assert.rejects(
+      () => registry.install({ target: 'npm-only@acme' }),
+      err => err.code === 'unsupported_source',
+    )
+  })
+})
+
+test('MarketplaceRegistry honors sha/commit pins and records git marketplace revision for local items', async () => {
+  await withTempDir(async tmp => {
+    const pinnedRepo = path.join(tmp, 'pinned-repo')
+    const gitMktRepo = path.join(tmp, 'git-market-repo')
+    const cacheDir = path.join(tmp, 'cache')
+    const ownedDir = path.join(tmp, 'owned')
+
+    await writeJson(path.join(pinnedRepo, '.claude-plugin', 'plugin.json'), {
+      name: 'pinned-kit',
+      version: '1.0.0',
+    })
+    git(pinnedRepo, ['init', '-b', 'main'])
+    git(pinnedRepo, ['add', '.'])
+    git(pinnedRepo, ['commit', '-m', 'v1'])
+    const commit1 = execFileSync('git', ['rev-parse', 'HEAD'], {
+      cwd: pinnedRepo,
+      encoding: 'utf8',
+    }).trim()
+
+    await writeJson(path.join(pinnedRepo, '.claude-plugin', 'plugin.json'), {
+      name: 'pinned-kit',
+      version: '2.0.0',
+    })
+    git(pinnedRepo, ['add', '.'])
+    git(pinnedRepo, ['commit', '-m', 'v2'])
+
+    await writeJson(path.join(gitMktRepo, '.claude-plugin', 'marketplace.json'), {
+      name: 'git-mkt',
+      plugins: [
+        {
+          name: 'pinned-kit',
+          source: { source: 'url', url: `file://${pinnedRepo}`, commit: commit1 },
+        },
+        {
+          name: 'local-member',
+          source: './plugins/local-member',
+        },
+      ],
+    })
+    await writeJson(path.join(gitMktRepo, 'plugins', 'local-member', '.codex-plugin', 'plugin.json'), {
+      name: 'local-member',
+      version: '0.3.0',
+    })
+    git(gitMktRepo, ['init', '-b', 'main'])
+    git(gitMktRepo, ['add', '.'])
+    git(gitMktRepo, ['commit', '-m', 'market v1'])
+    const mktCommit = execFileSync('git', ['rev-parse', 'HEAD'], {
+      cwd: gitMktRepo,
+      encoding: 'utf8',
+    }).trim()
+
+    const registry = new MarketplaceRegistry({
+      store: createMemoryMarketplaceStore(),
+      marketplacesDir: cacheDir,
+      ownedBundlesDir: ownedDir,
+    })
+
+    await registry.add({ source: `file://${gitMktRepo}` })
+
+    const installedPinned = await registry.install({ target: 'pinned-kit@git-mkt' })
+    assert.equal(installedPinned.manifest.version, '1.0.0')
+    assert.equal(installedPinned.provenance?.resolvedRevision, commit1)
+    const pinnedCheck = await checkBundleUpdate(installedPinned)
+    assert.equal(pinnedCheck.status, 'current')
+
+    const installedMember = await registry.install({ target: 'local-member@git-mkt' })
+    assert.equal(installedMember.provenance?.resolvedRevision, mktCommit)
+    const memberCheck = await checkBundleUpdate(installedMember)
+    assert.equal(memberCheck.status, 'current')
+  })
+})
