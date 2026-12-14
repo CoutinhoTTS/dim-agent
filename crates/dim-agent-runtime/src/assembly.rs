@@ -156,6 +156,8 @@ struct TestClockState {
     waiter_done: bool,
     waiting_elapsed: Option<Duration>,
     copy_progress: u64,
+    copy_blocking_armed: bool,
+    leased: bool,
     trace: Vec<StartupTraceEvent>,
 }
 
@@ -207,9 +209,10 @@ impl TestStartupClock {
             }
             state.elapsed += step;
             state.ticks += 1;
-            state.ticks
+            let tick = state.ticks;
+            let _ = self.inner.wake.send(tick);
+            tick
         };
-        let _ = self.inner.wake.send(tick);
         let mut state = self.inner.state.lock().unwrap();
         let started = std::time::Instant::now();
         loop {
@@ -273,6 +276,7 @@ impl TestStartupClock {
     pub fn wait_for_copy_progress(&self, count: u64, bound: Duration) -> bool {
         let deadline = std::time::Instant::now() + bound;
         let mut state = self.inner.state.lock().unwrap();
+        state.copy_blocking_armed = true;
         while state.copy_progress < count && !state.waiter_done {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             if remaining.is_zero() {
@@ -289,7 +293,23 @@ impl TestStartupClock {
     }
 
     pub fn record_copy_progress(&self) {
-        self.record(StartupTraceEvent::CopyProgress { at: self.elapsed() });
+        let mut state = self.inner.state.lock().unwrap();
+        let at = state.elapsed;
+        state.copy_progress += 1;
+        state.trace.push(StartupTraceEvent::CopyProgress { at });
+        while state.copy_blocking_armed
+            && !state.leased
+            && !state.waiter_done
+            && state.judged < state.copy_progress
+        {
+            let next = self.inner.sync.wait(state).unwrap();
+            state = next;
+        }
+        self.inner.sync.notify_all();
+    }
+
+    pub fn is_leased(&self) -> bool {
+        self.inner.state.lock().unwrap().leased
     }
 
     pub fn record_lease(&self, budget: Duration) {
@@ -306,8 +326,11 @@ impl TestStartupClock {
 
     fn record(&self, event: StartupTraceEvent) {
         let mut state = self.inner.state.lock().unwrap();
-        if matches!(event, StartupTraceEvent::CopyProgress { .. }) {
-            state.copy_progress += 1;
+        match event {
+            StartupTraceEvent::CopyProgress { .. } => state.copy_progress += 1,
+            StartupTraceEvent::Lease { .. } => state.leased = true,
+            StartupTraceEvent::Release { .. } => state.leased = false,
+            StartupTraceEvent::Report { .. } => {}
         }
         state.trace.push(event);
         self.inner.sync.notify_all();
@@ -328,11 +351,12 @@ impl TestStartupClock {
                 self.clock.inner.sync.notify_all();
             }
         }
-        let mut rx = self.inner.wake.subscribe();
-        {
+        let mut rx = {
             let mut state = self.inner.state.lock().unwrap();
+            let rx = self.inner.wake.subscribe();
             state.subscribed += 1;
-        }
+            rx
+        };
         self.inner.sync.notify_all();
         let _disarm = Disarm { clock: self };
         if self.now_instant() >= deadline {
