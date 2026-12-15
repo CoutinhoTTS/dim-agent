@@ -395,6 +395,18 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "The App Server closed this interface: {reason}" => {
             "O App Server fechou esta interface: {reason}"
         }
+        "Could not open this Session; draft kept. Exit and run: {command}" => {
+            "Não é possível abrir esta Sessão; rascunho mantido. Saia e execute: {command}"
+        }
+        "Could not open this Session; draft kept. Exit and resume this Session." => {
+            "Não é possível abrir esta Sessão; rascunho mantido. Saia e retome esta Sessão."
+        }
+        "Could not open this Session; draft kept. Exit and start again." => {
+            "Não é possível abrir esta Sessão; rascunho mantido. Saia e comece de novo."
+        }
+        "Could not open this Session · draft kept" => {
+            "Não é possível abrir esta Sessão · rascunho mantido"
+        }
         "Disconnected; draft kept. Exit and resume this Session." => {
             "Desconectado; rascunho mantido. Saia e retome esta Sessão."
         }

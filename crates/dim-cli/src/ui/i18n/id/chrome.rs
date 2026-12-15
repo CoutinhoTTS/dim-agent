@@ -385,6 +385,18 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "The App Server closed this interface: {reason}" => {
             "App Server menutup antarmuka ini: {reason}"
         }
+        "Could not open this Session; draft kept. Exit and run: {command}" => {
+            "Sesi ini tidak dapat dibuka; draf disimpan. Keluar lalu jalankan: {command}"
+        }
+        "Could not open this Session; draft kept. Exit and resume this Session." => {
+            "Sesi ini tidak dapat dibuka; draf disimpan. Keluar lalu lanjutkan Sesi ini."
+        }
+        "Could not open this Session; draft kept. Exit and start again." => {
+            "Sesi ini tidak dapat dibuka; draf disimpan. Keluar lalu mulai lagi."
+        }
+        "Could not open this Session · draft kept" => {
+            "Sesi ini tidak dapat dibuka · draf disimpan"
+        }
         "Disconnected; draft kept. Exit and resume this Session." => {
             "Terputus; draf disimpan. Keluar lalu lanjutkan Sesi ini."
         }

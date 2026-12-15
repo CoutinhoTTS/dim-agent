@@ -12,6 +12,8 @@ pub struct Env {
     pub workspace: String,
     pub fullscreen: bool,
     pub resume: Option<String>,
+    pub program: String,
+    pub invocation: String,
     pub initial: Option<Initial>,
     pub draft: Option<update_drafts::UpdateDrafts>,
 }

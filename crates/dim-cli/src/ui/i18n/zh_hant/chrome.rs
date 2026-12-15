@@ -349,6 +349,16 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "Disconnected · draft kept" => "連線已中斷 · 草稿已保留",
         "The App Server closed this interface: {reason}" => "App Server 已關閉此介面：{reason}",
+        "Could not open this Session; draft kept. Exit and run: {command}" => {
+            "無法開啟此工作階段，草稿已保留。請離開後執行：{command}"
+        }
+        "Could not open this Session; draft kept. Exit and resume this Session." => {
+            "無法開啟此工作階段，草稿已保留。請離開後繼續此工作階段。"
+        }
+        "Could not open this Session; draft kept. Exit and start again." => {
+            "無法開啟此工作階段，草稿已保留。請離開後重新開始。"
+        }
+        "Could not open this Session · draft kept" => "無法開啟此工作階段 · 草稿已保留",
         "Disconnected; draft kept. Exit and resume this Session." => {
             "連線已中斷，草稿已保留。請離開後繼續此工作階段。"
         }

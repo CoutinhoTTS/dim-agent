@@ -387,6 +387,16 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "The App Server closed this interface: {reason}" => {
             "App Server が画面を閉じました：{reason}"
         }
+        "Could not open this Session; draft kept. Exit and run: {command}" => {
+            "このセッションは開けません。下書きは保持。終了して実行：{command}"
+        }
+        "Could not open this Session; draft kept. Exit and resume this Session." => {
+            "このセッションは開けません。下書きは保持。終了してセッションを再開。"
+        }
+        "Could not open this Session; draft kept. Exit and start again." => {
+            "このセッションは開けません。下書きは保持。終了してもう一度始めてください。"
+        }
+        "Could not open this Session · draft kept" => "このセッションは開けません · 下書きは保持",
         "Disconnected; draft kept. Exit and resume this Session." => {
             "切断。下書きは保持。終了してセッションを再開"
         }
