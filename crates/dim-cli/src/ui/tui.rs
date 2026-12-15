@@ -1523,14 +1523,14 @@ fn reported_note(result: &ManagementResult) -> Option<&str> {
     }
 }
 
-fn retry_invocation(invocation: &str, program: &str, computer: Option<&str>) -> String {
-    let Some(computer) = computer else {
+fn retry_invocation(invocation: &str, program: &str, address: Option<&str>) -> String {
+    let Some(address) = address else {
         return invocation.to_owned();
     };
     let tail = invocation.strip_prefix(program).unwrap_or("");
     format!(
         "{program} --target {}{tail}",
-        crate::client::shell_word(computer)
+        crate::client::shell_word(address)
     )
 }
 
@@ -5023,12 +5023,13 @@ impl App {
     }
 
     fn retry_invocation(&self) -> String {
-        let computer = self
-            .target
-            .as_ref()
-            .filter(|target| target.address.is_some())
-            .map(|target| target.name.as_str());
-        retry_invocation(&self.invocation, &self.program, computer)
+        retry_invocation(
+            &self.invocation,
+            &self.program,
+            self.target
+                .as_ref()
+                .and_then(|target| target.address.as_deref()),
+        )
     }
 
     fn resume_target(&self) -> Option<&str> {
@@ -30378,14 +30379,18 @@ mod tests {
     }
 
     #[test]
-    fn a_retry_command_names_the_selected_computer_after_the_program() {
+    fn a_retry_command_targets_the_selected_computer_address_after_the_program() {
         assert_eq!(
             retry_invocation("dima --home 'D:\\my home'", "dima", None),
             "dima --home 'D:\\my home'"
         );
         assert_eq!(
-            retry_invocation("dima --home 'D:\\my home'", "dima", Some("laptop")),
-            "dima --target laptop --home 'D:\\my home'"
+            retry_invocation(
+                "dima --home 'D:\\my home'",
+                "dima",
+                Some("lan://192.168.1.5:8787")
+            ),
+            "dima --target 'lan://192.168.1.5:8787' --home 'D:\\my home'"
         );
         let spaced = if cfg!(windows) {
             "& 'C:\\Program Files\\dim\\dimcode.exe'"
@@ -30393,8 +30398,12 @@ mod tests {
             "'C:\\Program Files\\dim\\dimcode.exe'"
         };
         assert_eq!(
-            retry_invocation(&format!("{spaced} --home /tmp/h"), spaced, Some("my mac")),
-            format!("{spaced} --target 'my mac' --home /tmp/h")
+            retry_invocation(
+                &format!("{spaced} --home /tmp/h"),
+                spaced,
+                Some("lan://[::1]:8787")
+            ),
+            format!("{spaced} --target 'lan://[::1]:8787' --home /tmp/h")
         );
     }
 
