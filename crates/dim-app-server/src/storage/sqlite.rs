@@ -1387,7 +1387,28 @@ struct Admission {
     running: usize,
     lease: Option<DatabaseLease>,
 }
-pub(super) struct DatabaseLease(File);
+fn interrupted_cutover(path: &Path) -> AgentError {
+    storage(format!(
+        "native store at {} has an interrupted offline migration cutover; run `dimcode daemon migrate` to complete recovery",
+        path.display()
+    ))
+}
+
+pub struct DatabaseLease(File);
+
+impl DatabaseLease {
+    pub fn try_acquire_existing(path: &Path) -> Result<Option<(PathBuf, Self)>> {
+        let target = path.canonicalize().map_err(storage)?;
+        let Ok(lease) = try_lock_database(&target)? else {
+            return Ok(None);
+        };
+        if path != target && super::migrate::has_pending_cutover(path) {
+            return Err(interrupted_cutover(path));
+        }
+        Ok(Some((target, lease)))
+    }
+}
+
 impl Drop for DatabaseLease {
     fn drop(&mut self) {
         let _ = self.0.unlock();
@@ -1895,10 +1916,7 @@ impl SqliteStorage {
                 .as_deref()
                 .is_some_and(super::migrate::has_pending_cutover)
         {
-            return Err(storage(format!(
-                "native store at {} has an interrupted offline migration cutover; run `dimcode daemon migrate` to complete recovery",
-                path.display()
-            )));
+            return Err(interrupted_cutover(&path));
         }
         if !path.is_file() {
             return Err(storage(format!(

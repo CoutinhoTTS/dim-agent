@@ -215,6 +215,12 @@ Commands:
                                   current storage format via a verified copy
                                   with backup; --database defaults to the
                                   home's rust/dimcode.sqlite
+  import openwebui EXPORT WORKSPACE
+                                  Stop the daemon first. Use an absolute
+                                  path to an existing workspace directory.
+                                  A parse error skips the entire export.
+                                  Each chat commits separately, so a later
+                                  write failure leaves earlier chats intact.
   migration [run|inspect] [--source OLD_HOME]
                                   Import or inspect Global and CN separately;
                                   Global stays in ~/.dim, CN in ~/.dimcode;
@@ -397,6 +403,7 @@ pub enum Action {
     },
     Share(Vec<String>),
     Migration(crate::migration_command::Command),
+    Import(crate::import_command::Command),
     Acp {
         agent_id: Option<String>,
         auth_setup: Option<String>,
@@ -1175,6 +1182,12 @@ impl Options {
                 }
                 "migration" if matches!(options.action, Action::Chat) => {
                     options.action = crate::migration_command::parse(&mut args)?;
+                    if matches!(options.action, Action::Help) {
+                        return Ok(options);
+                    }
+                }
+                "import" if matches!(options.action, Action::Chat) => {
+                    options.action = crate::import_command::parse(&mut args)?;
                     if matches!(options.action, Action::Help) {
                         return Ok(options);
                     }
@@ -2219,6 +2232,7 @@ impl Options {
             | Action::WorkflowControl { .. }
             | Action::Realtime { .. }
             | Action::Migration(_)
+            | Action::Import(_)
             | Action::Acp { .. }
             | Action::Export { .. }
             | Action::SessionRename { .. }

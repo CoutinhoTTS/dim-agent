@@ -1366,6 +1366,7 @@ dependencies = [
  "dim-agent-types",
  "dim-app-server",
  "dim-client",
+ "dim-import-openwebui",
  "dim-migration",
  "flate2",
  "ignore",
