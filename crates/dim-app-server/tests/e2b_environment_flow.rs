@@ -1,0 +1,752 @@
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::Router;
+use axum::body::Body;
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::IntoResponse;
+use axum::routing::{delete, post};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use bytes::Bytes;
+use dim_agent_capabilities::environment::{MountTarget, SERVICE_FS_HOST, SERVICE_HOST_PLATFORM};
+use dim_agent_capabilities::file_storage::ReadReply;
+use dim_agent_capabilities::host::cancelled_on;
+use dim_app_server::e2b_environment::{E2bConnectRequest, E2bEnvironments};
+use dim_app_server::endpoint::{EndpointConfig, serve_channel};
+use dim_app_server::environment::ExecutionEnvironments;
+use dim_app_server::sandbox_settings::{SOURCE as SANDBOX_SOURCE, SandboxSettings};
+use dim_app_server::settings::{ReadUser, ReplaceUser, Settings, SettingsScope};
+use dim_app_server::{ServerConfig, serve};
+use rutis_bridge::channel::{Close, Closer};
+use rutis_bridge::pipe;
+use rutis_bridge::session::{Value as SessionValue, settle};
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+const TEST_API_KEY: &str = "e2b_mock_key_0123456789abcdef";
+const TEST_ENVD_TOKEN: &str = "envd_mock_token_abcdef";
+const WAIT_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn scratch_dir(label: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("dim-e2b-env-{label}-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).expect("create scratch dir");
+    std::fs::canonicalize(&dir).expect("canonicalize scratch dir")
+}
+
+fn connect_frame(flags: u8, payload: &[u8]) -> Bytes {
+    let mut out = Vec::with_capacity(5 + payload.len());
+    out.push(flags);
+    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    out.extend_from_slice(payload);
+    Bytes::from(out)
+}
+
+fn json_response(status: StatusCode, value: Value) -> impl IntoResponse {
+    (
+        status,
+        [(header::CONTENT_TYPE, "application/json")],
+        serde_json::to_vec(&value).unwrap(),
+    )
+}
+
+#[derive(Clone)]
+struct MockE2bState {
+    remote_dir: PathBuf,
+    created: Arc<AtomicUsize>,
+    killed: Arc<AtomicUsize>,
+    renewals: Arc<Mutex<Vec<u64>>>,
+    uploads: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+    processes: Arc<Mutex<HashMap<u32, MockProc>>>,
+    next_pid: Arc<AtomicUsize>,
+}
+
+struct MockProc {
+    stdin_tx: mpsc::UnboundedSender<Vec<u8>>,
+    closer: Arc<dyn Closer>,
+}
+
+struct PipeRead {
+    rx: std::sync::mpsc::Receiver<Vec<u8>>,
+    buf: Vec<u8>,
+    pos: usize,
+}
+
+impl Read for PipeRead {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if self.pos < self.buf.len() {
+            let n = (self.buf.len() - self.pos).min(out.len());
+            out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+            self.pos += n;
+            return Ok(n);
+        }
+        match self.rx.recv() {
+            Ok(chunk) if !chunk.is_empty() => {
+                self.buf = chunk;
+                self.pos = 0;
+                self.read(out)
+            }
+            _ => Ok(0),
+        }
+    }
+}
+
+struct PipeWrite {
+    tx: mpsc::UnboundedSender<Result<Bytes, std::io::Error>>,
+}
+
+impl Write for PipeWrite {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let frame = connect_frame(
+            0x00,
+            &serde_json::to_vec(&json!({
+                "event": { "data": { "stdout": BASE64.encode(buf) } }
+            }))
+            .unwrap(),
+        );
+        self.tx
+            .send(Ok(frame))
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "closed"))?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+struct PipeCloser {
+    stdin_drop: Mutex<Option<std::sync::mpsc::Sender<Vec<u8>>>>,
+}
+
+impl Closer for PipeCloser {
+    fn close(&self, _: Close) {
+        let _ = self.stdin_drop.lock().unwrap().take();
+    }
+}
+
+async fn start_mock_e2b(remote_dir: PathBuf) -> (String, String, MockE2bState) {
+    let state = MockE2bState {
+        remote_dir,
+        created: Arc::new(AtomicUsize::new(0)),
+        killed: Arc::new(AtomicUsize::new(0)),
+        renewals: Arc::new(Mutex::new(Vec::new())),
+        uploads: Arc::new(Mutex::new(HashMap::new())),
+        processes: Arc::new(Mutex::new(HashMap::new())),
+        next_pid: Arc::new(AtomicUsize::new(200)),
+    };
+
+    let app = Router::new()
+        .route("/api/sandboxes", post(mock_create))
+        .route("/api/sandboxes/{id}/timeout", post(mock_timeout))
+        .route("/api/sandboxes/{id}", delete(mock_kill))
+        .route("/envd/files", post(mock_upload))
+        .route("/envd/process.Process/Start", post(mock_start))
+        .route("/envd/process.Process/SendInput", post(mock_send_input))
+        .route("/envd/process.Process/CloseStdin", post(mock_close_stdin))
+        .route("/envd/process.Process/SendSignal", post(mock_send_signal))
+        .with_state(state.clone());
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (
+        format!("http://{addr}/api"),
+        format!("http://{addr}/envd"),
+        state,
+    )
+}
+
+async fn mock_create(State(state): State<MockE2bState>, headers: HeaderMap) -> impl IntoResponse {
+    if headers.get("x-api-key").and_then(|v| v.to_str().ok()) != Some(TEST_API_KEY) {
+        return json_response(
+            StatusCode::UNAUTHORIZED,
+            json!({ "message": "unauthorized" }),
+        )
+        .into_response();
+    }
+    let idx = state.created.fetch_add(1, Ordering::SeqCst) + 1;
+    json_response(
+        StatusCode::CREATED,
+        json!({
+            "sandboxID": format!("mock-sbx-{idx}"),
+            "templateID": "base",
+            "envdVersion": "0.6.0",
+            "envdAccessToken": TEST_ENVD_TOKEN
+        }),
+    )
+    .into_response()
+}
+
+async fn mock_timeout(
+    State(state): State<MockE2bState>,
+    Path(_id): Path<String>,
+    body: Bytes,
+) -> impl IntoResponse {
+    if let Ok(json) = serde_json::from_slice::<Value>(&body)
+        && let Some(secs) = json.get("timeout").and_then(Value::as_u64)
+    {
+        state.renewals.lock().unwrap().push(secs);
+    }
+    StatusCode::NO_CONTENT
+}
+
+async fn mock_kill(
+    State(state): State<MockE2bState>,
+    Path(_id): Path<String>,
+) -> impl IntoResponse {
+    state.killed.fetch_add(1, Ordering::SeqCst);
+    StatusCode::NO_CONTENT
+}
+
+async fn mock_upload(State(state): State<MockE2bState>, body: Bytes) -> impl IntoResponse {
+    state
+        .uploads
+        .lock()
+        .unwrap()
+        .insert("/tmp/dimcode".into(), body.to_vec());
+    json_response(StatusCode::OK, json!([{ "path": "/tmp/dimcode" }]))
+}
+
+async fn mock_start(
+    State(state): State<MockE2bState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> impl IntoResponse {
+    if headers.get("x-access-token").and_then(|v| v.to_str().ok()) != Some(TEST_ENVD_TOKEN) {
+        return json_response(
+            StatusCode::UNAUTHORIZED,
+            json!({ "code": "unauthenticated", "message": "bad token" }),
+        )
+        .into_response();
+    }
+    let req: Value = serde_json::from_slice(&body[5..]).unwrap();
+    let cmd = req["process"]["cmd"].as_str().unwrap_or("");
+    let args: Vec<String> = req["process"]["args"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    let pid = state.next_pid.fetch_add(1, Ordering::SeqCst) as u32;
+    if cmd == "chmod" {
+        let frames = vec![
+            connect_frame(
+                0x00,
+                &serde_json::to_vec(&json!({ "event": { "start": { "pid": pid } } })).unwrap(),
+            ),
+            connect_frame(
+                0x00,
+                &serde_json::to_vec(
+                    &json!({ "event": { "end": { "exitCode": 0, "exited": true, "status": "ok" } } }),
+                )
+                .unwrap(),
+            ),
+            connect_frame(0x02, b"{}"),
+        ];
+        let stream =
+            futures_util::stream::iter(frames.into_iter().map(Ok::<Bytes, std::io::Error>));
+        return (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/connect+json")],
+            Body::from_stream(stream),
+        )
+            .into_response();
+    }
+
+    let endpoint_name = args
+        .windows(2)
+        .find(|pair| pair[0] == "--name")
+        .map(|pair| pair[1].clone())
+        .unwrap_or_else(|| "e2b-box".into());
+
+    let (stdout_tx, stdout_rx) = mpsc::unbounded_channel::<Result<Bytes, std::io::Error>>();
+    let (stdin_tx, mut stdin_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let _ = stdout_tx.send(Ok(connect_frame(
+        0x00,
+        &serde_json::to_vec(&json!({ "event": { "start": { "pid": pid } } })).unwrap(),
+    )));
+
+    let (sync_tx, sync_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    let closer: Arc<dyn Closer> = Arc::new(PipeCloser {
+        stdin_drop: Mutex::new(Some(sync_tx.clone())),
+    });
+    tokio::spawn(async move {
+        while let Some(chunk) = stdin_rx.recv().await {
+            if sync_tx.send(chunk).is_err() {
+                break;
+            }
+        }
+    });
+    let channel = pipe::framed(
+        PipeRead {
+            rx: sync_rx,
+            buf: Vec::new(),
+            pos: 0,
+        },
+        PipeWrite {
+            tx: stdout_tx.clone(),
+        },
+        closer.clone(),
+    );
+    let remote_dir = state.remote_dir.clone();
+    tokio::spawn(async move {
+        let cfg = EndpointConfig::remote(endpoint_name, vec![remote_dir.clone()], Some(remote_dir))
+            .unwrap();
+        let _ = serve_channel(cfg, channel).await;
+    });
+
+    state
+        .processes
+        .lock()
+        .unwrap()
+        .insert(pid, MockProc { stdin_tx, closer });
+
+    let stream = futures_util::stream::unfold(stdout_rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    });
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/connect+json")],
+        Body::from_stream(stream),
+    )
+        .into_response()
+}
+
+async fn mock_send_input(State(state): State<MockE2bState>, body: Bytes) -> impl IntoResponse {
+    let req: Value = serde_json::from_slice(&body).unwrap();
+    let pid = req["process"]["pid"].as_u64().unwrap_or(0) as u32;
+    let bytes = BASE64
+        .decode(req["input"]["stdin"].as_str().unwrap_or(""))
+        .unwrap_or_default();
+    let tx = state
+        .processes
+        .lock()
+        .unwrap()
+        .get(&pid)
+        .map(|proc| proc.stdin_tx.clone());
+    match tx {
+        Some(tx) if tx.send(bytes).is_ok() => json_response(StatusCode::OK, json!({})),
+        _ => json_response(
+            StatusCode::NOT_FOUND,
+            json!({ "code": "not_found", "message": "gone" }),
+        ),
+    }
+}
+
+async fn mock_close_stdin(State(state): State<MockE2bState>, body: Bytes) -> impl IntoResponse {
+    let req: Value = serde_json::from_slice(&body).unwrap();
+    let pid = req["process"]["pid"].as_u64().unwrap_or(0) as u32;
+    if let Some(proc) = state.processes.lock().unwrap().remove(&pid) {
+        drop(proc.stdin_tx);
+        proc.closer.close(Close::Done);
+    }
+    json_response(StatusCode::OK, json!({}))
+}
+
+async fn mock_send_signal(State(state): State<MockE2bState>, body: Bytes) -> impl IntoResponse {
+    let req: Value = serde_json::from_slice(&body).unwrap();
+    let pid = req["process"]["pid"].as_u64().unwrap_or(0) as u32;
+    if let Some(proc) = state.processes.lock().unwrap().remove(&pid) {
+        proc.closer.close(Close::Done);
+    }
+    json_response(StatusCode::OK, json!({}))
+}
+
+#[tokio::test]
+async fn sandbox_settings_redacts_api_key_and_mounts_e2b_remote_environment() {
+    let home = scratch_dir("home");
+    let remote_dir = scratch_dir("remote");
+    std::fs::write(remote_dir.join("hello.txt"), "hello-from-mock-e2b").unwrap();
+    let fake_binary = home.join("fake-dimcode");
+    std::fs::write(&fake_binary, b"#!/bin/sh\n").unwrap();
+
+    let (api_url, sandbox_url, mock) = start_mock_e2b(remote_dir.clone()).await;
+
+    let config = ServerConfig {
+        product_home: Some(home.clone()),
+        target_home: Some(home.join("rust")),
+        platform_home: Some(home.clone()),
+        websocket_address: Some(([127, 0, 0, 1], 0).into()),
+        startup_timeout: Duration::from_secs(30),
+        ..ServerConfig::default()
+    };
+    let builder = dim_agent_runtime::AgentBuilder::new(dim_agent_runtime::AgentConfig::default());
+    let server = serve(builder, config).await.expect("start app server");
+
+    let settings = server.service::<Settings>().expect("Settings registered");
+    let sandbox_settings = server
+        .service::<SandboxSettings>()
+        .expect("SandboxSettings registered");
+    let envs = server
+        .service::<ExecutionEnvironments>()
+        .expect("ExecutionEnvironments registered");
+    let e2b = server
+        .service::<E2bEnvironments>()
+        .expect("E2bEnvironments registered");
+
+    let cancel = CancellationToken::new();
+    let initial = settings
+        .read_user(
+            ReadUser {
+                source: SANDBOX_SOURCE.into(),
+                scope: SettingsScope::User,
+            },
+            cancelled_on(&cancel),
+        )
+        .await
+        .expect("read initial sandbox settings");
+    assert_eq!(initial.document, json!({}));
+
+    let _updated = settings
+        .replace_user(
+            ReplaceUser {
+                source: SANDBOX_SOURCE.into(),
+                scope: SettingsScope::User,
+                expected_revision: initial.revision,
+                document: json!({
+                    "e2b": {
+                        "apiUrl": api_url,
+                        "sandboxUrl": sandbox_url,
+                        "apiKey": TEST_API_KEY,
+                        "template": "base",
+                        "timeoutSeconds": 60,
+                        "renewIntervalSeconds": 0,
+                        "renewTimeoutSeconds": 600,
+                        "endpointBinary": fake_binary.to_string_lossy(),
+                        "remoteBinaryPath": "/tmp/dimcode",
+                        "remoteRoot": remote_dir.to_string_lossy()
+                    }
+                }),
+            },
+            cancelled_on(&cancel),
+        )
+        .await
+        .expect("update sandbox settings");
+    let agent_view = settings
+        .agent_read(
+            ReadUser {
+                source: SANDBOX_SOURCE.into(),
+                scope: SettingsScope::User,
+            },
+            cancelled_on(&cancel),
+        )
+        .await
+        .expect("agent read sandbox settings");
+    assert!(
+        !agent_view.document.to_string().contains(TEST_API_KEY),
+        "writeOnly apiKey must be redacted from agent settings view"
+    );
+    assert!(
+        agent_view
+            .write_only
+            .iter()
+            .any(|path| path == "/e2b/apiKey")
+    );
+
+    let deadline = tokio::time::Instant::now() + WAIT_TIMEOUT;
+    loop {
+        if sandbox_settings.resolve_e2b().is_ok() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for SandboxSettings reload"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let resolved_debug = format!("{:?}", sandbox_settings.resolve_e2b().unwrap());
+    assert!(!resolved_debug.contains(TEST_API_KEY));
+
+    let connected = e2b
+        .connect(E2bConnectRequest {
+            name: "e2b-box".into(),
+            template: None,
+            timeout_seconds: None,
+            remote_root: None,
+            endpoint_binary: None,
+            remote_binary_path: None,
+            ready_timeout_seconds: Some(15),
+        })
+        .await
+        .expect("connect e2b environment");
+    assert_eq!(connected.status.sandbox_id, "mock-sbx-1");
+    assert!(mock.uploads.lock().unwrap().contains_key("/tmp/dimcode"));
+
+    let target = MountTarget::remote("e2b-box").unwrap();
+    let listed = envs.list().await;
+    assert!(
+        listed
+            .iter()
+            .any(|entry| entry.target == MountTarget::Local)
+    );
+    assert!(listed.iter().any(|entry| entry.target == target));
+
+    let read_reply: ReadReply = envs
+        .call(
+            &target,
+            SERVICE_FS_HOST,
+            "read",
+            (json!({ "path": remote_dir.join("hello.txt").to_string_lossy() }),),
+        )
+        .await
+        .expect("read remote file via fsHost@e2b-box");
+    assert_eq!(
+        String::from_utf8(read_reply.data.unwrap().decode().unwrap()).unwrap(),
+        "hello-from-mock-e2b"
+    );
+
+    let info: Value = envs
+        .call(&target, SERVICE_HOST_PLATFORM, "info", ())
+        .await
+        .expect("info via hostPlatform@e2b-box");
+    assert_eq!(PathBuf::from(info["home"].as_str().unwrap()), remote_dir);
+
+    e2b.set_timeout(&target, Duration::from_secs(600))
+        .await
+        .expect("renew timeout");
+    assert!(mock.renewals.lock().unwrap().contains(&600));
+
+    let disconnected = e2b
+        .disconnect(&target)
+        .await
+        .expect("disconnect e2b environment");
+    assert!(disconnected);
+    assert!(!envs.has_target(&target));
+    assert!(envs.has_target(&MountTarget::Local));
+    assert_eq!(mock.killed.load(Ordering::SeqCst), 1);
+
+    server.shutdown();
+    server.join().await.unwrap();
+    let _ = std::fs::remove_dir_all(&home);
+    let _ = std::fs::remove_dir_all(&remote_dir);
+}
+
+#[tokio::test]
+#[ignore = "requires E2B_API_KEY, E2B_API_URL, E2B_SANDBOX_URL, and DIM_E2B_ENDPOINT_BINARY"]
+async fn live_e2b_sandbox_full_dim_remote_execution_environment() {
+    let api_key = std::env::var("E2B_API_KEY").expect("E2B_API_KEY must be set");
+    let api_url = std::env::var("E2B_API_URL").expect("E2B_API_URL must be set");
+    let sandbox_url = std::env::var("E2B_SANDBOX_URL").expect("E2B_SANDBOX_URL must be set");
+    let endpoint_binary =
+        std::env::var("DIM_E2B_ENDPOINT_BINARY").expect("DIM_E2B_ENDPOINT_BINARY must be set");
+    let template = std::env::var("E2B_TEMPLATE").unwrap_or_else(|_| "base".to_owned());
+
+    let home = scratch_dir("live-e2b-home");
+    let config = ServerConfig {
+        product_home: Some(home.clone()),
+        target_home: Some(home.join("rust")),
+        platform_home: Some(home.clone()),
+        websocket_address: Some(([127, 0, 0, 1], 0).into()),
+        startup_timeout: Duration::from_secs(30),
+        ..ServerConfig::default()
+    };
+    let builder = dim_agent_runtime::AgentBuilder::new(dim_agent_runtime::AgentConfig::default());
+    let server = serve(builder, config).await.expect("start app server");
+
+    let settings = server.service::<Settings>().expect("Settings");
+    let sandbox_settings = server
+        .service::<SandboxSettings>()
+        .expect("SandboxSettings");
+    let envs = server
+        .service::<ExecutionEnvironments>()
+        .expect("ExecutionEnvironments");
+    let e2b = server
+        .service::<E2bEnvironments>()
+        .expect("E2bEnvironments");
+
+    let cancel = CancellationToken::new();
+    let initial = settings
+        .read_user(
+            ReadUser {
+                source: SANDBOX_SOURCE.into(),
+                scope: SettingsScope::User,
+            },
+            cancelled_on(&cancel),
+        )
+        .await
+        .expect("read initial sandbox settings");
+
+    let _updated = settings
+        .replace_user(
+            ReplaceUser {
+                source: SANDBOX_SOURCE.into(),
+                scope: SettingsScope::User,
+                expected_revision: initial.revision,
+                document: json!({
+                    "e2b": {
+                        "apiUrl": api_url,
+                        "sandboxUrl": sandbox_url,
+                        "apiKey": api_key,
+                        "template": template,
+                        "timeoutSeconds": 180,
+                        "renewIntervalSeconds": 0,
+                        "renewTimeoutSeconds": 600,
+                        "endpointBinary": endpoint_binary,
+                        "remoteBinaryPath": "/tmp/dimcode",
+                        "remoteRoot": "/home/user"
+                    }
+                }),
+            },
+            cancelled_on(&cancel),
+        )
+        .await
+        .expect("save sandbox settings");
+    let agent_view = settings
+        .agent_read(
+            ReadUser {
+                source: SANDBOX_SOURCE.into(),
+                scope: SettingsScope::User,
+            },
+            cancelled_on(&cancel),
+        )
+        .await
+        .expect("agent read sandbox settings");
+    assert!(!agent_view.document.to_string().contains(&api_key));
+
+    let deadline = tokio::time::Instant::now() + WAIT_TIMEOUT;
+    loop {
+        if sandbox_settings.resolve_e2b().is_ok() {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let target = MountTarget::remote("e2b-live").unwrap();
+    let connected = e2b
+        .connect(E2bConnectRequest {
+            name: "e2b-live".into(),
+            template: None,
+            timeout_seconds: None,
+            remote_root: None,
+            endpoint_binary: None,
+            remote_binary_path: None,
+            ready_timeout_seconds: Some(180),
+        })
+        .await
+        .expect("connect live e2b sandbox");
+
+    async {
+        assert_eq!(
+            connected.environment.manifest.as_ref().unwrap().os,
+            dim_agent_capabilities::host_platform::Os::Linux
+        );
+        assert!(envs.has_target(&MountTarget::Local));
+        assert!(envs.has_target(&target));
+
+        let info: Value = envs
+            .call(&target, SERVICE_HOST_PLATFORM, "info", ())
+            .await
+            .expect("remote hostPlatform.info");
+        assert_eq!(info["os"], json!("linux"));
+        assert_eq!(info["home"], json!("/home/user"));
+
+        let work_dir = "/home/user/dim-e2b-verify";
+        let _: Value = envs
+            .call(
+                &target,
+                SERVICE_FS_HOST,
+                "createDirectory",
+                (json!({ "path": work_dir }),),
+            )
+            .await
+            .expect("createDirectory in live E2B sandbox");
+
+        let platform = envs
+            .resolve(&target, SERVICE_HOST_PLATFORM)
+            .expect("hostPlatform@e2b-live");
+        let spawn_cancel = {
+            let pending = SessionValue::future(std::future::pending::<
+                Result<SessionValue, rutis_bridge::session::Error>,
+            >());
+            SessionValue::callback(move |_| Ok(pending.clone()))
+        };
+        let spawn_reply = settle(
+            platform
+                .invoke(
+                    "spawn",
+                    SessionValue::List(vec![
+                        json!({
+                            "taskId": "live-pwd",
+                            "command": "pwd && uname -m",
+                            "cwd": "/home/user",
+                            "workspace": "/home/user",
+                            "roots": [],
+                            "outputDir": work_dir,
+                            "timeoutMs": 15000
+                        })
+                        .into(),
+                        spawn_cancel,
+                    ]),
+                )
+                .expect("invoke remote spawn"),
+        )
+        .await
+        .expect("remote spawn settles")
+        .json()
+        .expect("spawn json");
+        assert_eq!(spawn_reply["taskId"], json!("live-pwd"));
+
+        let wait_cancel = {
+            let pending = SessionValue::future(std::future::pending::<
+                Result<SessionValue, rutis_bridge::session::Error>,
+            >());
+            SessionValue::callback(move |_| Ok(pending.clone()))
+        };
+        let wait_reply = settle(
+            platform
+                .invoke(
+                    "wait",
+                    SessionValue::List(vec![json!({ "taskId": "live-pwd" }).into(), wait_cancel]),
+                )
+                .expect("invoke remote wait"),
+        )
+        .await
+        .expect("remote wait settles")
+        .json()
+        .expect("wait json");
+        assert_eq!(wait_reply["status"], json!("exited"));
+        let text = wait_reply["text"].as_str().unwrap_or("");
+        assert!(
+            text.contains("/home/user"),
+            "unexpected pwd output: {text:?}"
+        );
+        assert!(text.contains("x86_64"), "unexpected arch output: {text:?}");
+
+        let _: Value = envs
+            .call(
+                &target,
+                SERVICE_HOST_PLATFORM,
+                "settle",
+                (json!({ "taskId": "live-pwd" }),),
+            )
+            .await
+            .expect("settle live-pwd");
+
+        e2b.set_timeout(&target, Duration::from_secs(600))
+            .await
+            .expect("renew live sandbox timeout to 600s");
+    }
+    .await;
+
+    let disconnected = e2b
+        .disconnect(&target)
+        .await
+        .expect("disconnect and kill live sandbox");
+    assert!(disconnected);
+    server.shutdown();
+    server.join().await.unwrap();
+    let _ = std::fs::remove_dir_all(&home);
+}

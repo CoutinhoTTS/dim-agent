@@ -17,6 +17,7 @@ allow_attributes_without_reason = "warn"
 rutis = "0.25.0"
 rutis-loader = { version = "0.25.0", features = ["node"] }
 rutis-bridge = "0.25.0"
+rutis-link-e2b = { git = "https://github.com/arcships/rutis-network.git", branch = "feat/link-e2b" }
 schemars = "1"
 dim-agent-types = { path = "crates/dim-agent-types" }
 dim-agent-runtime = { path = "crates/dim-agent-runtime" }
