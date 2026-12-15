@@ -4300,6 +4300,11 @@ impl App {
             Update::StartupFailed { message, resumable } => {
                 self.prompt = None;
                 self.switches.clear();
+                self.reconnecting = false;
+                self.run_started = None;
+                for pending in self.deliveries.values_mut() {
+                    pending.in_flight = false;
+                }
                 self.failure = Some(message);
                 self.failure_resumable = resumable;
                 self.failure_at_startup = true;
@@ -30326,10 +30331,13 @@ mod tests {
     fn a_startup_failure_keeps_the_interface_up_while_the_composer_holds_text() {
         let mut drawn = Drawn::new((400, 40), None, true);
         drawn.app.invocation = "dima".into();
+        drawn.app.apply(Update::Reconnecting);
+        assert!(drawn.app.reconnecting);
         drawn.app.apply(Update::StartupFailed {
             message: "x".into(),
             resumable: true,
         });
+        assert!(!drawn.app.reconnecting);
         assert_eq!(drawn.app.exit_code, Some(1));
         drawn.app.composer.restore(dim_agent_types::UserInput {
             content: vec![dim_agent_types::ContentBlock::Text {

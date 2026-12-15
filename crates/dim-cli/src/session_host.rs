@@ -707,6 +707,10 @@ async fn run(
                     if let Err(error) = started {
                         if client::is_reconnectable_error(&error) {
                             let lost_command = match command {
+                                Command::Submit { text, .. } => Some(Update::DraftNotSent {
+                                    parts: vec![DraftPart::Text(text)],
+                                    message: "Reconnecting to App Server".into(),
+                                }),
                                 Command::SubmitDraft { parts, preparation: None, .. } => {
                                     Some(Update::DraftNotSent {
                                         parts,
