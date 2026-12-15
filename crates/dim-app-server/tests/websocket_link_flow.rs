@@ -1,0 +1,857 @@
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use dim_app_server::link::{
+    AdmittedCredential, DialConfig, LinkConfig, LinkConfigError, LinkHandle, LinkPlugin,
+    ListenConfig, ReconnectPolicy, certificate_sha256_hex,
+};
+use rustls_pki_types::CertificateDer;
+use rustls_pki_types::pem::PemObject;
+use rutis::Ctx;
+use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, FiberState, InstanceId};
+use rutis_bridge::channel::PeerId;
+use rutis_bridge::session::{HostDispatch, Reply, Value, call_service, host_key, host_key_in};
+use rutis_bridge::websocket::{self, Credential, Limits, ServerTls, Trust};
+use rutis_bridge::{LocalId, Session};
+use serde_json::json;
+
+const WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+const POLL_INTERVAL: Duration = Duration::from_millis(25);
+const FAST_RECONNECT: ReconnectPolicy = ReconnectPolicy {
+    base_delay: Duration::from_millis(50),
+    max_delay: Duration::from_millis(200),
+};
+
+struct CounterService {
+    next: AtomicU64,
+}
+
+impl CounterService {
+    fn starting_at(start: u64) -> Self {
+        Self {
+            next: AtomicU64::new(start),
+        }
+    }
+}
+
+impl HostDispatch for CounterService {
+    fn invoke(&self, method: &str, _: Value) -> Reply {
+        match method {
+            "next" => Ok(json!(self.next.fetch_add(1, Ordering::SeqCst)).into()),
+            other => Err(rutis_bridge::session::Error::Remote {
+                name: "UnknownMethod".into(),
+                message: format!("unknown method {other}"),
+                graph: None,
+            }),
+        }
+    }
+
+    fn methods(&self) -> Option<serde_json::Value> {
+        Some(json!({ "next": "sync" }))
+    }
+}
+
+struct CounterPlugin {
+    service_name: &'static str,
+    start: u64,
+}
+
+impl DynPlugin for CounterPlugin {
+    fn name(&self) -> &str {
+        self.service_name
+    }
+
+    fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
+        let name = self.service_name;
+        let start = self.start;
+        Box::pin(async move {
+            ctx.provide_at(
+                host_key(name),
+                Arc::new(CounterService::starting_at(start)) as Arc<dyn HostDispatch>,
+            )?;
+            Ok(Effect::Done)
+        })
+    }
+}
+
+struct ScopedOnlyPlugin {
+    service_name: &'static str,
+    instance: InstanceId,
+}
+
+impl DynPlugin for ScopedOnlyPlugin {
+    fn name(&self) -> &str {
+        self.service_name
+    }
+
+    fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
+        let name = self.service_name;
+        let instance = self.instance;
+        Box::pin(async move {
+            ctx.provide_at(
+                host_key_in(name, instance),
+                Arc::new(CounterService::starting_at(999)) as Arc<dyn HostDispatch>,
+            )?;
+            Ok(Effect::Done)
+        })
+    }
+}
+
+fn fixture_bytes(name: &str) -> Vec<u8> {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/websocket_link_tls")
+        .join(name);
+    std::fs::read(&path).unwrap_or_else(|error| panic!("read {}: {error}", path.display()))
+}
+
+fn client_fingerprint(cert_pem: &[u8]) -> String {
+    let der = CertificateDer::from_pem_slice(cert_pem).expect("parse client PEM");
+    certificate_sha256_hex(der.as_ref())
+}
+
+fn server_tls(with_client_ca: bool) -> ServerTls {
+    ServerTls {
+        certificate_pem: fixture_bytes("server.pem"),
+        key_pem: fixture_bytes("server-key.pem"),
+        client_ca_pem: with_client_ca.then(|| fixture_bytes("ca.pem")),
+    }
+}
+
+fn kernel_root(id: &str) -> Ctx {
+    let root = Ctx::root().expect("create root");
+    root.provide(LocalId(PeerId::new(id).expect("valid peer id")))
+        .expect("provide LocalId");
+    root
+}
+
+async fn wait_fiber_active(
+    fiber: &rutis::host::FiberView,
+    timeout: Duration,
+) -> Result<(), String> {
+    let mut states = fiber.watch();
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let snapshot = states.borrow_and_update().clone();
+        match snapshot.state {
+            FiberState::Active => return Ok(()),
+            FiberState::Failed => {
+                return Err(snapshot
+                    .error
+                    .map(|error| error.to_string())
+                    .unwrap_or_else(|| "fiber failed".to_owned()));
+            }
+            FiberState::Disposed => return Err("fiber disposed".to_owned()),
+            _ => {}
+        }
+        tokio::select! {
+            changed = states.changed() => {
+                if changed.is_err() {
+                    return Err("fiber watch closed".to_owned());
+                }
+            }
+            _ = tokio::time::sleep_until(deadline) => return Err("fiber timed out".to_owned()),
+        }
+    }
+}
+
+async fn wait_until<F>(description: &str, mut predicate: F)
+where
+    F: FnMut() -> bool,
+{
+    let deadline = tokio::time::Instant::now() + WAIT_TIMEOUT;
+    loop {
+        if predicate() {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {description}"
+        );
+        tokio::time::sleep(POLL_INTERVAL).await;
+    }
+}
+
+async fn start_listener(
+    root: &Ctx,
+    config: ListenConfig,
+) -> (rutis::host::FiberView, LinkHandle, SocketAddr) {
+    let plugin = LinkPlugin::new(LinkConfig::listen(config).expect("valid listen config"));
+    let handle = plugin.handle();
+    let fiber = root.plugin(plugin);
+    wait_fiber_active(&fiber, WAIT_TIMEOUT)
+        .await
+        .expect("listener running");
+    let addr = handle.local_addr().expect("listener bound address");
+    (fiber, handle, addr)
+}
+
+async fn start_dialer(root: &Ctx, config: DialConfig) -> (rutis::host::FiberView, LinkHandle) {
+    let plugin = LinkPlugin::new(LinkConfig::dial(config).expect("valid dial config"));
+    let handle = plugin.handle();
+    let fiber = root.plugin(plugin);
+    wait_fiber_active(&fiber, WAIT_TIMEOUT)
+        .await
+        .expect("dialer running");
+    (fiber, handle)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ws_loopback_shares_process_services_both_ways_and_keeps_instance_services_local() {
+    let listener_root = kernel_root("listener");
+    let listener_instance = listener_root.instance();
+    wait_fiber_active(
+        &listener_root.plugin(CounterPlugin {
+            service_name: "listenerClock",
+            start: 10,
+        }),
+        WAIT_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    wait_fiber_active(
+        &listener_root.plugin(ScopedOnlyPlugin {
+            service_name: "branchLocal",
+            instance: listener_instance,
+        }),
+        WAIT_TIMEOUT,
+    )
+    .await
+    .unwrap();
+
+    let (listener_link, listener_handle, addr) = start_listener(
+        &listener_root,
+        ListenConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            path: "/rutis".into(),
+            tls: None,
+            credentials: vec![AdmittedCredential::Bearer("loopback-token".into())],
+        },
+    )
+    .await;
+
+    let dialer_root = kernel_root("dialer");
+    let dialer_instance = dialer_root.instance();
+    wait_fiber_active(
+        &dialer_root.plugin(CounterPlugin {
+            service_name: "dialerCounter",
+            start: 50,
+        }),
+        WAIT_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    wait_fiber_active(
+        &dialer_root.plugin(ScopedOnlyPlugin {
+            service_name: "sessionLocal",
+            instance: dialer_instance,
+        }),
+        WAIT_TIMEOUT,
+    )
+    .await
+    .unwrap();
+
+    let (dialer_link, dialer_handle) = start_dialer(
+        &dialer_root,
+        DialConfig {
+            address: format!("ws://{addr}/rutis"),
+            credential: Credential::Bearer("loopback-token".into()),
+            trust: Trust::default(),
+            expected_peer: Some(PeerId::new("listener").unwrap()),
+            reconnect: FAST_RECONNECT,
+        },
+    )
+    .await;
+
+    wait_until("dialer sees listenerClock", || {
+        dialer_root
+            .get_at::<dyn HostDispatch>(&host_key("listenerClock"))
+            .is_some()
+    })
+    .await;
+    wait_until("listener sees dialerCounter", || {
+        listener_root
+            .get_at::<dyn HostDispatch>(&host_key("dialerCounter"))
+            .is_some()
+    })
+    .await;
+
+    let from_listener: u64 = call_service(&dialer_root, "listenerClock", "next", ())
+        .await
+        .expect("call listenerClock from dialer");
+    assert_eq!(from_listener, 10);
+
+    let from_dialer: u64 = call_service(&listener_root, "dialerCounter", "next", ())
+        .await
+        .expect("call dialerCounter from listener");
+    assert_eq!(from_dialer, 50);
+
+    assert!(
+        dialer_root
+            .get_at::<dyn HostDispatch>(&host_key("branchLocal"))
+            .is_none(),
+        "instance-scoped service must not cross as root service"
+    );
+    assert!(
+        dialer_root
+            .get_at::<dyn HostDispatch>(&host_key_in("branchLocal", listener_instance))
+            .is_none(),
+        "instance-scoped service must not cross with its instance key"
+    );
+    assert!(
+        listener_root
+            .get_at::<dyn HostDispatch>(&host_key("sessionLocal"))
+            .is_none(),
+        "dialer instance-scoped service must stay local"
+    );
+    assert_eq!(
+        listener_handle.generation(&PeerId::new("dialer").unwrap()),
+        Some(1)
+    );
+    assert_eq!(
+        dialer_handle.generation(&PeerId::new("listener").unwrap()),
+        Some(1)
+    );
+
+    dialer_link.dispose().await.expect("dispose dialer link");
+
+    wait_until("listenerClock withdrawn on dialer", || {
+        dialer_root
+            .get_at::<dyn HostDispatch>(&host_key("listenerClock"))
+            .is_none()
+    })
+    .await;
+    wait_until("dialerCounter withdrawn on listener", || {
+        listener_root
+            .get_at::<dyn HostDispatch>(&host_key("dialerCounter"))
+            .is_none()
+    })
+    .await;
+    wait_until("listener clears disconnected peer", || {
+        listener_handle.connected_peers().is_empty()
+    })
+    .await;
+    assert!(dialer_handle.connected_peers().is_empty());
+
+    listener_link
+        .dispose()
+        .await
+        .expect("dispose listener link");
+    assert!(listener_handle.local_addr().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wss_bearer_and_mtls_enforce_credentials() {
+    let ca_pem = fixture_bytes("ca.pem");
+    let client_pem = fixture_bytes("client.pem");
+    let client_key = fixture_bytes("client-key.pem");
+    let other_client_pem = fixture_bytes("other-client.pem");
+    let other_client_key = fixture_bytes("other-client-key.pem");
+    let admitted_fp = format!("sha256:{}", client_fingerprint(&client_pem));
+
+    let listener_root = kernel_root("tls-listener");
+    wait_fiber_active(
+        &listener_root.plugin(CounterPlugin {
+            service_name: "secureClock",
+            start: 1,
+        }),
+        WAIT_TIMEOUT,
+    )
+    .await
+    .unwrap();
+
+    let (listener_link, listener_handle, addr) = start_listener(
+        &listener_root,
+        ListenConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            path: "/rutis".into(),
+            tls: Some(server_tls(true)),
+            credentials: vec![
+                AdmittedCredential::Bearer("wss-valid-token".into()),
+                AdmittedCredential::CertificateFingerprint(admitted_fp),
+            ],
+        },
+    )
+    .await;
+
+    let protocol = format!("rutis.{}", rutis_bridge::session::ENDPOINT_PROTOCOL);
+    let wrong_bearer = websocket::dial(
+        &format!("wss://localhost:{}/rutis", addr.port()),
+        &protocol,
+        Some(&Credential::Bearer("wrong-token".into())),
+        &Trust::only(ca_pem.clone()),
+        &Limits::default(),
+    )
+    .await;
+    assert!(
+        matches!(
+            wrong_bearer,
+            Err(rutis_bridge::channel::ConnectError::AuthRejected { .. })
+        ),
+        "wrong bearer must be rejected"
+    );
+
+    let wrong_cert = websocket::dial(
+        &format!("wss://127.0.0.1:{}/rutis", addr.port()),
+        &protocol,
+        Some(&Credential::ClientCertificate {
+            chain_pem: other_client_pem,
+            key_pem: other_client_key,
+        }),
+        &Trust::only(ca_pem.clone()),
+        &Limits::default(),
+    )
+    .await;
+    assert!(
+        matches!(
+            wrong_cert,
+            Err(rutis_bridge::channel::ConnectError::AuthRejected { .. })
+        ),
+        "unpinned client certificate must be rejected"
+    );
+
+    let bearer_root = kernel_root("bearer-peer");
+    let (bearer_link, _) = start_dialer(
+        &bearer_root,
+        DialConfig {
+            address: format!("wss://localhost:{}/rutis", addr.port()),
+            credential: Credential::Bearer("wss-valid-token".into()),
+            trust: Trust::only(ca_pem.clone()),
+            expected_peer: Some(PeerId::new("tls-listener").unwrap()),
+            reconnect: FAST_RECONNECT,
+        },
+    )
+    .await;
+    wait_until("bearer peer sees secureClock", || {
+        bearer_root
+            .get_at::<dyn HostDispatch>(&host_key("secureClock"))
+            .is_some()
+    })
+    .await;
+    let first: u64 = call_service(&bearer_root, "secureClock", "next", ())
+        .await
+        .expect("call secureClock over wss bearer");
+    assert_eq!(first, 1);
+
+    let mtls_root = kernel_root("mtls-peer");
+    let (mtls_link, _) = start_dialer(
+        &mtls_root,
+        DialConfig {
+            address: format!("wss://127.0.0.1:{}/rutis", addr.port()),
+            credential: Credential::ClientCertificate {
+                chain_pem: client_pem,
+                key_pem: client_key,
+            },
+            trust: Trust::only(ca_pem),
+            expected_peer: Some(PeerId::new("tls-listener").unwrap()),
+            reconnect: FAST_RECONNECT,
+        },
+    )
+    .await;
+    wait_until("mtls peer sees secureClock", || {
+        mtls_root
+            .get_at::<dyn HostDispatch>(&host_key("secureClock"))
+            .is_some()
+    })
+    .await;
+    let second: u64 = call_service(&mtls_root, "secureClock", "next", ())
+        .await
+        .expect("call secureClock over mTLS");
+    assert_eq!(second, 2);
+
+    assert_eq!(listener_handle.connected_peers().len(), 2);
+
+    bearer_link.dispose().await.unwrap();
+    mtls_link.dispose().await.unwrap();
+    listener_link.dispose().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dialer_reconnects_with_backoff_after_failure_and_session_drop() {
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = probe.local_addr().unwrap();
+    drop(probe);
+
+    let dialer_root = kernel_root("reconnecting-dialer");
+    let (dialer_link, dialer_handle) = start_dialer(
+        &dialer_root,
+        DialConfig {
+            address: format!("ws://{addr}/rutis"),
+            credential: Credential::Bearer("retry-token".into()),
+            trust: Trust::default(),
+            expected_peer: Some(PeerId::new("restartable-server").unwrap()),
+            reconnect: FAST_RECONNECT,
+        },
+    )
+    .await;
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(dialer_handle.connected_peers().is_empty());
+
+    let server_one = kernel_root("restartable-server");
+    wait_fiber_active(
+        &server_one.plugin(CounterPlugin {
+            service_name: "serverPulse",
+            start: 100,
+        }),
+        WAIT_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    let (listener_one, _, _) = start_listener(
+        &server_one,
+        ListenConfig {
+            bind: addr,
+            path: "/rutis".into(),
+            tls: None,
+            credentials: vec![AdmittedCredential::Bearer("retry-token".into())],
+        },
+    )
+    .await;
+
+    wait_until("dialer connects on generation 1", || {
+        dialer_handle.generation(&PeerId::new("restartable-server").unwrap()) == Some(1)
+            && dialer_root
+                .get_at::<dyn HostDispatch>(&host_key("serverPulse"))
+                .is_some()
+    })
+    .await;
+    let v1: u64 = call_service(&dialer_root, "serverPulse", "next", ())
+        .await
+        .unwrap();
+    assert_eq!(v1, 100);
+
+    listener_one.dispose().await.unwrap();
+    wait_until("dialer withdraws serverPulse after drop", || {
+        dialer_root
+            .get_at::<dyn HostDispatch>(&host_key("serverPulse"))
+            .is_none()
+            && dialer_handle.connected_peers().is_empty()
+    })
+    .await;
+
+    let server_two = kernel_root("restartable-server");
+    wait_fiber_active(
+        &server_two.plugin(CounterPlugin {
+            service_name: "serverPulse",
+            start: 200,
+        }),
+        WAIT_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    let (listener_two, _, _) = start_listener(
+        &server_two,
+        ListenConfig {
+            bind: addr,
+            path: "/rutis".into(),
+            tls: None,
+            credentials: vec![AdmittedCredential::Bearer("retry-token".into())],
+        },
+    )
+    .await;
+
+    wait_until("dialer reconnects on generation 2", || {
+        dialer_handle.generation(&PeerId::new("restartable-server").unwrap()) == Some(2)
+            && dialer_root
+                .get_at::<dyn HostDispatch>(&host_key("serverPulse"))
+                .is_some()
+    })
+    .await;
+    let v2: u64 = call_service(&dialer_root, "serverPulse", "next", ())
+        .await
+        .unwrap();
+    assert_eq!(v2, 200);
+
+    dialer_link.dispose().await.unwrap();
+    listener_two.dispose().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn same_peer_reconnect_disposes_previous_session_before_mounting_replacement() {
+    let listener_root = kernel_root("main-kernel");
+    let (listener_link, listener_handle, addr) = start_listener(
+        &listener_root,
+        ListenConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            path: "/rutis".into(),
+            tls: None,
+            credentials: vec![AdmittedCredential::Bearer("replace-token".into())],
+        },
+    )
+    .await;
+
+    let peer_b = kernel_root("peer-b");
+    wait_fiber_active(
+        &peer_b.plugin(CounterPlugin {
+            service_name: "peerBCounter",
+            start: 500,
+        }),
+        WAIT_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    let (peer_b_link, _) = start_dialer(
+        &peer_b,
+        DialConfig {
+            address: format!("ws://{addr}/rutis"),
+            credential: Credential::Bearer("replace-token".into()),
+            trust: Trust::default(),
+            expected_peer: Some(PeerId::new("main-kernel").unwrap()),
+            reconnect: FAST_RECONNECT,
+        },
+    )
+    .await;
+    wait_until("listener mounts peer-b", || {
+        listener_handle.generation(&PeerId::new("peer-b").unwrap()) == Some(1)
+            && listener_root
+                .get_at::<dyn HostDispatch>(&host_key("peerBCounter"))
+                .is_some()
+    })
+    .await;
+
+    let protocol = format!("rutis.{}", rutis_bridge::session::ENDPOINT_PROTOCOL);
+    let peer_one = kernel_root("peer-a");
+    wait_fiber_active(
+        &peer_one.plugin(CounterPlugin {
+            service_name: "peerCounter",
+            start: 1,
+        }),
+        WAIT_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    let channel_one = websocket::dial(
+        &format!("ws://{addr}/rutis"),
+        &protocol,
+        Some(&Credential::Bearer("replace-token".into())),
+        &Trust::default(),
+        &Limits::default(),
+    )
+    .await
+    .expect("first peer-a dial");
+    let session_one = peer_one.plugin(Session::new(channel_one));
+
+    wait_until("listener mounts peer-a generation 1", || {
+        listener_handle.generation(&PeerId::new("peer-a").unwrap()) == Some(2)
+            && listener_root
+                .get_at::<dyn HostDispatch>(&host_key("peerCounter"))
+                .is_some()
+    })
+    .await;
+    let from_gen1: u64 = call_service(&listener_root, "peerCounter", "next", ())
+        .await
+        .unwrap();
+    assert_eq!(from_gen1, 1);
+
+    let peer_two = kernel_root("peer-a");
+    wait_fiber_active(
+        &peer_two.plugin(CounterPlugin {
+            service_name: "peerCounter",
+            start: 100,
+        }),
+        WAIT_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    let channel_two = websocket::dial(
+        &format!("ws://{addr}/rutis"),
+        &protocol,
+        Some(&Credential::Bearer("replace-token".into())),
+        &Trust::default(),
+        &Limits::default(),
+    )
+    .await
+    .expect("second peer-a dial");
+    let session_two = peer_two.plugin(Session::new(channel_two));
+
+    wait_until("listener replaces peer-a with generation 3", || {
+        listener_handle.generation(&PeerId::new("peer-a").unwrap()) == Some(3)
+            && listener_root
+                .get_at::<dyn HostDispatch>(&host_key("peerCounter"))
+                .is_some()
+    })
+    .await;
+    wait_until("superseded session ends on peer_one", || {
+        matches!(
+            session_one.watch().borrow().state,
+            FiberState::Disposed | FiberState::Failed
+        )
+    })
+    .await;
+
+    let from_gen2: u64 = call_service(&listener_root, "peerCounter", "next", ())
+        .await
+        .expect("call peerCounter from generation 2 without ServiceExists collision");
+    assert_eq!(from_gen2, 100);
+
+    assert_eq!(
+        listener_handle.generation(&PeerId::new("peer-b").unwrap()),
+        Some(1),
+        "replacing peer-a must not disturb peer-b"
+    );
+    let from_peer_b: u64 = call_service(&listener_root, "peerBCounter", "next", ())
+        .await
+        .expect("peer-b remains callable after peer-a replacement");
+    assert_eq!(from_peer_b, 500);
+
+    peer_b_link.dispose().await.unwrap();
+    session_two.dispose().await.unwrap();
+    session_one.dispose().await.unwrap();
+    listener_link.dispose().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn expected_peer_mismatch_refuses_session() {
+    let listener_root = kernel_root("actual-server");
+    wait_fiber_active(
+        &listener_root.plugin(CounterPlugin {
+            service_name: "hiddenService",
+            start: 1,
+        }),
+        WAIT_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    let (listener_link, _, addr) = start_listener(
+        &listener_root,
+        ListenConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            path: "/rutis".into(),
+            tls: None,
+            credentials: vec![AdmittedCredential::Bearer("peer-check-token".into())],
+        },
+    )
+    .await;
+
+    let dialer_root = kernel_root("strict-dialer");
+    let (dialer_link, dialer_handle) = start_dialer(
+        &dialer_root,
+        DialConfig {
+            address: format!("ws://{addr}/rutis"),
+            credential: Credential::Bearer("peer-check-token".into()),
+            trust: Trust::default(),
+            expected_peer: Some(PeerId::new("different-server").unwrap()),
+            reconnect: FAST_RECONNECT,
+        },
+    )
+    .await;
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(dialer_handle.connected_peers().is_empty());
+    assert!(
+        dialer_root
+            .get_at::<dyn HostDispatch>(&host_key("hiddenService"))
+            .is_none()
+    );
+
+    dialer_link.dispose().await.unwrap();
+    listener_link.dispose().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn config_and_preflight_reject_invalid_inputs() {
+    assert!(matches!(
+        LinkConfig::dial(DialConfig {
+            address: "ws://example.com:9443/rutis".into(),
+            credential: Credential::Bearer("token".into()),
+            trust: Trust::default(),
+            expected_peer: None,
+            reconnect: ReconnectPolicy::default(),
+        }),
+        Err(LinkConfigError::TlsRequired { .. })
+    ));
+
+    assert!(matches!(
+        LinkConfig::dial(DialConfig {
+            address: "ws://127.0.0.1:9443/rutis".into(),
+            credential: Credential::Bearer(String::new()),
+            trust: Trust::default(),
+            expected_peer: None,
+            reconnect: ReconnectPolicy::default(),
+        }),
+        Err(LinkConfigError::EmptyBearerToken)
+    ));
+
+    assert!(matches!(
+        LinkConfig::dial(DialConfig {
+            address: "ws://127.0.0.1:9443/rutis".into(),
+            credential: Credential::Bearer("token".into()),
+            trust: Trust::default(),
+            expected_peer: None,
+            reconnect: ReconnectPolicy {
+                base_delay: Duration::from_secs(5),
+                max_delay: Duration::from_secs(1),
+            },
+        }),
+        Err(LinkConfigError::InvalidReconnectPolicy)
+    ));
+
+    assert!(matches!(
+        LinkConfig::listen(ListenConfig {
+            bind: "0.0.0.0:9443".parse().unwrap(),
+            path: "/rutis".into(),
+            tls: None,
+            credentials: vec![AdmittedCredential::Bearer("token".into())],
+        }),
+        Err(LinkConfigError::TlsRequired { .. })
+    ));
+
+    assert!(matches!(
+        LinkConfig::listen(ListenConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            path: "rutis".into(),
+            tls: None,
+            credentials: vec![AdmittedCredential::Bearer("token".into())],
+        }),
+        Err(LinkConfigError::InvalidPath { .. })
+    ));
+
+    assert!(matches!(
+        LinkConfig::listen(ListenConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            path: "/rutis".into(),
+            tls: None,
+            credentials: vec![],
+        }),
+        Err(LinkConfigError::MissingCredentials)
+    ));
+
+    assert!(matches!(
+        LinkConfig::listen(ListenConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            path: "/rutis".into(),
+            tls: Some(server_tls(false)),
+            credentials: vec![AdmittedCredential::CertificateFingerprint("a".repeat(64))],
+        }),
+        Err(LinkConfigError::MissingClientCa)
+    ));
+
+    assert!(matches!(
+        LinkConfig::listen(ListenConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            path: "/rutis".into(),
+            tls: Some(server_tls(true)),
+            credentials: vec![AdmittedCredential::CertificateFingerprint("not-hex".into())],
+        }),
+        Err(LinkConfigError::InvalidFingerprint { .. })
+    ));
+
+    let root_without_id = Ctx::root().unwrap();
+    let config = LinkConfig::listen(ListenConfig {
+        bind: "127.0.0.1:0".parse().unwrap(),
+        path: "/rutis".into(),
+        tls: None,
+        credentials: vec![AdmittedCredential::Bearer("token".into())],
+    })
+    .unwrap();
+    let fiber = root_without_id.plugin(LinkPlugin::new(config));
+    assert!(
+        wait_fiber_active(&fiber, Duration::from_secs(2))
+            .await
+            .is_err(),
+        "missing LocalId must fail apply"
+    );
+}
