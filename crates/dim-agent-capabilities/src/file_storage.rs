@@ -1260,12 +1260,23 @@ pub fn release_root(files: &FileStorage, root: usize) {
 #[derive(Clone)]
 pub struct FileStoragePlugin {
     roots: Arc<Mutex<Vec<PathBuf>>>,
+    target: crate::environment::MountTarget,
 }
 impl FileStoragePlugin {
     pub fn new(roots: Vec<PathBuf>) -> Self {
+        Self::for_target(roots, crate::environment::MountTarget::Local)
+    }
+
+    pub fn for_target(roots: Vec<PathBuf>, target: crate::environment::MountTarget) -> Self {
         Self {
             roots: Arc::new(Mutex::new(roots)),
+            target,
         }
+    }
+
+    pub fn with_mount_target(mut self, target: crate::environment::MountTarget) -> Self {
+        self.target = target;
+        self
     }
 }
 impl Plugin for FileStoragePlugin {
@@ -1286,8 +1297,15 @@ impl Plugin for FileStoragePlugin {
                 .await
                 .map_err(|error| rutis::Error::from(ErrorKind::PluginFailed(error.into())))
         })?;
-        ctx.provide(FileStorageRoots::new(storage.clone()))?;
-        ctx.provide_as::<FileStorage>(storage)?;
+        if self.target.is_local() {
+            ctx.provide(FileStorageRoots::new(storage.clone()))?;
+        }
+        crate::environment::provide_targeted_marked_service(
+            ctx,
+            &self.target,
+            crate::environment::SERVICE_FS_HOST,
+            storage,
+        )?;
         Ok(())
     }
 }
