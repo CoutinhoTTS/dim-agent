@@ -4306,10 +4306,14 @@ impl App {
                     .filter(|id| !id.is_empty())
                     .or_else(|| self.startup_session.clone());
                 self.startup_session = None;
-                if self.initial.is_some() || self.unsent.is_some() || self.preparing_draft.is_some()
-                {
+                let held = self.initial.is_some()
+                    || self.unsent.is_some()
+                    || self.preparing_draft.is_some()
+                    || !self.composer.text().trim().is_empty();
+                if held {
                     self.retain_preparing_draft();
                     self.restore_unsent();
+                    self.exit_code = None;
                 } else {
                     self.exit_code = Some(1);
                 }
@@ -30315,6 +30319,28 @@ mod tests {
             notice.contains("Could not open this Session; draft kept. Exit and start again."),
             "{notice}"
         );
+    }
+
+    #[test]
+    fn a_startup_failure_keeps_the_interface_up_while_the_composer_holds_text() {
+        let mut drawn = Drawn::new((400, 40), None, true);
+        drawn.app.invocation = "dima".into();
+        drawn.app.apply(Update::StartupFailed {
+            message: "x".into(),
+            resumable: true,
+        });
+        assert_eq!(drawn.app.exit_code, Some(1));
+        drawn.app.composer.restore(dim_agent_types::UserInput {
+            content: vec![dim_agent_types::ContentBlock::Text {
+                text: "typed".into(),
+            }],
+        });
+        drawn.app.apply(Update::StartupFailed {
+            message: "x".into(),
+            resumable: true,
+        });
+        assert_eq!(drawn.app.exit_code, None);
+        assert_eq!(drawn.app.composer.text(), "typed");
     }
 
     #[test]

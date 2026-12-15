@@ -4271,13 +4271,13 @@ fn a_first_submit_that_cannot_bind_the_ui_leaf_names_the_socket_cause() {
     let mut command = home.command();
     command.env("DIM_TEST_RECONNECT_TIMEOUT_MS", "500");
     command.env("DIM_TEST_UI_BIND_ERROR", "10055");
-    sized(&mut command, 160, 36);
+    sized(&mut command, 400, 36);
     let mut terminal = Terminal::launch_tui(command);
     terminal.until("Ask anything");
     terminal.write(b"bind failure draft\r");
     terminal.until("Error: Cannot reach the App Server: the Windows network stack could not allocate a socket buffer (WSAENOBUFS)");
     terminal.until("os error 10055");
-    terminal.until("Could not open this Session; draft kept.");
+    terminal.until("Could not open this Session; draft kept. Exit and run: ");
     assert!(
         !terminal.transcript.contains("Disconnected;"),
         "{}",
@@ -4308,7 +4308,7 @@ fn tui_stays_up_when_the_daemon_leaves_and_restores_the_terminal_on_exit() {
     });
     let mut command = home.command();
     command.env("DIM_TEST_RECONNECT_TIMEOUT_MS", "500");
-    sized(&mut command, 100, 36);
+    sized(&mut command, 400, 36);
     let mut terminal = Terminal::resume_tui(command);
     terminal.until("test / model");
     terminal.write(b"keep this draft");
@@ -10355,7 +10355,7 @@ fn tui_reconnect_budget_expiry_reports_latest_reconnect_error() {
     });
     let mut command = home.command();
     command.env("DIM_TEST_RECONNECT_TIMEOUT_MS", "500");
-    sized(&mut command, 100, 36);
+    sized(&mut command, 400, 36);
     let mut terminal = Terminal::resume_tui(command);
     terminal.until("test / model");
     release.send(()).unwrap();
