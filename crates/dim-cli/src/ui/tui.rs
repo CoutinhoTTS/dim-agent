@@ -385,6 +385,7 @@ fn run_terminal(
                     next.switches.begin(SwitchKind::Resumed);
                 }
                 next.startup_session = view.session;
+                next.invocation = app.invocation.clone();
                 for update in view.updates {
                     next.apply(update);
                 }

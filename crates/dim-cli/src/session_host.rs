@@ -1514,6 +1514,7 @@ impl Worker {
                     && self.client.offers("report.prepare")
                     && crate::report::session_admission_failed(&error) =>
             {
+                self.startup_pending = true;
                 self.send(Update::Switched {
                     session_id: String::new(),
                     kind,
@@ -1632,6 +1633,7 @@ impl Worker {
         }
         self.send(catalog_features(None));
         self.send(Update::Skills(Vec::new()));
+        self.startup_pending = false;
         self.send(Update::Switched {
             session_id: session_id.clone(),
             kind,
@@ -4188,6 +4190,7 @@ impl Worker {
             ..Default::default()
         })));
         self.send(Update::Context(None));
+        self.startup_pending = true;
         self.send(Update::Switched {
             session_id: String::new(),
             kind: SwitchKind::New,

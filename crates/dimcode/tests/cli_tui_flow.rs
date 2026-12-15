@@ -4263,8 +4263,18 @@ fn a_first_submit_that_cannot_bind_the_ui_leaf_names_the_socket_cause() {
     let daemon = home.daemon(move |wire| {
         wire.2 = true;
         let hello = wire.read("hello");
-        wire.reply(&hello,json!({"instanceId":"server","serverVersion":env!("CARGO_PKG_VERSION"),"protocolVersion":4,"daemonProfile":{"kind":"product"},"features":["session.create","session.history","session.history.latestTurn","session.input.pending.blockPresence","session.methods","provider.list"]}));
-        wire.created();
+        wire.reply(&hello,json!({"instanceId":"server","serverVersion":env!("CARGO_PKG_VERSION"),"protocolVersion":4,"daemonProfile":{"kind":"product"},"features":["session.create","session.history","session.history.latestTurn","session.input.pending.blockPresence","session.methods","provider.list","ui.leaf.2"]}));
+        loop {
+            let request = wire.read_any();
+            match request["method"].as_str().unwrap() {
+                "account.providers" => wire.reply(&request, json!([])),
+                "session.create" => {
+                    wire.reply(&request, json!({"sessionId":"session","sequence":8,"model":{"providerId":"test","modelId":"model"}}));
+                    break;
+                }
+                other => panic!("unexpected startup request {other}"),
+            }
+        }
         wire.attached();
         while wire.trailing_request().is_some() {}
     });
@@ -4284,6 +4294,8 @@ fn a_first_submit_that_cannot_bind_the_ui_leaf_names_the_socket_cause() {
         terminal.transcript
     );
     terminal.until("bind failure draft");
+    terminal.write(b" still here");
+    terminal.until("bind failure draft still here");
     home.kill(&terminal);
     terminal.wait();
     daemon.join().unwrap();
@@ -4328,7 +4340,16 @@ fn tui_stays_up_when_the_daemon_leaves_and_restores_the_terminal_on_exit() {
         0
     );
     assert_eq!(unsafe { attributes.assume_init() }.c_lflag & libc::ECHO, 0);
-    terminal.until("dimcode --resume session");
+    let resume_hint = format!(
+        "{} --home {} --resume session",
+        env!("CARGO_BIN_EXE_dimcode"),
+        home.0.display()
+    );
+    let unwrapped_hint: String = resume_hint
+        .chars()
+        .filter(|ch| !ch.is_whitespace())
+        .collect();
+    terminal.until(&resume_hint);
     terminal.write(b"\r");
     terminal.until("Disconnected; draft kept");
     assert!(!home.0.join("input-history.json").exists());
@@ -4358,7 +4379,7 @@ fn tui_stays_up_when_the_daemon_leaves_and_restores_the_terminal_on_exit() {
         assert!(rewritten.contains("Error: App Server connection closed"));
         assert!(rewritten.contains("Disconnected; draft kept."));
         let unwrapped: String = rewritten.chars().filter(|ch| !ch.is_whitespace()).collect();
-        assert!(unwrapped.contains("dimcode--resumesession"), "{rewritten}");
+        assert!(unwrapped.contains(&unwrapped_hint), "{rewritten}");
     }
     terminal.write(b"\x04");
     terminal.until("Bye!");

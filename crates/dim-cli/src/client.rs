@@ -1144,6 +1144,8 @@ pub(crate) fn shell_word(word: &str) -> String {
             .all(|byte| byte.is_ascii_alphanumeric() || b"_./-".contains(&byte))
     {
         word.to_owned()
+    } else if cfg!(windows) {
+        format!("'{}'", word.replace('\'', "''"))
     } else {
         format!("'{}'", word.replace('\'', "'\\''"))
     }
@@ -2344,6 +2346,14 @@ mod startup_failure_tests {
             }
         );
         assert!(spaced.contains(' '), "{spaced}");
+        assert_eq!(
+            shell_word("C:\\O'Brien\\x y"),
+            if cfg!(windows) {
+                "'C:\\O''Brien\\x y'"
+            } else {
+                "'C:\\O'\\''Brien\\x y'"
+            }
+        );
     }
 
     #[test]
