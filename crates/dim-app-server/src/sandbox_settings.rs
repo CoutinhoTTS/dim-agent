@@ -308,23 +308,30 @@ fn resolve_e2b_document(
         })
         .ok_or(SandboxSettingsError::MissingApiKey { env_var })?;
 
+    let timeout = Duration::from_secs(doc.timeout_seconds);
     let renew_interval =
         (doc.renew_interval_seconds > 0).then(|| Duration::from_secs(doc.renew_interval_seconds));
     let renew_timeout = Duration::from_secs(doc.renew_timeout_seconds);
-    if let Some(interval) = renew_interval
-        && renew_timeout <= interval
-    {
-        return Err(SandboxSettingsError::InvalidField {
-            field: "renewTimeoutSeconds",
-            message: "must be greater than renewIntervalSeconds".into(),
-        });
+    if let Some(interval) = renew_interval {
+        if interval >= timeout {
+            return Err(SandboxSettingsError::InvalidField {
+                field: "renewIntervalSeconds",
+                message: "must be less than timeoutSeconds (or 0 to disable renewal)".into(),
+            });
+        }
+        if renew_timeout <= interval {
+            return Err(SandboxSettingsError::InvalidField {
+                field: "renewTimeoutSeconds",
+                message: "must be greater than renewIntervalSeconds".into(),
+            });
+        }
     }
 
     Ok(ResolvedE2bSettings {
         endpoints,
         api_key,
         template: doc.template.clone(),
-        timeout: Duration::from_secs(doc.timeout_seconds),
+        timeout,
         renew_interval,
         renew_timeout,
         endpoint_binary: doc

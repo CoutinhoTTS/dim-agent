@@ -4549,7 +4549,7 @@ dependencies = [
 [[package]]
 name = "rutis-link-e2b"
 version = "0.1.0"
-source = "git+https://github.com/arcships/rutis-network.git?branch=feat%2Flink-e2b#09992d927134c3af2c9c666c7545656ac97a439d"
+source = "git+https://github.com/arcships/rutis-network.git?branch=feat%2Flink-e2b#476b4ff3452eb7bfa80f7bf7d3b5a6b854e6e4fe"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -5345,7 +5345,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix 1.1.6",
  "windows-sys 0.61.2",

@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -17,17 +17,19 @@ use bytes::Bytes;
 use dim_agent_capabilities::environment::{MountTarget, SERVICE_FS_HOST, SERVICE_HOST_PLATFORM};
 use dim_agent_capabilities::file_storage::ReadReply;
 use dim_agent_capabilities::host::cancelled_on;
-use dim_app_server::e2b_environment::{E2bConnectRequest, E2bEnvironments};
+use dim_app_server::e2b_environment::{E2bConnectRequest, E2bEnvironmentError, E2bEnvironments};
 use dim_app_server::endpoint::{EndpointConfig, serve_channel};
 use dim_app_server::environment::ExecutionEnvironments;
-use dim_app_server::sandbox_settings::{SOURCE as SANDBOX_SOURCE, SandboxSettings};
+use dim_app_server::sandbox_settings::{
+    SOURCE as SANDBOX_SOURCE, SandboxSettings, SandboxSettingsError,
+};
 use dim_app_server::settings::{ReadUser, ReplaceUser, Settings, SettingsScope};
 use dim_app_server::{ServerConfig, serve};
 use rutis_bridge::channel::{Close, Closer};
 use rutis_bridge::pipe;
 use rutis_bridge::session::{Value as SessionValue, settle};
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -66,6 +68,9 @@ struct MockE2bState {
     uploads: Arc<Mutex<HashMap<String, Vec<u8>>>>,
     processes: Arc<Mutex<HashMap<u32, MockProc>>>,
     next_pid: Arc<AtomicUsize>,
+    pause_next_start: Arc<AtomicBool>,
+    start_paused: Arc<Notify>,
+    resume_start: Arc<Notify>,
 }
 
 struct MockProc {
@@ -141,6 +146,9 @@ async fn start_mock_e2b(remote_dir: PathBuf) -> (String, String, MockE2bState) {
         uploads: Arc::new(Mutex::new(HashMap::new())),
         processes: Arc::new(Mutex::new(HashMap::new())),
         next_pid: Arc::new(AtomicUsize::new(200)),
+        pause_next_start: Arc::new(AtomicBool::new(false)),
+        start_paused: Arc::new(Notify::new()),
+        resume_start: Arc::new(Notify::new()),
     };
 
     let app = Router::new()
@@ -301,7 +309,15 @@ async fn mock_start(
         closer.clone(),
     );
     let remote_dir = state.remote_dir.clone();
+    let should_pause = state.pause_next_start.swap(false, Ordering::SeqCst);
+    let start_paused = state.start_paused.clone();
+    let resume_start = state.resume_start.clone();
     tokio::spawn(async move {
+        if should_pause {
+            let resumed = resume_start.notified();
+            start_paused.notify_waiters();
+            resumed.await;
+        }
         let cfg = EndpointConfig::remote(endpoint_name, vec![remote_dir.clone()], Some(remote_dir))
             .unwrap();
         let _ = serve_channel(cfg, channel).await;
@@ -526,6 +542,376 @@ async fn sandbox_settings_redacts_api_key_and_mounts_e2b_remote_environment() {
     assert!(!envs.has_target(&target));
     assert!(envs.has_target(&MountTarget::Local));
     assert_eq!(mock.killed.load(Ordering::SeqCst), 1);
+
+    server.shutdown();
+    server.join().await.unwrap();
+    let _ = std::fs::remove_dir_all(&home);
+    let _ = std::fs::remove_dir_all(&remote_dir);
+}
+
+async fn apply_sandbox_settings(
+    settings: &Settings,
+    sandbox_settings: &SandboxSettings,
+    document: Value,
+    expect_valid_e2b: bool,
+) {
+    let cancel = CancellationToken::new();
+    let current = settings
+        .read_user(
+            ReadUser {
+                source: SANDBOX_SOURCE.into(),
+                scope: SettingsScope::User,
+            },
+            cancelled_on(&cancel),
+        )
+        .await
+        .expect("read sandbox settings");
+    let _ = settings
+        .replace_user(
+            ReplaceUser {
+                source: SANDBOX_SOURCE.into(),
+                scope: SettingsScope::User,
+                expected_revision: current.revision,
+                document: document.clone(),
+            },
+            cancelled_on(&cancel),
+        )
+        .await
+        .expect("replace sandbox settings");
+
+    let expected_timeout = document["e2b"]["timeoutSeconds"].as_u64();
+    let expected_renew = document["e2b"]["renewIntervalSeconds"].as_u64();
+    let deadline = tokio::time::Instant::now() + WAIT_TIMEOUT;
+    loop {
+        let snap = sandbox_settings.snapshot();
+        let matches = snap.e2b.as_ref().is_some_and(|e2b| {
+            expected_timeout.is_none_or(|t| e2b.timeout_seconds == t)
+                && expected_renew.is_none_or(|r| e2b.renew_interval_seconds == r)
+        });
+        if matches && (!expect_valid_e2b || sandbox_settings.resolve_e2b().is_ok()) {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for SandboxSettings reload"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn aborted_connect_cleans_up_sandbox_and_allows_same_name_reconnect_and_shutdown_cleanup() {
+    let home = scratch_dir("abort-home");
+    let remote_dir = scratch_dir("abort-remote");
+    let (api_url, sandbox_url, mock) = start_mock_e2b(remote_dir.clone()).await;
+
+    let config = ServerConfig {
+        product_home: Some(home.clone()),
+        target_home: Some(home.join("rust")),
+        platform_home: Some(home.clone()),
+        websocket_address: Some(([127, 0, 0, 1], 0).into()),
+        startup_timeout: Duration::from_secs(30),
+        ..ServerConfig::default()
+    };
+    let builder = dim_agent_runtime::AgentBuilder::new(dim_agent_runtime::AgentConfig::default());
+    let server = serve(builder, config).await.expect("start app server");
+
+    let settings = server.service::<Settings>().unwrap();
+    let sandbox_settings = server.service::<SandboxSettings>().unwrap();
+    let envs = server.service::<ExecutionEnvironments>().unwrap();
+    let e2b = server.service::<E2bEnvironments>().unwrap();
+
+    apply_sandbox_settings(
+        &settings,
+        &sandbox_settings,
+        json!({
+            "e2b": {
+                "apiUrl": api_url,
+                "sandboxUrl": sandbox_url,
+                "apiKey": TEST_API_KEY,
+                "template": "base",
+                "timeoutSeconds": 10,
+                "renewIntervalSeconds": 1,
+                "renewTimeoutSeconds": 60,
+                "remoteRoot": remote_dir.to_string_lossy()
+            }
+        }),
+        true,
+    )
+    .await;
+
+    mock.pause_next_start.store(true, Ordering::SeqCst);
+    let paused_notice = mock.start_paused.notified();
+    let e2b_for_abort = e2b.clone();
+    let connect_task = tokio::spawn(async move {
+        e2b_for_abort
+            .connect(E2bConnectRequest {
+                name: "abort-box".into(),
+                template: None,
+                timeout_seconds: None,
+                remote_root: None,
+                endpoint_binary: None,
+                remote_binary_path: None,
+                ready_timeout_seconds: Some(15),
+            })
+            .await
+    });
+
+    tokio::time::timeout(WAIT_TIMEOUT, paused_notice)
+        .await
+        .expect("mock start should pause after creating sandbox");
+    assert_eq!(mock.created.load(Ordering::SeqCst), 1);
+
+    connect_task.abort();
+    let _ = connect_task.await;
+    mock.resume_start.notify_waiters();
+
+    let kill_deadline = tokio::time::Instant::now() + WAIT_TIMEOUT;
+    while mock.killed.load(Ordering::SeqCst) < 1 {
+        assert!(
+            tokio::time::Instant::now() < kill_deadline,
+            "aborted connect must dispose and kill the created sandbox without server shutdown"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let target = MountTarget::remote("abort-box").unwrap();
+    envs.wait_removed(&target, WAIT_TIMEOUT)
+        .await
+        .expect("aborted connect services must be removed");
+    assert!(e2b.status().await.is_empty());
+
+    let renewals_after_kill = mock.renewals.lock().unwrap().len();
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    assert_eq!(
+        mock.renewals.lock().unwrap().len(),
+        renewals_after_kill,
+        "renewal task must stop after aborted connect cleanup"
+    );
+
+    let reconnected = e2b
+        .connect(E2bConnectRequest {
+            name: "abort-box".into(),
+            template: None,
+            timeout_seconds: None,
+            remote_root: None,
+            endpoint_binary: None,
+            remote_binary_path: None,
+            ready_timeout_seconds: Some(15),
+        })
+        .await
+        .expect("same-name reconnect after abort must succeed");
+    assert_eq!(reconnected.status.sandbox_id, "mock-sbx-2");
+    assert_eq!(mock.created.load(Ordering::SeqCst), 2);
+    assert!(envs.has_target(&target));
+
+    server.shutdown();
+    server.join().await.unwrap();
+    assert_eq!(
+        mock.killed.load(Ordering::SeqCst),
+        2,
+        "server shutdown must dispose and kill active connected sandboxes"
+    );
+    let _ = std::fs::remove_dir_all(&home);
+    let _ = std::fs::remove_dir_all(&remote_dir);
+}
+
+#[tokio::test]
+async fn validates_renew_and_ready_timeouts_and_runs_automatic_renewal() {
+    let home = scratch_dir("renew-home");
+    let remote_dir = scratch_dir("renew-remote");
+    let (api_url, sandbox_url, mock) = start_mock_e2b(remote_dir.clone()).await;
+
+    let config = ServerConfig {
+        product_home: Some(home.clone()),
+        target_home: Some(home.join("rust")),
+        platform_home: Some(home.clone()),
+        websocket_address: Some(([127, 0, 0, 1], 0).into()),
+        startup_timeout: Duration::from_secs(30),
+        ..ServerConfig::default()
+    };
+    let builder = dim_agent_runtime::AgentBuilder::new(dim_agent_runtime::AgentConfig::default());
+    let server = serve(builder, config).await.expect("start app server");
+
+    let settings = server.service::<Settings>().unwrap();
+    let sandbox_settings = server.service::<SandboxSettings>().unwrap();
+    let e2b = server.service::<E2bEnvironments>().unwrap();
+
+    apply_sandbox_settings(
+        &settings,
+        &sandbox_settings,
+        json!({
+            "e2b": {
+                "apiUrl": api_url,
+                "sandboxUrl": sandbox_url,
+                "apiKey": TEST_API_KEY,
+                "timeoutSeconds": 60,
+                "remoteRoot": remote_dir.to_string_lossy()
+            }
+        }),
+        false,
+    )
+    .await;
+    assert!(matches!(
+        sandbox_settings.resolve_e2b(),
+        Err(SandboxSettingsError::InvalidField {
+            field: "renewIntervalSeconds",
+            ..
+        })
+    ));
+    let err = e2b
+        .connect(E2bConnectRequest {
+            name: "bad-renew-settings".into(),
+            template: None,
+            timeout_seconds: None,
+            remote_root: None,
+            endpoint_binary: None,
+            remote_binary_path: None,
+            ready_timeout_seconds: Some(15),
+        })
+        .await
+        .expect_err("timeoutSeconds=60 with default renewIntervalSeconds=180 must be rejected");
+    assert!(matches!(err, E2bEnvironmentError::Settings(_)));
+    assert_eq!(mock.created.load(Ordering::SeqCst), 0);
+
+    apply_sandbox_settings(
+        &settings,
+        &sandbox_settings,
+        json!({
+            "e2b": {
+                "apiUrl": api_url,
+                "sandboxUrl": sandbox_url,
+                "apiKey": TEST_API_KEY,
+                "timeoutSeconds": 300,
+                "renewIntervalSeconds": 180,
+                "renewTimeoutSeconds": 600,
+                "remoteRoot": remote_dir.to_string_lossy()
+            }
+        }),
+        true,
+    )
+    .await;
+
+    let override_err = e2b
+        .connect(E2bConnectRequest {
+            name: "bad-override".into(),
+            template: None,
+            timeout_seconds: Some(60),
+            remote_root: None,
+            endpoint_binary: None,
+            remote_binary_path: None,
+            ready_timeout_seconds: Some(15),
+        })
+        .await
+        .expect_err("request timeoutSeconds=60 below renewIntervalSeconds=180 must be rejected");
+    assert!(matches!(
+        override_err,
+        E2bEnvironmentError::InvalidArgument(_)
+    ));
+    assert_eq!(mock.created.load(Ordering::SeqCst), 0);
+
+    let overflow_err = e2b
+        .connect(E2bConnectRequest {
+            name: "bad-ready-max".into(),
+            template: None,
+            timeout_seconds: None,
+            remote_root: None,
+            endpoint_binary: None,
+            remote_binary_path: None,
+            ready_timeout_seconds: Some(u64::MAX),
+        })
+        .await
+        .expect_err("u64::MAX readyTimeoutSeconds must return InvalidArgument without panic");
+    assert!(matches!(
+        overflow_err,
+        E2bEnvironmentError::InvalidArgument(_)
+    ));
+    assert_eq!(mock.created.load(Ordering::SeqCst), 0);
+
+    let zero_ready_err = e2b
+        .connect(E2bConnectRequest {
+            name: "bad-ready-zero".into(),
+            template: None,
+            timeout_seconds: None,
+            remote_root: None,
+            endpoint_binary: None,
+            remote_binary_path: None,
+            ready_timeout_seconds: Some(0),
+        })
+        .await
+        .expect_err("0 readyTimeoutSeconds must return InvalidArgument");
+    assert!(matches!(
+        zero_ready_err,
+        E2bEnvironmentError::InvalidArgument(_)
+    ));
+    assert_eq!(mock.created.load(Ordering::SeqCst), 0);
+
+    apply_sandbox_settings(
+        &settings,
+        &sandbox_settings,
+        json!({
+            "e2b": {
+                "apiUrl": api_url,
+                "sandboxUrl": sandbox_url,
+                "apiKey": TEST_API_KEY,
+                "timeoutSeconds": 10,
+                "renewIntervalSeconds": 1,
+                "renewTimeoutSeconds": 60,
+                "remoteRoot": remote_dir.to_string_lossy()
+            }
+        }),
+        true,
+    )
+    .await;
+
+    mock.pause_next_start.store(true, Ordering::SeqCst);
+    let timeout_err = e2b
+        .connect(E2bConnectRequest {
+            name: "slow-ready".into(),
+            template: None,
+            timeout_seconds: None,
+            remote_root: None,
+            endpoint_binary: None,
+            remote_binary_path: None,
+            ready_timeout_seconds: Some(1),
+        })
+        .await
+        .expect_err("normal short readyTimeoutSeconds must time out");
+    assert!(matches!(timeout_err, E2bEnvironmentError::Environment(_)));
+    mock.resume_start.notify_waiters();
+    assert_eq!(mock.created.load(Ordering::SeqCst), 1);
+    assert_eq!(mock.killed.load(Ordering::SeqCst), 1);
+
+    mock.renewals.lock().unwrap().clear();
+    let connected = e2b
+        .connect(E2bConnectRequest {
+            name: "auto-renew-box".into(),
+            template: None,
+            timeout_seconds: None,
+            remote_root: None,
+            endpoint_binary: None,
+            remote_binary_path: None,
+            ready_timeout_seconds: Some(15),
+        })
+        .await
+        .expect("connect with automatic renewal enabled");
+    assert_eq!(connected.status.sandbox_id, "mock-sbx-2");
+
+    let renew_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if mock.renewals.lock().unwrap().contains(&60) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < renew_deadline,
+            "automatic renewal must fire set_timeout(60) within initial TTL"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let target = MountTarget::remote("auto-renew-box").unwrap();
+    assert!(e2b.disconnect(&target).await.unwrap());
+    assert_eq!(mock.killed.load(Ordering::SeqCst), 2);
 
     server.shutdown();
     server.join().await.unwrap();

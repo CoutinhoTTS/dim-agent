@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use dim_agent_capabilities::environment::{
@@ -17,7 +17,8 @@ use rutis_link_e2b::{
     E2bSandboxSpec,
 };
 use serde::{Deserialize, Serialize};
-use tokio::sync::Mutex;
+use tokio::sync::Notify;
+use tokio_util::task::TaskTracker;
 
 use crate::environment::{EnvironmentError, EnvironmentSnapshot, ExecutionEnvironments};
 use crate::methods::ManagementMethods;
@@ -25,12 +26,17 @@ use crate::protocol::Empty;
 use crate::sandbox_settings::{SandboxSettings, SandboxSettingsError};
 
 const DEFAULT_READY_TIMEOUT: Duration = Duration::from_secs(60);
+const MIN_SANDBOX_TIMEOUT_SECONDS: u64 = 10;
+const MAX_SANDBOX_TIMEOUT_SECONDS: u64 = 86400;
+const MAX_READY_TIMEOUT_SECONDS: u64 = 3600;
 const REMOVE_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, thiserror::Error)]
 pub enum E2bEnvironmentError {
     #[error("invalid environment target: {0}")]
     InvalidTarget(#[from] MountTargetError),
+    #[error("invalid e2b connect argument: {0}")]
+    InvalidArgument(String),
     #[error("environment {target} is already connected")]
     AlreadyConnected { target: MountTarget },
     #[error(transparent)]
@@ -109,11 +115,199 @@ struct ActiveE2bEnvironment {
     remote_root: String,
 }
 
+enum TargetSlot {
+    Connecting {
+        attempt: u64,
+        view: Option<FiberView>,
+        cleanup_done: Arc<Notify>,
+    },
+    Connected(ActiveE2bEnvironment),
+    Cleaning {
+        cleanup_done: Arc<Notify>,
+    },
+}
+
+#[derive(Default)]
+struct E2bManagerState {
+    closing: bool,
+    next_attempt: u64,
+    slots: BTreeMap<MountTarget, TargetSlot>,
+}
+
+struct ConnectGuard {
+    target: MountTarget,
+    attempt: u64,
+    committed: bool,
+    state: Arc<Mutex<E2bManagerState>>,
+    environments: Arc<ExecutionEnvironments>,
+    cleanup_tasks: TaskTracker,
+    runtime: tokio::runtime::Handle,
+}
+
+impl ConnectGuard {
+    fn attach_view(&self, view: FiberView) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if state.closing {
+            return false;
+        }
+        match state.slots.get_mut(&self.target) {
+            Some(TargetSlot::Connecting {
+                attempt,
+                view: slot_view,
+                ..
+            }) if *attempt == self.attempt => {
+                *slot_view = Some(view);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn commit(&mut self, entry: ActiveE2bEnvironment) -> Result<(), ActiveE2bEnvironment> {
+        let mut state = self.state.lock().unwrap();
+        if state.closing {
+            return Err(entry);
+        }
+        let matches_attempt = matches!(
+            state.slots.get(&self.target),
+            Some(TargetSlot::Connecting { attempt, .. }) if *attempt == self.attempt
+        );
+        if !matches_attempt {
+            return Err(entry);
+        }
+        if let Some(TargetSlot::Connecting { cleanup_done, .. }) = state
+            .slots
+            .insert(self.target.clone(), TargetSlot::Connected(entry))
+        {
+            cleanup_done.notify_waiters();
+        }
+        self.committed = true;
+        Ok(())
+    }
+
+    async fn abort(mut self) {
+        self.committed = true;
+        let pending = {
+            let mut state = self.state.lock().unwrap();
+            match state.slots.get(&self.target) {
+                Some(TargetSlot::Connecting { attempt, .. }) if *attempt == self.attempt => {
+                    match state.slots.remove(&self.target) {
+                        Some(TargetSlot::Connecting {
+                            view: Some(view),
+                            cleanup_done,
+                            ..
+                        }) => {
+                            state.slots.insert(
+                                self.target.clone(),
+                                TargetSlot::Cleaning {
+                                    cleanup_done: cleanup_done.clone(),
+                                },
+                            );
+                            Some((view, cleanup_done))
+                        }
+                        Some(TargetSlot::Connecting {
+                            view: None,
+                            cleanup_done,
+                            ..
+                        }) => {
+                            cleanup_done.notify_waiters();
+                            None
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }
+        };
+        if let Some((view, cleanup_done)) = pending {
+            dispose_target(
+                view,
+                &self.target,
+                &self.state,
+                &self.environments,
+                cleanup_done,
+            )
+            .await;
+        }
+    }
+}
+
+impl Drop for ConnectGuard {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        let pending = {
+            let mut state = self.state.lock().unwrap();
+            match state.slots.get(&self.target) {
+                Some(TargetSlot::Connecting { attempt, .. }) if *attempt == self.attempt => {
+                    match state.slots.remove(&self.target) {
+                        Some(TargetSlot::Connecting {
+                            view: Some(view),
+                            cleanup_done,
+                            ..
+                        }) => {
+                            state.slots.insert(
+                                self.target.clone(),
+                                TargetSlot::Cleaning {
+                                    cleanup_done: cleanup_done.clone(),
+                                },
+                            );
+                            Some((view, cleanup_done))
+                        }
+                        Some(TargetSlot::Connecting {
+                            view: None,
+                            cleanup_done,
+                            ..
+                        }) => {
+                            cleanup_done.notify_waiters();
+                            None
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }
+        };
+        if let Some((view, cleanup_done)) = pending {
+            let target = self.target.clone();
+            let state = self.state.clone();
+            let environments = self.environments.clone();
+            self.cleanup_tasks.spawn_on(
+                async move {
+                    dispose_target(view, &target, &state, &environments, cleanup_done).await;
+                },
+                &self.runtime,
+            );
+        }
+    }
+}
+
+async fn dispose_target(
+    view: FiberView,
+    target: &MountTarget,
+    state: &Mutex<E2bManagerState>,
+    environments: &ExecutionEnvironments,
+    cleanup_done: Arc<Notify>,
+) {
+    let _ = view.dispose().await;
+    let _ = environments.wait_removed(target, REMOVE_WAIT_TIMEOUT).await;
+    {
+        let mut guard = state.lock().unwrap();
+        if matches!(guard.slots.get(target), Some(TargetSlot::Cleaning { .. })) {
+            guard.slots.remove(target);
+        }
+    }
+    cleanup_done.notify_waiters();
+}
+
 pub struct E2bEnvironments {
     root: Ctx,
     settings: Arc<SandboxSettings>,
     environments: Arc<ExecutionEnvironments>,
-    active: Mutex<BTreeMap<MountTarget, ActiveE2bEnvironment>>,
+    state: Arc<Mutex<E2bManagerState>>,
+    cleanup_tasks: TaskTracker,
+    runtime: tokio::runtime::Handle,
 }
 
 impl E2bEnvironments {
@@ -126,7 +320,9 @@ impl E2bEnvironments {
             root,
             settings,
             environments,
-            active: Mutex::new(BTreeMap::new()),
+            state: Arc::new(Mutex::new(E2bManagerState::default())),
+            cleanup_tasks: TaskTracker::new(),
+            runtime: tokio::runtime::Handle::current(),
         }
     }
 
@@ -135,19 +331,45 @@ impl E2bEnvironments {
         request: E2bConnectRequest,
     ) -> Result<E2bConnectReply, E2bEnvironmentError> {
         let target = MountTarget::remote(request.name)?;
-        {
-            let active = self.active.lock().await;
-            if active.contains_key(&target) {
-                return Err(E2bEnvironmentError::AlreadyConnected { target });
+        let ready_timeout = match request.ready_timeout_seconds {
+            Some(secs) if !(1..=MAX_READY_TIMEOUT_SECONDS).contains(&secs) => {
+                return Err(E2bEnvironmentError::InvalidArgument(format!(
+                    "readyTimeoutSeconds must be between 1 and {MAX_READY_TIMEOUT_SECONDS}"
+                )));
             }
-        }
+            Some(secs) => Duration::from_secs(secs),
+            None => DEFAULT_READY_TIMEOUT,
+        };
+        let ready_deadline = tokio::time::Instant::now()
+            .checked_add(ready_timeout)
+            .ok_or_else(|| {
+                E2bEnvironmentError::InvalidArgument(
+                    "readyTimeoutSeconds exceeds representable time".into(),
+                )
+            })?;
 
         let resolved = self.settings.resolve_e2b()?;
         let template = request.template.unwrap_or(resolved.template);
-        let timeout = request
-            .timeout_seconds
-            .map(Duration::from_secs)
-            .unwrap_or(resolved.timeout);
+        let timeout = match request.timeout_seconds {
+            Some(secs)
+                if !(MIN_SANDBOX_TIMEOUT_SECONDS..=MAX_SANDBOX_TIMEOUT_SECONDS).contains(&secs) =>
+            {
+                return Err(E2bEnvironmentError::InvalidArgument(format!(
+                    "timeoutSeconds must be between {MIN_SANDBOX_TIMEOUT_SECONDS} and {MAX_SANDBOX_TIMEOUT_SECONDS}"
+                )));
+            }
+            Some(secs) => Duration::from_secs(secs),
+            None => resolved.timeout,
+        };
+        if let Some(interval) = resolved.renew_interval
+            && interval >= timeout
+        {
+            return Err(E2bEnvironmentError::InvalidArgument(
+                "timeoutSeconds must exceed renewIntervalSeconds when automatic renewal is enabled"
+                    .into(),
+            ));
+        }
+
         let remote_root = request.remote_root.unwrap_or(resolved.remote_root);
         let remote_binary_path = request
             .remote_binary_path
@@ -156,19 +378,21 @@ impl E2bEnvironments {
             .endpoint_binary
             .map(PathBuf::from)
             .or(resolved.endpoint_binary);
-        let ready_timeout = request
-            .ready_timeout_seconds
-            .map(Duration::from_secs)
-            .unwrap_or(DEFAULT_READY_TIMEOUT);
+
+        let mut guard = self.reserve_target(&target).await?;
 
         let mut uploads = Vec::new();
         if let Some(path) = endpoint_binary {
-            let bytes = tokio::fs::read(&path).await.map_err(|source| {
-                E2bEnvironmentError::EndpointBinary {
-                    path: path.display().to_string(),
-                    source,
+            let bytes = match tokio::fs::read(&path).await {
+                Ok(bytes) => bytes,
+                Err(source) => {
+                    guard.abort().await;
+                    return Err(E2bEnvironmentError::EndpointBinary {
+                        path: path.display().to_string(),
+                        source,
+                    });
                 }
-            })?;
+            };
             uploads.push(E2bFileUpload::new(remote_binary_path.clone(), bytes).executable(true));
         }
 
@@ -196,33 +420,55 @@ impl E2bEnvironments {
             ..E2bSandboxSpec::default()
         };
 
-        let (plugin, handle) = E2bLinkPlugin::new(link_config)?;
+        let (plugin, handle) = match E2bLinkPlugin::new(link_config) {
+            Ok(pair) => pair,
+            Err(error) => {
+                guard.abort().await;
+                return Err(error.into());
+            }
+        };
         let view = self.root.plugin(plugin);
-        if let Err(error) = wait_fiber_active(&view, ready_timeout).await {
+        if !guard.attach_view(view.clone()) {
             let _ = view.dispose().await;
+            return Err(E2bEnvironmentError::Runtime(
+                "e2b connect was cancelled".into(),
+            ));
+        }
+
+        if let Err(error) = wait_fiber_active(&view, &target, ready_deadline).await {
+            guard.abort().await;
             return Err(error);
         }
 
+        let remaining = ready_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            guard.abort().await;
+            return Err(E2bEnvironmentError::Environment(
+                EnvironmentError::Timeout { target },
+            ));
+        }
         let environment = match self
             .environments
             .wait_target(
                 &target,
                 &[SERVICE_FS_HOST, SERVICE_HOST_PLATFORM],
-                ready_timeout,
+                remaining,
             )
             .await
         {
             Ok(snapshot) => snapshot,
             Err(error) => {
-                let _ = view.dispose().await;
+                guard.abort().await;
                 return Err(error.into());
             }
         };
 
-        let sandbox_id = handle
-            .sandbox_id()
-            .await
-            .ok_or_else(|| E2bEnvironmentError::Runtime("missing e2b sandbox id".into()))?;
+        let Some(sandbox_id) = handle.sandbox_id().await else {
+            guard.abort().await;
+            return Err(E2bEnvironmentError::Runtime(
+                "missing e2b sandbox id".into(),
+            ));
+        };
         let pid = handle.pid().await;
         let status = E2bEnvironmentStatus {
             target: target.clone(),
@@ -232,21 +478,18 @@ impl E2bEnvironments {
             remote_root: remote_root.clone(),
         };
 
-        let mut active = self.active.lock().await;
-        if active.contains_key(&target) {
-            drop(active);
-            let _ = view.dispose().await;
-            return Err(E2bEnvironmentError::AlreadyConnected { target });
+        let entry = ActiveE2bEnvironment {
+            view,
+            handle,
+            template,
+            remote_root,
+        };
+        if let Err(entry) = guard.commit(entry) {
+            let _ = entry.view.dispose().await;
+            return Err(E2bEnvironmentError::Runtime(
+                "e2b connect was cancelled".into(),
+            ));
         }
-        active.insert(
-            target,
-            ActiveE2bEnvironment {
-                view,
-                handle,
-                template,
-                remote_root,
-            },
-        );
 
         Ok(E2bConnectReply {
             status,
@@ -254,54 +497,145 @@ impl E2bEnvironments {
         })
     }
 
+    async fn reserve_target(
+        &self,
+        target: &MountTarget,
+    ) -> Result<ConnectGuard, E2bEnvironmentError> {
+        loop {
+            let wait_cleanup = {
+                let mut state = self.state.lock().unwrap();
+                if state.closing {
+                    return Err(E2bEnvironmentError::Runtime(
+                        "e2b environment manager is closing".into(),
+                    ));
+                }
+                match state.slots.get(target) {
+                    Some(TargetSlot::Cleaning { cleanup_done }) => {
+                        Some(cleanup_done.clone().notified_owned())
+                    }
+                    Some(TargetSlot::Connecting { .. } | TargetSlot::Connected(_)) => {
+                        return Err(E2bEnvironmentError::AlreadyConnected {
+                            target: target.clone(),
+                        });
+                    }
+                    None => {
+                        state.next_attempt += 1;
+                        let attempt = state.next_attempt;
+                        let cleanup_done = Arc::new(Notify::new());
+                        state.slots.insert(
+                            target.clone(),
+                            TargetSlot::Connecting {
+                                attempt,
+                                view: None,
+                                cleanup_done,
+                            },
+                        );
+                        return Ok(ConnectGuard {
+                            target: target.clone(),
+                            attempt,
+                            committed: false,
+                            state: self.state.clone(),
+                            environments: self.environments.clone(),
+                            cleanup_tasks: self.cleanup_tasks.clone(),
+                            runtime: self.runtime.clone(),
+                        });
+                    }
+                }
+            };
+            if let Some(notified) = wait_cleanup {
+                notified.await;
+            }
+        }
+    }
+
     pub async fn set_timeout(
         &self,
         target: &MountTarget,
         timeout: Duration,
     ) -> Result<(), E2bEnvironmentError> {
-        let handle = self
-            .active
-            .lock()
-            .await
-            .get(target)
-            .map(|entry| entry.handle.clone())
-            .ok_or_else(|| {
-                E2bEnvironmentError::Environment(EnvironmentError::TargetNotMounted {
-                    target: target.clone(),
-                })
-            })?;
+        let handle = {
+            let state = self.state.lock().unwrap();
+            match state.slots.get(target) {
+                Some(TargetSlot::Connected(entry)) => Some(entry.handle.clone()),
+                _ => None,
+            }
+        }
+        .ok_or_else(|| {
+            E2bEnvironmentError::Environment(EnvironmentError::TargetNotMounted {
+                target: target.clone(),
+            })
+        })?;
         handle.set_timeout(timeout).await?;
         Ok(())
     }
 
     pub async fn disconnect(&self, target: &MountTarget) -> Result<bool, E2bEnvironmentError> {
-        let entry = self.active.lock().await.remove(target);
-        let Some(entry) = entry else {
-            return Ok(false);
+        let pending = {
+            let mut state = self.state.lock().unwrap();
+            match state.slots.remove(target) {
+                Some(TargetSlot::Connected(entry)) => {
+                    let cleanup_done = Arc::new(Notify::new());
+                    state.slots.insert(
+                        target.clone(),
+                        TargetSlot::Cleaning {
+                            cleanup_done: cleanup_done.clone(),
+                        },
+                    );
+                    Some((entry.view, cleanup_done))
+                }
+                Some(TargetSlot::Connecting {
+                    view: Some(view),
+                    cleanup_done,
+                    ..
+                }) => {
+                    state.slots.insert(
+                        target.clone(),
+                        TargetSlot::Cleaning {
+                            cleanup_done: cleanup_done.clone(),
+                        },
+                    );
+                    Some((view, cleanup_done))
+                }
+                Some(TargetSlot::Connecting {
+                    view: None,
+                    cleanup_done,
+                    ..
+                }) => {
+                    cleanup_done.notify_waiters();
+                    return Ok(true);
+                }
+                Some(TargetSlot::Cleaning { cleanup_done }) => {
+                    state
+                        .slots
+                        .insert(target.clone(), TargetSlot::Cleaning { cleanup_done });
+                    return Ok(false);
+                }
+                None => return Ok(false),
+            }
         };
-        let _ = entry.view.dispose().await;
-        let _ = self
-            .environments
-            .wait_removed(target, REMOVE_WAIT_TIMEOUT)
-            .await;
+        if let Some((view, cleanup_done)) = pending {
+            dispose_target(view, target, &self.state, &self.environments, cleanup_done).await;
+        }
         Ok(true)
     }
 
     pub async fn status(&self) -> Vec<E2bEnvironmentStatus> {
-        let entries: Vec<(MountTarget, E2bLinkHandle, String, String)> = self
-            .active
-            .lock()
-            .await
-            .iter()
-            .map(|(target, entry)| {
-                (
-                    target.clone(),
-                    entry.handle.clone(),
-                    entry.template.clone(),
-                    entry.remote_root.clone(),
-                )
-            })
-            .collect();
+        let entries: Vec<(MountTarget, E2bLinkHandle, String, String)> = {
+            let state = self.state.lock().unwrap();
+            state
+                .slots
+                .iter()
+                .filter_map(|(target, slot)| match slot {
+                    TargetSlot::Connected(entry) => Some((
+                        target.clone(),
+                        entry.handle.clone(),
+                        entry.template.clone(),
+                        entry.remote_root.clone(),
+                    )),
+                    TargetSlot::Connecting { .. } | TargetSlot::Cleaning { .. } => None,
+                })
+                .collect()
+        };
         let mut list = Vec::with_capacity(entries.len());
         for (target, handle, template, remote_root) in entries {
             if let Some(sandbox_id) = handle.sandbox_id().await {
@@ -318,13 +652,41 @@ impl E2bEnvironments {
     }
 
     pub async fn disconnect_all(&self) {
-        let entries: Vec<ActiveE2bEnvironment> = {
-            let mut active = self.active.lock().await;
-            std::mem::take(&mut *active).into_values().collect()
+        let pending: Vec<(MountTarget, FiberView, Arc<Notify>)> = {
+            let mut state = self.state.lock().unwrap();
+            state.closing = true;
+            let slots = std::mem::take(&mut state.slots);
+            let mut out = Vec::new();
+            for (target, slot) in slots {
+                match slot {
+                    TargetSlot::Connected(entry) => {
+                        out.push((target, entry.view, Arc::new(Notify::new())));
+                    }
+                    TargetSlot::Connecting {
+                        view: Some(view),
+                        cleanup_done,
+                        ..
+                    } => {
+                        out.push((target, view, cleanup_done));
+                    }
+                    TargetSlot::Connecting {
+                        view: None,
+                        cleanup_done,
+                        ..
+                    }
+                    | TargetSlot::Cleaning { cleanup_done } => {
+                        cleanup_done.notify_waiters();
+                    }
+                }
+            }
+            out
         };
-        for entry in entries {
-            let _ = entry.view.dispose().await;
+        for (_, view, cleanup_done) in pending {
+            let _ = view.dispose().await;
+            cleanup_done.notify_waiters();
         }
+        self.cleanup_tasks.close();
+        self.cleanup_tasks.wait().await;
     }
 }
 
@@ -422,7 +784,9 @@ impl DynPlugin for E2bEnvironmentsPlugin {
 
 fn map_rpc_error(error: E2bEnvironmentError) -> RpcError {
     match error {
-        E2bEnvironmentError::InvalidTarget(_) => RpcError::invalid(error.to_string()),
+        E2bEnvironmentError::InvalidTarget(_) | E2bEnvironmentError::InvalidArgument(_) => {
+            RpcError::invalid(error.to_string())
+        }
         E2bEnvironmentError::AlreadyConnected { .. } => {
             RpcError::app(-32000, "e2b_already_connected", error.to_string())
         }
@@ -439,9 +803,12 @@ fn map_rpc_error(error: E2bEnvironmentError) -> RpcError {
     }
 }
 
-async fn wait_fiber_active(view: &FiberView, timeout: Duration) -> Result<(), E2bEnvironmentError> {
+async fn wait_fiber_active(
+    view: &FiberView,
+    target: &MountTarget,
+    deadline: tokio::time::Instant,
+) -> Result<(), E2bEnvironmentError> {
     let mut states = view.watch();
-    let deadline = tokio::time::Instant::now() + timeout;
     loop {
         let snapshot = states.borrow_and_update().clone();
         match snapshot.state {
@@ -460,8 +827,10 @@ async fn wait_fiber_active(view: &FiberView, timeout: Duration) -> Result<(), E2
         }
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
-            return Err(E2bEnvironmentError::Runtime(
-                "timed out waiting for e2b link".into(),
+            return Err(E2bEnvironmentError::Environment(
+                EnvironmentError::Timeout {
+                    target: target.clone(),
+                },
             ));
         }
         tokio::select! {
@@ -472,8 +841,10 @@ async fn wait_fiber_active(view: &FiberView, timeout: Duration) -> Result<(), E2
                 }
             }
             _ = tokio::time::sleep(remaining) => {
-                return Err(E2bEnvironmentError::Runtime(
-                    "timed out waiting for e2b link".into(),
+                return Err(E2bEnvironmentError::Environment(
+                    EnvironmentError::Timeout {
+                        target: target.clone(),
+                    },
                 ));
             }
         }
