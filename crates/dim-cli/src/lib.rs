@@ -153,6 +153,7 @@ async fn open_tui(
             .unwrap_or_else(|| ui::config::saved_fullscreen(&options.home)),
         initial,
         resume: options.resume.clone(),
+        program: client::invocation_word(&crate::update::entry_command()),
         invocation: client::invocation(options),
         draft: take_update_draft(&options.home),
     };

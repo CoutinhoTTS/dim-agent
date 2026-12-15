@@ -4302,6 +4302,69 @@ fn a_first_submit_that_cannot_bind_the_ui_leaf_names_the_socket_cause() {
 }
 
 #[test]
+fn a_first_submit_that_recovers_on_a_new_daemon_later_reads_a_disconnect() {
+    let home = Home::new();
+    let daemon = home.daemon(move |wire| {
+        wire.2 = true;
+        let hello = wire.read("hello");
+        wire.reply(&hello,json!({"instanceId":"server","serverVersion":env!("CARGO_PKG_VERSION"),"protocolVersion":4,"daemonProfile":{"kind":"product"},"features":["session.create","session.history","provider.list","ui.leaf.2"]}));
+        loop {
+            let request = wire.read_any();
+            match request["method"].as_str().unwrap() {
+                "account.providers" => wire.reply(&request, json!([])),
+                "session.create" => {
+                    wire.reply(&request, json!({"sessionId":"session","sequence":8,"model":{"providerId":"test","modelId":"model"}}));
+                    break;
+                }
+                other => panic!("unexpected startup request {other}"),
+            }
+        }
+        let attach = wire.read("session.attach");
+        wire.reply(&attach, attach_record(&attach));
+    });
+    let mut command = home.command();
+    command.env("DIM_TEST_RECONNECT_TIMEOUT_MS", "8000");
+    command.env("DIM_TEST_UI_BIND_ERROR", "10055");
+    sized(&mut command, 400, 36);
+    let mut terminal = Terminal::launch_tui(command);
+    terminal.until("Ask anything");
+    terminal.write(b"bind failure draft\r");
+    daemon.join().unwrap();
+    fs::remove_file(home.0.join("rust/daemon.sock")).unwrap();
+    let daemon = home.daemon(move |wire| {
+        wire.2 = true;
+        let hello = wire.read("hello");
+        wire.reply(&hello,json!({"instanceId":"server","serverVersion":env!("CARGO_PKG_VERSION"),"protocolVersion":4,"daemonProfile":{"kind":"product"},"features":["session.create","session.history","provider.list"]}));
+        loop {
+            let request = wire.read_any();
+            match request["method"].as_str().unwrap() {
+                "session.attach" => wire.reply(&request, attach_record(&request)),
+                "session.history" => wire.reply(&request, json!({"events":[],"through":8,"nextAfter":8,"done":true})),
+                "account.providers" => wire.reply(&request, json!([])),
+                "session.context.usage" => {
+                    wire.send(json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":-32601,"message":"Unknown method: session.context.usage","data":{"appError":"unknown_method"}}}));
+                    break;
+                }
+                other => wire.send(json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":-32601,"message":format!("Unknown method: {other}"),"data":{"appError":"unknown_method"}}})),
+            }
+        }
+    });
+    terminal.until("Reconnected to App Server");
+    daemon.join().unwrap();
+    terminal.until("Error: App Server connection closed");
+    terminal.until("Disconnected; draft kept.");
+    assert!(
+        !terminal.transcript.contains("Could not open this Session"),
+        "{}",
+        terminal.transcript
+    );
+    terminal.write(b" still here");
+    terminal.until("bind failure draft still here");
+    home.kill(&terminal);
+    terminal.wait();
+}
+
+#[test]
 fn tui_stays_up_when_the_daemon_leaves_and_restores_the_terminal_on_exit() {
     let home = Home::new();
     let (release, wait_release) = std::sync::mpsc::channel();

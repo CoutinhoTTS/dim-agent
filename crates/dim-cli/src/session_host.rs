@@ -2021,6 +2021,7 @@ impl Worker {
         let caught = self.reattach_after_reconnect(same_instance).await?;
         self.restore_shell_after_reconnect(same_instance).await?;
         self.register_ui().await?;
+        self.startup_pending = false;
         self.read_skills().await;
         while let Some(notice) = self.client.next_buffered() {
             if let Err(error) = self.message(notice).await

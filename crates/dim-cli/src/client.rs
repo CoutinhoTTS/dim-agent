@@ -1128,7 +1128,7 @@ fn daemon_stop_command(executable: &Path, home: &Path) -> String {
     format!("{program} --home {home} daemon stop")
 }
 
-fn invocation_word(word: &str) -> String {
+pub(crate) fn invocation_word(word: &str) -> String {
     let quoted = shell_word(word);
     if cfg!(windows) && quoted.starts_with('\'') {
         format!("& {quoted}")

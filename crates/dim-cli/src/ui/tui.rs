@@ -291,6 +291,7 @@ fn run_terminal(
     }
     app.startup_session = surroundings.resume;
     app.invocation = surroundings.invocation;
+    app.program = surroundings.program;
     app.terminal_clipboard =
         terminal.clipboard_protocol() && crate::clipboard::terminal::native_unreachable();
     app.host.send(Command::LoginStatus(DIM_OAUTH_ID.into()));
@@ -386,6 +387,7 @@ fn run_terminal(
                 }
                 next.startup_session = view.session;
                 next.invocation = app.invocation.clone();
+                next.program = app.program.clone();
                 for update in view.updates {
                     next.apply(update);
                 }
@@ -1378,6 +1380,7 @@ struct App {
     failure_at_startup: bool,
     failure_resume: Option<String>,
     invocation: String,
+    program: String,
     reconnecting: bool,
     exit_code: Option<i32>,
     failure_committed: bool,
@@ -1518,6 +1521,17 @@ fn reported_note(result: &ManagementResult) -> Option<&str> {
         ManagementResult::Applied { note, .. } => note.as_deref(),
         ManagementResult::Detail(_) | ManagementResult::Refused(_) => None,
     }
+}
+
+fn retry_invocation(invocation: &str, program: &str, computer: Option<&str>) -> String {
+    let Some(computer) = computer else {
+        return invocation.to_owned();
+    };
+    let tail = invocation.strip_prefix(program).unwrap_or("");
+    format!(
+        "{program} --target {}{tail}",
+        crate::client::shell_word(computer)
+    )
 }
 
 fn management_notice(line: &str, read_error: Option<&str>) -> String {
@@ -1899,6 +1913,7 @@ impl App {
             failure_at_startup: false,
             failure_resume: None,
             invocation: String::new(),
+            program: String::new(),
             reconnecting: false,
             exit_code: None,
             failure_committed: false,
@@ -5007,6 +5022,15 @@ impl App {
         Self::restore_outcome_into(&mut self.composer, outcome);
     }
 
+    fn retry_invocation(&self) -> String {
+        let computer = self
+            .target
+            .as_ref()
+            .filter(|target| target.address.is_some())
+            .map(|target| target.name.as_str());
+        retry_invocation(&self.invocation, &self.program, computer)
+    }
+
     fn resume_target(&self) -> Option<&str> {
         self.failure_resume
             .as_deref()
@@ -7793,9 +7817,10 @@ impl App {
             self.record(Block::Failure(message));
             frame.commits.push(text);
             let status = if self.failure_resumable {
+                let invocation = self.retry_invocation();
                 let resume = match self.resume_target() {
-                    Some(session) => format!("{} --resume {session}", self.invocation),
-                    None => self.invocation.clone(),
+                    Some(session) => format!("{invocation} --resume {session}"),
+                    None => invocation,
                 };
                 Block::Status {
                     text: tf(
@@ -30350,6 +30375,27 @@ mod tests {
         });
         assert_eq!(drawn.app.exit_code, None);
         assert_eq!(drawn.app.composer.text(), "typed");
+    }
+
+    #[test]
+    fn a_retry_command_names_the_selected_computer_after_the_program() {
+        assert_eq!(
+            retry_invocation("dima --home 'D:\\my home'", "dima", None),
+            "dima --home 'D:\\my home'"
+        );
+        assert_eq!(
+            retry_invocation("dima --home 'D:\\my home'", "dima", Some("laptop")),
+            "dima --target laptop --home 'D:\\my home'"
+        );
+        let spaced = if cfg!(windows) {
+            "& 'C:\\Program Files\\dim\\dimcode.exe'"
+        } else {
+            "'C:\\Program Files\\dim\\dimcode.exe'"
+        };
+        assert_eq!(
+            retry_invocation(&format!("{spaced} --home /tmp/h"), spaced, Some("my mac")),
+            format!("{spaced} --target 'my mac' --home /tmp/h")
+        );
     }
 
     #[test]
