@@ -155,7 +155,10 @@ impl LinkConfig {
             address: config.address.clone(),
             reason: "address names no host".to_owned(),
         })?;
-        if !secure && !is_loopback_host(host) {
+        if !secure
+            && (!is_loopback_host(host)
+                || matches!(config.credential, Credential::ClientCertificate { .. }))
+        {
             return Err(LinkConfigError::TlsRequired {
                 address: config.address,
             });
@@ -231,6 +234,11 @@ impl LinkConfig {
                 reason: "max_message must be positive".to_owned(),
             });
         }
+        if limits.ping.is_zero() {
+            return Err(LinkConfigError::InvalidLimits {
+                reason: "ping interval must be positive".to_owned(),
+            });
+        }
         if limits.timeout <= limits.ping {
             return Err(LinkConfigError::InvalidLimits {
                 reason: "timeout must exceed ping interval".to_owned(),
@@ -304,11 +312,15 @@ struct LinkState {
 }
 
 impl LinkState {
-    fn reset_for_apply(&self) {
+    fn reset_for_apply(&self) -> Vec<FiberView> {
         let mut inner = self.inner.lock().unwrap();
         inner.local_addr = None;
         inner.closing = false;
-        inner.active.clear();
+        inner
+            .active
+            .drain()
+            .map(|(_, active)| active.session)
+            .collect()
     }
 
     fn set_local_addr(&self, addr: SocketAddr) {
@@ -432,7 +444,9 @@ impl DynPlugin for LinkPlugin {
             if ctx.get::<LocalId>().is_none() {
                 return Err(failed("the host provides no LocalId for its sessions"));
             }
-            self.state.reset_for_apply();
+            for stale in self.state.reset_for_apply() {
+                let _ = stale.dispose().await;
+            }
             let stop = ctx.cancellation_token().child_token();
             let tracker = TaskTracker::new();
             let state = self.state.clone();

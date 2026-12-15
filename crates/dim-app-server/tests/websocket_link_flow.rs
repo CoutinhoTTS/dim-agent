@@ -839,6 +839,110 @@ async fn config_and_preflight_reject_invalid_inputs() {
         Err(LinkConfigError::InvalidFingerprint { .. })
     ));
 
+    assert!(matches!(
+        LinkConfig::dial(DialConfig {
+            address: "ws://127.0.0.1:9443/rutis".into(),
+            credential: Credential::ClientCertificate {
+                chain_pem: b"cert".to_vec(),
+                key_pem: b"key".to_vec(),
+            },
+            trust: Trust::default(),
+            expected_peer: None,
+            reconnect: ReconnectPolicy::default(),
+        }),
+        Err(LinkConfigError::TlsRequired { .. })
+    ));
+
+    let zero_ping = Limits {
+        ping: Duration::ZERO,
+        ..Limits::default()
+    };
+    assert!(matches!(
+        LinkConfig::dial(DialConfig {
+            address: "ws://127.0.0.1:9443/rutis".into(),
+            credential: Credential::Bearer("token".into()),
+            trust: Trust::default(),
+            expected_peer: None,
+            reconnect: ReconnectPolicy::default(),
+        })
+        .unwrap()
+        .with_limits(zero_ping.clone()),
+        Err(LinkConfigError::InvalidLimits { .. })
+    ));
+    assert!(matches!(
+        LinkConfig::listen(ListenConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            path: "/rutis".into(),
+            tls: None,
+            credentials: vec![AdmittedCredential::Bearer("token".into())],
+        })
+        .unwrap()
+        .with_limits(zero_ping),
+        Err(LinkConfigError::InvalidLimits { .. })
+    ));
+
+    let custom_limits = Limits {
+        ping: Duration::from_secs(1),
+        timeout: Duration::from_secs(5),
+        ..Limits::default()
+    };
+    let listener_root = kernel_root("limits-listener");
+    wait_fiber_active(
+        &listener_root.plugin(CounterPlugin {
+            service_name: "limitsClock",
+            start: 42,
+        }),
+        WAIT_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    let listener_cfg = LinkConfig::listen(ListenConfig {
+        bind: "127.0.0.1:0".parse().unwrap(),
+        path: "/rutis".into(),
+        tls: None,
+        credentials: vec![AdmittedCredential::Bearer("limits-token".into())],
+    })
+    .unwrap()
+    .with_limits(custom_limits.clone())
+    .unwrap();
+    let listener_plugin = LinkPlugin::new(listener_cfg);
+    let listener_handle = listener_plugin.handle();
+    let listener_fiber = listener_root.plugin(listener_plugin);
+    wait_fiber_active(&listener_fiber, WAIT_TIMEOUT)
+        .await
+        .unwrap();
+    let addr = listener_handle.local_addr().expect("listener bound");
+
+    let dialer_root = kernel_root("limits-dialer");
+    let dialer_cfg = LinkConfig::dial(DialConfig {
+        address: format!("ws://{addr}/rutis"),
+        credential: Credential::Bearer("limits-token".into()),
+        trust: Trust::default(),
+        expected_peer: Some(PeerId::new("limits-listener").unwrap()),
+        reconnect: FAST_RECONNECT,
+    })
+    .unwrap()
+    .with_limits(custom_limits)
+    .unwrap();
+    let dialer_plugin = LinkPlugin::new(dialer_cfg);
+    let dialer_fiber = dialer_root.plugin(dialer_plugin);
+    wait_fiber_active(&dialer_fiber, WAIT_TIMEOUT)
+        .await
+        .unwrap();
+
+    wait_until("dialer mounts limitsClock with custom limits", || {
+        dialer_root
+            .get_at::<dyn HostDispatch>(&host_key("limitsClock"))
+            .is_some()
+    })
+    .await;
+    let value: u64 = call_service(&dialer_root, "limitsClock", "next", ())
+        .await
+        .expect("custom positive ping limits must establish a working session");
+    assert_eq!(value, 42);
+    dialer_fiber.dispose().await.unwrap();
+    listener_fiber.dispose().await.unwrap();
+
     let root_without_id = Ctx::root().unwrap();
     let config = LinkConfig::listen(ListenConfig {
         bind: "127.0.0.1:0".parse().unwrap(),
