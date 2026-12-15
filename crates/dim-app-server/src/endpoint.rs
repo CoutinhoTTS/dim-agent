@@ -1,5 +1,4 @@
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::Duration;
 
 use dim_agent_capabilities::environment::{
@@ -10,8 +9,10 @@ use dim_agent_capabilities::file_storage::FileStoragePlugin;
 use dim_agent_capabilities::host_platform::{HostPlatformPlugin, Os};
 use rutis::Ctx;
 use rutis::host::{CtxHost, FiberState, FiberView};
-use rutis_bridge::channel::{Close, Closer, PeerId};
-use rutis_bridge::{Channel, LocalId, Session, pipe};
+use rutis_bridge::channel::PeerId;
+use rutis_bridge::session::call_service;
+use rutis_bridge::{Channel, LocalId, Session};
+use serde::{Deserialize, Serialize};
 
 const PLUGIN_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -101,17 +102,34 @@ pub async fn mount_endpoint_plugins(
         return Err(error);
     }
 
-    let resolved_home = config
-        .home
-        .clone()
-        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
-        .or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from))
-        .unwrap_or_else(|| config.roots[0].clone());
+    #[derive(Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct HostInfoFacts {
+        os: Os,
+        arch: String,
+        home: String,
+    }
+
+    let info: HostInfoFacts = match call_service(
+        ctx,
+        &config.target.service_name(SERVICE_HOST_PLATFORM),
+        "info",
+        (),
+    )
+    .await
+    {
+        Ok(info) => info,
+        Err(error) => {
+            let _ = platform.dispose().await;
+            let _ = files.dispose().await;
+            return Err(EndpointError::Runtime(error.to_string()));
+        }
+    };
     let manifest_data = EnvironmentManifest {
         target: config.target.as_str().to_owned(),
-        os: Os::CURRENT,
-        arch: std::env::consts::ARCH.to_owned(),
-        home: resolved_home.to_string_lossy().into_owned(),
+        os: info.os,
+        arch: info.arch,
+        home: info.home,
         roots: config
             .roots
             .iter()
@@ -216,52 +234,182 @@ fn parse_cli_args(args: impl IntoIterator<Item = String>) -> Result<EndpointConf
         ));
     }
     let name = name.ok_or_else(|| EndpointError::InvalidArgs("--name is required".into()))?;
-    if roots.is_empty() {
-        roots.push(std::env::current_dir()?);
-    }
     EndpointConfig::remote(name, roots, home)
 }
 
-struct StdioCloser;
-impl Closer for StdioCloser {
-    fn close(&self, _: Close) {}
+#[cfg(unix)]
+mod unix_stdio {
+    use std::io;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use rutis_bridge::channel::{Close, Closer};
+    use rutis_bridge::{Channel, pipe};
+
+    use super::EndpointError;
+
+    struct WakeState {
+        closed: AtomicBool,
+        wake_write: OwnedFd,
+    }
+
+    impl WakeState {
+        fn wake(&self) {
+            if self.closed.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            let byte: u8 = 1;
+            // SAFETY: wake_write is an owned open non-blocking pipe descriptor.
+            let _ = unsafe {
+                libc::write(
+                    self.wake_write.as_raw_fd(),
+                    (&byte as *const u8).cast::<libc::c_void>(),
+                    1,
+                )
+            };
+        }
+    }
+
+    struct UnixStdioCloser {
+        wake: Arc<WakeState>,
+    }
+
+    impl Closer for UnixStdioCloser {
+        fn close(&self, _: Close) {
+            self.wake.wake();
+        }
+    }
+
+    struct WakeableReader {
+        input: std::fs::File,
+        wake_read: OwnedFd,
+        wake: Arc<WakeState>,
+    }
+
+    impl io::Read for WakeableReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            loop {
+                if self.wake.closed.load(Ordering::Acquire) {
+                    return Ok(0);
+                }
+                let mut fds = [
+                    libc::pollfd {
+                        fd: self.input.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                    libc::pollfd {
+                        fd: self.wake_read.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                ];
+                // SAFETY: fds points to two valid open file descriptors for the duration of poll.
+                let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
+                if ready < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(err);
+                }
+                if (fds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0
+                    || self.wake.closed.load(Ordering::Acquire)
+                {
+                    return Ok(0);
+                }
+                if (fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+                    return self.input.read(buf);
+                }
+            }
+        }
+    }
+
+    fn dup_cloexec(fd: libc::c_int) -> io::Result<OwnedFd> {
+        // SAFETY: fd is an inherited open standard descriptor.
+        let duplicated = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+        if duplicated < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: duplicated is a uniquely owned open file descriptor returned by fcntl.
+        Ok(unsafe { OwnedFd::from_raw_fd(duplicated) })
+    }
+
+    fn create_wake_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+        let mut raw = [0 as libc::c_int; 2];
+        // SAFETY: raw provides valid storage for two pipe descriptors.
+        if unsafe { libc::pipe(raw.as_mut_ptr()) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: raw[0] and raw[1] are newly created uniquely owned pipe descriptors.
+        let read_fd = unsafe { OwnedFd::from_raw_fd(raw[0]) };
+        // SAFETY: raw[1] is a newly created uniquely owned pipe descriptor.
+        let write_fd = unsafe { OwnedFd::from_raw_fd(raw[1]) };
+        for fd in [&read_fd, &write_fd] {
+            // SAFETY: fd is an owned open descriptor.
+            if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: fd is an owned open descriptor.
+            let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
+            if flags < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: fd is an owned open descriptor.
+            if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok((read_fd, write_fd))
+    }
+
+    pub(super) fn open_stdio_channel() -> Result<Channel, EndpointError> {
+        let dup_in = dup_cloexec(libc::STDIN_FILENO)?;
+        let dup_out = dup_cloexec(libc::STDOUT_FILENO)?;
+        let (wake_read, wake_write) = create_wake_pipe()?;
+        // SAFETY: redirecting STDOUT_FILENO to STDERR_FILENO keeps incidental stdout off the protocol stream.
+        if unsafe { libc::dup2(libc::STDERR_FILENO, libc::STDOUT_FILENO) } < 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        let wake = Arc::new(WakeState {
+            closed: AtomicBool::new(false),
+            wake_write,
+        });
+        let reader = WakeableReader {
+            input: std::fs::File::from(dup_in),
+            wake_read,
+            wake: wake.clone(),
+        };
+        let writer = std::fs::File::from(dup_out);
+        Ok(pipe::framed(
+            reader,
+            writer,
+            Arc::new(UnixStdioCloser { wake }),
+        ))
+    }
 }
 
 #[cfg(unix)]
 fn open_stdio_channel() -> Result<Channel, EndpointError> {
-    use std::os::fd::FromRawFd;
-
-    // SAFETY: STDIN_FILENO is an open standard file descriptor inherited by the process.
-    let dup_in = unsafe { libc::dup(libc::STDIN_FILENO) };
-    if dup_in < 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    // SAFETY: STDOUT_FILENO is duplicated to a private descriptor for framed protocol output.
-    let dup_out = unsafe { libc::dup(libc::STDOUT_FILENO) };
-    if dup_out < 0 {
-        // SAFETY: dup_in is an owned open file descriptor created above.
-        unsafe { libc::close(dup_in) };
-        return Err(std::io::Error::last_os_error().into());
-    }
-    // SAFETY: redirecting STDOUT_FILENO to STDERR_FILENO keeps incidental stdout output off the protocol stream.
-    if unsafe { libc::dup2(libc::STDERR_FILENO, libc::STDOUT_FILENO) } < 0 {
-        let err = std::io::Error::last_os_error();
-        // SAFETY: dup_in and dup_out are owned open file descriptors created above.
-        unsafe {
-            libc::close(dup_in);
-            libc::close(dup_out);
-        }
-        return Err(err.into());
-    }
-    // SAFETY: dup_in is a valid, uniquely owned open descriptor.
-    let reader = unsafe { std::fs::File::from_raw_fd(dup_in) };
-    // SAFETY: dup_out is a valid, uniquely owned open descriptor.
-    let writer = unsafe { std::fs::File::from_raw_fd(dup_out) };
-    Ok(pipe::framed(reader, writer, Arc::new(StdioCloser)))
+    unix_stdio::open_stdio_channel()
 }
 
 #[cfg(not(unix))]
 fn open_stdio_channel() -> Result<Channel, EndpointError> {
+    use std::sync::Arc;
+
+    use rutis_bridge::channel::{Close, Closer};
+    use rutis_bridge::pipe;
+
+    struct StdioCloser;
+    impl Closer for StdioCloser {
+        fn close(&self, _: Close) {}
+    }
+
     Ok(pipe::framed(
         std::io::stdin(),
         std::io::stdout(),
@@ -271,7 +419,9 @@ fn open_stdio_channel() -> Result<Channel, EndpointError> {
 
 async fn wait_fiber_active(view: &FiberView, timeout: Duration) -> Result<(), EndpointError> {
     let mut states = view.watch();
-    let deadline = tokio::time::Instant::now() + timeout;
+    let deadline = tokio::time::Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| EndpointError::InvalidArgs("timeout exceeds representable time".into()))?;
     loop {
         let snapshot = states.borrow_and_update().clone();
         match snapshot.state {

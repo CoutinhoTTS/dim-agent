@@ -992,8 +992,11 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         move |_| Ok(Box::new(control.clone())),
     )?];
     let native_home = execution_root.filter(|_| config.database_path.is_some());
-    let files =
+    let mut files =
         dim_agent_capabilities::file_storage::FileStoragePlugin::new(config.file_roots.clone());
+    if execution_root.is_some() {
+        files = files.with_mount_target(dim_agent_capabilities::environment::MountTarget::Local);
+    }
     rows.push(register_part(
         &mut builtins,
         builder.catalog(),

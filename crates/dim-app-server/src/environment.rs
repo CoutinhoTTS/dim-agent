@@ -22,6 +22,8 @@ use tokio::sync::Notify;
 use crate::methods::ManagementMethods;
 use crate::protocol::Empty;
 
+const LIST_DESCRIBE_TIMEOUT: Duration = Duration::from_secs(5);
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum EnvironmentError {
     #[error("environment {target} is not mounted")]
@@ -164,21 +166,39 @@ impl ExecutionEnvironments {
             })
     }
 
+    pub async fn describe_with_timeout(
+        &self,
+        target: &MountTarget,
+        timeout: Duration,
+    ) -> Result<EnvironmentManifest, EnvironmentError> {
+        tokio::time::timeout(timeout, self.describe(target))
+            .await
+            .map_err(|_| EnvironmentError::Timeout {
+                target: target.clone(),
+            })?
+    }
+
     pub async fn list(&self) -> Vec<EnvironmentSnapshot> {
+        self.list_with_timeout(LIST_DESCRIBE_TIMEOUT).await
+    }
+
+    pub async fn list_with_timeout(&self, describe_timeout: Duration) -> Vec<EnvironmentSnapshot> {
         let targets = self.targets();
-        let mut snapshots = Vec::with_capacity(targets.len());
-        for target in targets {
+        let futures = targets.into_iter().map(|target| async move {
             let services = self.available_services(&target);
-            let manifest = self.describe(&target).await.ok();
+            let manifest = self
+                .describe_with_timeout(&target, describe_timeout)
+                .await
+                .ok();
             let online = manifest.is_some() || !services.is_empty();
-            snapshots.push(EnvironmentSnapshot {
+            EnvironmentSnapshot {
                 target,
                 online,
                 services,
                 manifest,
-            });
-        }
-        snapshots
+            }
+        });
+        futures_util::future::join_all(futures).await
     }
 
     pub async fn call<R>(
@@ -224,7 +244,11 @@ impl ExecutionEnvironments {
         required_services: &[&str],
         timeout: Duration,
     ) -> Result<EnvironmentSnapshot, EnvironmentError> {
-        let deadline = tokio::time::Instant::now() + timeout;
+        let Some(deadline) = tokio::time::Instant::now().checked_add(timeout) else {
+            return Err(EnvironmentError::Timeout {
+                target: target.clone(),
+            });
+        };
         loop {
             let notified = self.changed.notified();
             let ready = {
@@ -239,7 +263,13 @@ impl ExecutionEnvironments {
                 manifest_present && services_present
             };
             if ready {
-                let manifest = self.describe(target).await?;
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(EnvironmentError::Timeout {
+                        target: target.clone(),
+                    });
+                }
+                let manifest = self.describe_with_timeout(target, remaining).await?;
                 let services = self.available_services(target);
                 return Ok(EnvironmentSnapshot {
                     target: target.clone(),
@@ -263,7 +293,11 @@ impl ExecutionEnvironments {
         target: &MountTarget,
         timeout: Duration,
     ) -> Result<(), EnvironmentError> {
-        let deadline = tokio::time::Instant::now() + timeout;
+        let Some(deadline) = tokio::time::Instant::now().checked_add(timeout) else {
+            return Err(EnvironmentError::Timeout {
+                target: target.clone(),
+            });
+        };
         loop {
             let notified = self.changed.notified();
             if !self.has_target(target) {
