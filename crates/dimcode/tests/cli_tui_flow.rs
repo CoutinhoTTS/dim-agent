@@ -4263,7 +4263,7 @@ fn a_first_submit_that_cannot_bind_the_ui_leaf_names_the_socket_cause() {
     let daemon = home.daemon(move |wire| {
         wire.2 = true;
         let hello = wire.read("hello");
-        wire.reply(&hello,json!({"instanceId":"server","serverVersion":env!("CARGO_PKG_VERSION"),"protocolVersion":4,"daemonProfile":{"kind":"product"},"features":["session.create","session.history","session.history.latestTurn","session.input.pending.blockPresence","session.methods","provider.list","ui.leaf.2"]}));
+        wire.reply(&hello,json!({"instanceId":"server","serverVersion":env!("CARGO_PKG_VERSION"),"protocolVersion":4,"daemonProfile":{"kind":"product"},"features":["session.create","session.history","provider.list","ui.leaf.2"]}));
         loop {
             let request = wire.read_any();
             match request["method"].as_str().unwrap() {
@@ -4275,8 +4275,8 @@ fn a_first_submit_that_cannot_bind_the_ui_leaf_names_the_socket_cause() {
                 other => panic!("unexpected startup request {other}"),
             }
         }
-        wire.attached();
-        while wire.trailing_request().is_some() {}
+        let attach = wire.read("session.attach");
+        wire.reply(&attach, attach_record(&attach));
     });
     let mut command = home.command();
     command.env("DIM_TEST_RECONNECT_TIMEOUT_MS", "500");
