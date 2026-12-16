@@ -189,7 +189,9 @@ pub(crate) async fn run_program(
 
         let runner: Function = ctx.eval(RUN_PROGRAM).map_err(js_error)?;
         let program: Function = ctx
-            .eval(format!("(async function(tools) {{\n{code}\n}})"))
+            .eval(format!(
+                "(function(tools) {{ return (async () => {{\n{code}\n}})(); }})"
+            ))
             .map_err(|error| rquickjs::CaughtError::from_error(&ctx, error).to_string())?;
         let promise: Promise = runner.call((host_tools, program)).map_err(js_error)?;
         match promise.into_future::<String>().await {

@@ -960,7 +960,7 @@ async fn the_outer_result_is_json_text_and_the_result_budgets_stay_in_force() {
     let object = run_one(
         &fixture,
         vec!["codemode"],
-        r#"return {count: 2, sources: ["a", "b"]};"#,
+        r#"const tools = ["a", "b"]; return {count: tools.length, sources: tools};"#,
     )
     .await;
     assert_eq!(
