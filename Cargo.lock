@@ -1328,6 +1328,7 @@ dependencies = [
  "rustls-pki-types",
  "rutis",
  "rutis-bridge",
+ "rutis-link-e2b",
  "rutis-loader",
  "serde",
  "serde_jcs",
@@ -4546,6 +4547,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "rutis-link-e2b"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "626787a0d96fef42da5537e004bbb75fe37db9f8e67ecbf1c6d07576e6d97a48"
+dependencies = [
+ "base64 0.22.1",
+ "bytes",
+ "futures-util",
+ "reqwest 0.12.28",
+ "rutis",
+ "rutis-bridge",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.20",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "url",
+]
+
+[[package]]
 name = "rutis-loader"
 version = "0.25.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5324,7 +5346,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix 1.1.6",
  "windows-sys 0.61.2",
