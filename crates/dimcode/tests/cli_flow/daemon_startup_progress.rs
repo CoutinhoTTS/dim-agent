@@ -1317,37 +1317,51 @@ fn a_late_live_owner_suppresses_spawn_and_keeps_its_progress_note_intact() {
     let start_lock = options.open(home.0.join("rust/daemon.start.lock")).unwrap();
     start_lock.lock().unwrap();
 
-    let spawned_marker = home.0.join("late-owner-competitor-spawned");
-    let server = script(
-        &home,
-        "late-owner-server",
-        &format!("touch '{}'\nexec sleep 10", spawned_marker.display()),
-    );
-    let client = home
+    let mut client = home
         .command()
         .env("DIM_TEST_START_LOCK_TIMEOUT_MS", "5000")
         .env("DIM_TEST_DAEMON_START_TIMEOUT_MS", "800")
-        .args(["--server", server.to_str().unwrap(), "models", "fixture"])
+        .args(["models", "fixture"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
 
-    thread::sleep(Duration::from_millis(150));
+    let stderr_text = Arc::new(Mutex::new(String::new()));
+    let (reader, progress) = read_stderr(&mut client, Arc::clone(&stderr_text), UPGRADING);
+    if progress.recv_timeout(HANG_GUARD).is_err() {
+        start_lock.unlock().unwrap();
+        let _ = client.kill();
+        let _ = wait(client);
+        reader.join().unwrap();
+        panic!(
+            "the embedded waiter did not observe the stale note before start lock release: {}",
+            stderr_text.lock().unwrap()
+        );
+    }
+
     let owner = std::process::id();
     let successor_contents = format!(
         "dimcode-startup-progress v1 pid={owner}\nstore-upgrade from=61 to=64 progress=4 stage=verify\n"
     );
-    fs::write(&note, &successor_contents).unwrap();
-    fs::set_permissions(&note, fs::Permissions::from_mode(0o600)).unwrap();
+    let temp = PathBuf::from(format!("{}.tmp.{owner}", note.display()));
+    fs::write(&temp, &successor_contents).unwrap();
+    fs::set_permissions(&temp, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::rename(&temp, &note).unwrap();
     start_lock.unlock().unwrap();
 
     let output = wait(client);
-    assert_eq!(output.status.code(), Some(1), "{output:?}");
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    reader.join().unwrap();
+    let stderr = stderr_text.lock().unwrap().clone();
+    assert_eq!(output.status.code(), Some(1), "{output:?}: {stderr}");
     assert!(
-        !spawned_marker.exists(),
-        "a live owner published before spawn must suppress spawning a competitor: {stderr}"
+        !home.0.join("rust/dimcode.sqlite").exists()
+            && !home.0.join("rust/dimcode.sqlite.lock").exists()
+            && !home.0.join("rust/app-server.sock").exists()
+            && fs::read_to_string(home.0.join("rust/daemon.log"))
+                .unwrap_or_default()
+                .is_empty(),
+        "a live owner published before start lock release must suppress spawning a competitor: {stderr}"
     );
     assert_eq!(
         fs::read_to_string(&note).unwrap(),
@@ -1357,8 +1371,9 @@ fn a_late_live_owner_suppresses_spawn_and_keeps_its_progress_note_intact() {
     assert!(
         stderr.contains(&format!("pid {owner}"))
             && stderr.contains("v61")
-            && stderr.contains("v64"),
-        "stalled late live owner must be diagnosed with its pid and versions: {stderr}"
+            && stderr.contains("v64")
+            && stderr.contains("verify"),
+        "stalled late live owner must be diagnosed with its pid, versions, and stage: {stderr}"
     );
 }
 
