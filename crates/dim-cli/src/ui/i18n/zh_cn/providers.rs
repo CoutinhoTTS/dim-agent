@@ -61,6 +61,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Usage: {reason}" => "用量：{reason}",
         "Credits" => "额度",
         "Top-up" => "加油包",
+        "Balance" => "余额",
         "Expired" => "已到期",
         "unlimited" => "不限量",
         "{hours}h window" => "{hours} 小时窗口",

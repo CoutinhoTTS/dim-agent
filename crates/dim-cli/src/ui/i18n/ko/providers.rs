@@ -63,6 +63,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Usage: {reason}" => "사용량: {reason}",
         "Credits" => "크레딧",
         "Top-up" => "추가 충전",
+        "Balance" => "잔액",
         "Expired" => "만료됨",
         "unlimited" => "무제한",
         "{hours}h window" => "{hours}시간 창",

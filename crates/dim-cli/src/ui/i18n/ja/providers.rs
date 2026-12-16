@@ -63,6 +63,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Usage: {reason}" => "使用量：{reason}",
         "Credits" => "クレジット",
         "Top-up" => "追加クレジット",
+        "Balance" => "残高",
         "Expired" => "期限切れ",
         "unlimited" => "無制限",
         "{hours}h window" => "{hours} 時間枠",

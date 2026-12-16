@@ -926,6 +926,25 @@ async fn device_login_publishes_identity_catalog_usage_and_leases() {
     assert_eq!(usage.features.len(), 1);
     assert_eq!(usage.features[0].key, "web_search");
 
+    let mut flat = json!({"used_units":7,"total_units":30,"remaining_units":23,
+        "unlimited":false,"expires_at":"2099-05-01T00:00:00Z"});
+    *fixture.service.usage_response.lock().unwrap() =
+        Some((reqwest::StatusCode::OK, json!({"data":{"credits":flat}})));
+    let legacy = providers.usage(PROVIDER, &cancel()).await.unwrap();
+    let credits = legacy.credits.unwrap();
+    assert_eq!(credits.used_units, Some(7));
+    assert_eq!(credits.total_units, Some(30));
+    assert_eq!(credits.remaining_units, Some(23));
+    assert_eq!(credits.unlimited, Some(false));
+    assert_eq!(credits.resets_at.as_deref(), Some("2099-05-01T00:00:00Z"));
+    assert!(legacy.top_ups.is_empty());
+
+    flat["addon_buckets"] = json!([]);
+    *fixture.service.usage_response.lock().unwrap() =
+        Some((reqwest::StatusCode::OK, json!({"data":{"credits":flat}})));
+    let bucketed = providers.usage(PROVIDER, &cancel()).await.unwrap();
+    assert!(bucketed.credits.is_none());
+
     let searched = root
         .get::<dim_app_server::account::DimAccount>()
         .unwrap()
@@ -1349,7 +1368,9 @@ async fn exhausted_preview_leaves_expiration_to_the_shared_account_read() {
             "subscription":{"subscription":{"status":"canceled"},"last_term":{"status":"ended"}},
             "credits":{"remaining_units":35,"subscription_bucket":null,"addon_buckets":[
                 {"total_units":50,"remaining_units":35,"expires_at":"2099-02-01T00:00:00Z"},
-                {"remaining_units":0}, {"total_units":20},
+                {"remaining_units":20,"expires_at":"2099-03-01T00:00:00Z"},
+                {"remaining_units":0,"expires_at":"2099-04-01T00:00:00Z"},
+                {"expires_at":"2099-05-01T00:00:00Z"}, {"total_units":20},
                 {"total_units":1000,"used_units":999},
                 {"status":"expired","remaining_units":12},
                 {"unlimited":true,"used_units":0,"total_units":0}
@@ -1499,7 +1520,9 @@ async fn exhausted_preview_leaves_expiration_to_the_shared_account_read() {
         expired["topUps"],
         json!([
             {"totalUnits":50,"remainingUnits":35,"expiresAt":"2099-02-01T00:00:00Z"},
-            {"remainingUnits":0}, {"totalUnits":20},
+            {"remainingUnits":20,"expiresAt":"2099-03-01T00:00:00Z"},
+            {"remainingUnits":0,"expiresAt":"2099-04-01T00:00:00Z"},
+            {"expiresAt":"2099-05-01T00:00:00Z"}, {"totalUnits":20},
             {"totalUnits":1000,"usedUnits":999,"remainingUnits":1},
             {"status":"expired","remainingUnits":12},
             {"unlimited":true,"usedUnits":0,"totalUnits":0}

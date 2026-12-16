@@ -571,12 +571,23 @@ impl OauthView {
             let unlimited = pack.unlimited == Some(true);
             let date =
                 deadline.map(|at| at.to_zoned(jiff::tz::TimeZone::system()).date().to_string());
-            let detail = match (expired, date) {
+            let mut detail = match (expired, date) {
                 (true, Some(date)) => Some(format!("{} · {date}", t("Expired"))),
                 (true, None) => Some(t("Expired").to_owned()),
                 (false, Some(date)) => Some(tf("expires {date}", &[("date", &date)])),
                 (false, None) => None,
             };
+            if !unlimited && amount.is_none() {
+                let value = pack
+                    .remaining_units
+                    .map(count)
+                    .unwrap_or_else(|| "—".into());
+                let balance = format!("{} {value}", t("Balance"));
+                detail = Some(match detail {
+                    Some(date) => format!("{balance} · {date}"),
+                    None => balance,
+                });
+            }
             meters.push((
                 label,
                 amount.filter(|_| !unlimited),

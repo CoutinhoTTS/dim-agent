@@ -10,6 +10,7 @@ import {
 } from "../rpc/management"
 import { readAck } from "../rpc/read"
 import { ProviderAuth } from "./provider-auth"
+import { topUpExpired, topUpsDepleted } from "./top-ups"
 import { connection, errorMessage, readOnline, useDirtyGuard, useStoreValue } from "./stores"
 import { randomId } from "../uuid"
 
@@ -40,12 +41,16 @@ function AccountMeter({ meter, text, rolling = false }: { meter: Meter; text: Te
   const percent = unlimited ? undefined : usedPercent(meter)
   const amount = new Intl.NumberFormat(appLocale.value, { notation: "compact", maximumFractionDigits: 1 })
   const current = used ?? (total !== undefined && remaining !== undefined ? Math.max(0, total - remaining) : undefined)
+  const hasUsage = current !== undefined || total !== undefined
+  const showBalance = topUpExpired !== undefined && (!hasUsage || (remaining !== undefined && percent === undefined))
   const date = formatDate(expires, rolling)
   const dateLabel = topUpExpired === undefined ? text("Resets", "重置于") : topUpExpired ? text("Expired", "已到期") : text("Expires", "到期于")
   return <div className="rw-account-meter">
     <div className="rw-account-meter-head"><strong>{label}</strong>{(date || topUpExpired) && <small>{dateLabel}{date && ` · ${date}`}</small>}</div>
     {unlimited ? !topUpExpired && <span className="rw-muted">{text("Unlimited", "不限量")}</span> : <div className="rw-account-meter-values">
-      {(current !== undefined || total !== undefined) && <span>{current === undefined ? "—" : amount.format(current)} / {total === undefined ? "—" : amount.format(total)}{unit && ` ${unit}`}</span>}
+      {showBalance
+        ? <span>{text("Balance", "余额")} {remaining?.toLocaleString(appLocale.value) ?? "—"}</span>
+        : hasUsage && <span>{current === undefined ? "—" : amount.format(current)} / {total === undefined ? "—" : amount.format(total)}{unit && ` ${unit}`}</span>}
       {percent !== undefined && <>
         <span>{text(`${percent}% used`, `已使用 ${percent}%`)}</span>
         <ProgressBar className="basis-full" size="sm" color={percent >= 90 ? "danger" : percent >= 70 ? "warning" : "accent"} value={percent} aria-label={label}>
@@ -231,10 +236,10 @@ export function AccountSettings({ text, onDirty }: { text: Text; onDirty: (dirty
     id: "credits", label: text("Monthly credits", "月度额度"), used: usage.credits.usedUnits, total: usage.credits.totalUnits,
     remaining: usage.credits.remainingUnits, unlimited: usage.credits.unlimited, expires: usage.credits.resetsAt,
   } : undefined
-  const topUps = (usage?.topUps ?? []).map(({ usedUnits, totalUnits, remainingUnits, unlimited, expiresAt, status }, index, packs) => ({
+  const topUps = (usage?.topUps ?? []).map((pack, index, packs) => ({
     id: `top-up-${index}`, label: text("Top-up", "加油包") + (packs.length > 1 ? ` ${index + 1}` : ""),
-    used: usedUnits, total: totalUnits, remaining: remainingUnits, unlimited, expires: expiresAt,
-    topUpExpired: status?.toLowerCase() === "expired" || (expiresAt !== undefined && Date.parse(expiresAt) <= Date.now()),
+    used: pack.usedUnits, total: pack.totalUnits, remaining: pack.remainingUnits, unlimited: pack.unlimited, expires: pack.expiresAt,
+    topUpExpired: topUpExpired(pack),
   }))
   const windows: Meter[] = [...usage?.windows ?? []].sort((a, b) => a.durationHours - b.durationHours)
     .map(({ durationHours, tokenUsed, tokenCap, expiresAt }) => ({
@@ -243,7 +248,7 @@ export function AccountSettings({ text, onDirty }: { text: Text; onDirty: (dirty
       used: tokenUsed, total: tokenCap, expires: expiresAt,
     }))
   const depleted = Boolean(plan && credits && !credits.unlimited && !expired && (credits.remaining === 0 || usedPercent(credits) === 100))
-  const suggestTopUp = depleted && topUps.every(pack => pack.topUpExpired || (!pack.unlimited && pack.remaining === 0))
+  const suggestTopUp = depleted && usage && topUpsDepleted(usage)
   const subscriptionUrl = usage?.subscriptionUrl
   const pricingUrl = usage?.pricingUrl
   const name = identity?.name || identity?.email || provider?.displayName || text("Dim account", "Dim 账户")
