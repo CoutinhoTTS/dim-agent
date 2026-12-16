@@ -51,7 +51,7 @@ struct OpenThought {
 pub struct Projection {
     owner: String,
     lines: Vec<LineView>,
-    creation_failed: HashSet<String>,
+    creation_failed: HashMap<String, LineState>,
     messages: HashMap<String, HashMap<String, u64>>,
     withdrawals: HashMap<String, HashMap<String, u64>>,
     incomplete: HashSet<String>,
@@ -154,8 +154,8 @@ impl Projection {
                     }
                     line.branch_point = Some(sequence);
                     line.cut = line.cut.or(cut);
-                    if self.creation_failed.contains(&data.branch) {
-                        line.state = LineState::CreationFailed;
+                    if let Some(state) = self.creation_failed.get(&data.branch) {
+                        line.state = state.clone();
                     }
                 } else {
                     self.lines.push(LineView {
@@ -163,11 +163,11 @@ impl Projection {
                         parent: Some(parent.to_owned()),
                         title,
                         purpose,
-                        state: if self.creation_failed.contains(&data.branch) {
-                            LineState::CreationFailed
-                        } else {
-                            LineState::Waiting
-                        },
+                        state: self
+                            .creation_failed
+                            .get(&data.branch)
+                            .cloned()
+                            .unwrap_or(LineState::Waiting),
                         running: None,
                         branch_point: Some(sequence),
                         cut,
@@ -179,9 +179,14 @@ impl Projection {
                     BranchCreateFailedData::Failed { branch, .. }
                     | BranchCreateFailedData::Cancelled { branch, .. } => branch,
                 };
-                self.creation_failed.insert(branch.clone());
+                let state = if data.retryable() {
+                    LineState::CreationInterrupted
+                } else {
+                    LineState::CreationFailed
+                };
+                self.creation_failed.insert(branch.clone(), state.clone());
                 if let Some(line) = self.lines.iter_mut().find(|line| line.id == *branch) {
-                    line.state = LineState::CreationFailed;
+                    line.state = state;
                 }
             }
             EventContent::BranchEnded(data) => {
@@ -1848,8 +1853,8 @@ impl Projection {
                     _ => LineState::Ended,
                 },
             }
-        } else if self.creation_failed.contains(&entry.branch_id) {
-            LineState::CreationFailed
+        } else if let Some(state) = self.creation_failed.get(&entry.branch_id) {
+            state.clone()
         } else {
             match prev.map(|line| &line.state) {
                 Some(
@@ -1897,7 +1902,7 @@ impl Projection {
     }
 
     pub fn creation_failed(&self, branch: &str) -> bool {
-        self.creation_failed.contains(branch)
+        self.creation_failed.contains_key(branch)
     }
 
     pub fn approvals(&self) -> Vec<ApprovalView> {

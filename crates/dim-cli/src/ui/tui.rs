@@ -5849,7 +5849,35 @@ impl App {
             }
             Effect::FocusLine(line) => {
                 self.prompt = None;
-                self.host.send(Command::FocusLine(line));
+                if let Some(snapshot) = &self.snapshot
+                    && let Some(failed) = snapshot.lines.iter().find(|item| {
+                        item.id == line && item.state == LineState::CreationInterrupted
+                    })
+                    && let (Some(parent), Some(at)) = (&failed.parent, failed.branch_point)
+                {
+                    if parent != &snapshot.focus {
+                        self.set_notice(format!(
+                            "Open parent {parent} in /lines first, then retry {line}"
+                        ));
+                    } else if self.has_active_draft() || self.has_stashed_draft() {
+                        self.set_notice("Finish the current draft before retrying the branch");
+                    } else {
+                        let title = failed.title.clone();
+                        self.draft_line(at, "");
+                        if self.line_draft.is_some() {
+                            if let Some(title) = title
+                                && self.branch_create_title_supported()
+                            {
+                                self.line_title.paste(&title);
+                            }
+                            self.set_notice(format!(
+                                "Retry {line}: enter the task or press Up for history"
+                            ));
+                        }
+                    }
+                } else {
+                    self.host.send(Command::FocusLine(line));
+                }
             }
             Effect::Timeline { row_id, action } => {
                 if action != TimelineAction::Fork {
@@ -31139,6 +31167,44 @@ mod tests {
                 },
             ],
             ..ViewSnapshot::default()
+        }
+    }
+
+    #[test]
+    fn interrupted_branch_retry_opens_a_draft_at_the_original_cut() {
+        for fullscreen in [false, true] {
+            let (mut app, sent, _home) = isolated_line_app(fullscreen);
+            let mut snapshot = line_title_snapshot(true, false);
+            snapshot.lines[1].state = LineState::CreationInterrupted;
+            app.apply(Update::Snapshot(Box::new(snapshot)));
+            let press = |app: &mut App, code| {
+                app.handle(InputEvent::Key(crate::ui::terminal::KeyEvent::new(
+                    code,
+                    Modifiers::NONE,
+                )));
+            };
+            for cancel in [true, false] {
+                for c in "/lines".chars() {
+                    press(&mut app, KeyCode::Char(c));
+                }
+                press(&mut app, KeyCode::Enter);
+                press(&mut app, KeyCode::Down);
+                press(&mut app, KeyCode::Enter);
+                assert_eq!(app.line_title.text(), "Parser regression");
+                assert!(sent.borrow().is_empty());
+                if cancel {
+                    press(&mut app, KeyCode::Esc);
+                    assert!(app.line_draft.is_none());
+                } else {
+                    for c in "retry task".chars() {
+                        press(&mut app, KeyCode::Char(c));
+                    }
+                    press(&mut app, KeyCode::Enter);
+                }
+            }
+            assert!(
+                matches!(sent.borrow().as_slice(), [Command::OpenLine { parent, at: 4, prompt, title, .. }] if parent == "main" && prompt == "retry task" && title.as_deref() == Some("Parser regression"))
+            );
         }
     }
 

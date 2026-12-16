@@ -192,7 +192,12 @@ impl Worker {
                     request.current = false;
                 }
                 if newly_failed {
-                    self.send(Update::Notice(format!("Branch {branch}: {error}")));
+                    let action = if data.retryable() {
+                        " via /lines → Enter"
+                    } else {
+                        ""
+                    };
+                    self.send(Update::Notice(format!("Branch {branch}: {error}{action}")));
                 }
                 let first_terminal = !self.projection.creation_failed(branch);
                 self.projection.apply(branch, event);
@@ -2919,9 +2924,20 @@ mod tests {
                 "source": {"kind": "host", "operation_id": "op"}
             }
         });
-        for (live, page) in [
-            (true, vec![create.clone()]),
-            (false, vec![create.clone(), create_failed_page(3, "b-7d")]),
+        let mut interrupted = create_failed_page(3, "b-7d");
+        interrupted["data"]["error"] = dim_agent_types::BRANCH_CREATE_RESTARTED.into();
+        for (live, page, expected) in [
+            (true, vec![create.clone()], LineState::CreationFailed),
+            (
+                false,
+                vec![create.clone(), create_failed_page(3, "b-7d")],
+                LineState::CreationFailed,
+            ),
+            (
+                false,
+                vec![create, interrupted],
+                LineState::CreationInterrupted,
+            ),
         ] {
             let (mut worker, mut receiver, _sent) =
                 crate::session_host::test_worker(&crate::session_host::TEST_FEATURES).await;
@@ -2959,7 +2975,7 @@ mod tests {
             .await;
             assert_eq!(
                 child_states(&mut receiver),
-                [LineState::CreationFailed],
+                std::slice::from_ref(&expected),
                 "{page:?}: the first snapshot publishing the child is terminal"
             );
             assert!(
@@ -3008,11 +3024,7 @@ mod tests {
                 .iter()
                 .find(|line| line.id == "b-7d")
                 .expect("the page projected the child");
-            assert_eq!(
-                child.state,
-                LineState::CreationFailed,
-                "{page:?}: the child is terminal"
-            );
+            assert_eq!(child.state, expected, "{page:?}: the child is terminal");
             assert!(
                 worker.task_history["b-7d"].done,
                 "{page:?}: the parent's finished window did not reset the child"

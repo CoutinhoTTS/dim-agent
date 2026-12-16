@@ -16010,6 +16010,44 @@ fn failure_logs(
 }
 
 #[tokio::test]
+async fn a_restart_makes_interrupted_branch_operations_retryable_once() {
+    for source in [
+        BranchSource::Host {
+            operation_id: "operation".into(),
+        },
+        BranchSource::User {
+            operation_id: "operation".into(),
+        },
+    ] {
+        let log = CapturedLog::default();
+        let _guard = tracing::subscriber::set_default(log.clone());
+        let store = Arc::new(MemoryTimelineStore::default());
+        let create_event = seed_interrupted_create(store.clone(), source).await;
+        let probe = Arc::new(Probe::default());
+        let mut builder = builder(&probe);
+        builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store));
+        for _ in 0..2 {
+            let agent = MinimalHost::start(&builder).await.unwrap();
+            let session = soon(agent.restore_session("saved".into(), Default::default()))
+                .await
+                .unwrap();
+            soon(session.idle("main")).await.unwrap();
+            let failures = create_failures(&session, "main").await;
+            assert!(
+                matches!(failures.as_slice(), [BranchCreateFailedData::Failed { branch, create_event: anchor, error }] if branch == "interrupted" && *anchor == create_event && error.contains("host restart") && error.contains("retry"))
+            );
+            assert!(failures[0].retryable());
+            let logged = failure_logs(&log, "interrupted");
+            assert_eq!(logged.len(), 1);
+            assert_eq!(logged[0]["session_id"], "saved");
+            assert_eq!(logged[0]["operation_id"], "operation");
+            assert!(logged[0]["error"].contains("process restart"));
+            soon(agent.close()).await.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_restart_settles_an_interrupted_create_with_its_original_source() {
     let log = CapturedLog::default();
     let _guard = tracing::subscriber::set_default(log.clone());

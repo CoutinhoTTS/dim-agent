@@ -24,6 +24,7 @@ pub fn state_label(state: &LineState) -> String {
         LineState::EndedByOperation => t("ended by an operation").to_owned(),
         LineState::EndedWith(ancestor) => tf("ended with {id}", &[("id", ancestor)]),
         LineState::CreationFailed => t("creation failed").to_owned(),
+        LineState::CreationInterrupted => format!("{} · Enter to retry", t("creation failed")),
     }
 }
 
@@ -246,6 +247,7 @@ impl LinesPanel {
                                     | LineState::EndedByOperation
                                     | LineState::EndedWith(_)
                                     | LineState::CreationFailed
+                                    | LineState::CreationInterrupted
                             )
                         })
                         .map(|_| format!("{} {id}", t("Line has ended:")))

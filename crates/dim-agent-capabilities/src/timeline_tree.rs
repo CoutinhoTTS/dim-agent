@@ -671,7 +671,11 @@ async fn open_page(
 }
 
 impl TimelineTree {
-    fn create_failed(info: &TimelineInfo, error: &AgentError) -> BranchCreateFailedData {
+    fn create_failed(
+        info: &TimelineInfo,
+        error: &AgentError,
+        public_error: &'static str,
+    ) -> BranchCreateFailedData {
         let branch = info.id.clone();
         let create_event = info.create_anchor.expect("child creation anchor");
         match error {
@@ -683,7 +687,7 @@ impl TimelineTree {
             _ => BranchCreateFailedData::Failed {
                 branch,
                 create_event,
-                error: "branch creation failed".into(),
+                error: public_error.into(),
             },
         }
     }
@@ -769,15 +773,20 @@ impl TimelineTree {
             ),
         }
     }
-    fn record_create_failed(&self, info: &TimelineInfo, error: &AgentError) -> Result<()> {
+    fn record_create_failed(
+        &self,
+        info: &TimelineInfo,
+        error: &AgentError,
+        public_error: &'static str,
+    ) -> Result<()> {
         let parent = info.parent.as_deref().expect("failed child has parent");
         self.log_create_settled(info, parent, error);
         let parent = self
             .owned_context(parent)
             .ok_or_else(|| AgentError::UnknownBranch(parent.into()))?;
-        parent
-            .timeline()
-            .append(EventKind::BranchCreateFailed(Self::create_failed(info, error)).into())?;
+        parent.timeline().append(
+            EventKind::BranchCreateFailed(Self::create_failed(info, error, public_error)).into(),
+        )?;
         Ok(())
     }
     fn complete_end(&self, info: &TimelineInfo, end_event: u64, data: BranchEndData) -> Result<()> {
@@ -1058,7 +1067,7 @@ impl TimelineTree {
         Ok(sequence)
     }
     fn settle_failed(&self, info: &TimelineInfo, error: AgentError) -> AgentError {
-        match self.record_create_failed(info, &error) {
+        match self.record_create_failed(info, &error, "branch creation failed") {
             Ok(()) => error,
             Err(record_error) => {
                 self.state
@@ -3166,7 +3175,13 @@ impl TimelineLifecycle for TimelineTree {
                             };
                             self.step_finished().await;
                             next.source = source.ok().flatten();
-                            self.record_create_failed(&next, &error)?;
+                            let public_error = match next.source {
+                                Some(BranchSource::Host { .. } | BranchSource::User { .. }) => {
+                                    BRANCH_CREATE_RESTARTED
+                                }
+                                _ => "branch creation failed",
+                            };
+                            self.record_create_failed(&next, &error, public_error)?;
                         }
                         remaining.remove(&next.id);
                         inactive.insert(next.id);

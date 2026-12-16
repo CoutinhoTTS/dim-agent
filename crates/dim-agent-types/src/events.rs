@@ -1090,6 +1090,8 @@ pub struct BranchCreateData {
 }
 
 pub const BRANCH_TITLE_LIMIT: usize = 120;
+pub const BRANCH_CREATE_RESTARTED: &str =
+    "host restart interrupted branch creation; retry on the parent line";
 
 pub fn is_valid_branch_title(title: &str) -> bool {
     !title.trim().is_empty()
@@ -1201,6 +1203,12 @@ pub enum BranchCreateFailedData {
         create_event: u64,
         reason: String,
     },
+}
+
+impl BranchCreateFailedData {
+    pub fn retryable(&self) -> bool {
+        matches!(self, Self::Failed { error, .. } if error == BRANCH_CREATE_RESTARTED)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
