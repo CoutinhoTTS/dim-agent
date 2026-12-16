@@ -100,6 +100,21 @@ export interface ContextPreparation {
   usage(): Promise<ContextUsage>
 }
 
+export type Os = "darwin" | "linux" | "win32"
+
+export type EnvironmentManifest = {
+  target: string
+  os: Os
+  arch: string
+  home: string
+  roots: string[]
+  services: string[]
+}
+
+export interface EnvManifestService {
+  describe(): Promise<EnvironmentManifest>
+}
+
 export type SessionPresenceRequest = {
   sessionId: string
 }
@@ -418,8 +433,6 @@ export type ShellStatus =
   | { state: "unavailable"; code: string; reason: string }
 
 export type SandboxBackend = { state: "available" } | { state: "unavailable"; reason: string }
-
-export type Os = "darwin" | "linux" | "win32"
 
 export type HostInfo = {
   os: Os
@@ -4260,6 +4273,7 @@ export interface Services {
   agentLoop: AgentLoop
   approval: Approval
   contextPreparation: ContextPreparation
+  envManifest: EnvManifestService
   connection: Connection
   executionSettings: ExecutionSettings
   worktreeAssociations: WorktreeAssociations

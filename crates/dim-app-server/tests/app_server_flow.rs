@@ -24,6 +24,7 @@ mod prompt_settings_flow;
 mod provider_flow;
 #[cfg(unix)]
 mod read_image_flow;
+mod remote_environment_flow;
 mod session_files_flow;
 #[cfg(unix)]
 mod session_language_flow;

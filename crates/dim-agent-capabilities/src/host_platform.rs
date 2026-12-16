@@ -66,7 +66,7 @@ pub(crate) const ISOLATION_SUMMARY: Option<&str> = if cfg!(target_os = "macos") 
     None
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Os {
     #[serde(rename = "darwin")]
     Macos,
@@ -2690,27 +2690,51 @@ pub struct HostPlatformConfig {
 pub struct HostPlatformPlugin {
     config: HostPlatformConfig,
     storage: Option<Key<FileStorage>>,
-    execution: Key<ExecutionSettings>,
-    toolchain: Key<ToolchainSourceHost>,
+    execution: Option<Key<ExecutionSettings>>,
+    toolchain: Option<Key<ToolchainSourceHost>>,
     product_home: Option<PathBuf>,
+    target: crate::environment::MountTarget,
 }
 impl HostPlatformPlugin {
     pub fn new(names: &Names<'_>, config: HostPlatformConfig) -> rutis::Result<Self> {
         let storage = uses_storage(&config)
             .then(|| names.key::<FileStorage>())
             .transpose()?;
-        let execution = config.execution.clone();
-        let toolchain = config.toolchain.clone();
+        let execution = Some(config.execution.clone());
+        let toolchain = Some(config.toolchain.clone());
         Ok(Self {
             config,
             storage,
             execution,
             toolchain,
             product_home: None,
+            target: crate::environment::MountTarget::Local,
         })
     }
+
+    pub fn standalone(target: crate::environment::MountTarget, home: Option<PathBuf>) -> Self {
+        Self {
+            config: HostPlatformConfig {
+                execution: Key::<ExecutionSettings>::of(),
+                toolchain: Key::<ToolchainSourceHost>::of(),
+                exec_shell_file: None,
+                home,
+            },
+            storage: None,
+            execution: None,
+            toolchain: None,
+            product_home: None,
+            target,
+        }
+    }
+
     pub fn with_product_home(mut self, home: Option<PathBuf>) -> Self {
         self.product_home = home;
+        self
+    }
+
+    pub fn with_mount_target(mut self, target: crate::environment::MountTarget) -> Self {
+        self.target = target;
         self
     }
 }
@@ -2725,8 +2749,8 @@ impl DynPlugin for HostPlatformPlugin {
         self.storage
             .iter()
             .map(|storage| storage.erase())
-            .chain(std::iter::once(self.execution.erase()))
-            .chain(std::iter::once(self.toolchain.erase()))
+            .chain(self.execution.iter().map(|execution| execution.erase()))
+            .chain(self.toolchain.iter().map(|toolchain| toolchain.erase()))
             .collect()
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
@@ -2747,10 +2771,12 @@ impl DynPlugin for HostPlatformPlugin {
             };
             let env: Vec<_> = std::env::vars_os().collect();
             let shell = resolve_shell(config.clone(), &env).await;
-            ctx.provide_at(
-                Key::<ExecShellSettingsHost>::of(),
-                Arc::new(ExecShellSettingsHost::new(shell_file.clone(), env.clone())),
-            )?;
+            if self.target.is_local() {
+                ctx.provide_at(
+                    Key::<ExecShellSettingsHost>::of(),
+                    Arc::new(ExecShellSettingsHost::new(shell_file.clone(), env.clone())),
+                )?;
+            }
             let mut platform = HostPlatform::current(shell)
                 .map_err(|error| rutis::Error::from(ErrorKind::PluginFailed(error.into())))?;
             if let Some(home) = &self.config.home {
@@ -2758,10 +2784,16 @@ impl DynPlugin for HostPlatformPlugin {
             }
             platform.product_home = self.product_home.clone();
             platform.shell_file = shell_file;
-            let execution = ctx.require_at(&self.execution)?;
-            platform.execution = Some(execution.clone());
-            let toolchain = ctx.require_at(&self.toolchain)?;
-            platform.toolchain = Some(toolchain.clone());
+            let execution = match &self.execution {
+                Some(key) => ctx.require_at(key)?,
+                None => Arc::new(ExecutionSettings::fixed(Switches::default())),
+            };
+            platform.execution = Some(execution);
+            let toolchain = match &self.toolchain {
+                Some(key) => ctx.require_at(key)?,
+                None => Arc::new(ToolchainSourceHost::fixed(Vec::new())),
+            };
+            platform.toolchain = Some(toolchain);
             platform.shell.lock().await.config = config;
             platform.command_shutdown = ctx.cancellation_token().child_token();
             let platform = Arc::new(platform);
@@ -2776,7 +2808,12 @@ impl DynPlugin for HostPlatformPlugin {
                 owner.commands.lock().unwrap().clear();
                 Ok(())
             })?;
-            ctx.provide_as::<HostPlatform>(platform)?;
+            crate::environment::provide_targeted_marked_service(
+                ctx,
+                &self.target,
+                crate::environment::SERVICE_HOST_PLATFORM,
+                platform,
+            )?;
             Ok(Effect::Done)
         })
     }

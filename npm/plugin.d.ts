@@ -530,3 +530,6 @@ export type HookSourceSnapshot = {
   state: 'ok' | 'missing' | { invalid: string };
   document: BridgeJsonValue | null;
 };
+
+export type EnvironmentManifest = import('./branch-services.js').EnvironmentManifest;
+export type EnvManifestService = import('./branch-services.js').EnvManifestService;

@@ -13,6 +13,8 @@ mod connection;
 #[path = "../tests/fixtures/content_encoding.rs"]
 mod content_encoding_fixture;
 mod control;
+pub mod endpoint;
+pub mod environment;
 mod exec_shell_settings;
 mod execution_settings;
 pub mod grok_oauth;
@@ -380,6 +382,9 @@ impl RunningServer {
     }
     pub fn service<T: ?Sized + Send + Sync + 'static>(&self) -> Option<Arc<T>> {
         self.root.get::<T>()
+    }
+    pub fn root(&self) -> &Ctx {
+        &self.root
     }
     pub fn host_dispatch(
         &self,
@@ -987,8 +992,11 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         move |_| Ok(Box::new(control.clone())),
     )?];
     let native_home = execution_root.filter(|_| config.database_path.is_some());
-    let files =
+    let mut files =
         dim_agent_capabilities::file_storage::FileStoragePlugin::new(config.file_roots.clone());
+    if execution_root.is_some() {
+        files = files.with_mount_target(dim_agent_capabilities::environment::MountTarget::Local);
+    }
     rows.push(register_part(
         &mut builtins,
         builder.catalog(),
@@ -1103,6 +1111,11 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
     }
     rows.push(register_part(&mut builtins, builder.catalog(), |names| {
         Ok(Box::new(methods::ManagementMethodsPlugin::new(names)?))
+    })?);
+    rows.push(register_part(&mut builtins, builder.catalog(), |names| {
+        Ok(Box::new(environment::ExecutionEnvironmentsPlugin::new(
+            names,
+        )?))
     })?);
     if builder.requires_part("WorkspaceTools") {
         let projects = execution_root.or(product_root).is_some();
@@ -1299,6 +1312,21 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
                     )?
                     .with_product_home(product_home.clone()),
                 ))
+            },
+        )?);
+        let local_roots: Vec<String> = config
+            .file_roots
+            .iter()
+            .map(|root| root.to_string_lossy().into_owned())
+            .collect();
+        rows.push(register_part(
+            &mut builtins,
+            builder.catalog(),
+            move |names| {
+                Ok(Box::new(environment::LocalEnvironmentPlugin::new(
+                    names,
+                    local_roots.clone(),
+                )?))
             },
         )?);
         rows.push(register_part(&mut builtins, builder.catalog(), |names| {
@@ -1787,6 +1815,7 @@ pub(crate) fn register_names(catalog: &mut dim_agent_runtime::names::ServiceCata
     catalog.register_shared(dim_agent_runtime::names::name_of::<
         methods::ManagementMethods,
     >());
+    register::<environment::ExecutionEnvironments>(catalog, None);
     register::<runtime_manager::RuntimeService>(catalog, None);
     register::<collaboration::CollaborationSession>(catalog, Some(SESSION_GROUP));
     catalog.register_shared_instance("collaborationSession", SESSION_GROUP);
@@ -1814,6 +1843,7 @@ pub fn register_faces(builder: &mut dim_agent_runtime::AgentBuilder) {
         ("contextModelHost", "hot-path"),
         ("contextPreparationOwner", "owner-api"),
         ("contextUsage", "hot-path"),
+        ("executionEnvironments", "owner-api"),
         ("fileReads", "hot-path"),
         ("grokOAuthService", "secret"),
         ("historyRenderer", "hot-path"),

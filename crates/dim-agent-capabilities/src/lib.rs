@@ -12,6 +12,7 @@ mod context_policy;
 pub mod context_preparation;
 mod context_usage;
 pub mod defaults;
+pub mod environment;
 pub mod environment_clients;
 pub mod execution_settings;
 pub mod file_access;
