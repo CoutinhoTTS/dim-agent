@@ -510,8 +510,9 @@ jobs:
           fi
           flags=()
           if [[ "$RELEASE_TAG" == *-* ]]; then flags+=(--prerelease); fi
-          node scripts/release-notes.mjs --channel "$CHANNEL" --version "$RELEASE_VERSION" --output staging/release-notes-preamble.md
-          if [[ -s staging/release-notes-preamble.md ]]; then
+          if [[ "$CHANNEL" == beta ]]; then
+            node scripts/release-notes.mjs --channel "$CHANNEL" --version "$RELEASE_VERSION" --output staging/release-notes-preamble.md
+            [[ -s staging/release-notes-preamble.md ]]
             flags+=(--notes "$(cat staging/release-notes-preamble.md)")
           fi
           gh release create "$RELEASE_TAG" staging/complete/native/* staging/complete/npm/*.tgz --draft --verify-tag --generate-notes --title "Dim $RELEASE_TAG" --target "$SOURCE_SHA" "${flags[@]}"
@@ -522,8 +523,11 @@ jobs:
           const release = JSON.parse(readFileSync('staging/draft.json'));
           assert.equal(release.isDraft, true);
           assert.equal(release.tagName, process.env.RELEASE_TAG);
-          const preamble = readFileSync('staging/release-notes-preamble.md', 'utf8').trim();
-          if (preamble) assert(release.body.includes(preamble), 'Beta draft release notes must include the install and migration preamble');
+          if (process.env.CHANNEL === 'beta') {
+            const preamble = readFileSync('staging/release-notes-preamble.md', 'utf8').trim();
+            assert(preamble.length > 0, 'Beta release notes preamble must not be empty');
+            assert(release.body.includes(preamble), 'Beta draft release notes must include the install and migration preamble');
+          }
           const directory = 'staging/complete/native';
           const expected = new Map([
             ...readdirSync(directory).map(name => [name, `${directory}/${name}`]),
