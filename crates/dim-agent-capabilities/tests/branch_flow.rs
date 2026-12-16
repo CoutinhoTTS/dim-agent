@@ -77,40 +77,30 @@ impl ModelDriver for FlowModel {
                 .rev()
                 .find_map(|message| said(message).strip_prefix("double:").map(str::to_owned))
         {
-            let mut commands = commands.split(" | ");
-            let first = commands.next().expect("double command");
-            let second = commands.next().expect("double command");
             let last = &messages[end - 1];
-            let answered = if last.role == Role::User {
-                Some(first)
-            } else if last.role == Role::ToolResult && said(last).contains("is ending") {
-                Some(second)
-            } else {
-                None
-            };
-            if let Some(answered) = answered {
-                let (name, input) = answered.split_once(' ').unwrap_or((answered, "{}"));
-                let input: JsonObject = serde_json::from_str(input).expect("test command JSON");
+            if last.role == Role::User {
                 let message = uuid::Uuid::new_v4().to_string();
-                let id = uuid::Uuid::new_v4().to_string();
-                let chunks = vec![
-                    Ok(ModelChunk::MessageStart {
-                        message_id: message.clone(),
-                    }),
-                    Ok(ModelChunk::ToolStart {
+                let mut chunks = vec![Ok(ModelChunk::MessageStart {
+                    message_id: message.clone(),
+                })];
+                for command in commands.split(" | ") {
+                    let (name, input) = command.split_once(' ').unwrap_or((command, "{}"));
+                    let input: JsonObject = serde_json::from_str(input).expect("test command JSON");
+                    let id = uuid::Uuid::new_v4().to_string();
+                    chunks.push(Ok(ModelChunk::ToolStart {
                         id: id.clone(),
                         name: name.into(),
-                    }),
-                    Ok(ModelChunk::ToolUse(ToolCall {
+                    }));
+                    chunks.push(Ok(ModelChunk::ToolUse(ToolCall {
                         id,
                         name: name.into(),
                         input,
-                    })),
-                    Ok(ModelChunk::MessageStop {
-                        message_id: message,
-                        reason: ModelStopReason::ToolUse,
-                    }),
-                ];
+                    })));
+                }
+                chunks.push(Ok(ModelChunk::MessageStop {
+                    message_id: message,
+                    reason: ModelStopReason::ToolUse,
+                }));
                 return Box::pin(async move {
                     Ok(Box::pin(futures_util::stream::iter(chunks)) as ModelStream)
                 });
@@ -1897,12 +1887,46 @@ async fn a_restore_keeps_pending_facts_on_a_line_its_parent_already_ended() {
 
 const END_WHILE_HOLDING: &str = "END-WHILE-HOLDING";
 
+struct HoldTool {
+    entered: Arc<Notify>,
+    release: Arc<Notify>,
+}
+impl ToolDriver for HoldTool {
+    fn definitions(&self) -> Vec<ToolDefinition> {
+        vec![ToolDefinition {
+            risk: Some("session".into()),
+            ..dim_agent_capabilities::tool_registry::definition(
+                "hold",
+                "Hold the tool batch open until released.",
+                serde_json::json!({"type":"object","additionalProperties":false,"properties":{}}),
+            )
+        }]
+    }
+    fn execute(
+        &self,
+        call: ToolCall,
+        _context: ToolExecutionContext,
+        cancel: CancellationToken,
+    ) -> HostFuture<'_, ToolResult> {
+        let entered = self.entered.clone();
+        let release = self.release.clone();
+        Box::pin(async move {
+            if call.name != "hold" {
+                return Err(HostError::failed(format!("unknown tool: {}", call.name)));
+            }
+            entered.notify_one();
+            tokio::select! {
+                _ = release.notified() => Ok(ToolResult::text("released")),
+                _ = cancel.cancelled() => Err(HostError::Cancelled("hold cancelled".into())),
+            }
+        })
+    }
+}
+
 #[derive(Default)]
 struct EndThenGateModel {
     before_end: Notify,
     release_end: Notify,
-    after_end: Notify,
-    release_after: Notify,
 }
 impl ModelDriver for EndThenGateModel {
     fn invoke(
@@ -1928,37 +1952,10 @@ impl ModelDriver for EndThenGateModel {
                     }
                 }
                 let input = serde_json::json!({"action": "end", "content": "done"});
-                Ok(calls_model(vec![(
-                    "branch",
-                    input.as_object().cloned().unwrap_or_default(),
-                )]) as ModelStream)
-            });
-        }
-        let after_end = request.messages.last().is_some_and(|message| {
-            message.role == Role::ToolResult && said(message).contains("is ending")
-        });
-        if after_end {
-            return Box::pin(async move {
-                self.after_end.notify_one();
-                tokio::select! {
-                    _ = self.release_after.notified() => {}
-                    _ = cancel.cancelled() => {
-                        return Err(HostError::Cancelled("gated model cancelled".into()));
-                    }
-                }
-                let message_id = uuid::Uuid::new_v4().to_string();
-                let chunks = vec![
-                    Ok(ModelChunk::MessageStart {
-                        message_id: message_id.clone(),
-                    }),
-                    Ok(ModelChunk::Text("the end is done".into())),
-                    Ok(ModelChunk::TextEnd),
-                    Ok(ModelChunk::MessageStop {
-                        message_id,
-                        reason: ModelStopReason::EndTurn,
-                    }),
-                ];
-                Ok(Box::pin(futures_util::stream::iter(chunks)) as ModelStream)
+                Ok(calls_model(vec![
+                    ("branch", input.as_object().cloned().unwrap_or_default()),
+                    ("hold", JsonObject::new()),
+                ]) as ModelStream)
             });
         }
         FlowModel.invoke(request, connection, cancel)
@@ -1969,12 +1966,32 @@ impl ModelDriver for EndThenGateModel {
 async fn an_ending_line_refuses_updates_and_steer_replacements_while_its_turn_is_open() {
     let probe = Arc::new(Probe::default());
     let model = Arc::new(EndThenGateModel::default());
-    let agent = MinimalHost::start(&builder_with_model(&probe, model.clone()))
-        .await
-        .unwrap();
-    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
-        .await
-        .unwrap();
+    let hold_entered = Arc::new(Notify::new());
+    let hold_release = Arc::new(Notify::new());
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(Arc::new(
+        dim_agent_runtime::MemoryTimelineStore::default(),
+    )));
+    defaults::mock_model_hosts_with_model(&mut builder, HistoryRenderer::default(), model.clone());
+    defaults::tool_host(
+        &mut builder,
+        Arc::new(HoldTool {
+            entered: hold_entered.clone(),
+            release: hold_release.clone(),
+        }),
+    );
+    defaults::install(&mut builder);
+    probe_features(&mut builder, &probe);
+    let agent = MinimalHost::start(&builder).await.unwrap();
+    let session = soon(agent.create_session(
+        SessionConfig {
+            tools: Some(vec!["branch".into(), "hold".into()]),
+            ..Default::default()
+        },
+        Default::default(),
+    ))
+    .await
+    .unwrap();
     let line = open_line(&session, "hold replacements while ending").await;
     soon(session.idle(&line)).await.unwrap();
     patient(session.submit(END_WHILE_HOLDING.into(), InputMode::Queue, &line))
@@ -2001,7 +2018,7 @@ async fn an_ending_line_refuses_updates_and_steer_replacements_while_its_turn_is
         .await
         .unwrap();
     model.release_end.notify_one();
-    patient(model.after_end.notified()).await;
+    patient(hold_entered.notified()).await;
     let end = until_events(&session, &line, |events| {
         events
             .iter()
@@ -2059,7 +2076,7 @@ async fn an_ending_line_refuses_updates_and_steer_replacements_while_its_turn_is
         "an ending line refuses the steer replacement: {withdrawal}"
     );
 
-    model.release_after.notify_one();
+    hold_release.notify_one();
     patient_for("the line's end", async {
         loop {
             if session.ended_head(&line).is_some() {
@@ -3137,19 +3154,22 @@ async fn an_ancestors_end_closes_a_descendants_pending_tool_end() {
         )
         .await
         .unwrap();
-    soon(async {
+    let end_seq = soon(async {
         loop {
-            if tool_results(&session, &child)
+            if let Some(seq) = local_events(&session, &child)
                 .await
                 .iter()
-                .any(|result| matches!(&result.content, ToolContent::Text(text) if text.contains("is ending")))
+                .find_map(|event| {
+                    matches!(event.kind, EventKind::BranchEnd(_)).then_some(event.sequence)
+                })
             {
-                return;
+                return seq;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await;
+    soon(session.reached(&child, end_seq)).await.unwrap();
     let source = BranchSource::Host {
         operation_id: "op:end".into(),
     };
@@ -8938,7 +8958,7 @@ async fn a_tool_line_ends_itself_and_main_learns_it_from_the_roster() {
     assert_eq!(
         result.content,
         ToolContent::Text(format!(
-            "Line {child} is ending; your final message was sent to main."
+            "Line {child} is ending; your final message is pending delivery to main."
         ))
     );
     let events = until_events(&session, "main", |events| {
@@ -9052,9 +9072,15 @@ async fn a_second_end_in_the_same_turn_writes_no_second_final_message() {
                 .await
                 .iter()
                 .filter_map(|event| match &event.kind {
-                    EventKind::ToolResult(data) => Some(data.results[0].result.clone()),
+                    EventKind::ToolResult(data) => Some(
+                        data.results
+                            .iter()
+                            .map(|item| item.result.clone())
+                            .collect::<Vec<_>>(),
+                    ),
                     _ => None,
                 })
+                .flatten()
                 .collect();
             if results.len() >= before + 2 {
                 return results;
@@ -9067,7 +9093,7 @@ async fn a_second_end_in_the_same_turn_writes_no_second_final_message() {
     assert_eq!(
         pair[0].content,
         ToolContent::Text(format!(
-            "Line {child} is ending; your final message was sent to main."
+            "Line {child} is ending; your final message is pending delivery to main."
         ))
     );
     assert_eq!(pair[1].is_error, Some(true), "{:?}", pair[1].content);
@@ -11094,27 +11120,22 @@ async fn the_directory_reports_a_line_whose_end_is_pending_as_ending() {
         )
         .await
         .unwrap();
-    soon(async {
+    let end = soon(async {
         loop {
-            if tool_results(&session, &child)
+            if let Some(seq) = local_events(&session, &child)
                 .await
                 .iter()
-                .any(|result| matches!(&result.content, ToolContent::Text(text) if text.contains("is ending")))
+                .find_map(|event| {
+                    matches!(event.kind, EventKind::BranchEnd(_)).then_some(event.sequence)
+                })
             {
-                return;
+                return seq;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await;
-    let end = local_events(&session, &child)
-        .await
-        .iter()
-        .find_map(|event| match &event.kind {
-            EventKind::BranchEnd(_) => Some(event.sequence),
-            _ => None,
-        })
-        .expect("the line ended itself");
+    soon(session.reached(&child, end)).await.unwrap();
     let directory = session.directory();
     let ending = directory
         .iter()
@@ -16394,4 +16415,571 @@ async fn branch_read_excludes_deleted_pre_edit_inputs_across_pages_and_fresh_rea
     );
 
     patient(agent.close()).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn branch_end_tool_ends_turn_without_extra_model_call() {
+    let probe = Arc::new(Probe::default());
+    let agent = setup(&probe).await;
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
+        .await
+        .unwrap();
+    let child = open_line(&session, "finish once").await;
+    soon(session.idle(&child)).await.unwrap();
+    let before = local_events(&session, &child)
+        .await
+        .last()
+        .map_or(0, |event| event.sequence);
+
+    session
+        .submit(
+            r#"tool:branch {"action":"end","content":"done without extra round"}"#.into(),
+            InputMode::Queue,
+            &child,
+        )
+        .await
+        .unwrap();
+
+    let main_events = until_events(&session, "main", |events| {
+        events.iter().any(
+            |event| matches!(&event.kind, EventKind::BranchEnded(data) if data.branch == child),
+        )
+    })
+    .await;
+    let finals = blocks_with(
+        &main_events,
+        &format!("<dim-branch-message from=\"{child}\" to=\"main\" final=\"true\">"),
+    );
+    assert_eq!(finals.len(), 1, "{finals:?}");
+    assert!(finals[0].contains("done without extra round"));
+
+    let turn_events: Vec<_> = local_events(&session, &child)
+        .await
+        .into_iter()
+        .filter(|event| event.sequence > before)
+        .collect();
+    let model_starts: Vec<u64> = turn_events
+        .iter()
+        .filter_map(|event| {
+            matches!(event.kind, EventKind::ModelStart(_)).then_some(event.sequence)
+        })
+        .collect();
+    assert_eq!(
+        model_starts.len(),
+        1,
+        "branch(end) must not trigger a second model request: {turn_events:?}"
+    );
+    let tool_call_seq = turn_events
+        .iter()
+        .find_map(|event| matches!(event.kind, EventKind::ToolCall(_)).then_some(event.sequence))
+        .expect("branch(end) tool call recorded");
+    let branch_end_seq = turn_events
+        .iter()
+        .find_map(|event| matches!(event.kind, EventKind::BranchEnd(_)).then_some(event.sequence))
+        .expect("branch/end recorded");
+    let tool_result_seq = turn_events
+        .iter()
+        .find_map(|event| {
+            matches!(&event.kind, EventKind::ToolResult(data) if data.call_event_id.is_some())
+                .then_some(event.sequence)
+        })
+        .expect("tool result settled");
+    let (turn_end_seq, outcome) = turn_events
+        .iter()
+        .find_map(|event| match &event.kind {
+            EventKind::TurnEnd(data) => Some((event.sequence, data.outcome.clone())),
+            _ => None,
+        })
+        .expect("turn ended");
+    assert!(model_starts[0] < tool_call_seq);
+    assert!(tool_call_seq < branch_end_seq);
+    assert!(branch_end_seq < tool_result_seq);
+    assert!(tool_result_seq < turn_end_seq);
+    assert_eq!(
+        outcome,
+        TurnOutcome::Completed {
+            reason: "branch_end".into(),
+        }
+    );
+
+    soon(agent.close()).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn branch_end_tool_with_sibling_tool_settles_batch_without_extra_model_call() {
+    let probe = Arc::new(Probe::default());
+    let agent = MinimalHost::start(&builder_with_tools(&probe, Arc::new(EchoOnly)))
+        .await
+        .unwrap();
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
+        .await
+        .unwrap();
+    let child = open_line(&session, "finish with sibling").await;
+    soon(session.idle(&child)).await.unwrap();
+    let before = local_events(&session, &child)
+        .await
+        .last()
+        .map_or(0, |event| event.sequence);
+
+    session
+        .submit(
+            concat!(
+                r#"double:branch {"action":"end","content":"done with sibling"}"#,
+                r#" | echo {"text":"still settled"}"#,
+            )
+            .into(),
+            InputMode::Queue,
+            &child,
+        )
+        .await
+        .unwrap();
+
+    let main_events = until_events(&session, "main", |events| {
+        events.iter().any(
+            |event| matches!(&event.kind, EventKind::BranchEnded(data) if data.branch == child),
+        )
+    })
+    .await;
+    let finals = blocks_with(
+        &main_events,
+        &format!("<dim-branch-message from=\"{child}\" to=\"main\" final=\"true\">"),
+    );
+    assert_eq!(finals.len(), 1, "{finals:?}");
+    assert!(finals[0].contains("done with sibling"));
+
+    let turn_events: Vec<_> = local_events(&session, &child)
+        .await
+        .into_iter()
+        .filter(|event| event.sequence > before)
+        .collect();
+    let model_starts = turn_events
+        .iter()
+        .filter(|event| matches!(event.kind, EventKind::ModelStart(_)))
+        .count();
+    assert_eq!(
+        model_starts, 1,
+        "sibling tool batch with branch(end) must not trigger a second model call"
+    );
+    let call_ids: Vec<String> = turn_events
+        .iter()
+        .find_map(|event| match &event.kind {
+            EventKind::ToolCall(data) => {
+                Some(data.calls.iter().map(|call| call.id.clone()).collect())
+            }
+            _ => None,
+        })
+        .expect("tool call batch recorded");
+    assert_eq!(call_ids.len(), 2);
+    let settled: Vec<_> = turn_events
+        .iter()
+        .find_map(|event| match &event.kind {
+            EventKind::ToolResult(data) if data.call_event_id.is_some() => {
+                Some(data.results.clone())
+            }
+            _ => None,
+        })
+        .expect("tool result batch settled");
+    let settled_ids: Vec<String> = settled.iter().map(|item| item.call_id.clone()).collect();
+    assert_eq!(settled_ids, call_ids, "every tool call in the batch closed");
+    assert_eq!(
+        settled[1].result.content,
+        ToolContent::Text("still settled".into())
+    );
+    assert!(turn_events.iter().any(|event| matches!(
+        &event.kind,
+        EventKind::TurnEnd(TurnEndData {
+            outcome: TurnOutcome::Completed { reason },
+            ..
+        }) if reason == "branch_end"
+    )));
+
+    soon(agent.close()).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn branch_end_tool_survives_loop_rebuild_without_extra_model_call() {
+    let probe = Arc::new(Probe::default());
+    let model = Arc::new(EndThenGateModel::default());
+    let hold_entered = Arc::new(Notify::new());
+    let hold_release = Arc::new(Notify::new());
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(Arc::new(
+        dim_agent_runtime::MemoryTimelineStore::default(),
+    )));
+    defaults::mock_model_hosts_with_model(&mut builder, HistoryRenderer::default(), model.clone());
+    defaults::tool_host(
+        &mut builder,
+        Arc::new(HoldTool {
+            entered: hold_entered.clone(),
+            release: hold_release.clone(),
+        }),
+    );
+    defaults::install(&mut builder);
+    probe_features(&mut builder, &probe);
+    let agent = MinimalHost::start(&builder).await.unwrap();
+    let session = soon(agent.create_session(
+        SessionConfig {
+            tools: Some(vec!["branch".into(), "hold".into()]),
+            ..Default::default()
+        },
+        Default::default(),
+    ))
+    .await
+    .unwrap();
+    let child = open_line(&session, "rebuild while ending").await;
+    soon(session.idle(&child)).await.unwrap();
+    let before = local_events(&session, &child)
+        .await
+        .last()
+        .map_or(0, |event| event.sequence);
+
+    patient(session.submit(END_WHILE_HOLDING.into(), InputMode::Queue, &child))
+        .await
+        .unwrap();
+    patient(model.before_end.notified()).await;
+    model.release_end.notify_one();
+    patient(hold_entered.notified()).await;
+    let end = until_events(&session, &child, |events| {
+        events
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::BranchEnd(_)))
+    })
+    .await
+    .into_iter()
+    .find(|event| matches!(event.kind, EventKind::BranchEnd(_)))
+    .expect("branch/end committed");
+    patient(session.reached(&child, end.sequence))
+        .await
+        .unwrap();
+
+    let agent_loop = session
+        .line(&child)
+        .and_then(|owner| owner.service::<dim_agent_capabilities::agent_loop::AgentLoop>())
+        .unwrap();
+    let (ending, _) = patient(agent_loop.rebuild_for_test()).await.unwrap();
+    assert!(ending, "rebuild preserves branch/end state");
+
+    hold_release.notify_one();
+    let main_events = until_events(&session, "main", |events| {
+        events.iter().any(
+            |event| matches!(&event.kind, EventKind::BranchEnded(data) if data.branch == child),
+        )
+    })
+    .await;
+    let finals = blocks_with(
+        &main_events,
+        &format!("<dim-branch-message from=\"{child}\" to=\"main\" final=\"true\">"),
+    );
+    assert_eq!(finals.len(), 1, "{finals:?}");
+
+    let turn_events: Vec<_> = local_events(&session, &child)
+        .await
+        .into_iter()
+        .filter(|event| event.sequence > before)
+        .collect();
+    let model_starts = turn_events
+        .iter()
+        .filter(|event| matches!(event.kind, EventKind::ModelStart(_)))
+        .count();
+    assert_eq!(
+        model_starts, 1,
+        "rebuilt loop must not issue a second model request after branch(end)"
+    );
+    assert!(turn_events.iter().any(|event| matches!(
+        &event.kind,
+        EventKind::TurnEnd(TurnEndData {
+            outcome: TurnOutcome::Failed { error },
+            ..
+        }) if error == dim_agent_runtime::CAPABILITY_RELOADING
+    )));
+
+    soon(agent.close()).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn branch_end_tool_skips_queued_compaction_and_closes_turn() {
+    let probe = Arc::new(Probe::default());
+    let model = Arc::new(EndThenGateModel::default());
+    let hold_entered = Arc::new(Notify::new());
+    let hold_release = Arc::new(Notify::new());
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    builder
+        .timeline_store(dim_agent_runtime::TimelineStoreBinding::new(Arc::new(
+            MemoryTimelineStore::default(),
+        )))
+        .session_value(Arc::new(HistoryRenderer::default()))
+        .process_value(Arc::new(ModelHost(model.clone())))
+        .session_value(Arc::new(ToolHost::new(Arc::new(HoldTool {
+            entered: hold_entered.clone(),
+            release: hold_release.clone(),
+        }))))
+        .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
+        .session_value(Arc::new(ContextModelHost(Some(Arc::new(Roomy)))))
+        .session_value(Arc::new(CompactionStrategyHost(Some(Arc::new(Roomy)))))
+        .require_feature(
+            Feature::new("PrepareModelHost").session("PrepareModelHost", |names| {
+                Ok(Box::new(DefaultPrepareModelPlugin::new(names)?))
+            }),
+        );
+    defaults::install(&mut builder);
+    probe_features(&mut builder, &probe);
+    let agent = MinimalHost::start(&builder).await.unwrap();
+    let session = soon(agent.create_session(
+        SessionConfig {
+            model: ModelSelection {
+                provider_id: "test".into(),
+                model_id: "flow".into(),
+                capability_snapshot: None,
+                config: None,
+                metadata: None,
+            },
+            tools: Some(vec!["branch".into(), "hold".into()]),
+            ..Default::default()
+        },
+        Default::default(),
+    ))
+    .await
+    .unwrap();
+    let child = open_line(&session, "skip queued compaction").await;
+    soon(session.idle(&child)).await.unwrap();
+    let before = local_events(&session, &child)
+        .await
+        .last()
+        .map_or(0, |event| event.sequence);
+
+    patient(session.submit(END_WHILE_HOLDING.into(), InputMode::Queue, &child))
+        .await
+        .unwrap();
+    patient(model.before_end.notified()).await;
+    let compact_seq = session
+        .line(&child)
+        .and_then(|owner| owner.service::<dim_agent_capabilities::agent_loop::AgentLoop>())
+        .unwrap()
+        .compact()
+        .unwrap();
+    patient(session.reached(&child, compact_seq)).await.unwrap();
+
+    model.release_end.notify_one();
+    patient(hold_entered.notified()).await;
+    hold_release.notify_one();
+
+    let main_events = until_events(&session, "main", |events| {
+        events.iter().any(
+            |event| matches!(&event.kind, EventKind::BranchEnded(data) if data.branch == child),
+        )
+    })
+    .await;
+    let finals = blocks_with(
+        &main_events,
+        &format!("<dim-branch-message from=\"{child}\" to=\"main\" final=\"true\">"),
+    );
+    assert_eq!(finals.len(), 1, "{finals:?}");
+
+    let turn_events: Vec<_> = local_events(&session, &child)
+        .await
+        .into_iter()
+        .filter(|event| event.sequence > before)
+        .collect();
+    assert_eq!(
+        turn_events
+            .iter()
+            .filter(|event| matches!(event.kind, EventKind::ModelStart(_)))
+            .count(),
+        1,
+        "branch(end) must not trigger a second model request: {turn_events:?}"
+    );
+    assert!(
+        !turn_events
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::ContextCompactionStart(_))),
+        "queued compaction must not start after branch(end): {turn_events:?}"
+    );
+    assert!(turn_events.iter().any(|event| matches!(
+        &event.kind,
+        EventKind::ContextCompaction(data)
+            if data.command == Some(compact_seq)
+                && matches!(data.outcome, ContextCompactionResult::Cancelled { .. })
+    )));
+    assert!(turn_events.iter().any(|event| matches!(
+        &event.kind,
+        EventKind::TurnEnd(TurnEndData {
+            outcome: TurnOutcome::Completed { reason },
+            ..
+        }) if reason == "branch_end"
+    )));
+
+    soon(agent.close()).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn branch_end_tool_rejects_or_cancels_compaction_while_final_delivery_is_held() {
+    let store = Arc::new(TestStore::default());
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    builder
+        .timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store.clone()))
+        .session_value(Arc::new(HistoryRenderer::default()))
+        .process_value(Arc::new(ModelHost(Arc::new(FlowModel))))
+        .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
+        .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
+        .session_value(Arc::new(ContextModelHost(Some(Arc::new(Roomy)))))
+        .session_value(Arc::new(CompactionStrategyHost(Some(Arc::new(Roomy)))))
+        .require_feature(
+            Feature::new("PrepareModelHost").session("PrepareModelHost", |names| {
+                Ok(Box::new(DefaultPrepareModelPlugin::new(names)?))
+            }),
+        )
+        .require_feature(
+            Feature::new("ContextMethods").session("ContextMethods", |names| {
+                Ok(Box::new(
+                    dim_agent_capabilities::context_methods::ContextMethodsPlugin::new(names)?,
+                ))
+            }),
+        );
+    defaults::install(&mut builder);
+    let agent = MinimalHost::start(&builder).await.unwrap();
+    let session = soon(agent.create_session(
+        SessionConfig {
+            model: ModelSelection {
+                provider_id: "test".into(),
+                model_id: "flow".into(),
+                capability_snapshot: None,
+                config: None,
+                metadata: None,
+            },
+            ..SessionConfig::default()
+        },
+        Default::default(),
+    ))
+    .await
+    .unwrap();
+    let child = open_line(&session, "hold final delivery").await;
+    soon(session.idle(&child)).await.unwrap();
+    let before = local_events(&session, &child)
+        .await
+        .last()
+        .map_or(0, |event| event.sequence);
+
+    store.hold_next_final("main");
+    session
+        .submit(
+            r#"tool:branch {"action":"end","content":"delivered after hold"}"#.into(),
+            InputMode::Queue,
+            &child,
+        )
+        .await
+        .unwrap();
+
+    patient(store.wait_holding()).await;
+    let turn_end_seq = until_events(&session, &child, |events| {
+        events
+            .iter()
+            .any(|event| event.sequence > before && matches!(event.kind, EventKind::TurnEnd(_)))
+    })
+    .await
+    .into_iter()
+    .find_map(|event| {
+        (event.sequence > before && matches!(event.kind, EventKind::TurnEnd(_)))
+            .then_some(event.sequence)
+    })
+    .expect("turn ended before final delivery released");
+    patient(session.reached(&child, turn_end_seq))
+        .await
+        .unwrap();
+
+    let methods = session.session_service::<SessionMethods>().unwrap();
+    let rpc_result = patient(
+        SessionMethods::call(
+            &methods,
+            "session.context.compact".into(),
+            serde_json::json!({"sessionId": session.id(), "branchId": child}),
+            None,
+            CancellationToken::new(),
+            |_| {},
+        )
+        .unwrap()
+        .reply,
+    )
+    .await
+    .expect("session.context.compact answers");
+    assert!(
+        rpc_result.is_err(),
+        "manual compact RPC after TurnEnd on an ending line must be rejected: {rpc_result:?}"
+    );
+    assert!(matches!(
+        session
+            .line(&child)
+            .and_then(|owner| owner.service::<dim_agent_capabilities::agent_loop::AgentLoop>())
+            .unwrap()
+            .compact(),
+        Err(dim_agent_capabilities::agent_loop::LoopOperationError::Closed { .. })
+    ));
+
+    let late_compact = session
+        .line(&child)
+        .unwrap()
+        .timeline()
+        .append(EventKind::ContextCompact(ContextCompactData {}).into())
+        .unwrap()
+        .sequence;
+    patient(session.reached(&child, late_compact))
+        .await
+        .unwrap();
+    until_events(&session, &child, |events| {
+        events.iter().any(|event| {
+            matches!(
+                &event.kind,
+                EventKind::ContextCompaction(data) if data.command == Some(late_compact)
+            )
+        })
+    })
+    .await;
+
+    store.release();
+    let main_events = until_events(&session, "main", |events| {
+        events.iter().any(
+            |event| matches!(&event.kind, EventKind::BranchEnded(data) if data.branch == child),
+        )
+    })
+    .await;
+    let finals = blocks_with(
+        &main_events,
+        &format!("<dim-branch-message from=\"{child}\" to=\"main\" final=\"true\">"),
+    );
+    assert_eq!(finals.len(), 1, "{finals:?}");
+    assert!(finals[0].contains("delivered after hold"));
+
+    let turn_events: Vec<_> = local_events(&session, &child)
+        .await
+        .into_iter()
+        .filter(|event| event.sequence > before)
+        .collect();
+    assert_eq!(
+        turn_events
+            .iter()
+            .filter(|event| matches!(event.kind, EventKind::ModelStart(_)))
+            .count(),
+        1,
+        "branch(end) must not trigger a second model request: {turn_events:?}"
+    );
+    assert!(
+        !turn_events
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::ContextCompactionStart(_))),
+        "late compaction after TurnEnd must not start: {turn_events:?}"
+    );
+    assert!(turn_events.iter().any(|event| matches!(
+        &event.kind,
+        EventKind::ContextCompaction(data)
+            if data.command == Some(late_compact)
+                && matches!(data.outcome, ContextCompactionResult::Cancelled { .. })
+    )));
+    assert!(turn_events.iter().any(|event| matches!(
+        &event.kind,
+        EventKind::TurnEnd(TurnEndData {
+            outcome: TurnOutcome::Completed { reason },
+            ..
+        }) if reason == "branch_end"
+    )));
+
+    soon(agent.close()).await.unwrap();
 }

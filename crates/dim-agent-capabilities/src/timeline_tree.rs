@@ -5719,7 +5719,7 @@ impl BranchTool {
         };
         match self.tree.end(own.id.clone(), source, Some(content)).await {
             Ok(()) => Ok(ToolResult::text(format!(
-                "Line {} is ending; your final message was sent to {}.",
+                "Line {} is ending; your final message is pending delivery to {}.",
                 own.id, parent
             ))),
             Err(AgentError::BranchEnded(line)) => Ok(self.ended(&line)),
