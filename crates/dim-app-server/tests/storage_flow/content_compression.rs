@@ -810,12 +810,7 @@ async fn compressed_rows_export_back_up_restore_and_refuse_a_newer_store() {
         SqliteStorage::open(newer.0.clone()),
         Err(AgentError::Storage(_))
     ));
-    let note = std::fs::read_to_string({
-        let mut path = newer.0.as_os_str().to_os_string();
-        path.push(".startup");
-        path
-    })
-    .unwrap();
+    let note = read_startup_note(&newer.0);
     assert!(
         note.contains(&format!(
             "store-newer found={future} supported={STORE_FORMAT}"

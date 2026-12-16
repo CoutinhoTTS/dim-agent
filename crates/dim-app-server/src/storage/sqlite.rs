@@ -801,6 +801,7 @@ pub(super) fn grew(
     })
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct UpgradeNote {
     pid: u32,
     from: u32,
@@ -922,6 +923,12 @@ pub(super) fn startup_note_path(path: &std::path::Path) -> PathBuf {
     PathBuf::from(note)
 }
 
+pub(super) fn startup_failure_note_path(path: &std::path::Path, pid: u32) -> PathBuf {
+    let mut note = startup_note_path(path).into_os_string();
+    note.push(format!(".failure.{pid}"));
+    PathBuf::from(note)
+}
+
 pub(super) fn single_marker(markers: &[i64]) -> Option<i64> {
     (markers.len() == 1).then(|| markers[0])
 }
@@ -955,7 +962,124 @@ fn write_note(target: &Path, note: &str) {
 }
 
 pub(super) fn write_startup_failure(path: &std::path::Path, failure: StartupFailure) {
-    write_note(&startup_note_path(path), &failure.note(path));
+    write_note(
+        &startup_failure_note_path(path, std::process::id()),
+        &failure.note(path),
+    );
+}
+
+pub(super) fn owned_database_error(
+    path: &std::path::Path,
+    upgrade: Option<UpgradeNote>,
+) -> AgentError {
+    match upgrade {
+        Some(upgrade) => storage(format!(
+            "another process owns the SQLite database: {} (dimcode-server pid {} is upgrading it from format v{} to v{})",
+            path.display(),
+            upgrade.pid,
+            upgrade.from,
+            upgrade.to
+        )),
+        None => storage(format!(
+            "another process owns the SQLite database: {}",
+            path.display()
+        )),
+    }
+}
+
+const STALE_FAILURE_NOTE_AGE: Duration = Duration::from_secs(60);
+
+fn pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        let Ok(pid) = libc::pid_t::try_from(pid) else {
+            return false;
+        };
+        // SAFETY: kill with signal 0 only checks process existence and does not send a signal.
+        let result = unsafe { libc::kill(pid, 0) };
+        result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED};
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        // SAFETY: OpenProcess queries an existing process handle without mutating process state.
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            return std::io::Error::last_os_error().raw_os_error()
+                == Some(ERROR_ACCESS_DENIED as i32);
+        }
+        // SAFETY: handle is a non-null process handle returned by OpenProcess above.
+        unsafe { CloseHandle(handle) };
+        true
+    }
+}
+
+fn parse_failure_note_pid(file_name: &str, prefix: &str) -> Option<u32> {
+    let suffix = file_name.strip_prefix(prefix)?;
+    if suffix.is_empty() || !suffix.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let pid: u32 = suffix.parse().ok()?;
+    (pid != 0 && pid.to_string() == suffix).then_some(pid)
+}
+
+fn is_genuine_failure_note(path: &std::path::Path, pid: u32) -> bool {
+    let Some(text) = read_note(path) else {
+        return false;
+    };
+    let Some((header, _)) = text.split_once('\n') else {
+        return false;
+    };
+    header == format!("dimcode-startup-failure v1 pid={pid}")
+}
+
+fn sweep_stale_failure_notes(path: &std::path::Path) {
+    let self_pid = std::process::id();
+    let self_note = startup_failure_note_path(path, self_pid);
+    if is_genuine_failure_note(&self_note, self_pid) {
+        let _ = std::fs::remove_file(&self_note);
+    }
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    let Some(prefix) = startup_note_path(path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(|name| format!("{name}.failure."))
+    else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name
+            .to_str()
+            .and_then(|name| parse_failure_note_pid(name, &prefix))
+        else {
+            continue;
+        };
+        if pid == self_pid || pid_alive(pid) {
+            continue;
+        }
+        let entry_path = entry.path();
+        let aged = std::fs::symlink_metadata(&entry_path)
+            .ok()
+            .filter(|meta| meta.is_file())
+            .and_then(|meta| meta.modified().ok())
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age >= STALE_FAILURE_NOTE_AGE);
+        if aged && is_genuine_failure_note(&entry_path, pid) {
+            let _ = std::fs::remove_file(&entry_path);
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1036,10 +1160,16 @@ impl AssemblyProgress {
         }
     }
 
-    pub(crate) fn store_opened(&self) {
+    pub(crate) fn store_opened(&self, migrated: bool) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if state.phase == AssemblyPhase::Pending {
             state.phase = AssemblyPhase::Active;
+            if migrated {
+                state.counter += 1;
+                state.written = state.counter;
+                state.last_write = Some(Instant::now());
+                write_assembly_note(&self.note, state.written);
+            }
         }
     }
 
@@ -1134,7 +1264,7 @@ fn read_note(path: &std::path::Path) -> Option<String> {
     String::from_utf8(std::fs::read(path).ok()?).ok()
 }
 
-fn upgrade_note(path: &std::path::Path) -> Option<UpgradeNote> {
+pub(super) fn upgrade_note(path: &std::path::Path) -> Option<UpgradeNote> {
     let text = read_note(&startup_note_path(path))?;
     let (header, body) = text.split_once('\n')?;
     let pid = header
@@ -1686,6 +1816,7 @@ impl SqliteStorage {
             None,
             super::migrate::MigrationProgress::new(None),
         )
+        .map(|(db, _)| db)
     }
 
     fn open_admitting(
@@ -1696,7 +1827,7 @@ impl SqliteStorage {
         admit_target: impl FnOnce() -> Result<()>,
         migration_fault: Option<fn(&str) -> Result<()>>,
         migration_progress: super::migrate::MigrationProgress,
-    ) -> Result<Arc<Self>> {
+    ) -> Result<(Arc<Self>, bool)> {
         let parent = path
             .parent()
             .filter(|path| !path.as_os_str().is_empty())
@@ -1713,27 +1844,20 @@ impl SqliteStorage {
         let admission = match try_lock_database(&path)? {
             Ok(lease) => lease,
             Err(()) => {
-                write_startup_failure(
-                    &path,
-                    StartupFailure::Owned {
-                        upgrade: upgrade_note(&path),
-                    },
-                );
-                return Err(storage(format!(
-                    "another process owns the SQLite database: {}",
-                    path.display()
-                )));
+                let upgrade = upgrade_note(&path);
+                write_startup_failure(&path, StartupFailure::Owned { upgrade });
+                return Err(owned_database_error(&path, upgrade));
             }
         };
         let needs_binding = super::binding::needs_binding(&path, session_postgres_store)?;
         migration_progress.cancel().checkpoint()?;
-        let mut migrated = match super::migrate::prepare_store_with_progress(
+        let prepared = match super::migrate::prepare_store_with_progress(
             &path,
             offline_migration,
             migration_fault,
             &migration_progress,
         ) {
-            Ok(migrated) => migrated,
+            Ok(prepared) => prepared,
             Err(failure) => {
                 return Err(storage(format!(
                     "native store at {} could not be migrated to v{FORMAT}: {failure}",
@@ -1741,6 +1865,8 @@ impl SqliteStorage {
                 )));
             }
         };
+        let migration_heartbeat = prepared.heartbeat;
+        let mut migrated = prepared.migrated;
         migration_progress.cancel().checkpoint()?;
         let mut connection = Connection::open(&path).map_err(storage)?;
         let opening_progress = &migration_progress;
@@ -1864,29 +1990,34 @@ impl SqliteStorage {
                 .pragma_update(None, "fullfsync", true)
                 .map_err(storage)?;
         }
+        drop(migration_heartbeat);
         let _ = std::fs::remove_file(startup_note_path(&path));
+        sweep_stale_failure_notes(&path);
         opening_progress.unwatch(&mut connection)?;
         let readers = Readers::demand();
-        Ok(Arc::new(Self {
-            defaults: Mutex::default(),
-            timeline_memo: Mutex::default(),
-            connection: Mutex::new(Some(connection)),
-            readers,
-            admission: Mutex::new(Admission {
-                closed: false,
-                running: 0,
-                lease: Some(admission),
+        Ok((
+            Arc::new(Self {
+                defaults: Mutex::default(),
+                timeline_memo: Mutex::default(),
+                connection: Mutex::new(Some(connection)),
+                readers,
+                admission: Mutex::new(Admission {
+                    closed: false,
+                    running: 0,
+                    lease: Some(admission),
+                }),
+                idle: tokio::sync::Notify::new(),
+                output_root: output_root.unwrap_or_else(|| {
+                    path.parent()
+                        .map(|directory| directory.join(super::COMMAND_OUTPUT_DIRECTORY))
+                        .unwrap_or_else(|| PathBuf::from(super::COMMAND_OUTPUT_DIRECTORY))
+                }),
+                path,
+                launch_flights: Arc::new(Mutex::new(HashMap::new())),
+                format: FORMAT,
             }),
-            idle: tokio::sync::Notify::new(),
-            output_root: output_root.unwrap_or_else(|| {
-                path.parent()
-                    .map(|directory| directory.join(super::COMMAND_OUTPUT_DIRECTORY))
-                    .unwrap_or_else(|| PathBuf::from(super::COMMAND_OUTPUT_DIRECTORY))
-            }),
-            path,
-            launch_flights: Arc::new(Mutex::new(HashMap::new())),
-            format: FORMAT,
-        }))
+            migrated,
+        ))
     }
     pub fn stored_format(path: &Path) -> Result<Option<u32>> {
         if !path.try_exists().map_err(storage)? {
@@ -2586,10 +2717,7 @@ pub fn vacuum_store(path: PathBuf) -> Result<Vacuumed> {
         .open(lock_path)
         .map_err(storage)?;
     admission.try_lock().map_err(|error| match error {
-        std::fs::TryLockError::WouldBlock => storage(format!(
-            "another process owns the SQLite database: {}",
-            path.display()
-        )),
+        std::fs::TryLockError::WouldBlock => owned_database_error(&path, upgrade_note(&path)),
         std::fs::TryLockError::Error(error) => storage(error),
     })?;
     let _lease = DatabaseLease(admission);
@@ -2964,13 +3092,13 @@ impl SqliteStoragePlugin {
                 thread_progress.clone(),
             );
             let result = match result {
-                Ok(db) if thread_progress.cancel().is_cancelled() => {
+                Ok((db, _)) if thread_progress.cancel().is_cancelled() => {
                     let _ = db.close_blocking();
                     Err(storage("the store open was cancelled during shutdown"))
                 }
                 other => other,
             };
-            if let Err(Ok(db)) = opened.send(result) {
+            if let Err(Ok((db, _))) = opened.send(result) {
                 let _ = db.close_blocking();
             }
         });
@@ -2989,14 +3117,14 @@ impl SqliteStoragePlugin {
             cancel: migration_progress.cancel().clone(),
             armed: true,
         };
-        let db = tokio::select! {
+        let (db, migrated) = tokio::select! {
             biased;
             () = shutdown_observed(ctx) => {
                 cancel_guard.armed = false;
                 migration_progress.cancel().cancel();
                 let cancel_deadline = tokio::time::Instant::now() + close_budget;
                 match tokio::time::timeout_at(cancel_deadline, &mut rx).await {
-                    Ok(Ok(Ok(db))) => {
+                    Ok(Ok(Ok((db, _)))) => {
                         let remaining =
                             cancel_deadline.saturating_duration_since(tokio::time::Instant::now());
                         close_storage_within_budget(&self.path, db, remaining).await?;
@@ -3073,7 +3201,7 @@ impl SqliteStoragePlugin {
             return Err(open_failed("the store open was cancelled during shutdown"));
         }
         if let Some(assembly) = &self.assembly {
-            assembly.store_opened();
+            assembly.store_opened(migrated);
         }
         Ok(())
     }
@@ -3107,7 +3235,7 @@ async fn an_ordinary_v64_open_does_not_arm_a_migration_lease() {
     existing.close().await.unwrap();
 
     let external = ExternalProgress::testing();
-    let reopened = SqliteStorage::open_admitting(
+    let (reopened, migrated) = SqliteStorage::open_admitting(
         path,
         None,
         None,
@@ -3117,6 +3245,7 @@ async fn an_ordinary_v64_open_does_not_arm_a_migration_lease() {
         super::migrate::MigrationProgress::new(Some(external.clone())),
     )
     .unwrap();
+    assert!(!migrated);
     assert_eq!(
         external.last(),
         None,
@@ -3774,4 +3903,249 @@ async fn a_cutover_open_timeout_reports_journal_recovery_only_while_cutover_is_p
 
     let reopened = SqliteStorage::open(path).expect("the migrated store must open cleanly");
     reopened.close().await.unwrap();
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn sweep_stale_failure_notes_removes_only_aged_genuine_dead_pid_notes() {
+    let directory = tempfile::tempdir().unwrap();
+    let db = directory.path().join("history.sqlite");
+    let seed = SqliteStorage::open(db.clone()).unwrap();
+    seed.close().await.unwrap();
+
+    let backdate = |file: &Path| {
+        let opened = std::fs::OpenOptions::new().write(true).open(file).unwrap();
+        opened
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(120))
+            .unwrap();
+    };
+    let make_private = |file: &Path| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        #[cfg(not(unix))]
+        let _ = file;
+    };
+
+    let unrelated_suffix = directory
+        .path()
+        .join("history.sqlite.startup.failure.backup");
+    std::fs::write(&unrelated_suffix, b"precious backup").unwrap();
+    make_private(&unrelated_suffix);
+    backdate(&unrelated_suffix);
+
+    let dead_pid = |fallback: u32| -> u32 {
+        #[cfg(unix)]
+        {
+            let _ = fallback;
+            let mut gone = std::process::Command::new("true").spawn().unwrap();
+            let pid = gone.id();
+            gone.wait().unwrap();
+            pid
+        }
+        #[cfg(not(unix))]
+        {
+            fallback
+        }
+    };
+    let dead_pid_aged = dead_pid(u32::MAX - 1);
+    let dead_pid_other = dead_pid(u32::MAX - 2);
+    let dead_pid_fresh = dead_pid(u32::MAX - 3);
+
+    let unrelated_numeric = startup_failure_note_path(&db, dead_pid_other);
+    std::fs::write(
+        &unrelated_numeric,
+        b"not a startup failure header\nkeep me\n",
+    )
+    .unwrap();
+    make_private(&unrelated_numeric);
+    backdate(&unrelated_numeric);
+
+    let fresh_genuine = startup_failure_note_path(&db, dead_pid_fresh);
+    std::fs::write(
+        &fresh_genuine,
+        format!("dimcode-startup-failure v1 pid={dead_pid_fresh}\nCannot open native store.\n"),
+    )
+    .unwrap();
+    make_private(&fresh_genuine);
+
+    let aged_genuine = startup_failure_note_path(&db, dead_pid_aged);
+    std::fs::write(
+        &aged_genuine,
+        format!("dimcode-startup-failure v1 pid={dead_pid_aged}\nCannot open native store.\n"),
+    )
+    .unwrap();
+    make_private(&aged_genuine);
+    backdate(&aged_genuine);
+
+    let reopened = SqliteStorage::open(db.clone()).unwrap();
+    reopened.close().await.unwrap();
+
+    assert_eq!(
+        std::fs::read(&unrelated_suffix).unwrap(),
+        b"precious backup",
+        "non-numeric sibling sharing the failure prefix must survive normal store open"
+    );
+    assert_eq!(
+        std::fs::read(&unrelated_numeric).unwrap(),
+        b"not a startup failure header\nkeep me\n",
+        "aged numeric sibling without the failure header must survive normal store open"
+    );
+    assert!(
+        fresh_genuine.is_file(),
+        "fresh genuine failure note must survive so a parent CLI can consume its child diagnostic"
+    );
+    assert!(
+        !aged_genuine.exists(),
+        "aged genuine failure note from an exited process must be cleaned up on store open"
+    );
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn failed_fresh_and_resumed_cutover_retire_shared_progress_before_releasing_lease() {
+    static ACTIVE_FAULT: Mutex<Option<(&'static str, PathBuf, &'static str, bool)>> =
+        Mutex::new(None);
+
+    fn fail_after_visible_heartbeat(stage: &str) -> Result<()> {
+        let mut guard = ACTIVE_FAULT.lock().unwrap();
+        let Some((expected_stage, canonical, detail, saw_visible)) = guard.as_mut() else {
+            return Ok(());
+        };
+        if stage != *expected_stage {
+            return Ok(());
+        }
+        let note = startup_note_path(canonical);
+        let expected_pid = format!("dimcode-startup-progress v1 pid={}", std::process::id());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if let Some(text) = read_note(&note)
+                && text.starts_with(&expected_pid)
+            {
+                *saw_visible = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            *saw_visible,
+            "shared progress note must be visible before {expected_stage} fails"
+        );
+        assert!(
+            matches!(try_lock_database(canonical).unwrap(), Err(())),
+            "database lease must stay held while shared progress is visible at {expected_stage}"
+        );
+        Err(storage(*detail))
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("history.sqlite");
+    create_empty_v61_store(&path);
+    let canonical = path.canonicalize().unwrap();
+    let shared_note = startup_note_path(&canonical);
+    let failure_note = startup_failure_note_path(&canonical, std::process::id());
+    let commit_file = super::migrate::commit_path(&canonical);
+
+    *ACTIVE_FAULT.lock().unwrap() = Some((
+        "after_commit_marker",
+        canonical.clone(),
+        "injected fresh cutover failure",
+        false,
+    ));
+    let fresh = SqliteStorage::open_admitting(
+        path.clone(),
+        None,
+        None,
+        super::OfflineMigration::Allow,
+        || Ok(()),
+        Some(fail_after_visible_heartbeat),
+        super::migrate::MigrationProgress::new(None),
+    );
+    let saw_fresh = ACTIVE_FAULT
+        .lock()
+        .unwrap()
+        .take()
+        .map(|(_, _, _, saw)| saw)
+        .unwrap_or(false);
+    assert!(fresh.is_err(), "fresh cutover fault must return an error");
+    assert!(
+        saw_fresh,
+        "fresh cutover test must observe a visible heartbeat before failing"
+    );
+    assert!(
+        !shared_note.exists(),
+        "failed fresh cutover must retire shared progress before releasing the lease"
+    );
+    assert!(
+        commit_file.is_file(),
+        "failed fresh cutover must keep the recovery journal intact"
+    );
+    let fresh_diag = read_note(&failure_note).expect("per-pid diagnostic must stay readable");
+    assert!(
+        fresh_diag.contains("injected fresh cutover failure"),
+        "per-pid diagnostic must preserve fresh cutover failure detail: {fresh_diag}"
+    );
+    let lease = try_lock_database(&canonical)
+        .unwrap()
+        .expect("lease must be released after retiring shared progress");
+    drop(lease);
+
+    *ACTIVE_FAULT.lock().unwrap() = Some((
+        "after_remove_wal",
+        canonical.clone(),
+        "injected resumed cutover failure",
+        false,
+    ));
+    let resumed = SqliteStorage::open_admitting(
+        path.clone(),
+        None,
+        None,
+        super::OfflineMigration::Allow,
+        || Ok(()),
+        Some(fail_after_visible_heartbeat),
+        super::migrate::MigrationProgress::new(None),
+    );
+    let saw_resumed = ACTIVE_FAULT
+        .lock()
+        .unwrap()
+        .take()
+        .map(|(_, _, _, saw)| saw)
+        .unwrap_or(false);
+    assert!(
+        resumed.is_err(),
+        "resumed cutover fault must return an error"
+    );
+    assert!(
+        saw_resumed,
+        "resumed cutover test must observe a visible heartbeat before failing"
+    );
+    assert!(
+        !shared_note.exists(),
+        "failed resumed cutover must retire shared progress before releasing the lease"
+    );
+    assert!(
+        commit_file.is_file(),
+        "failed resumed cutover must keep the recovery journal intact"
+    );
+    let resumed_diag = read_note(&failure_note)
+        .expect("per-pid diagnostic must stay readable after resumed error");
+    assert!(
+        resumed_diag.contains("injected resumed cutover failure"),
+        "per-pid diagnostic must preserve resumed cutover failure detail: {resumed_diag}"
+    );
+    let lease = try_lock_database(&canonical)
+        .unwrap()
+        .expect("lease must be released after resumed failure retires shared progress");
+    drop(lease);
+
+    let recovered =
+        SqliteStorage::open(path).expect("subsequent open must recover while prior opener lives");
+    assert!(
+        !commit_file.exists(),
+        "successful recovery must retire the recovery journal"
+    );
+    assert!(!shared_note.exists());
+    recovered.close().await.unwrap();
 }

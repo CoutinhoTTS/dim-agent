@@ -350,6 +350,14 @@ impl UpgradeStage {
             _ => None,
         }
     }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Images => "images",
+            Self::Index => "index",
+            Self::Verify => "verify",
+        }
+    }
 }
 
 struct ProgressNote {
@@ -579,6 +587,14 @@ impl<'a> StartupWait<'a> {
 
     fn expired(&self) -> bool {
         tokio::time::Instant::now() >= self.deadline
+    }
+
+    fn observed_pid(&self) -> Option<u32> {
+        self.watch.pid
+    }
+
+    fn observed_kind(&self) -> Option<ProgressKind> {
+        self.watch.kind
     }
     async fn reply(&mut self, client: &mut Client, id: u64) -> Result<Value> {
         let reply = client.response(id);
@@ -1037,7 +1053,6 @@ async fn adopt(
     mut client: Client,
     start: bool,
     server: &Server,
-    startup_note: &Path,
     desired: u32,
     locale: crate::locale::Locale,
     home: &Path,
@@ -1045,21 +1060,18 @@ async fn adopt(
     let version = client.server_version().to_owned();
     let protocol = client.connection_config().protocol_version;
     if !(start && server.embedded) {
-        let _ = std::fs::remove_file(startup_note);
         return Ok(Some(Link {
             client,
             notice: None,
         }));
     }
     if crate::update::newer(env!("CARGO_PKG_VERSION"), &version) && protocol >= desired {
-        let _ = std::fs::remove_file(startup_note);
         return Ok(Some(Link {
             client,
             notice: None,
         }));
     }
     if version == env!("CARGO_PKG_VERSION") && protocol >= desired {
-        let _ = std::fs::remove_file(startup_note);
         let kind = match (dim_agent_capabilities::build::build_id(), client.build_id()) {
             (Some(ours), Some(daemon)) if ours == daemon => {
                 return Ok(Some(Link {
@@ -1097,7 +1109,6 @@ async fn adopt(
         shutdown(client).await?;
         return Ok(None);
     };
-    let _ = std::fs::remove_file(startup_note);
     if protocol < desired {
         return Err(crate::daemon_too_old(locale, &version, counts, protocol).into());
     }
@@ -1421,16 +1432,7 @@ pub(crate) async fn connect_local_with_features(
     )
     .await?;
     if let Some(client) = found
-        && let Some(link) = adopt(
-            client,
-            start,
-            &server,
-            &startup_note,
-            desired,
-            locale,
-            &home,
-        )
-        .await?
+        && let Some(link) = adopt(client, start, &server, desired, locale, &home).await?
     {
         return Ok(Some(link));
     }
@@ -1553,17 +1555,7 @@ pub(crate) async fn connect_local_with_features(
         )
         .await?
         {
-            match adopt(
-                client,
-                start,
-                &server,
-                &startup_note,
-                desired,
-                locale,
-                &home,
-            )
-            .await?
-            {
+            match adopt(client, start, &server, desired, locale, &home).await? {
                 Some(link) => return Ok(Some(link)),
                 None => {
                     if let Some(mut child) = child.take() {
@@ -1577,15 +1569,39 @@ pub(crate) async fn connect_local_with_features(
         if let Some(pid) = waiting {
             if pid_alive(pid) {
                 wait.observe(None);
+                if let Some(active) = wait.observed_pid().filter(|active| {
+                    *active != pid && *active != std::process::id() && pid_alive(*active)
+                }) {
+                    waiting = Some(active);
+                    tokio::time::sleep(STARTUP_POLL).await;
+                    continue;
+                }
                 if !wait.expired() {
                     tokio::time::sleep(STARTUP_POLL).await;
                     continue;
                 }
+                let kind = wait.observed_kind().or_else(|| {
+                    read_progress_note(&startup_note)
+                        .filter(|note| note.pid == pid)
+                        .map(|note| note.kind)
+                });
+                return Err(stalled_owner_error(pid, kind, &log_path).into());
             }
-            waiting = None;
+            waiting = another_daemon_starting(&startup_note).filter(|next| pid_alive(*next));
+            if waiting.is_some() {
+                wait.rebind(daemon_start_timeout());
+                tokio::time::sleep(STARTUP_POLL).await;
+                continue;
+            }
         }
         if child.is_none() {
-            let _ = std::fs::remove_file(&startup_note);
+            if let Some(active) =
+                another_daemon_starting(&startup_note).filter(|pid| pid_alive(*pid))
+            {
+                waiting = Some(active);
+                wait.rebind(daemon_start_timeout());
+                continue;
+            }
             wait.rebind(daemon_start_timeout());
             child = Some(command.spawn()?);
             poll = Duration::from_millis(5);
@@ -1595,7 +1611,6 @@ pub(crate) async fn connect_local_with_features(
         let spawned = child.as_mut().expect("the loop spawned a child");
         if let Some(status) = spawned.try_wait()? {
             let cause = startup_failure(&startup_note, spawned.id());
-            let _ = std::fs::remove_file(&startup_note);
             if let Some((diagnostic, StartupFailure::MigrationRequired(from))) = &cause
                 && server.embedded
             {
@@ -1673,13 +1688,56 @@ fn confirm_offline_migration(options: &Options, home: &Path, diagnostic: &str) -
     }
 }
 
+fn stalled_owner_error(pid: u32, kind: Option<ProgressKind>, log_path: &Path) -> String {
+    let status = match kind {
+        Some(ProgressKind::StoreUpgrade {
+            from,
+            to,
+            stage: Some(stage),
+        }) => format!(
+            "Another dimcode-server (pid {pid}) is still upgrading the local store from format v{from} to v{to} (last stage: {}) and stopped reporting progress.",
+            stage.as_str()
+        ),
+        Some(ProgressKind::StoreUpgrade {
+            from,
+            to,
+            stage: None,
+        }) => format!(
+            "Another dimcode-server (pid {pid}) is still upgrading the local store from format v{from} to v{to} and stopped reporting progress."
+        ),
+        Some(ProgressKind::Assembly) | None => format!(
+            "Another dimcode-server (pid {pid}) is still starting and stopped reporting progress."
+        ),
+    };
+    format!(
+        "{status}\n  Wait for it to finish or inspect that process, then run the command again.\n  Details: {}",
+        log_path.display()
+    )
+}
+
+fn startup_failure_note_for(startup_note: &Path, pid: u32) -> std::path::PathBuf {
+    let mut path = startup_note.as_os_str().to_os_string();
+    path.push(format!(".failure.{pid}"));
+    std::path::PathBuf::from(path)
+}
+
 enum StartupFailure {
     Newer(u32),
     MigrationRequired(u32),
     Other,
 }
 
-fn startup_failure(path: &Path, pid: u32) -> Option<(String, StartupFailure)> {
+fn startup_failure(startup_note: &Path, pid: u32) -> Option<(String, StartupFailure)> {
+    let per_pid = startup_failure_note_for(startup_note, pid);
+    let per_pid_found = parse_startup_failure(&per_pid, pid);
+    let _ = std::fs::remove_file(&per_pid);
+    if per_pid_found.is_some() {
+        return per_pid_found;
+    }
+    parse_startup_failure(startup_note, pid)
+}
+
+fn parse_startup_failure(path: &Path, pid: u32) -> Option<(String, StartupFailure)> {
     let text = read_note(path)?;
     let (header, body) = text.split_once('\n')?;
     if header != format!("dimcode-startup-failure v1 pid={pid}") {
@@ -2393,6 +2451,44 @@ mod startup_failure_tests {
         assert_eq!(
             startup_failure_text(&error),
             "Session was created by protocol version 5"
+        );
+    }
+
+    #[test]
+    fn startup_failure_prefers_per_pid_note_over_stale_legacy_shared_note() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = dir.path().join("dimcode.sqlite.startup");
+        let pid = std::process::id();
+        let per_pid = startup_failure_note_for(&shared, pid);
+        let stale_shared = format!(
+            "dimcode-startup-failure v1 pid={pid}\nCannot open native store /legacy-shared.\n  Store format: v999999\n"
+        );
+        let current_per_pid = format!(
+            "dimcode-startup-failure v1 pid={pid}\nCannot open native store /current.\n  Store format: v34\n"
+        );
+        std::fs::write(&shared, &stale_shared).unwrap();
+        std::fs::write(&per_pid, &current_per_pid).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o600)).unwrap();
+            std::fs::set_permissions(&per_pid, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        let (body, kind) = startup_failure(&shared, pid)
+            .expect("current per-pid startup failure note must be consumed");
+        assert!(body.contains("Store format: v34"), "{body}");
+        assert!(body.contains("/current"), "{body}");
+        assert!(!body.contains("/legacy-shared"), "{body}");
+        assert!(matches!(kind, StartupFailure::Other));
+        assert!(
+            !per_pid.exists(),
+            "consumed per-pid startup failure note must be removed"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&shared).unwrap(),
+            stale_shared,
+            "reading startup failure must leave the shared startup note untouched"
         );
     }
 }

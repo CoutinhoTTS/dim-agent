@@ -1058,8 +1058,7 @@ async fn a_cutover_failure_reports_the_actual_backup_path_from_the_journal() {
                 pre_swap_detail.contains("injected before_swap"),
                 "before_swap failure must report the injected fault: {pre_swap_detail}"
             );
-            let pre_swap_note = std::fs::read_to_string(format!("{}.startup", canonical.display()))
-                .expect("failed migration must write a startup failure note");
+            let pre_swap_note = read_own_startup_failure_note(&canonical);
             assert!(
                 pre_swap_note.contains(&format!("Migration error: {pre_swap_detail}")),
                 "before_swap note must record the exact migration error detail: {pre_swap_note}"
@@ -1102,8 +1101,7 @@ async fn a_cutover_failure_reports_the_actual_backup_path_from_the_journal() {
             "the actual backup recorded in PendingCutover must exist on disk"
         );
 
-        let note = std::fs::read_to_string(format!("{}.startup", canonical.display()))
-            .expect("failed cutover must write a startup failure note");
+        let note = read_own_startup_failure_note(&canonical);
         assert!(
             note.contains(&format!("Migration error: {first_detail}")),
             "after_rename note must record the first injected fault detail: {note}"
@@ -1132,8 +1130,7 @@ async fn a_cutover_failure_reports_the_actual_backup_path_from_the_journal() {
             retry_detail.contains("injected after_rename retry"),
             "retried cutover failure must report the retry injected fault: {retry_detail}"
         );
-        let retry_note = std::fs::read_to_string(format!("{}.startup", canonical.display()))
-            .expect("retried cutover failure must write a startup failure note");
+        let retry_note = read_own_startup_failure_note(&canonical);
         assert!(
             retry_note.contains(&format!("Migration error: {retry_detail}")),
             "retry note must be freshly generated with the retry fault detail: {retry_note}"
@@ -1322,8 +1319,7 @@ async fn a_final_dir_sync_failure_after_journal_removal_still_reports_the_actual
         );
 
         let detail = failure.to_string();
-        let note = std::fs::read_to_string(format!("{}.startup", database.display()))
-            .expect("final sync failure must write a startup failure note");
+        let note = read_own_startup_failure_note(&database);
         assert!(
             note.contains(&format!("Migration error: {detail}")),
             "startup failure note must record the exact final-sync error detail: {note}"
@@ -1411,8 +1407,7 @@ async fn a_corrupted_cutover_journal_reports_the_error_without_claiming_untouche
         "corrupted journal failure must report journal corruption: {detail}"
     );
 
-    let note = std::fs::read_to_string(format!("{}.startup", canonical.display()))
-        .expect("corrupted cutover journal must write a startup failure note");
+    let note = read_own_startup_failure_note(&canonical);
     assert!(
         note.contains(&format!("Migration error: {detail}")),
         "startup failure note must record the exact corrupted-journal error detail: {note}"
@@ -1501,8 +1496,7 @@ async fn a_cutover_failure_with_missing_backup_does_not_claim_store_untouched_or
         "retry failure must report the injected fault: {detail}"
     );
 
-    let note = std::fs::read_to_string(format!("{}.startup", canonical.display()))
-        .expect("cutover failure with missing backup must write a startup failure note");
+    let note = read_own_startup_failure_note(&canonical);
     assert!(
         note.contains(&format!("Migration error: {detail}")),
         "startup failure note must record the exact error detail: {note}"
@@ -1531,4 +1525,41 @@ async fn a_cutover_failure_with_missing_backup_does_not_claim_store_untouched_or
         !note.contains(&default_backup.display().to_string()),
         "missing backup on cutover failure must not name an unrelated default backup: {note}"
     );
+}
+
+fn read_own_startup_failure_note(database: &std::path::Path) -> String {
+    let shared = std::path::PathBuf::from(format!("{}.startup", database.display()));
+    assert!(
+        !shared.exists(),
+        "failed migration must not leave shared startup progress note: {}",
+        shared.display()
+    );
+    let pid = std::process::id();
+    let path = std::path::PathBuf::from(format!("{}.startup.failure.{pid}", database.display()));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::symlink_metadata(&path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o077,
+            0,
+            "per-pid startup failure note must stay private: {}",
+            path.display()
+        );
+    }
+    let note = std::fs::read_to_string(&path).unwrap_or_else(|err| {
+        panic!(
+            "failed migration must write per-pid startup failure note at {}: {err}",
+            path.display()
+        )
+    });
+    assert_eq!(
+        note.lines().next(),
+        Some(format!("dimcode-startup-failure v1 pid={pid}").as_str()),
+        "per-pid startup failure note must name the failing opener pid: {note}"
+    );
+    note
 }

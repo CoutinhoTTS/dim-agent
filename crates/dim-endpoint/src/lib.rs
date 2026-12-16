@@ -1,0 +1,510 @@
+use std::path::PathBuf;
+use std::time::Duration;
+
+use dim_agent_capabilities::environment::{
+    EnvManifestPlugin, EnvironmentManifest, MountTarget, MountTargetError, SERVICE_FS_HOST,
+    SERVICE_HOST_PLATFORM,
+};
+use dim_agent_capabilities::file_storage::FileStoragePlugin;
+use dim_agent_capabilities::host_platform::{HostPlatformPlugin, Os};
+use rutis::Ctx;
+use rutis::host::{CtxHost, FiberState, FiberView};
+use rutis_bridge::channel::PeerId;
+use rutis_bridge::session::call_service;
+use rutis_bridge::{Channel, LocalId, Session};
+use serde::{Deserialize, Serialize};
+
+const PLUGIN_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Debug, thiserror::Error)]
+pub enum EndpointError {
+    #[error("invalid endpoint argument: {0}")]
+    InvalidArgs(String),
+    #[error("invalid endpoint name: {0}")]
+    InvalidTarget(#[from] MountTargetError),
+    #[error("invalid peer id: {0}")]
+    InvalidPeerId(#[from] rutis_bridge::channel::InvalidPeerId),
+    #[error("endpoint I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("endpoint runtime error: {0}")]
+    Runtime(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct EndpointConfig {
+    pub target: MountTarget,
+    pub roots: Vec<PathBuf>,
+    pub home: Option<PathBuf>,
+}
+
+impl EndpointConfig {
+    pub fn remote(
+        name: impl Into<String>,
+        roots: Vec<PathBuf>,
+        home: Option<PathBuf>,
+    ) -> Result<Self, EndpointError> {
+        let target = MountTarget::remote(name)?;
+        if roots.is_empty() {
+            return Err(EndpointError::InvalidArgs(
+                "at least one --root directory is required".into(),
+            ));
+        }
+        let mut canonical_roots = Vec::with_capacity(roots.len());
+        for root in roots {
+            canonical_roots.push(std::fs::canonicalize(&root)?);
+        }
+        let home = match home {
+            Some(dir) => Some(std::fs::canonicalize(dir)?),
+            None => None,
+        };
+        Ok(Self {
+            target,
+            roots: canonical_roots,
+            home,
+        })
+    }
+
+    pub fn peer_id(&self) -> Result<PeerId, EndpointError> {
+        Ok(PeerId::new(self.target.as_str())?)
+    }
+}
+
+pub struct MountedEndpoint {
+    pub files: FiberView,
+    pub platform: FiberView,
+    pub manifest: FiberView,
+}
+
+impl MountedEndpoint {
+    pub async fn dispose(self) {
+        let _ = self.manifest.dispose().await;
+        let _ = self.platform.dispose().await;
+        let _ = self.files.dispose().await;
+    }
+}
+
+pub async fn mount_endpoint_plugins(
+    ctx: &Ctx,
+    config: &EndpointConfig,
+) -> Result<MountedEndpoint, EndpointError> {
+    let files = ctx.plugin(FileStoragePlugin::for_target(
+        config.roots.clone(),
+        config.target.clone(),
+    ));
+    wait_fiber_active(&files, PLUGIN_WAIT_TIMEOUT).await?;
+
+    let platform = ctx.plugin(HostPlatformPlugin::standalone(
+        config.target.clone(),
+        config.home.clone(),
+    ));
+    if let Err(error) = wait_fiber_active(&platform, PLUGIN_WAIT_TIMEOUT).await {
+        let _ = files.dispose().await;
+        return Err(error);
+    }
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct HostInfoFacts {
+        os: Os,
+        arch: String,
+        home: String,
+    }
+
+    let info: HostInfoFacts = match call_service(
+        ctx,
+        &config.target.service_name(SERVICE_HOST_PLATFORM),
+        "info",
+        (),
+    )
+    .await
+    {
+        Ok(info) => info,
+        Err(error) => {
+            let _ = platform.dispose().await;
+            let _ = files.dispose().await;
+            return Err(EndpointError::Runtime(error.to_string()));
+        }
+    };
+    let manifest_data = EnvironmentManifest {
+        target: config.target.as_str().to_owned(),
+        os: info.os,
+        arch: info.arch,
+        home: info.home,
+        roots: config
+            .roots
+            .iter()
+            .map(|root| root.to_string_lossy().into_owned())
+            .collect(),
+        services: vec![SERVICE_FS_HOST.into(), SERVICE_HOST_PLATFORM.into()],
+    };
+    let manifest = ctx.plugin(EnvManifestPlugin::new(config.target.clone(), manifest_data));
+    if let Err(error) = wait_fiber_active(&manifest, PLUGIN_WAIT_TIMEOUT).await {
+        let _ = platform.dispose().await;
+        let _ = files.dispose().await;
+        return Err(error);
+    }
+
+    Ok(MountedEndpoint {
+        files,
+        platform,
+        manifest,
+    })
+}
+
+pub async fn serve_channel(config: EndpointConfig, channel: Channel) -> Result<(), EndpointError> {
+    let peer = config.peer_id()?;
+    let root = Ctx::root().map_err(|error| EndpointError::Runtime(error.to_string()))?;
+    let outcome = async {
+        root.provide(LocalId(peer))
+            .map_err(|error| EndpointError::Runtime(error.to_string()))?;
+
+        let mounted = mount_endpoint_plugins(&root, &config).await?;
+        let session = root.plugin(Session::new(channel));
+
+        let mut states = session.watch();
+        loop {
+            let snapshot = states.borrow_and_update().clone();
+            if matches!(snapshot.state, FiberState::Failed | FiberState::Disposed) {
+                break;
+            }
+            tokio::select! {
+                biased;
+                _ = shutdown_signal() => break,
+                changed = states.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let _ = session.dispose().await;
+        mounted.dispose().await;
+        Ok(())
+    }
+    .await;
+    let _ = root.shutdown().await;
+    outcome
+}
+
+enum CliAction {
+    Version,
+    Serve(EndpointConfig),
+}
+
+pub fn run_cli(args: impl IntoIterator<Item = String>) -> Result<(), EndpointError> {
+    match parse_cli_action(args)? {
+        CliAction::Version => {
+            println!("dim-endpoint {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        CliAction::Serve(parsed) => {
+            let channel = open_stdio_channel()?;
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()?;
+            runtime.block_on(serve_channel(parsed, channel))
+        }
+    }
+}
+
+fn parse_cli_action(args: impl IntoIterator<Item = String>) -> Result<CliAction, EndpointError> {
+    let mut iter = args.into_iter().peekable();
+    if iter.peek().map(String::as_str) == Some("endpoint") {
+        let _ = iter.next();
+    }
+    let collected: Vec<String> = iter.collect();
+    if matches!(
+        collected.as_slice(),
+        [flag] if flag == "--version" || flag == "-V"
+    ) {
+        return Ok(CliAction::Version);
+    }
+
+    let mut stdio = false;
+    let mut name: Option<String> = None;
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let mut home: Option<PathBuf> = None;
+
+    let mut iter = collected.into_iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--stdio" => stdio = true,
+            "--name" => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| EndpointError::InvalidArgs("missing value for --name".into()))?;
+                name = Some(value);
+            }
+            "--root" => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| EndpointError::InvalidArgs("missing value for --root".into()))?;
+                roots.push(PathBuf::from(value));
+            }
+            "--home" => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| EndpointError::InvalidArgs("missing value for --home".into()))?;
+                home = Some(PathBuf::from(value));
+            }
+            other => {
+                return Err(EndpointError::InvalidArgs(format!(
+                    "unknown endpoint option: {other}"
+                )));
+            }
+        }
+    }
+
+    if !stdio {
+        return Err(EndpointError::InvalidArgs(
+            "specify --stdio transport mode".into(),
+        ));
+    }
+    let name = name.ok_or_else(|| EndpointError::InvalidArgs("--name is required".into()))?;
+    Ok(CliAction::Serve(EndpointConfig::remote(name, roots, home)?))
+}
+
+#[cfg(unix)]
+mod unix_stdio {
+    use std::io;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use rutis_bridge::channel::{Close, Closer};
+    use rutis_bridge::{Channel, pipe};
+
+    use super::EndpointError;
+
+    struct WakeState {
+        closed: AtomicBool,
+        wake_write: OwnedFd,
+    }
+
+    impl WakeState {
+        fn wake(&self) {
+            if self.closed.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            let byte: u8 = 1;
+            // SAFETY: wake_write is an owned open non-blocking pipe descriptor.
+            let _ = unsafe {
+                libc::write(
+                    self.wake_write.as_raw_fd(),
+                    (&byte as *const u8).cast::<libc::c_void>(),
+                    1,
+                )
+            };
+        }
+    }
+
+    struct UnixStdioCloser {
+        wake: Arc<WakeState>,
+    }
+
+    impl Closer for UnixStdioCloser {
+        fn close(&self, _: Close) {
+            self.wake.wake();
+        }
+    }
+
+    struct WakeableReader {
+        input: std::fs::File,
+        wake_read: OwnedFd,
+        wake: Arc<WakeState>,
+    }
+
+    impl io::Read for WakeableReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            loop {
+                if self.wake.closed.load(Ordering::Acquire) {
+                    return Ok(0);
+                }
+                let mut fds = [
+                    libc::pollfd {
+                        fd: self.input.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                    libc::pollfd {
+                        fd: self.wake_read.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                ];
+                // SAFETY: fds points to two valid open file descriptors for the duration of poll.
+                let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
+                if ready < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(err);
+                }
+                if (fds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0
+                    || self.wake.closed.load(Ordering::Acquire)
+                {
+                    return Ok(0);
+                }
+                if (fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+                    return self.input.read(buf);
+                }
+            }
+        }
+    }
+
+    fn dup_cloexec(fd: libc::c_int) -> io::Result<OwnedFd> {
+        // SAFETY: fd is an inherited open standard descriptor.
+        let duplicated = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+        if duplicated < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: duplicated is a uniquely owned open file descriptor returned by fcntl.
+        Ok(unsafe { OwnedFd::from_raw_fd(duplicated) })
+    }
+
+    fn create_wake_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+        let mut raw = [0 as libc::c_int; 2];
+        // SAFETY: raw provides valid storage for two pipe descriptors.
+        if unsafe { libc::pipe(raw.as_mut_ptr()) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: raw[0] and raw[1] are newly created uniquely owned pipe descriptors.
+        let read_fd = unsafe { OwnedFd::from_raw_fd(raw[0]) };
+        // SAFETY: raw[1] is a newly created uniquely owned pipe descriptor.
+        let write_fd = unsafe { OwnedFd::from_raw_fd(raw[1]) };
+        for fd in [&read_fd, &write_fd] {
+            // SAFETY: fd is an owned open descriptor.
+            if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: fd is an owned open descriptor.
+            let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
+            if flags < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: fd is an owned open descriptor.
+            if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok((read_fd, write_fd))
+    }
+
+    pub(super) fn open_stdio_channel() -> Result<Channel, EndpointError> {
+        let dup_in = dup_cloexec(libc::STDIN_FILENO)?;
+        let dup_out = dup_cloexec(libc::STDOUT_FILENO)?;
+        let (wake_read, wake_write) = create_wake_pipe()?;
+        // SAFETY: redirecting STDOUT_FILENO to STDERR_FILENO keeps incidental stdout off the protocol stream.
+        if unsafe { libc::dup2(libc::STDERR_FILENO, libc::STDOUT_FILENO) } < 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        let wake = Arc::new(WakeState {
+            closed: AtomicBool::new(false),
+            wake_write,
+        });
+        let reader = WakeableReader {
+            input: std::fs::File::from(dup_in),
+            wake_read,
+            wake: wake.clone(),
+        };
+        let writer = std::fs::File::from(dup_out);
+        Ok(pipe::framed(
+            reader,
+            writer,
+            Arc::new(UnixStdioCloser { wake }),
+        ))
+    }
+}
+
+#[cfg(unix)]
+fn open_stdio_channel() -> Result<Channel, EndpointError> {
+    unix_stdio::open_stdio_channel()
+}
+
+#[cfg(not(unix))]
+fn open_stdio_channel() -> Result<Channel, EndpointError> {
+    use std::sync::Arc;
+
+    use rutis_bridge::channel::{Close, Closer};
+    use rutis_bridge::pipe;
+
+    struct StdioCloser;
+    impl Closer for StdioCloser {
+        fn close(&self, _: Close) {}
+    }
+
+    Ok(pipe::framed(
+        std::io::stdin(),
+        std::io::stdout(),
+        Arc::new(StdioCloser),
+    ))
+}
+
+async fn wait_fiber_active(view: &FiberView, timeout: Duration) -> Result<(), EndpointError> {
+    let mut states = view.watch();
+    let deadline = tokio::time::Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| EndpointError::InvalidArgs("timeout exceeds representable time".into()))?;
+    loop {
+        let snapshot = states.borrow_and_update().clone();
+        match snapshot.state {
+            FiberState::Active => return Ok(()),
+            FiberState::Failed => {
+                let message = snapshot
+                    .error
+                    .map(|error| error.to_string())
+                    .unwrap_or_else(|| "plugin failed".to_owned());
+                return Err(EndpointError::Runtime(message));
+            }
+            FiberState::Disposed => {
+                return Err(EndpointError::Runtime("plugin disposed".into()));
+            }
+            _ => {}
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(EndpointError::Runtime(
+                "timed out waiting for endpoint plugin".into(),
+            ));
+        }
+        tokio::select! {
+            biased;
+            changed = states.changed() => {
+                if changed.is_err() {
+                    return Err(EndpointError::Runtime("plugin watch closed".into()));
+                }
+            }
+            _ = tokio::time::sleep(remaining) => {
+                return Err(EndpointError::Runtime(
+                    "timed out waiting for endpoint plugin".into(),
+                ));
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn shutdown_signal() {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut sigterm = signal(SignalKind::terminate()).ok();
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = async {
+            if let Some(stream) = sigterm.as_mut() {
+                stream.recv().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        } => {}
+    }
+}
+
+#[cfg(not(unix))]
+async fn shutdown_signal() {
+    let _ = tokio::signal::ctrl_c().await;
+}

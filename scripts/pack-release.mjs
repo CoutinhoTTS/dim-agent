@@ -1,13 +1,23 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync,
+import { chmodSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync,
   readdirSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { checkArchitecture } from './native-binary.mjs';
 
-const [source, destination, ...extra] = process.argv.slice(2);
-assert(source && destination && extra.length === 0, 'Usage: node scripts/pack-release.mjs STAGED_RELEASE DESTINATION');
+const [source, destination, ...rest] = process.argv.slice(2);
+const usage = 'Usage: node scripts/pack-release.mjs STAGED_RELEASE DESTINATION [--endpoint FILE]';
+assert(source && destination, usage);
+let endpointFile;
+for (let index = 0; index < rest.length; index += 1) {
+  if (rest[index] === '--endpoint' && endpointFile === undefined && rest[index + 1]) {
+    endpointFile = path.resolve(rest[++index]);
+  } else {
+    assert.fail(usage);
+  }
+}
 const input = path.resolve(source);
 const output = path.resolve(destination);
 assert(!existsSync(output), 'Destination already exists');
@@ -57,9 +67,30 @@ try {
   },null,2)}\n`);
   const archive = `${name}-${manifest.version}.tgz`;
   runTar(['-czf', path.join(output, archive), '-C', scratch, 'package']);
+  let endpointArchives;
+  if (endpointFile !== undefined) {
+    assert.equal(osName, 'linux', 'Standalone endpoint archives are only packed for Linux targets');
+    assert(lstatSync(endpointFile).isFile(), 'Endpoint executable must be a regular file');
+    checkArchitecture(endpointFile, osName, cpu);
+    const endpointName = `dim-endpoint-${manifest.platform}`;
+    const endpointArchive = `${endpointName}-${manifest.version}.tar.gz`;
+    const endpointRoot = path.join(scratch, endpointName);
+    mkdirSync(path.join(endpointRoot, 'bin'), { recursive: true });
+    copyFileSync(endpointFile, path.join(endpointRoot, 'bin', 'dim-endpoint'));
+    chmodSync(path.join(endpointRoot, 'bin', 'dim-endpoint'), 0o755);
+    copyFileSync(path.join(input, 'LICENSE'), path.join(endpointRoot, 'LICENSE'));
+    copyFileSync(path.join(input, 'NOTICE'), path.join(endpointRoot, 'NOTICE'));
+    runTar(['-czf', path.join(output, endpointArchive), '-C', scratch, endpointName]);
+    endpointArchives = [{
+      platform: manifest.platform,
+      file: endpointArchive,
+      sha256: digest(readFileSync(path.join(output, endpointArchive))),
+    }];
+  }
   const result = {...manifest,
     npmPackages:[{name,file:archive,sha256:digest(readFileSync(path.join(output, archive)))}],
     nativeArchives:[{platform:manifest.platform,file:native,sha256:digest(readFileSync(path.join(output, native)))}],
+    ...(endpointArchives ? { endpointArchives } : {}),
   };
   writeFileSync(path.join(output, 'release-manifest.json'), `${JSON.stringify(result,null,2)}\n`);
   console.log(`Packed ${manifest.platform} ${manifest.version}.`);

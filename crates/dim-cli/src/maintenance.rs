@@ -29,7 +29,6 @@ async fn run_offline(
         .map(Path::to_path_buf)
         .unwrap_or_else(|| options.home.join("rust").join("dimcode.sqlite"));
     let note = client::startup_note_for(&database);
-    let _ = std::fs::remove_file(&note);
     let mut child = tokio::process::Command::new(&server.program)
         .args(server.subcommand())
         .arg(flag)
