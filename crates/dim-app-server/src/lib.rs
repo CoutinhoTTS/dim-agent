@@ -19,6 +19,7 @@ mod exec_shell_settings;
 mod execution_settings;
 pub mod grok_oauth;
 pub mod hooks_settings;
+pub mod link;
 mod managed_oauth;
 pub mod managed_provider;
 pub mod mcp;
@@ -80,8 +81,8 @@ pub use control::AssemblyProbe;
 pub use control::PublicationHold;
 use control::ServerControlPlugin;
 pub use control::{
-    ProcessActivity, ProcessActivityError, ProcessFault, ShutdownError, ShutdownReply,
-    ShutdownRequest,
+    ProcessActivity, ProcessActivityError, ProcessFault, ProcessPublication, ShutdownError,
+    ShutdownReply, ShutdownRequest,
 };
 use dim_agent_runtime::{
     Agent, AgentBuilder, AgentError, Modules, SessionConfig, StartupProgress, register_part,
