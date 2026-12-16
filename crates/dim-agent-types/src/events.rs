@@ -84,7 +84,23 @@ impl UserInput {
     pub fn has_operator_content(&self) -> bool {
         self.content
             .iter()
-            .any(|block| !matches!(block, ContentBlock::Text { text } if text.is_empty()))
+            .enumerate()
+            .any(|(index, block)| match block {
+                ContentBlock::Text { text } => {
+                    !text.is_empty() && !crate::markup::runtime_context(index, text)
+                }
+                _ => true,
+            })
+    }
+
+    pub fn contains_runtime_thread_block(&self) -> bool {
+        self.content.iter().enumerate().any(|(index, block)| {
+            matches!(
+                block,
+                ContentBlock::Text { text }
+                    if crate::markup::runtime_element(index, text) == Some("dim-thread")
+            )
+        })
     }
 }
 
@@ -171,6 +187,8 @@ pub struct InputMessageData {
         deserialize_with = "crate::optional_non_null"
     )]
     pub handover: Option<InputHandover>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub references: Vec<InputReference>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -302,6 +320,11 @@ impl InputMessageData {
         }
         if self.user.is_none() && self.blocks.is_empty() {
             return Err("input must contain user content or blocks");
+        }
+        if self.references.iter().any(|reference| match reference {
+            InputReference::Session { session_id } => session_id.trim().is_empty(),
+        }) {
+            return Err("reference sessionId must not be empty");
         }
         Ok(())
     }
@@ -1067,6 +1090,10 @@ pub struct BranchCreateData {
 }
 
 pub const BRANCH_TITLE_LIMIT: usize = 120;
+pub const BRANCH_CREATE_SESSION_CLOSED: &str =
+    "session closed before branch creation completed; retry on the parent line";
+pub const BRANCH_CREATE_RESTARTED: &str =
+    "host restart interrupted branch creation; retry on the parent line";
 
 pub fn is_valid_branch_title(title: &str) -> bool {
     !title.trim().is_empty()
@@ -1178,6 +1205,15 @@ pub enum BranchCreateFailedData {
         create_event: u64,
         reason: String,
     },
+}
+
+impl BranchCreateFailedData {
+    pub fn retryable(&self) -> bool {
+        match self {
+            Self::Failed { error, .. } => error == BRANCH_CREATE_RESTARTED,
+            Self::Cancelled { reason, .. } => reason == BRANCH_CREATE_SESSION_CLOSED,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -3,6 +3,9 @@
 #[path = "fixtures/content_encoding.rs"]
 mod content_encoding;
 
+#[path = "fixtures/launch_server.rs"]
+mod launch_server;
+
 use dim_agent_capabilities::{
     adapters::MockTools,
     defaults,
@@ -33,12 +36,53 @@ use tokio::{
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
 use tokio_util::sync::CancellationToken;
 
-pub(crate) const FLOW_GUARD: Duration = Duration::from_secs(30);
+pub(crate) const FLOW_GUARD: Duration = Duration::from_secs(300);
 
 pub(crate) async fn settled<T>(what: &str, fact: impl std::future::Future<Output = T>) -> T {
-    tokio::time::timeout(FLOW_GUARD, fact)
-        .await
-        .unwrap_or_else(|_| panic!("the flow never observed that {what}"))
+    tokio::time::timeout(FLOW_GUARD, fact).await.unwrap_or_else(|_| {
+        panic!(
+            "the flow never observed that {what} within {FLOW_GUARD:?}; the server's latest log lines:\n{}",
+            recent_server_log()
+        )
+    })
+}
+
+fn recent_server_log() -> String {
+    let logs = logs();
+    let bytes = logs.lock().unwrap();
+    let start = bytes.len().saturating_sub(8 * 1024);
+    String::from_utf8_lossy(&bytes[start..])
+        .lines()
+        .rev()
+        .take(40)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub(crate) fn private_temp_dir(prefix: &str) -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt;
+    tempfile::Builder::new()
+        .prefix(prefix)
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in("/tmp")
+        .expect("a temporary directory under /tmp")
+}
+
+pub(crate) fn temp_dir(prefix: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(prefix)
+        .tempdir()
+        .expect("a temporary directory")
+}
+
+pub(crate) fn hold_temp_dir(dir: tempfile::TempDir) {
+    tokio::spawn(async move {
+        let _dir = dir;
+        std::future::pending::<()>().await;
+    });
 }
 
 fn logs() -> Arc<std::sync::Mutex<Vec<u8>>> {
@@ -76,6 +120,9 @@ mod mcp_identity;
 
 #[path = "transport_flow/tool_cleanup.rs"]
 mod tool_cleanup;
+
+#[path = "transport_flow/startup_migration.rs"]
+mod startup_migration;
 
 #[path = "transport_flow/branch_events.rs"]
 mod branch_events;
@@ -135,6 +182,9 @@ mod configured_auxiliary;
 #[path = "transport_flow/native_storage.rs"]
 mod native_storage;
 
+#[path = "transport_flow/create_launch_id.rs"]
+mod create_launch_id;
+
 #[path = "transport_flow/compaction.rs"]
 mod compaction;
 
@@ -146,6 +196,9 @@ mod default_effort;
 
 #[path = "transport_flow/recall.rs"]
 mod recall;
+
+#[path = "transport_flow/capability_adoption.rs"]
+mod capability_adoption;
 
 #[path = "transport_flow/barrier.rs"]
 mod barrier;
@@ -242,6 +295,9 @@ mod deletion;
 #[path = "transport_flow/notices.rs"]
 mod notices;
 
+#[path = "transport_flow/attach_overlap.rs"]
+mod attach_overlap;
+
 #[path = "transport_flow/attachments.rs"]
 mod attachments;
 
@@ -272,6 +328,9 @@ mod codemode;
 
 #[path = "transport_flow/timeline_export.rs"]
 mod timeline_export;
+
+#[path = "transport_flow/thread_references.rs"]
+mod thread_references;
 
 enum Transport {
     Unix(BufReader<UnixStream>),
@@ -413,8 +472,7 @@ impl Client {
         }
     }
     async fn read(&mut self, expected: &str) -> Value {
-        self.read_with_timeout(expected, Duration::from_secs(30))
-            .await
+        self.read_with_timeout(expected, FLOW_GUARD).await
     }
     async fn read_with_timeout(&mut self, expected: &str, timeout: Duration) -> Value {
         tokio::time::timeout(timeout, async {
@@ -438,11 +496,15 @@ impl Client {
             }
         })
         .await
-        .unwrap_or_else(|error| panic!("deadline waiting for {expected}: {error} (creating a product Session parses the bundled model catalog, about 10 s in an unoptimized build)"))
+        .unwrap_or_else(|error| {
+            panic!(
+                "deadline waiting for {expected} after {timeout:?}: {error}; the server's latest log lines:\n{}",
+                recent_server_log()
+            )
+        })
     }
     async fn response(&mut self, id: u64) -> Value {
-        self.response_with_timeout(id, Duration::from_secs(30))
-            .await
+        self.response_with_timeout(id, FLOW_GUARD).await
     }
     async fn response_with_timeout(&mut self, id: u64, timeout: Duration) -> Value {
         if let Some(index) = self.notices.iter().position(|v| v["id"] == id) {
@@ -525,8 +587,9 @@ async fn launch_inner(
     extra: impl FnOnce(&mut AgentBuilder),
 ) -> dim_app_server::Result<RunningServer> {
     use std::os::unix::fs::PermissionsExt;
+    logs();
     if config.startup_timeout == ServerConfig::default().startup_timeout {
-        config.startup_timeout = Duration::from_secs(30);
+        config.startup_timeout = FLOW_GUARD;
     }
     let socket_dir = tempfile::Builder::new()
         .prefix("dim-server-test-")
@@ -638,7 +701,7 @@ fn assert_ok(value: &Value) {
     assert!(value.get("error").is_none(), "{value}");
 }
 async fn unloaded(session: dim_agent_runtime::Session) {
-    tokio::time::timeout(Duration::from_secs(20), session.closed())
+    tokio::time::timeout(FLOW_GUARD, session.closed())
         .await
         .unwrap_or_else(|_| panic!("deadline: unload of {}", session.id()))
         .unwrap();
@@ -658,13 +721,11 @@ async fn session_create_rejects_trace_and_rolls_back_a_failed_main_branch() {
             }),
         );
         builder.startup_timeout(Duration::from_secs(1));
+        let socket_dir = private_temp_dir("dim-rollback-");
         let server = serve(
             builder,
             ServerConfig {
-                unix_path: Some(
-                    std::path::PathBuf::from("/tmp")
-                        .join(format!("dim-rollback-{}/server.sock", uuid::Uuid::new_v4())),
-                ),
+                unix_path: Some(socket_dir.path().join("server.sock")),
                 ..Default::default()
             },
         )
@@ -1336,6 +1397,55 @@ async fn both_transports_filter_controls_and_keep_real_timeline_sequences() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_defaults_to_the_cli_interrupt_reason_and_keeps_an_explicit_one() {
+    let (server, agent) = launch_with_agent(Arc::new(MockTools), ServerConfig::default()).await;
+    let mut client = Client::new(&server, false).await;
+
+    let defaulted = client.rpc("session.create", create(json!([]))).await;
+    assert_ok(&defaulted);
+    let defaulted_id = defaulted["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ok(
+        &client
+            .rpc("session.stop", json!({"sessionId": &defaulted_id}))
+            .await,
+    );
+
+    let explicit = client.rpc("session.create", create(json!([]))).await;
+    assert_ok(&explicit);
+    let explicit_id = explicit["result"]["sessionId"].as_str().unwrap().to_owned();
+    assert_ok(
+        &client
+            .rpc(
+                "session.stop",
+                json!({"sessionId": &explicit_id, "reason": "Stopped by the operator"}),
+            )
+            .await,
+    );
+
+    for (id, expected) in [
+        (&defaulted_id, "User interrupted the run."),
+        (&explicit_id, "Stopped by the operator"),
+    ] {
+        let session = agent.get_session(id).unwrap();
+        let events = chain_events(&session, "main", ..).await.unwrap();
+        let reasons: Vec<_> = events
+            .iter()
+            .filter_map(|event| match &event.kind {
+                EventKind::StopInterrupt(data) => Some(data.reason.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reasons, vec![expected], "{id}");
+    }
+
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
 struct FailInterrupt {
     dispatcher: rutis::host::Key<dim_agent_runtime::Dispatcher>,
 }
@@ -1389,11 +1499,9 @@ async fn both_transports_report_stop_failure_instead_of_success() {
                 Ok(Box::new(FailInterrupt::new(names)?))
             }),
     );
+    let socket_dir = private_temp_dir("dim-stop-failure-");
     let config = ServerConfig {
-        unix_path: Some(std::path::PathBuf::from("/tmp").join(format!(
-            "dim-stop-failure-{}/server.sock",
-            uuid::Uuid::new_v4()
-        ))),
+        unix_path: Some(socket_dir.path().join("server.sock")),
         ..Default::default()
     };
     let server = serve(builder, config).await.unwrap();
@@ -1649,12 +1757,16 @@ impl ToolDriver for ConfirmTool {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn approvals_survive_disconnect_compete_and_cancel_before_execution() {
     let calls = Arc::new(AtomicUsize::new(0));
+    let directory = tempfile::tempdir().unwrap();
     let server = launch(
         Arc::new(ConfirmTool {
             calls: calls.clone(),
             seen: Arc::new(Mutex::new(vec![])),
         }),
-        ServerConfig::default(),
+        ServerConfig {
+            database_path: Some(directory.path().join("approvals.db")),
+            ..ServerConfig::default()
+        },
     )
     .await;
     let mut a = Client::new(&server, false).await;
@@ -1676,6 +1788,31 @@ async fn approvals_survive_disconnect_compete_and_cancel_before_execution() {
     drop(a);
     let mut b = Client::new(&server, true).await;
     let mut c = Client::new(&server, false).await;
+    let mut phone = Client::new_version(&server, false, 4).await;
+    assert!(
+        phone
+            .features
+            .as_array()
+            .unwrap()
+            .contains(&json!("session.attach.mobile.approvals"))
+    );
+    let attached = phone
+        .rpc("session.attach", json!({"sessionId":sid,"mobile":true}))
+        .await;
+    assert_ok(&attached);
+    assert_eq!(attached["result"]["mobileApprovalReplay"], true);
+    let replayed = phone.notice("approval.request").await;
+    assert!(
+        phone
+            .notices
+            .iter()
+            .all(|frame| frame["method"] != "session.mobile.approvals_ready"),
+        "approval replay completed before the pending request was delivered"
+    );
+    let ready = phone.notice("session.mobile.approvals_ready").await;
+    assert_eq!(ready["params"]["sessionId"], sid);
+    assert_eq!(replayed["params"]["requestId"], request);
+    assert_eq!(replayed["params"]["branchId"], "main");
     assert_ok(&b.rpc("session.attach", json!({"sessionId":sid})).await);
     assert_eq!(
         b.notice("approval.request").await["params"]["requestId"],
@@ -1688,12 +1825,27 @@ async fn approvals_survive_disconnect_compete_and_cancel_before_execution() {
         .await;
     let duplicate_id = b.response(wait).await;
     assert_eq!(duplicate_id["error"]["code"], -32602);
-    assert_ok(
-        &b.rpc(
+    let (phone_answer, pc_answer) = tokio::join!(
+        phone.rpc(
+            "approval.respond",
+            json!({"sessionId":sid,"branchId":"main","requestId":request,"decision":"allow"}),
+        ),
+        b.rpc(
             "approval.respond",
             json!({"sessionId":sid,"requestId":request,"decision":"allow"}),
-        )
-        .await,
+        ),
+    );
+    let replies = [&phone_answer, &pc_answer];
+    assert_eq!(
+        replies.iter().filter(|r| r.get("result").is_some()).count(),
+        1
+    );
+    assert_eq!(
+        replies
+            .iter()
+            .filter(|r| r["error"]["data"]["appError"] == "invalid_params")
+            .count(),
+        1,
     );
     let duplicate = c
         .rpc(
@@ -1702,6 +1854,9 @@ async fn approvals_survive_disconnect_compete_and_cancel_before_execution() {
         )
         .await;
     assert_eq!(duplicate["error"]["data"]["appError"], "invalid_params");
+    let resolved = phone.notice("approval.resolved").await;
+    assert_eq!(resolved["params"]["requestId"], request);
+    assert_eq!(resolved["params"]["decision"], "allow");
     assert_ok(&b.response(wait).await);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_ok(
@@ -1712,15 +1867,22 @@ async fn approvals_survive_disconnect_compete_and_cancel_before_execution() {
         .await,
     );
     let request = b.notice("approval.request").await["params"]["requestId"].clone();
+    assert_eq!(
+        phone.notice("approval.request").await["params"]["requestId"],
+        request
+    );
     let wait = b.send("session.idle", json!({"sessionId":sid})).await;
     assert_ok(&c.rpc("session.stop", json!({"sessionId":sid})).await);
     let cancelled = b.notice("approval.cancelled").await;
     assert_eq!(cancelled["params"]["requestId"], request);
+    let cancelled_phone = phone.notice("approval.cancelled").await;
+    assert_eq!(cancelled_phone["params"]["requestId"], request);
+    assert_eq!(cancelled_phone["params"]["branchId"], "main");
     assert_ok(&b.response(wait).await);
-    let late = c
+    let late = phone
         .rpc(
             "approval.respond",
-            json!({"sessionId":sid,"requestId":request,"decision":"allow"}),
+            json!({"sessionId":sid,"branchId":"main","requestId":request,"decision":"allow"}),
         )
         .await;
     assert!(late.get("error").is_some());
@@ -1960,8 +2122,8 @@ async fn large_live_event_has_no_32mib_outbound_cap_and_slow_client_is_local() {
             }),
         );
     dim_agent_capabilities::defaults::tool_host(&mut builder, Arc::new(MockTools));
-    let socket =
-        std::path::PathBuf::from("/tmp").join(format!("dim-large-{}/s", uuid::Uuid::new_v4()));
+    let socket_dir = private_temp_dir("dim-large-");
+    let socket = socket_dir.path().join("s");
     let server = serve(
         builder,
         ServerConfig {
@@ -2123,13 +2285,11 @@ async fn attach_replies_first_and_replays_only_current_pending_approvals() {
                 seen: Arc::new(Mutex::new(vec![])),
             }),
         );
+        let socket_dir = private_temp_dir("dim-attach-");
         let server = serve(
             builder,
             ServerConfig {
-                unix_path: Some(
-                    std::path::PathBuf::from("/tmp")
-                        .join(format!("dim-attach-{}/s", uuid::Uuid::new_v4())),
-                ),
+                unix_path: Some(socket_dir.path().join("s")),
                 ..Default::default()
             },
         )

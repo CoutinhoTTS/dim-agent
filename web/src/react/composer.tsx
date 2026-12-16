@@ -1,4 +1,4 @@
-import { Button, Dropdown } from "@heroui/react"
+import { Button, Checkbox, CheckboxGroup, Disclosure, Dropdown, Input, Label, ProgressBar, Radio, RadioGroup } from "@heroui/react"
 import { ArrowUp, ChevronDown, FileText, Image as ImageIcon, ListOrdered, Paperclip, Square, X } from "lucide-react"
 import { useCallback, useEffect, useEffectEvent, useId, useImperativeHandle, useLayoutEffect, useRef, useState, type FormEvent, type Ref } from "react"
 import { alwaysCommand, fileGrant } from "../approvals"
@@ -21,7 +21,7 @@ import { FileMentions, useFileMentions } from "./file-mentions"
 import { CommandPalette, commandOrder, contextCommand, goalCommand, loopCommand, takesWords, useCommandPalette, type CommandChoice, type CommandName, type SkillChoice } from "./composer-commands"
 import { ModelPicker, PermissionPicker, type PickerHandle } from "./composer-controls"
 import { PromptEditor, type PromptEditorHandle } from "./prompt-editor"
-import { chat, connection, errorMessage, useStoreValue } from "./stores"
+import { chat, connection, errorMessage, readFixedModelConfig, useStoreValue } from "./stores"
 import { randomId } from "../uuid"
 
 const composerSettings = useComposerStore()
@@ -96,6 +96,7 @@ export function Composer({ session, connected, branchId, active = true, readOnly
   const branch = branchId === session.defaultBranchId ? session : session.branches[branchId]
   const enabled = connected && session.status === "ready" && branch?.status === "ready"
   const sendMode = useStoreValue(readSendMode)
+  const fixedModelConfig = useStoreValue(readFixedModelConfig)
   const alternate = composerSettings.alternate()
   const approval = session.approvals.find((request) => request.branchId === branchId)
   const questions = session.questions.filter((ask) => ask.branchId === branchId)
@@ -464,12 +465,12 @@ export function Composer({ session, connected, branchId, active = true, readOnly
 
   return <>
     {(taskChips || queued.length > 0) && <div className="rw-composer-chips">
-      {queued.length > 0 && <details className="rw-queue-drawer">
-        <summary className="rw-dock-chip">
+      {queued.length > 0 && <Disclosure className="rw-queue-drawer">
+        <Disclosure.Trigger className="rw-dock-chip">
           <ListOrdered size={14} aria-hidden="true" />{translate("queue.title")} <span className="rw-queue-count">{queued.length}</span>
           <span className="rw-dock-chip-caret" aria-hidden="true"><ChevronDown size={13} /></span>
-        </summary>
-        <ul className="rw-queue" aria-label={translate("queue.title")}>
+        </Disclosure.Trigger>
+        <Disclosure.Content><ul className="rw-queue" aria-label={translate("queue.title")}>
           {queued.map((input, index) => <li key={input.id}>
             <span onMouseEnter={(event) => {
               const preview = event.currentTarget
@@ -480,8 +481,8 @@ export function Composer({ session, connected, branchId, active = true, readOnly
             <Button size="sm" variant="ghost" isDisabled={!canWithdraw || busy}
               aria-label={translate("queue.removeNumber", { number: index + 1 })} onPress={() => withdraw(input, false)}>{translate("queue.remove")}</Button>
           </li>)}
-        </ul>
-      </details>}
+        </ul></Disclosure.Content>
+      </Disclosure>}
       {taskChips}
     </div>}
     {approval && <Approval key={approval.requestId} request={approval} sessionId={session.sessionId} enabled={enabled && !readOnly}
@@ -595,7 +596,10 @@ export function Composer({ session, connected, branchId, active = true, readOnly
             onPress={() => store.write({ restored: restored.filter((_, i) => i !== index) })}><X size={13} /></Button>
         </li>)}
       </ul>}
-      {uploadProgress !== undefined && <progress className="rw-upload-progress" aria-label="Uploading attachments" max={100} value={uploadProgress} />}
+      {uploadProgress !== undefined && <ProgressBar className="rw-upload-progress" aria-label="Uploading attachments" value={uploadProgress}>
+        <ProgressBar.Track><ProgressBar.Fill /></ProgressBar.Track>
+      </ProgressBar>}
+      {fixedModelConfig && <p className="rw-muted">{translate("composer.fixedModelConfig")}</p>}
       <div className="rw-composer-bar">
         {hasAttachment && <>
           <input ref={picker} type="file" accept="image/*" multiple hidden onChange={(event) => {
@@ -751,11 +755,10 @@ function Question({ question, sessionId, enabled }: { question: PendingQuestion;
     return answer !== undefined && (answer.selected.length > 0 || Boolean(answer.custom?.trim()))
   })
 
-  function select(item: AskQuestion, label: string) {
-    const answer = answers[item.id]
-    const previous = answer?.selected ?? []
-    const selected = !item.multiSelect ? [label] : previous.includes(label) ? previous.filter((value) => value !== label) : [...previous, label]
-    setAnswers({ ...answers, [item.id]: { questionId: item.id, selected, custom: item.multiSelect ? answer?.custom : undefined } })
+  const disabled = !enabled || busy || submitted !== undefined
+
+  function select(item: AskQuestion, selected: string[]) {
+    setAnswers({ ...answers, [item.id]: { questionId: item.id, selected, custom: item.multiSelect ? answers[item.id]?.custom : undefined } })
   }
 
   async function send(declined: boolean) {
@@ -780,14 +783,28 @@ function Question({ question, sessionId, enabled }: { question: PendingQuestion;
     event.preventDefault()
     if (complete) void send(false)
   }}>
-    {question.questions.map((item) => <fieldset key={item.id} disabled={!enabled || busy || submitted !== undefined}>
+    {question.questions.map((item) => <fieldset key={item.id} disabled={disabled}>
       <legend>{item.question}</legend>
-      {item.options.map((option) => <label key={option.label}>
-        <input type={item.multiSelect ? "checkbox" : "radio"} name={`${id}-${item.id}`}
-          checked={answers[item.id]?.selected.includes(option.label) ?? false} onChange={() => select(item, option.label)} />
-        <span>{option.label}{option.description && <small>{option.description}</small>}</span>
-      </label>)}
-      {item.allowCustom && <input aria-label="Custom answer" placeholder="Custom answer" value={answers[item.id]?.custom ?? ""}
+      {item.multiSelect
+        ? <CheckboxGroup name={`${id}-${item.id}`} aria-label={item.question} isDisabled={disabled}
+          value={answers[item.id]?.selected ?? []} onChange={(selected) => select(item, selected)}>
+          {item.options.map(({ label, description }) => <Checkbox key={label} value={label}>
+            <Checkbox.Content>
+              <Checkbox.Control><Checkbox.Indicator /></Checkbox.Control>
+              <Label>{label}{description && <small>{description}</small>}</Label>
+            </Checkbox.Content>
+          </Checkbox>)}
+        </CheckboxGroup>
+        : <RadioGroup name={`${id}-${item.id}`} aria-label={item.question} isDisabled={disabled}
+          value={answers[item.id]?.selected[0] ?? null} onChange={(label) => select(item, [label])}>
+          {item.options.map(({ label, description }) => <Radio key={label} value={label}>
+            <Radio.Content>
+              <Radio.Control><Radio.Indicator /></Radio.Control>
+              <Label>{label}{description && <small>{description}</small>}</Label>
+            </Radio.Content>
+          </Radio>)}
+        </RadioGroup>}
+      {item.allowCustom && <Input disabled={disabled} aria-label="Custom answer" placeholder="Custom answer" value={answers[item.id]?.custom ?? ""}
         onKeyDown={(event) => {
           // Enter in the free-text box answers when the answers are complete.
           if (event.key !== "Enter" || event.nativeEvent.isComposing || event.keyCode === 229) return
@@ -802,10 +819,10 @@ function Question({ question, sessionId, enabled }: { question: PendingQuestion;
     </fieldset>)}
     {error && <p className="rw-error" role="alert">{error}</p>}
     <div>
-      <Button size="sm" variant="tertiary" isDisabled={!enabled || busy || submitted !== undefined} onPress={() => { void send(true) }}>
+      <Button type="button" size="sm" variant="tertiary" isDisabled={disabled} onPress={() => { void send(true) }}>
         {submitted === "declined" ? "Declined" : "Decline"}
       </Button>
-      <Button size="sm" isDisabled={!enabled || !complete || busy || submitted !== undefined} onPress={() => { void send(false) }}>
+      <Button type="submit" size="sm" isDisabled={disabled || !complete}>
         {submitted === "answered" ? "Sent" : "Send answers"}
       </Button>
     </div>

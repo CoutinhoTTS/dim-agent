@@ -2,8 +2,8 @@ use crate::document::{canonical_instant, format_instant};
 use dim_agent_types::PermissionPolicy;
 use dim_app_server::plugin_files::{PluginFileError, PluginFiles, WithLock, WithLockChange};
 use jiff::Timestamp;
-use rutis::{Ctx, host::CtxHost};
 use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
 
 pub const RUNS_FILE: &str = "scheduler/runs.json";
 const FORMAT_VERSION: u32 = 1;
@@ -450,33 +450,34 @@ fn encode(runs: Vec<Delivery>) -> String {
     .expect("delivery records contain only serializable fields")
 }
 
-pub async fn read(files: &PluginFiles) -> Result<Vec<Delivery>, SchedulerError> {
-    let caller =
-        Ctx::root().map_err(|_| SchedulerError::invalid_data("scheduler has no runtime"))?;
-    let value = files
-        .with_lock(
-            &caller,
-            WithLock {
-                name: RUNS_FILE.into(),
-            },
-            move |current| {
-                Box::pin(async move {
-                    match decode(current.as_deref()) {
-                        Ok(runs) => Ok(Some(WithLockChange {
-                            text: None,
-                            value: serde_json::to_value(runs)
-                                .map_err(|error| PluginFileError::Io(error.to_string()))?,
-                        })),
-                        Err(error) => Err(PluginFileError::Rejected {
-                            reason: error.stored_reason().into(),
-                            message: error.message().to_owned(),
-                        }),
-                    }
-                })
-            },
-        )
-        .await
-        .map_err(scheduler_error)?;
+pub async fn read(
+    files: &PluginFiles,
+    cancel: &CancellationToken,
+) -> Result<Vec<Delivery>, SchedulerError> {
+    let value = PluginFiles::with_lock_with_cancel(
+        files,
+        cancel,
+        WithLock {
+            name: RUNS_FILE.into(),
+        },
+        move |current| {
+            Box::pin(async move {
+                match decode(current.as_deref()) {
+                    Ok(runs) => Ok(Some(WithLockChange {
+                        text: None,
+                        value: serde_json::to_value(runs)
+                            .map_err(|error| PluginFileError::Io(error.to_string()))?,
+                    })),
+                    Err(error) => Err(PluginFileError::Rejected {
+                        reason: error.stored_reason().into(),
+                        message: error.message().to_owned(),
+                    }),
+                }
+            })
+        },
+    )
+    .await
+    .map_err(scheduler_error)?;
     serde_json::from_value(value).map_err(|error| SchedulerError::invalid_data(error.to_string()))
 }
 
@@ -484,6 +485,9 @@ fn scheduler_error(error: PluginFileError) -> SchedulerError {
     match error {
         PluginFileError::Rejected { reason, message } => {
             SchedulerError::from_stored(&reason, message)
+        }
+        PluginFileError::Cancelled => {
+            SchedulerError::cancelled("the delivery history operation was cancelled")
         }
         PluginFileError::InvalidData => {
             SchedulerError::invalid_data("the delivery history is not a version 1 record")
@@ -494,53 +498,52 @@ fn scheduler_error(error: PluginFileError) -> SchedulerError {
 
 pub async fn update<R: Send + 'static>(
     files: &PluginFiles,
+    cancel: &CancellationToken,
     change: impl FnOnce(&mut Vec<Delivery>) -> Result<(bool, R), SchedulerError> + Send + 'static,
 ) -> Result<R, SchedulerError> {
     let result: std::sync::Arc<std::sync::Mutex<Option<R>>> =
         std::sync::Arc::new(std::sync::Mutex::new(None));
     let slot = result.clone();
     let change = std::sync::Arc::new(std::sync::Mutex::new(Some(change)));
-    let caller =
-        Ctx::root().map_err(|_| SchedulerError::invalid_data("scheduler has no runtime"))?;
-    files
-        .with_lock(
-            &caller,
-            WithLock {
-                name: RUNS_FILE.into(),
-            },
-            move |current| {
-                let slot = slot.clone();
-                let change = change.lock().unwrap().take().expect("one run change");
-                Box::pin(async move {
-                    let mut runs = match decode(current.as_deref()) {
-                        Ok(runs) => runs,
-                        Err(error) => {
-                            return Err(PluginFileError::Rejected {
-                                reason: error.stored_reason().into(),
-                                message: error.message().to_owned(),
-                            });
-                        }
-                    };
-                    let (text, value) = match change(&mut runs) {
-                        Ok((true, value)) => (Some(encode(runs)), value),
-                        Ok((false, value)) => (None, value),
-                        Err(error) => {
-                            return Err(PluginFileError::Rejected {
-                                reason: error.stored_reason().into(),
-                                message: error.message().to_owned(),
-                            });
-                        }
-                    };
-                    *slot.lock().unwrap() = Some(value);
-                    Ok(Some(WithLockChange {
-                        text,
-                        value: serde_json::Value::Null,
-                    }))
-                })
-            },
-        )
-        .await
-        .map_err(scheduler_error)?;
+    PluginFiles::with_lock_with_cancel(
+        files,
+        cancel,
+        WithLock {
+            name: RUNS_FILE.into(),
+        },
+        move |current| {
+            let slot = slot.clone();
+            let change = change.lock().unwrap().take().expect("one run change");
+            Box::pin(async move {
+                let mut runs = match decode(current.as_deref()) {
+                    Ok(runs) => runs,
+                    Err(error) => {
+                        return Err(PluginFileError::Rejected {
+                            reason: error.stored_reason().into(),
+                            message: error.message().to_owned(),
+                        });
+                    }
+                };
+                let (text, value) = match change(&mut runs) {
+                    Ok((true, value)) => (Some(encode(runs)), value),
+                    Ok((false, value)) => (None, value),
+                    Err(error) => {
+                        return Err(PluginFileError::Rejected {
+                            reason: error.stored_reason().into(),
+                            message: error.message().to_owned(),
+                        });
+                    }
+                };
+                *slot.lock().unwrap() = Some(value);
+                Ok(Some(WithLockChange {
+                    text,
+                    value: serde_json::Value::Null,
+                }))
+            })
+        },
+    )
+    .await
+    .map_err(scheduler_error)?;
     Ok(result.lock().unwrap().take().expect("one run change value"))
 }
 

@@ -4476,106 +4476,162 @@ async fn legacy_prompt_references_migrate_explicitly_and_preserve_domain_task_st
 async fn a_restore_asks_for_consumptions_only_for_the_inputs_it_adopts() {
     use dim_agent_capabilities::prompt::Prompt;
 
-    for delivery in [PromptDelivery::System, PromptDelivery::Context] {
-        let store = Arc::new(CountContextReads::default());
-        let mut profile = builder_with_context(
-            Arc::new(EchoModel),
-            HistoryRenderer::default(),
-            Context::default(),
-        );
-        profile.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store.clone()));
-        let agent = MinimalHost::start(&profile).await.unwrap();
-        let session = agent
-            .create_session(SessionConfig::default(), Default::default())
-            .await
-            .unwrap();
-        let id = session.id().to_owned();
-        let scope = PromptScope::Branch {
-            timeline: "main".into(),
-        };
-        session
-            .line("main")
-            .and_then(|owner| owner.service::<Prompt>())
-            .unwrap()
-            .configure(dim_agent_capabilities::prompt::PromptConfigure {
-                model: Some(ModelSelection {
-                    provider_id: "fixture".into(),
-                    model_id: "counter".into(),
-                    capability_snapshot: None,
-                    config: None,
-                    metadata: None,
-                }),
-                sources: vec![dim_agent_capabilities::prompt::PromptSourceAdoption {
-                    target: PromptSourceTarget {
-                        source: "rules".into(),
-                        scope: scope.clone(),
-                    },
-                    entry: Some(PromptEntry {
-                        source: "rules".into(),
-                        version: "1".into(),
-                        body: "inherited".into(),
-                        scope,
-                        delivery,
-                        order: 0,
+    for delivered_before_branch in [false, true] {
+        for delivery in [PromptDelivery::System, PromptDelivery::Context] {
+            let store = Arc::new(CountContextReads::default());
+            let mut profile = builder_with_context(
+                Arc::new(EchoModel),
+                HistoryRenderer::default(),
+                Context::default(),
+            );
+            profile.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store.clone()));
+            let agent = MinimalHost::start(&profile).await.unwrap();
+            let session = agent
+                .create_session(SessionConfig::default(), Default::default())
+                .await
+                .unwrap();
+            let id = session.id().to_owned();
+            let scope = PromptScope::Branch {
+                timeline: "main".into(),
+            };
+            session
+                .line("main")
+                .and_then(|owner| owner.service::<Prompt>())
+                .unwrap()
+                .configure(dim_agent_capabilities::prompt::PromptConfigure {
+                    model: Some(ModelSelection {
+                        provider_id: "fixture".into(),
+                        model_id: "counter".into(),
+                        capability_snapshot: None,
+                        config: None,
+                        metadata: None,
                     }),
-                    version: None,
-                }],
-                reload: Vec::new(),
-            })
-            .await
-            .unwrap();
-        let change = chain_events(&session, "main", ..)
+                    sources: vec![dim_agent_capabilities::prompt::PromptSourceAdoption {
+                        target: PromptSourceTarget {
+                            source: "rules".into(),
+                            scope: scope.clone(),
+                        },
+                        entry: Some(PromptEntry {
+                            source: "rules".into(),
+                            version: "1".into(),
+                            body: "inherited".into(),
+                            scope: scope.clone(),
+                            delivery,
+                            order: 0,
+                        }),
+                        version: None,
+                    }],
+                    reload: Vec::new(),
+                })
+                .await
+                .unwrap();
+            let change = chain_events(&session, "main", ..)
+                .await
+                .unwrap()
+                .into_iter()
+                .find_map(|event| match &event.kind {
+                    EventKind::PromptChanged(data) => Some(data.clone()),
+                    _ => None,
+                })
+                .expect("main wrote its change");
+            assert_eq!(
+                change.inputs.is_empty(),
+                delivery == PromptDelivery::System,
+                "only a block-delivered change names an input"
+            );
+            if delivered_before_branch {
+                session
+                    .submit("first".into(), InputMode::Queue, "main")
+                    .await
+                    .unwrap();
+                session.idle("main").await.unwrap();
+            }
+            let child = session
+                .branch(
+                    "main".into(),
+                    session.sequence("main").unwrap(),
+                    BranchOptions {
+                        prompt: "child".into(),
+                        source: BranchSource::Host {
+                            operation_id: "count".into(),
+                        },
+                        title: None,
+                    },
+                )
+                .await
+                .unwrap();
+            agent.close().await.unwrap();
+            drop(session);
+
+            let child_key = dim_agent_runtime::TimelineKey {
+                session_id: id.clone(),
+                branch_id: child.clone(),
+            };
+            let child_head_before = store.head(&child_key).await.unwrap();
+            let child_checkpoints_before = dim_agent_runtime::testing::store_events(
+                store.as_ref(),
+                &child_key,
+                1..=child_head_before,
+            )
             .await
             .unwrap()
             .into_iter()
-            .find_map(|event| match &event.kind {
-                EventKind::PromptChanged(data) => Some(data.clone()),
-                _ => None,
+            .filter(|event| {
+                matches!(
+                    &event.kind,
+                    EventKind::Extension(ext) if ext.key() == "prompt-state/recovered"
+                )
             })
-            .expect("main wrote its change");
-        assert_eq!(
-            change.inputs.is_empty(),
-            delivery == PromptDelivery::System,
-            "only a block-delivered change names an input"
-        );
-        let child = session
-            .branch(
-                "main".into(),
-                session.sequence("main").unwrap(),
-                BranchOptions {
-                    prompt: "child".into(),
-                    source: BranchSource::Host {
-                        operation_id: "count".into(),
-                    },
-                    title: None,
-                },
-            )
-            .await
-            .unwrap();
-        agent.close().await.unwrap();
-        drop(session);
+            .count();
 
-        let mut profile = builder_with_context(
-            Arc::new(EchoModel),
-            HistoryRenderer::default(),
-            Context::default(),
-        );
-        profile.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store.clone()));
-        let agent = MinimalHost::start(&profile).await.unwrap();
-        store.property_queries.lock().unwrap().clear();
-        let session = agent
-            .restore_session(id.clone(), Default::default())
-            .await
-            .unwrap();
-        let rows = store
-            .property_queries
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|query| {
-                query.filter.as_ref().is_some_and(|filter| {
-                    let mut filters = vec![filter];
-                    let mut kinds = Vec::new();
+            let mut profile = builder_with_context(
+                Arc::new(EchoModel),
+                HistoryRenderer::default(),
+                Context::default(),
+            );
+            profile.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store.clone()));
+            let agent = MinimalHost::start(&profile).await.unwrap();
+            store.property_queries.lock().unwrap().clear();
+            let session = agent
+                .restore_session(id.clone(), Default::default())
+                .await
+                .unwrap();
+            let rows = store
+                .property_queries
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|query| {
+                    query.filter.as_ref().is_some_and(|filter| {
+                        let mut filters = vec![filter];
+                        let mut kinds = Vec::new();
+                        while let Some(filter) = filters.pop() {
+                            match filter {
+                                QueryFilter::In {
+                                    value: QueryOperand::Field { path },
+                                    values,
+                                } if path == "kind" => kinds.extend(
+                                    values
+                                        .iter()
+                                        .filter_map(|value| value.as_str().map(str::to_owned)),
+                                ),
+                                QueryFilter::And { conditions }
+                                | QueryFilter::Or { conditions } => filters.extend(conditions),
+                                _ => {}
+                            }
+                        }
+                        kinds == ["prompt-state/recovered"]
+                    })
+                })
+                .count();
+            let asked: Vec<Vec<String>> = store
+                .property_queries
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|query| {
+                    let mut filters = vec![query.filter.as_ref()?];
+                    let (mut kinds, mut ids) = (Vec::new(), Vec::new());
                     while let Some(filter) = filters.pop() {
                         match filter {
                             QueryFilter::In {
@@ -4586,83 +4642,91 @@ async fn a_restore_asks_for_consumptions_only_for_the_inputs_it_adopts() {
                                     .iter()
                                     .filter_map(|value| value.as_str().map(str::to_owned)),
                             ),
+                            QueryFilter::In {
+                                value: QueryOperand::Field { path },
+                                values,
+                            } if path == "data.input_id" => ids.extend(
+                                values
+                                    .iter()
+                                    .filter_map(|value| value.as_str().map(str::to_owned)),
+                            ),
                             QueryFilter::And { conditions } | QueryFilter::Or { conditions } => {
                                 filters.extend(conditions)
                             }
                             _ => {}
                         }
                     }
-                    kinds == ["prompt-state/recovered"]
+                    (kinds == ["input/consumed"]).then_some(ids)
                 })
-            })
-            .count();
-        let asked: Vec<Vec<String>> = store
-            .property_queries
-            .lock()
-            .unwrap()
-            .iter()
-            .filter_map(|query| {
-                let mut filters = vec![query.filter.as_ref()?];
-                let (mut kinds, mut ids) = (Vec::new(), Vec::new());
-                while let Some(filter) = filters.pop() {
-                    match filter {
-                        QueryFilter::In {
-                            value: QueryOperand::Field { path },
-                            values,
-                        } if path == "kind" => kinds.extend(
-                            values
-                                .iter()
-                                .filter_map(|value| value.as_str().map(str::to_owned)),
-                        ),
-                        QueryFilter::In {
-                            value: QueryOperand::Field { path },
-                            values,
-                        } if path == "data.input_id" => ids.extend(
-                            values
-                                .iter()
-                                .filter_map(|value| value.as_str().map(str::to_owned)),
-                        ),
-                        QueryFilter::And { conditions } | QueryFilter::Or { conditions } => {
-                            filters.extend(conditions)
-                        }
-                        _ => {}
-                    }
-                }
-                (kinds == ["input/consumed"]).then_some(ids)
-            })
-            .collect();
-        assert_eq!(
-            rows,
-            if change.inputs.is_empty() { 3 } else { 2 },
-            "checkpoint rows read for a change with inputs {:?}",
-            change.inputs
-        );
-        assert!(
-            session
+                .collect();
+            let has_own_gated_checkpoint = !delivered_before_branch && !change.inputs.is_empty();
+            assert_eq!(
+                rows,
+                if has_own_gated_checkpoint { 2 } else { 3 },
+                "checkpoint rows read (delivered_before_branch={delivered_before_branch}, inputs={:?})",
+                change.inputs
+            );
+            let child_snapshot = session
                 .line(&child)
                 .map(|owner| owner.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>())
                 .unwrap()
-                .is_some(),
-            "the child has a prompt state"
-        );
-        if change.inputs.is_empty() {
-            assert!(
-                asked.is_empty(),
-                "a System entry asks about no input: {asked:?}"
+                .expect("the child has a prompt state");
+            assert_eq!(
+                child_snapshot
+                    .entries
+                    .contains_key(&("rules".into(), scope)),
+                delivery == PromptDelivery::System || delivered_before_branch,
+                "child adoption matches delivery state (delivered_before_branch={delivered_before_branch}, delivery={delivery:?})"
             );
-        } else {
-            let mut expected: Vec<String> = change.inputs.clone();
-            expected.sort();
-            for ids in &asked {
-                let mut sorted = ids.clone();
-                sorted.sort();
-                assert_eq!(
-                    sorted, expected,
-                    "the query asks for exactly the inherited inputs: {asked:?}"
+            if change.inputs.is_empty() {
+                assert!(
+                    asked.is_empty(),
+                    "a System entry asks about no input: {asked:?}"
                 );
+            } else if has_own_gated_checkpoint {
+                assert!(
+                    asked.is_empty(),
+                    "restoring from the child's own gated v2 checkpoint asks no ancestor consumptions: {asked:?}"
+                );
+            } else {
+                assert!(
+                    !asked.is_empty(),
+                    "restoring an adopted Context entry from an ancestor checkpoint must check its inputs"
+                );
+                let mut expected: Vec<String> = change.inputs.clone();
+                expected.sort();
+                for ids in &asked {
+                    let mut sorted = ids.clone();
+                    sorted.sort();
+                    assert_eq!(
+                        sorted, expected,
+                        "the query asks for exactly the inherited inputs: {asked:?}"
+                    );
+                }
             }
+            agent.close().await.unwrap();
+
+            let child_head_after = store.head(&child_key).await.unwrap();
+            let child_checkpoints_after = dim_agent_runtime::testing::store_events(
+                store.as_ref(),
+                &child_key,
+                1..=child_head_after,
+            )
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|event| {
+                matches!(
+                    &event.kind,
+                    EventKind::Extension(ext) if ext.key() == "prompt-state/recovered"
+                )
+            })
+            .count();
+            assert_eq!(
+                child_checkpoints_after, child_checkpoints_before,
+                "restore must not append a duplicate prompt checkpoint on child"
+            );
         }
-        agent.close().await.unwrap();
     }
 }
 
@@ -6036,6 +6100,7 @@ async fn multi_step_turn_folds_incrementally_and_releases_projection_on_idle() {
 #[tokio::test]
 async fn incremental_fold_matches_full_stream_across_child_branches_compaction_and_fallback() {
     use super::checkpoint_projection::completed;
+    use dim_agent_capabilities::history::validate_context_boundary_at;
 
     let store = Arc::new(CountContextReads::default());
     store
@@ -6114,6 +6179,7 @@ async fn incremental_fold_matches_full_stream_across_child_branches_compaction_a
                 web_search: Some(true),
                 submission_id: None,
                 handover: None,
+                references: Vec::new(),
             })
             .into(),
         )
@@ -6158,7 +6224,13 @@ async fn incremental_fold_matches_full_stream_across_child_branches_compaction_a
         )
         .unwrap();
     let delayed = parent
-        .append(EventKind::InputMessage(InputMessageData::text("delayed from parent", None)).into())
+        .append(
+            EventKind::InputMessage(InputMessageData::text(
+                "delayed from parent",
+                Some(InputMode::Append),
+            ))
+            .into(),
+        )
         .unwrap();
     let cut = parent.sequence();
 
@@ -6206,7 +6278,7 @@ async fn incremental_fold_matches_full_stream_across_child_branches_compaction_a
         fold0.context(),
         &renderer.rendered_stream(&child, t0, 2).await.unwrap()
     );
-    child
+    let inherited = child
         .append(
             EventKind::InputConsumed(InputConsumedData {
                 input_id: delayed.id.clone(),
@@ -6238,6 +6310,7 @@ async fn incremental_fold_matches_full_stream_across_child_branches_compaction_a
                 web_search: None,
                 submission_id: None,
                 handover: None,
+                references: Vec::new(),
             })
             .into(),
         )
@@ -6258,7 +6331,7 @@ async fn incremental_fold_matches_full_stream_across_child_branches_compaction_a
             .into(),
         )
         .unwrap();
-    child
+    let model_start = child
         .append(
             EventKind::ModelStart(ModelStartData {
                 turn_id: "t1".into(),
@@ -6292,7 +6365,7 @@ async fn incremental_fold_matches_full_stream_across_child_branches_compaction_a
             .into(),
         )
         .unwrap();
-    child
+    let model_end = child
         .append(
             EventKind::ModelOutputEnd(ModelOutputEndData {
                 turn_id: "t1".into(),
@@ -6319,12 +6392,33 @@ async fn incremental_fold_matches_full_stream_across_child_branches_compaction_a
         )
         .unwrap();
     let t1 = child.sequence();
+    for at in [model_start.sequence, model_end.sequence] {
+        let expected = dim_agent_capabilities::history::validate_context_boundary(
+            &renderer.replay_context(&child, at).await.unwrap(),
+        );
+        assert!(expected.is_err());
+        assert_eq!(
+            validate_context_boundary_at(&child, at).await.unwrap(),
+            expected
+        );
+    }
+    assert_eq!(
+        validate_context_boundary_at(&child, t1).await.unwrap(),
+        Ok(())
+    );
 
     store.context_pages.lock().unwrap().clear();
     let fold1 = renderer
         .rendered_stream_incremental(&child, t1, 2, Some(fold0))
         .await
         .unwrap();
+    assert!(
+        fold1
+            .context()
+            .history
+            .iter()
+            .any(|entry| entry.event_id == inherited.id)
+    );
     let pages1 = store.context_pages.lock().unwrap().clone();
     assert!(!pages1.is_empty());
     assert!(
@@ -6392,6 +6486,17 @@ async fn incremental_fold_matches_full_stream_across_child_branches_compaction_a
     );
     assert!(fold3.context().compaction.is_some());
     assert!(fold3.context().compaction_cut.is_some());
+    assert!(
+        !fold3
+            .context()
+            .history
+            .iter()
+            .any(|entry| entry.event_id == inherited.id)
+    );
+    assert_eq!(
+        validate_context_boundary_at(&child, t3).await.unwrap(),
+        Ok(())
+    );
 
     let post = child
         .append(EventKind::InputMessage(InputMessageData::text("after compaction", None)).into())

@@ -387,10 +387,6 @@ pub struct TaskResultReply {
     pub eof: bool,
 }
 
-fn store_caller() -> Ctx {
-    Ctx::root().expect("task storage runs inside the runtime")
-}
-
 async fn import_input(
     files: &PluginFiles,
     task_id: &str,
@@ -398,7 +394,7 @@ async fn import_input(
 ) -> Result<InputFile, RpcError> {
     let result = task::write_input(
         files,
-        &store_caller(),
+        &CancellationToken::new(),
         task_id,
         &input.name,
         input.bytes,
@@ -408,7 +404,7 @@ async fn import_input(
     let (bytes, sha256) = match result {
         Ok(written) => written,
         Err(error) => {
-            let _ = task::remove_task(files, &store_caller(), task_id).await;
+            let _ = task::remove_task(files, &CancellationToken::new(), task_id).await;
             return Err(match error {
                 task::InputWriteError::Length => {
                     invalid_input("Input file changed size during import")
@@ -561,7 +557,7 @@ impl Shared {
                 ExpectKind::Queued => Expect::Queued(expected),
                 ExpectKind::NonTerminal => Expect::NonTerminal(expected),
             };
-            match task::write(&self.files, &store_caller(), next, expect).await {
+            match task::write(&self.files, &CancellationToken::new(), next, expect).await {
                 Ok(Write::Written(record)) => {
                     self.observe(slot, record.clone());
                     return Write::Written(record);
@@ -597,7 +593,7 @@ impl Shared {
             next.updated_at = self.now_text();
             match task::write(
                 &self.files,
-                &store_caller(),
+                &CancellationToken::new(),
                 next,
                 Expect::NonTerminal(base),
             )
@@ -637,7 +633,7 @@ impl Shared {
         message: impl Into<String>,
     ) {
         let record = self.record(slot);
-        let _ = task::remove_work(&self.files, &store_caller(), &record.task_id).await;
+        let _ = task::remove_work(&self.files, &CancellationToken::new(), &record.task_id).await;
         self.fail(slot, code, message).await;
     }
 
@@ -650,7 +646,8 @@ impl Shared {
     ) {
         if cap.is_some() {
             let record = self.record(slot);
-            let _ = task::remove_work(&self.files, &store_caller(), &record.task_id).await;
+            let _ =
+                task::remove_work(&self.files, &CancellationToken::new(), &record.task_id).await;
         }
         self.fail(slot, code, message).await;
     }
@@ -1174,10 +1171,10 @@ impl ModalityTasks {
         }
         record.params["files"] =
             serde_json::to_value(metadata).expect("input metadata is serializable");
-        let record = match task::create(&shared.files, &store_caller(), record).await {
+        let record = match task::create(&shared.files, &CancellationToken::new(), record).await {
             Ok(record) => record,
             Err(error) => {
-                let _ = task::remove_task(&shared.files, &store_caller(), &task_id).await;
+                let _ = task::remove_task(&shared.files, &CancellationToken::new(), &task_id).await;
                 return Err(storage_error(error.to_string()));
             }
         };
@@ -1185,7 +1182,7 @@ impl ModalityTasks {
             let mut state = shared.state.lock().unwrap();
             if shared.stop.is_cancelled() {
                 drop(state);
-                let _ = task::remove_task(&shared.files, &store_caller(), &task_id).await;
+                let _ = task::remove_task(&shared.files, &CancellationToken::new(), &task_id).await;
                 return Err(self.stop_error().into());
             }
             state.sequence += 1;
@@ -2099,7 +2096,7 @@ impl Shared {
             let Some(task_id) = entry_task_id(&entry.name) else {
                 continue;
             };
-            match task::load(&self.files, &store_caller(), &task_id).await {
+            match task::load(&self.files, &CancellationToken::new(), &task_id).await {
                 Ok(Some(record)) if record.task_id == task_id => records.push(record),
                 Ok(_) => {}
                 Err(error) => {
@@ -2129,7 +2126,7 @@ impl Shared {
         .into_iter()
         .collect();
         for task_id in &expired {
-            let _ = task::remove_task(&self.files, &store_caller(), task_id).await;
+            let _ = task::remove_task(&self.files, &CancellationToken::new(), task_id).await;
             dim_agent_runtime::opening_advanced(&self.ctx);
         }
         settled.retain(|record| !expired.contains(&record.task_id));
@@ -2230,7 +2227,7 @@ impl Shared {
         let expected = record.revision;
         match task::write(
             &self.files,
-            &store_caller(),
+            &CancellationToken::new(),
             next,
             Expect::Revision(expected),
         )
@@ -2305,7 +2302,7 @@ impl Shared {
             if keep == Some(task_id.as_str()) {
                 continue;
             }
-            let _ = task::remove_task(&self.files, &store_caller(), &task_id).await;
+            let _ = task::remove_task(&self.files, &CancellationToken::new(), &task_id).await;
             let mut state = self.state.lock().unwrap();
             if let Some(slot) = state.slots.remove(&task_id) {
                 let record = slot.record.lock().unwrap();
@@ -2797,7 +2794,8 @@ impl Shared {
         };
         let outcome = platform.spawn_confined(request, cancelled).await;
         if slot.cancel_requested() {
-            let _ = task::remove_work(&self.files, &store_caller(), &record.task_id).await;
+            let _ =
+                task::remove_work(&self.files, &CancellationToken::new(), &record.task_id).await;
             return;
         }
         let output = match outcome {
@@ -2806,7 +2804,8 @@ impl Shared {
                 output
             }
             Err(HostPlatformError::Cancelled) => {
-                let _ = task::remove_work(&self.files, &store_caller(), &record.task_id).await;
+                let _ = task::remove_work(&self.files, &CancellationToken::new(), &record.task_id)
+                    .await;
                 return;
             }
             Err(error) => {
@@ -3134,7 +3133,7 @@ impl Shared {
             let remaining = cap.map(|limit| limit.saturating_sub(total));
             let staged = match task::stage_result_from(
                 &self.files,
-                &store_caller(),
+                &CancellationToken::new(),
                 &record.task_id,
                 &source_name,
                 remaining,
@@ -3152,7 +3151,8 @@ impl Shared {
             if let Some(limit) = cap {
                 total = total.saturating_add(staged.bytes);
                 if total > limit {
-                    task::discard_staged_result(&self.files, &store_caller(), &staged).await;
+                    task::discard_staged_result(&self.files, &CancellationToken::new(), &staged)
+                        .await;
                     self.discard_results(&record.task_id, &written).await;
                     self.fail_settled(
                         slot,
@@ -3167,14 +3167,14 @@ impl Shared {
             self.artifacts.after_count(&work, &file.name);
             if let Err(error) = task::commit_staged_result(
                 &self.files,
-                &store_caller(),
+                &CancellationToken::new(),
                 &record.task_id,
                 &file.name,
                 &staged,
             )
             .await
             {
-                task::discard_staged_result(&self.files, &store_caller(), &staged).await;
+                task::discard_staged_result(&self.files, &CancellationToken::new(), &staged).await;
                 self.discard_results(&record.task_id, &written).await;
                 self.fail_settled(slot, cap, "storage_error", error.to_string())
                     .await;
@@ -3200,7 +3200,7 @@ impl Shared {
                 }
             },
         };
-        let _ = task::remove_work(&self.files, &store_caller(), &record.task_id).await;
+        let _ = task::remove_work(&self.files, &CancellationToken::new(), &record.task_id).await;
         let result = TaskResult {
             files: results,
             data,
@@ -3262,7 +3262,8 @@ impl Shared {
 
     async fn discard_results(&self, task_id: &str, names: &[String]) {
         for name in names {
-            let _ = task::remove_result(&self.files, &store_caller(), task_id, name).await;
+            let _ =
+                task::remove_result(&self.files, &CancellationToken::new(), task_id, name).await;
         }
     }
 

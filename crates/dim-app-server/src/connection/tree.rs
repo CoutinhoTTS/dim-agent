@@ -51,7 +51,12 @@ impl Connection {
             })
     }
 
-    pub(super) async fn submit(&self, rpc: &RpcService, params: Submit) -> Result<Reply, RpcError> {
+    pub(super) async fn submit(
+        &self,
+        rpc: &RpcService,
+        params: Submit,
+        identity: Option<crate::managed_provider::StoreExecutionIdentity>,
+    ) -> Result<Reply, RpcError> {
         if params.text.is_some() && params.user.is_some() {
             return Err(RpcError::invalid("text and user are mutually exclusive"));
         }
@@ -60,13 +65,48 @@ impl Connection {
             Some(branch) => branch,
             None => self.unnamed_branch(&session).map_err(RpcError::from)?,
         };
-        let publication = self
-            .line_ended_aware(&session, &branch)
-            .map(|line| line.publication())?;
-        let adopted = session
-            .line(&branch)
-            .map(|owner| owner.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>())?
-            .and_then(|state| state.configuration);
+        let line = self.line_ended_aware(&session, &branch)?;
+        let publication = line.publication();
+        let unavailable = || {
+            RpcError::app(
+                -32000,
+                "execution_authorization_unavailable",
+                "The selected execution context is no longer available",
+            )
+        };
+        let (adopted, guard) = if let Some(identity) = identity {
+            let id = params.submission_id.as_ref().ok_or_else(unavailable)?;
+            if let Some(event) = line.context().lookup(id.clone()).await? {
+                return Ok(Reply::Submit(SubmitResult {
+                    event: wire::ProductEvent::input_message(
+                        event,
+                        self.protocol_version(),
+                        self.web_search_input(),
+                        self.thread_ref_input(),
+                    ),
+                    warnings: Vec::new(),
+                }));
+            }
+            let prompt = line.service::<dim_agent_capabilities::prompt::Prompt>()?;
+            let (config, through) =
+                dim_agent_capabilities::prompt::adopted_configuration(&prompt).await?;
+            let config = config.ok_or_else(unavailable)?;
+            if config
+                .metadata
+                .as_ref()
+                .and_then(|m| m.startup.as_ref())
+                .is_some_and(|v| v.connection.is_some())
+            {
+                return Err(unavailable());
+            }
+            (Some(config), Some((through, identity)))
+        } else {
+            (
+                line.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>()
+                    .and_then(|state| state.configuration),
+                None,
+            )
+        };
         let selected = &session.config().model;
         let (provider_id, model_id, metadata, snapshot) = match &adopted {
             Some(model) => (
@@ -95,8 +135,18 @@ impl Connection {
             user,
             mode: params.mode,
             web_search: params.web_search,
+            references: params.references,
             ..InputMessageData::default()
         };
+        if data
+            .user
+            .as_ref()
+            .is_some_and(UserInput::contains_runtime_thread_block)
+        {
+            return Err(RpcError::invalid(
+                "client input must not supply runtime <dim-thread> blocks",
+            ));
+        }
         data.validate()
             .map_err(|reason| RpcError::from(AgentError::InvalidInput(reason.into())))?;
         if let Some(user) = &data.user {
@@ -215,6 +265,7 @@ impl Connection {
                             event,
                             self.protocol_version(),
                             self.web_search_input(),
+                            self.thread_ref_input(),
                         ),
                         warnings: Vec::new(),
                     }));
@@ -230,17 +281,66 @@ impl Connection {
                     branch_id: branch.clone(),
                     user: data.user.clone(),
                     mode: data.effective_mode(),
+                    references: data.references.clone(),
                 },
             )
             .await?;
         data.user = checked.user;
+        data.references = checked.references;
         let checked = checked.warnings;
-        let written = self
-            .line_ended_aware(&session, &branch)?
-            .context()
-            .input(data)
-            .await
-            .map_err(RpcError::from)?;
+        if rpc.index.is_draining() {
+            return Err(RpcError::app(
+                -32000,
+                "daemon_draining",
+                "Server is draining for shutdown",
+            ));
+        }
+        let written = if let Some((through, identity)) = guard {
+            use dim_agent_capabilities::host::{HostError, HostErrorKind};
+            let target = dim_agent_types::ModelId {
+                provider_id: provider_id.clone(),
+                model_id: model_id.clone(),
+            };
+            let provider = rpc
+                .ctx
+                .get::<crate::provider::ProviderService>()
+                .ok_or_else(unavailable)?;
+            let cancel = rpc.unloading.child_token();
+            let _drop = cancel.clone().drop_guard();
+            let connection = tokio::select! {
+                biased;
+                _ = self.closed.cancelled() => return Err(unavailable()),
+                _ = cancel.cancelled() => return Err(unavailable()),
+                result = provider.prepare_store(&target, &identity, &cancel) => result,
+            }
+            .map_err(|error| match error {
+                HostError::Failed {
+                    kind: HostErrorKind::InvalidRequest,
+                    ..
+                } => RpcError::app(
+                    -32000,
+                    "execution_authorization_denied",
+                    "The selected model is unavailable for this Store input",
+                ),
+                _ => unavailable(),
+            })?;
+            if rpc.index.is_draining() || self.closed.is_cancelled() || cancel.is_cancelled() {
+                return Err(unavailable());
+            }
+            match dim_agent_capabilities::agent_loop::submit_prepared(
+                &line, through, data, target, connection,
+            )
+            .await?
+            {
+                Some(written) => written,
+                None => return Err(unavailable()),
+            }
+        } else {
+            self.line_ended_aware(&session, &branch)?
+                .context()
+                .input(data)
+                .await?
+        };
         let (event, commit) = (
             written.event,
             if written.written {
@@ -249,12 +349,20 @@ impl Connection {
                 InputCommit::Existing
             },
         );
+        let thread_ref = self.thread_ref_input();
         let warnings = match commit {
             InputCommit::Written => checked,
             InputCommit::Existing => Vec::new(),
         }
         .into_iter()
         .filter(|_| self.protocol_version() >= 3)
+        .map(|warning| {
+            if thread_ref {
+                warning
+            } else {
+                warning.without_code()
+            }
+        })
         .collect();
         if self.protocol_version() >= 3 {
             let mut published = publication.watch();
@@ -281,6 +389,7 @@ impl Connection {
                 event,
                 self.protocol_version(),
                 self.web_search_input(),
+                self.thread_ref_input(),
             ),
             warnings,
         }))
@@ -302,10 +411,15 @@ impl Connection {
                 .map_err(RpcError::from)?
             {
                 Some(event) => InputLookupResult::Accepted {
+                    execution_authorized: matches!(
+                        &event.kind,
+                        EventKind::InputMessage(data) if data.handover.is_some()
+                    ),
                     event: wire::ProductEvent::input_message(
                         event,
                         self.protocol_version(),
                         self.web_search_input(),
+                        self.thread_ref_input(),
                     ),
                 },
                 None => InputLookupResult::Unknown,
@@ -326,7 +440,11 @@ impl Connection {
             transcript,
             entries,
             heads,
+            mobile,
         } = options;
+        let mobile_forward = mobile && params.after.is_some();
+        let tail = tail && !mobile_forward;
+        let transcript = transcript && !mobile_forward;
         if let Some(entries) = entries {
             if !tail || !transcript {
                 return Err(RpcError::invalid("entries requires tail and transcript"));
@@ -348,7 +466,9 @@ impl Connection {
         if transcript && !tail {
             return Err(RpcError::invalid("transcript requires tail"));
         }
-        if transcript && params.limit.is_some_and(|limit| limit > HISTORY_PAGE_LIMIT) {
+        if (transcript || mobile_forward)
+            && params.limit.is_some_and(|limit| limit > HISTORY_PAGE_LIMIT)
+        {
             return Err(RpcError::invalid(format!(
                 "transcript limit must be between 1 and {HISTORY_PAGE_LIMIT}"
             )));
@@ -384,7 +504,7 @@ impl Connection {
             params.limit.unwrap_or(HISTORY_PAGE_LIMIT)
         };
         let window = tail || params.latest_turn || params.before.is_some();
-        if window && !rpc.index.has_session_store() {
+        if (window || mobile_forward) && !rpc.index.has_session_store() {
             return Err(RpcError::invalid(
                 "history windows require the native Session store",
             ));
@@ -497,12 +617,14 @@ impl Connection {
                     self.protocol_version(),
                     self.mcp_identity(),
                     self.web_search_input(),
+                    self.thread_ref_input(),
                 ),
                 (None, Some(tree), _) if ended.is_some() => HistoryRead::Ended(
                     tree,
                     self.protocol_version(),
                     self.mcp_identity(),
                     self.web_search_input(),
+                    self.thread_ref_input(),
                 ),
                 (None, _, Some(store)) => HistoryRead::Stored(
                     store,
@@ -510,12 +632,14 @@ impl Connection {
                     self.protocol_version(),
                     self.mcp_identity(),
                     self.web_search_input(),
+                    self.thread_ref_input(),
                 ),
                 (None, Some(tree), None) => HistoryRead::Ended(
                     tree,
                     self.protocol_version(),
                     self.mcp_identity(),
                     self.web_search_input(),
+                    self.thread_ref_input(),
                 ),
                 (None, None, None) => return Err(RpcError::closed()),
             };
@@ -528,10 +652,20 @@ impl Connection {
                 }
             };
             let before = params.before.unwrap_or_else(|| through.saturating_add(1));
+            let ended_read = tree.as_ref().map(|tree| {
+                HistoryRead::Ended(
+                    tree,
+                    self.protocol_version(),
+                    self.mcp_identity(),
+                    self.web_search_input(),
+                    self.thread_ref_input(),
+                )
+            });
+            let mut persisted = !matches!(read, HistoryRead::Open(..));
             let reply = if heads {
                 display_heads(&read, branch, before, limit, through).await
             } else if transcript {
-                display_transcript(&read, branch, before, limit, through, entries).await
+                display_transcript(&read, branch, before, limit, through, entries, mobile).await
             } else if tail {
                 display_tail(&read, branch, before, limit, through).await
             } else {
@@ -544,24 +678,56 @@ impl Connection {
                         .as_ref()
                         .is_some_and(|data| data.app_error == "branch_ended") =>
                 {
+                    persisted = true;
+                    let retry_read = ended_read.as_ref().unwrap_or(&read);
                     if heads {
-                        display_heads(&read, branch, before, limit, through).await
+                        display_heads(retry_read, branch, before, limit, through).await
                     } else if transcript {
-                        display_transcript(&read, branch, before, limit, through, entries).await
+                        display_transcript(
+                            retry_read,
+                            branch,
+                            before,
+                            limit,
+                            through,
+                            entries,
+                            mobile,
+                        )
+                        .await
                     } else if tail {
-                        display_tail(&read, branch, before, limit, through).await
+                        display_tail(retry_read, branch, before, limit, through).await
                     } else {
-                        window_at(&read, branch, before, limit, through, turn, display).await
+                        window_at(retry_read, branch, before, limit, through, turn, display).await
                     }
                 }
                 other => other,
             };
-            return reply.map(|page| {
-                if display {
-                    Reply::HistoryDisplay(page.into())
+            let page = reply?;
+            if mobile {
+                use crate::mobile_projection::{HistorySource, MobileHistory};
+                let execution = if params.through.is_none() && params.before.is_none() {
+                    let state_read = if persisted {
+                        ended_read.as_ref().unwrap_or(&read)
+                    } else {
+                        &read
+                    };
+                    Some(mobile_execution_at(state_read, branch, through).await?)
                 } else {
-                    Reply::History(page)
-                }
+                    None
+                };
+                return Ok(Reply::HistoryMobile(MobileHistory {
+                    page: page.into(),
+                    execution,
+                    history_source: if persisted {
+                        HistorySource::Persisted
+                    } else {
+                        HistorySource::LiveOwner
+                    },
+                }));
+            }
+            return Ok(if display {
+                Reply::HistoryDisplay(page.into())
+            } else {
+                Reply::History(page)
             });
         }
         let ended = match &session {
@@ -584,12 +750,14 @@ impl Connection {
                 self.protocol_version(),
                 self.mcp_identity(),
                 self.web_search_input(),
+                self.thread_ref_input(),
             ),
             (None, Some(tree), _) if ended.is_some() => HistoryRead::Ended(
                 tree,
                 self.protocol_version(),
                 self.mcp_identity(),
                 self.web_search_input(),
+                self.thread_ref_input(),
             ),
             (None, _, Some(store)) => HistoryRead::Stored(
                 store,
@@ -597,16 +765,35 @@ impl Connection {
                 self.protocol_version(),
                 self.mcp_identity(),
                 self.web_search_input(),
+                self.thread_ref_input(),
             ),
             (None, Some(tree), None) => HistoryRead::Ended(
                 tree,
                 self.protocol_version(),
                 self.mcp_identity(),
                 self.web_search_input(),
+                self.thread_ref_input(),
             ),
             (None, None, None) => return Err(RpcError::closed()),
         };
-        let reply = forward_page(&read, branch, after, limit, through, display).await;
+        let ended_read = tree.as_ref().map(|tree| {
+            HistoryRead::Ended(
+                tree,
+                self.protocol_version(),
+                self.mcp_identity(),
+                self.web_search_input(),
+                self.thread_ref_input(),
+            )
+        });
+        let projection = if mobile_forward {
+            HistoryProjection::Mobile
+        } else if display {
+            HistoryProjection::Display
+        } else {
+            HistoryProjection::Native
+        };
+        let mut persisted = !matches!(read, HistoryRead::Open(..));
+        let reply = forward_page(&read, branch, after, limit, through, projection).await;
         let reply = match reply {
             Err(error)
                 if error
@@ -614,12 +801,32 @@ impl Connection {
                         .as_ref()
                         .is_some_and(|data| data.app_error == "branch_ended") =>
             {
-                forward_page(&read, branch, after, limit, through, display).await
+                persisted = true;
+                forward_page(
+                    ended_read.as_ref().unwrap_or(&read),
+                    branch,
+                    after,
+                    limit,
+                    through,
+                    projection,
+                )
+                .await
             }
             other => other,
         };
         reply.map(|page| {
-            if display {
+            if mobile_forward {
+                use crate::mobile_projection::{HistorySource, MobileHistory};
+                Reply::HistoryMobile(MobileHistory {
+                    page: page.into(),
+                    execution: None,
+                    history_source: if persisted {
+                        HistorySource::Persisted
+                    } else {
+                        HistorySource::LiveOwner
+                    },
+                })
+            } else if display {
                 Reply::HistoryDisplay(page.into())
             } else {
                 Reply::History(page)
@@ -759,6 +966,7 @@ impl Connection {
                     self.protocol_version(),
                     self.mcp_identity(),
                     self.web_search_input(),
+                    self.thread_ref_input(),
                 ),
                 branch,
                 through,
@@ -780,6 +988,7 @@ impl Connection {
                             self.protocol_version(),
                             self.mcp_identity(),
                             self.web_search_input(),
+                            self.thread_ref_input(),
                         ),
                         branch,
                         through,
@@ -798,6 +1007,7 @@ impl Connection {
                     self.protocol_version(),
                     self.mcp_identity(),
                     self.web_search_input(),
+                    self.thread_ref_input(),
                 ),
                 branch,
                 through,
@@ -1023,13 +1233,22 @@ impl Connection {
                         }],
                     }),
                     mode: InputMode::Queue,
+                    references: Vec::new(),
                 },
             )
             .await?;
+        let thread_ref = self.thread_ref_input();
         let warnings = checked
             .warnings
             .into_iter()
             .filter(|_| self.protocol_version() >= 3)
+            .map(|warning| {
+                if thread_ref {
+                    warning
+                } else {
+                    warning.without_code()
+                }
+            })
             .collect();
         let tree = crate::session_tree::tree(&session)?;
         let id = tree
@@ -1086,6 +1305,7 @@ const DISPLAY_ANCHOR_KINDS: [&str; 13] = [
     "context/compaction",
 ];
 const HISTORY_TURN_LIMIT: usize = 4096;
+const MOBILE_HISTORY_BYTES: usize = 512 * 1024;
 const HISTORY_TURN_BYTES: usize = 4 * 1024 * 1024;
 const REPLY_FRAME_BYTES: usize = crate::outbound::MAX_FRAME_BYTES - 64 * 1024;
 const KEYS_PAGE: u64 = 256;
@@ -1340,12 +1560,12 @@ async fn turn_window(
 }
 
 enum HistoryRead<'a> {
-    Open(&'a dim_agent_runtime::Line, u32, bool, bool),
-    Ended(&'a TimelineTree, u32, bool, bool),
+    Open(&'a dim_agent_runtime::Line, u32, bool, bool, bool),
+    Ended(&'a TimelineTree, u32, bool, bool, bool),
     /// A settled branch read straight from storage while its runtime is
     /// unloaded. Carries the session id so queries can build their scope
     /// without an assembled `Session` or `TimelineTree`.
-    Stored(&'a TimelineStoreBinding, String, u32, bool, bool),
+    Stored(&'a TimelineStoreBinding, String, u32, bool, bool, bool),
 }
 
 impl HistoryRead<'_> {
@@ -1355,9 +1575,9 @@ impl HistoryRead<'_> {
         query: TimelineQuery,
     ) -> Result<dim_agent_runtime::TimelineQueryReply, AgentError> {
         match self {
-            Self::Open(line, _, _, _) => line.query(query).await,
-            Self::Ended(tree, _, _, _) => tree.read(branch.to_owned(), query).await,
-            Self::Stored(store, session_id, _, _, _) => {
+            Self::Open(line, _, _, _, _) => line.query(query).await,
+            Self::Ended(tree, _, _, _, _) => tree.read(branch.to_owned(), query).await,
+            Self::Stored(store, session_id, _, _, _, _) => {
                 stored_history_read(store, session_id, branch, query).await
             }
         }
@@ -1365,9 +1585,9 @@ impl HistoryRead<'_> {
 
     async fn batch_end(&self, branch: &str, sequence: u64) -> Result<(), AgentError> {
         match self {
-            Self::Open(line, _, _, _) => line.batch_end(sequence).await,
-            Self::Ended(tree, _, _, _) => tree.batch_end(branch.to_owned(), sequence).await,
-            Self::Stored(store, session_id, _, _, _) => {
+            Self::Open(line, _, _, _, _) => line.batch_end(sequence).await,
+            Self::Ended(tree, _, _, _, _) => tree.batch_end(branch.to_owned(), sequence).await,
+            Self::Stored(store, session_id, _, _, _, _) => {
                 let key = TimelineKey {
                     session_id: session_id.clone(),
                     branch_id: branch.to_owned(),
@@ -1379,17 +1599,25 @@ impl HistoryRead<'_> {
 
     fn mcp_identity(&self) -> bool {
         match self {
-            Self::Open(_, _, mcp, _) | Self::Ended(_, _, mcp, _) | Self::Stored(_, _, _, mcp, _) => {
-                *mcp
-            }
+            Self::Open(_, _, mcp, _, _)
+            | Self::Ended(_, _, mcp, _, _)
+            | Self::Stored(_, _, _, mcp, _, _) => *mcp,
         }
     }
 
     fn web_search_input(&self) -> bool {
         match self {
-            Self::Open(_, _, _, web_search)
-            | Self::Ended(_, _, _, web_search)
-            | Self::Stored(_, _, _, _, web_search) => *web_search,
+            Self::Open(_, _, _, web_search, _)
+            | Self::Ended(_, _, _, web_search, _)
+            | Self::Stored(_, _, _, _, web_search, _) => *web_search,
+        }
+    }
+
+    fn thread_ref_input(&self) -> bool {
+        match self {
+            Self::Open(_, _, _, _, thread_ref)
+            | Self::Ended(_, _, _, _, thread_ref)
+            | Self::Stored(_, _, _, _, _, thread_ref) => *thread_ref,
         }
     }
 }
@@ -1832,6 +2060,133 @@ async fn window_at(
     history_window(read, branch, events, through, turn).await
 }
 
+async fn mobile_execution_at(
+    read: &HistoryRead<'_>,
+    branch: &str,
+    through: u64,
+) -> Result<crate::mobile_projection::Execution, RpcError> {
+    use crate::mobile_projection::Execution;
+    let page = read
+        .read(
+            branch,
+            TimelineQuery {
+                scope: TimelineQueryScope::Branch,
+                from: None,
+                through: Some(through),
+                include_publishing: false,
+                query: QuerySpec {
+                    filter: Some(QueryFilter::And {
+                        conditions: vec![
+                            QueryFilter::In {
+                                value: QueryOperand::Field {
+                                    path: "kind".into(),
+                                },
+                                values: vec!["turn/start".into(), "turn/end".into()],
+                            },
+                            QueryFilter::Not {
+                                condition: Box::new(QueryFilter::Present {
+                                    value: QueryOperand::Field {
+                                        path: "parent_call_id".into(),
+                                    },
+                                }),
+                            },
+                        ],
+                    }),
+                    select: QuerySelect::Fields {
+                        fields: vec!["kind".into()],
+                    },
+                    group_by: vec![],
+                    pick: Some(QueryPick::Last),
+                    order_by: vec![],
+                },
+                page: Some(QueryPage {
+                    limit: std::num::NonZeroU64::MIN,
+                    after: None,
+                }),
+            },
+        )
+        .await
+        .map_err(history_error)?;
+    let QueryOutput::Rows { rows } = page.result else {
+        unreachable!("root turn state selects fields")
+    };
+    match rows.first().map(|row| row.values.as_slice()) {
+        Some([QueryValue::Value { value }]) if value == "turn/start" => Ok(Execution::Running),
+        Some([QueryValue::Value { value }]) if value == "turn/end" => Ok(Execution::Idle),
+        None => Ok(Execution::Idle),
+        _ => Err(RpcError::wire(
+            -32603,
+            "Could not read the root turn at the history position",
+        )),
+    }
+}
+
+fn mobile_history_filter(snapshot_top: Option<u64>) -> QueryFilter {
+    let kinds = |values: &[&str]| QueryFilter::In {
+        value: QueryOperand::Field {
+            path: "kind".into(),
+        },
+        values: values.iter().map(|value| (*value).into()).collect(),
+    };
+    let mut user = vec![kinds(&["input/message"])];
+    if snapshot_top.is_some() {
+        user.push(QueryFilter::Not {
+            condition: Box::new(QueryFilter::Exists {
+                condition: Box::new(QueryFilter::And {
+                    conditions: vec![
+                        kinds(&["input/deleted"]),
+                        QueryFilter::Compare {
+                            left: QueryOperand::Field {
+                                path: "data.input_id".into(),
+                            },
+                            comparison: QueryComparison::Eq,
+                            right: QueryOperand::Outer { path: "id".into() },
+                        },
+                    ],
+                }),
+            }),
+        });
+    }
+    let events = QueryFilter::Or {
+        conditions: vec![
+            kinds(&[
+                "step/text",
+                "step/thinking",
+                "step/model-content",
+                "step/tool-use",
+                "step/tool-call",
+                "step/tool-start",
+                "step/tool-completed",
+                "step/tool-result",
+                "turn/start",
+                "turn/end",
+            ]),
+            QueryFilter::And { conditions: user },
+            if snapshot_top.is_some() {
+                kinds(&["input/consumed"])
+            } else {
+                kinds(&["input/consumed", "input/deleted"])
+            },
+        ],
+    };
+    if let Some(top) = snapshot_top {
+        QueryFilter::And {
+            conditions: vec![
+                events,
+                QueryFilter::Compare {
+                    left: QueryOperand::Field {
+                        path: "position.sequence".into(),
+                    },
+                    comparison: QueryComparison::Le,
+                    right: QueryOperand::Value { value: top.into() },
+                },
+            ],
+        }
+    } else {
+        events
+    }
+}
+
 async fn display_transcript(
     read: &HistoryRead<'_>,
     branch: &str,
@@ -1839,6 +2194,7 @@ async fn display_transcript(
     limit: usize,
     through: u64,
     entries: Option<u32>,
+    mobile: bool,
 ) -> Result<wire::HistoryResult, RpcError> {
     let top = before.saturating_sub(1).min(through);
     if top == 0 {
@@ -1910,7 +2266,7 @@ async fn display_transcript(
             more = true;
         }
     }
-    let filters = [
+    let standard = [
         (
             false,
             kinds(&[
@@ -1944,10 +2300,15 @@ async fn display_transcript(
         ),
         (true, kinds(&["context/compaction"])),
     ];
+    let mobile_only = [(false, mobile_history_filter(Some(top)))];
+    let filters: &[_] = if mobile { &mobile_only } else { &standard };
     let mut candidates = std::collections::BTreeMap::new();
     for (compaction, filter) in filters {
         let mut query = template.clone();
-        query.query.filter = Some(filter);
+        if mobile {
+            query.through = Some(through);
+        }
+        query.query.filter = Some(filter.clone());
         let page = read.read(branch, query).await.map_err(history_error)?;
         more |= page.next.is_some();
         let QueryOutput::Rows { rows } = page.result else {
@@ -1959,7 +2320,7 @@ async fn display_transcript(
             else {
                 unreachable!("position value")
             };
-            candidates.insert(value.as_u64().expect("event position"), compaction);
+            candidates.insert(value.as_u64().expect("event position"), *compaction);
         }
     }
     more |= candidates.len() > limit;
@@ -1975,9 +2336,19 @@ async fn display_transcript(
         });
     };
     let version = match read {
-        HistoryRead::Open(_, v, _, _)
-        | HistoryRead::Ended(_, v, _, _)
-        | HistoryRead::Stored(_, _, v, _, _) => *v,
+        HistoryRead::Open(_, v, _, _, _)
+        | HistoryRead::Ended(_, v, _, _, _)
+        | HistoryRead::Stored(_, _, v, _, _, _) => *v,
+    };
+    let byte_limit = if mobile {
+        MOBILE_HISTORY_BYTES
+    } else {
+        HISTORY_TURN_BYTES
+    };
+    let frame_limit = if mobile {
+        byte_limit
+    } else {
+        REPLY_FRAME_BYTES
     };
     let mut kept = Vec::new();
     let mut bytes = 0;
@@ -2003,15 +2374,22 @@ async fn display_transcript(
             let QueryOutput::Events { events } = page.result else {
                 unreachable!("selected transcript events")
             };
-            let events: Vec<_> = events.into_iter().map(|row| row.event).collect();
-            let identities = resolver.resolve(read, branch, &events, version).await?;
-            items.extend(history_items(
-                events,
-                version,
-                &identities,
-                read.mcp_identity(),
-                read.web_search_input(),
-            )?);
+            if mobile {
+                for row in events {
+                    items.push(HistoryItem::mobile(read, branch, &row.event).await?);
+                }
+            } else {
+                let events: Vec<_> = events.into_iter().map(|row| row.event).collect();
+                let identities = resolver.resolve(read, branch, &events, version).await?;
+                items.extend(history_items(
+                    events,
+                    version,
+                    &identities,
+                    read.mcp_identity(),
+                    read.web_search_input(),
+                    read.thread_ref_input(),
+                )?);
+            }
         }
         let summaries: Vec<_> = batch
             .iter()
@@ -2045,14 +2423,14 @@ async fn display_transcript(
         }
         items.sort_by_key(|item| std::cmp::Reverse(item.sequence));
         for item in items {
-            if item.bytes > REPLY_FRAME_BYTES {
+            if item.bytes > frame_limit {
                 return Err(RpcError::app(
                     -32000,
                     "history_too_large",
                     "A display event exceeds the reply frame budget",
                 ));
             }
-            if bytes > 0 && bytes + item.bytes > HISTORY_TURN_BYTES {
+            if bytes > 0 && bytes + item.bytes > byte_limit {
                 more = true;
                 break 'body;
             }
@@ -2270,9 +2648,9 @@ async fn display_heads(
         .collect();
 
     let version = match read {
-        HistoryRead::Open(_, v, _, _)
-        | HistoryRead::Ended(_, v, _, _)
-        | HistoryRead::Stored(_, _, v, _, _) => *v,
+        HistoryRead::Open(_, v, _, _, _)
+        | HistoryRead::Ended(_, v, _, _, _)
+        | HistoryRead::Stored(_, _, v, _, _, _) => *v,
     };
     // Bodies are fetched only for verbatim positions, in the same
     // sixty-four-at-a-time batches as the full display read. Process
@@ -2325,6 +2703,7 @@ async fn display_heads(
                 &identities,
                 read.mcp_identity(),
                 read.web_search_input(),
+                read.thread_ref_input(),
             )?);
         }
         let summary_positions: Vec<_> = batch
@@ -2434,7 +2813,16 @@ async fn display_tail(
     let mut resolver = IdentityResolver::new(low);
     'page: while next >= low && next > 0 {
         let start = next.saturating_sub(7).max(low);
-        let items = window_items(read, branch, start, next, true, false, &mut resolver).await?;
+        let items = window_items(
+            read,
+            branch,
+            start,
+            next,
+            HistoryProjection::Display,
+            false,
+            &mut resolver,
+        )
+        .await?;
         for item in items.into_iter().rev() {
             if item.bytes > REPLY_FRAME_BYTES {
                 return Err(RpcError::app(
@@ -2491,7 +2879,12 @@ async fn window_page(
         .max(window_start);
     let low = batch_start(read, branch, low, window_start).await?;
     let mut resolver = IdentityResolver::new(low);
-    window_items(read, branch, low, end, display, true, &mut resolver).await
+    let projection = if display {
+        HistoryProjection::Display
+    } else {
+        HistoryProjection::Native
+    };
+    window_items(read, branch, low, end, projection, true, &mut resolver).await
 }
 
 async fn batch_end_at_or_below(
@@ -2528,18 +2921,25 @@ async fn batch_start(
     Ok(floor)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HistoryProjection {
+    Native,
+    Display,
+    Mobile,
+}
+
 async fn window_items(
     read: &HistoryRead<'_>,
     branch: &str,
     low: u64,
     end: u64,
-    display: bool,
+    projection: HistoryProjection,
     configuration: bool,
     resolver: &mut IdentityResolver,
 ) -> Result<Vec<HistoryItem>, RpcError> {
     let limit = end.saturating_sub(low).saturating_add(1).max(1);
-    let filter = if display {
-        QueryFilter::And {
+    let filter = match projection {
+        HistoryProjection::Display => QueryFilter::And {
             conditions: vec![
                 wire::ProductEvent::query_filter(),
                 QueryFilter::Not {
@@ -2555,9 +2955,9 @@ async fn window_items(
                     }),
                 },
             ],
-        }
-    } else {
-        wire::ProductEvent::query_filter()
+        },
+        HistoryProjection::Mobile => mobile_history_filter(None),
+        HistoryProjection::Native => wire::ProductEvent::query_filter(),
     };
     let reply = read
         .read(
@@ -2589,20 +2989,29 @@ async fn window_items(
         unreachable!("event selection returns events")
     };
     let version = match read {
-        HistoryRead::Open(_, version, _, _)
-        | HistoryRead::Ended(_, version, _, _)
-        | HistoryRead::Stored(_, _, version, _, _) => *version,
+        HistoryRead::Open(_, version, _, _, _)
+        | HistoryRead::Ended(_, version, _, _, _)
+        | HistoryRead::Stored(_, _, version, _, _, _) => *version,
     };
-    let events: Vec<_> = events.into_iter().map(|row| row.event).collect();
-    let identities = resolver.resolve(read, branch, &events, version).await?;
-    let mut visible = history_items(
-        events,
-        version,
-        &identities,
-        read.mcp_identity(),
-        read.web_search_input(),
-    )?;
-    if display {
+    let mut visible = if projection == HistoryProjection::Mobile {
+        let mut items = Vec::with_capacity(events.len());
+        for row in events {
+            items.push(HistoryItem::mobile(read, branch, &row.event).await?);
+        }
+        items
+    } else {
+        let events: Vec<_> = events.into_iter().map(|row| row.event).collect();
+        let identities = resolver.resolve(read, branch, &events, version).await?;
+        history_items(
+            events,
+            version,
+            &identities,
+            read.mcp_identity(),
+            read.web_search_input(),
+            read.thread_ref_input(),
+        )?
+    };
+    if projection == HistoryProjection::Display {
         visible.extend(
             compaction_items(
                 read,
@@ -2658,9 +3067,9 @@ async fn compaction_items(
     filter: QueryFilter,
 ) -> Result<Vec<HistoryItem>, RpcError> {
     let version = match read {
-        HistoryRead::Open(_, v, _, _)
-        | HistoryRead::Ended(_, v, _, _)
-        | HistoryRead::Stored(_, _, v, _, _) => *v,
+        HistoryRead::Open(_, v, _, _, _)
+        | HistoryRead::Ended(_, v, _, _, _)
+        | HistoryRead::Stored(_, _, v, _, _, _) => *v,
     };
     let mut visible = Vec::new();
     let reply = read
@@ -2787,6 +3196,7 @@ async fn compaction_items(
             &HashMap::new(),
             read.mcp_identity(),
             read.web_search_input(),
+            read.thread_ref_input(),
         )?);
     }
     visible.sort_unstable_by_key(|item| item.sequence);
@@ -2800,12 +3210,41 @@ struct HistoryItem {
     event: Option<Box<serde_json::value::RawValue>>,
 }
 
+impl HistoryItem {
+    async fn mobile(
+        read: &HistoryRead<'_>,
+        branch: &str,
+        event: &AgentEvent,
+    ) -> Result<Self, RpcError> {
+        let sequence = event.sequence;
+        let event =
+            crate::mobile_projection::MobileEvent::project(event, |query| read.read(branch, query))
+                .await
+                .map_err(history_error)?
+                .filter(|item| {
+                    !matches!(
+                        item.fact,
+                        crate::mobile_projection::MobileFact::SteerInserted { .. }
+                    )
+                })
+                .map(|item| serde_json::value::to_raw_value(&item))
+                .transpose()
+                .map_err(|error| RpcError::wire(-32603, error.to_string()))?;
+        Ok(Self {
+            sequence,
+            bytes: event.as_ref().map_or(0, |raw| raw.get().len()),
+            event,
+        })
+    }
+}
+
 fn history_items(
     events: Vec<Arc<AgentEvent>>,
     version: u32,
     identities: &HashMap<u64, Arc<ToolIdentities>>,
     mcp_identity: bool,
     web_search: bool,
+    thread_ref: bool,
 ) -> Result<Vec<HistoryItem>, RpcError> {
     let mut items = Vec::with_capacity(events.len());
     for event in events {
@@ -2816,7 +3255,9 @@ fn history_items(
             identities.get(&sequence).cloned(),
             mcp_identity,
             web_search,
-        ) {
+        )
+        .map(|product| product.with_thread_ref(thread_ref))
+        {
             Some(product) => Some(
                 serde_json::value::to_raw_value(&product)
                     .map_err(|error| RpcError::wire(-32603, error.to_string()))?,
@@ -3126,8 +3567,10 @@ async fn bounded_batches(
     branch: &str,
     items: &[HistoryItem],
     newest_first: bool,
+    byte_limit: usize,
+    frame_limit: usize,
 ) -> Result<std::ops::Range<usize>, RpcError> {
-    if items.iter().map(|item| item.bytes).sum::<usize>() <= HISTORY_TURN_BYTES {
+    if items.iter().map(|item| item.bytes).sum::<usize>() <= byte_limit {
         return Ok(0..items.len());
     }
     let (first, first_bytes) = if newest_first {
@@ -3143,20 +3586,18 @@ async fn bounded_batches(
             items[..end].iter().map(|item| item.bytes).sum::<usize>(),
         )
     };
-    if first_bytes > REPLY_FRAME_BYTES {
+    if first_bytes > frame_limit {
         return Err(RpcError::app(
             -32000,
             "history_too_large",
-            format!(
-                "A history batch is {first_bytes} bytes; a reply frame allows {REPLY_FRAME_BYTES}"
-            ),
+            format!("A history batch is {first_bytes} bytes; a reply frame allows {frame_limit}"),
         ));
     }
     if newest_first {
         let mut start = items.len();
         let mut bytes = 0;
         for index in (0..items.len()).rev() {
-            if bytes + items[index].bytes > HISTORY_TURN_BYTES {
+            if bytes + items[index].bytes > byte_limit {
                 break;
             }
             bytes += items[index].bytes;
@@ -3175,7 +3616,7 @@ async fn bounded_batches(
     let mut end = 0;
     let mut bytes = 0;
     for item in items {
-        if bytes + item.bytes > HISTORY_TURN_BYTES {
+        if bytes + item.bytes > byte_limit {
             break;
         }
         bytes += item.bytes;
@@ -3216,7 +3657,7 @@ async fn forward_page(
     after: u64,
     limit: usize,
     through: u64,
-    display: bool,
+    projection: HistoryProjection,
 ) -> Result<wire::HistoryResult, RpcError> {
     if after > 0 {
         read.batch_end(branch, after).await.map_err(history_error)?;
@@ -3232,13 +3673,27 @@ async fn forward_page(
             Err(error) => return Err(history_error(error)),
         }
     }
-    let mut resolver = IdentityResolver::new(after + 1);
     let items = if end > after {
-        window_items(read, branch, after + 1, end, display, true, &mut resolver).await?
+        let mut resolver = IdentityResolver::new(after + 1);
+        window_items(
+            read,
+            branch,
+            after + 1,
+            end,
+            projection,
+            true,
+            &mut resolver,
+        )
+        .await?
     } else {
         Vec::new()
     };
-    let keep = bounded_batches(read, branch, &items, false).await?;
+    let (byte_limit, frame_limit) = if projection == HistoryProjection::Mobile {
+        (MOBILE_HISTORY_BYTES, MOBILE_HISTORY_BYTES)
+    } else {
+        (HISTORY_TURN_BYTES, REPLY_FRAME_BYTES)
+    };
+    let keep = bounded_batches(read, branch, &items, false, byte_limit, frame_limit).await?;
     let next_after = keep
         .end
         .checked_sub(1)
@@ -3264,7 +3719,15 @@ async fn history_window(
     through: u64,
     turn: crate::storage::TurnWindow,
 ) -> Result<wire::HistoryResult, RpcError> {
-    let keep = bounded_batches(read, branch, &items, true).await?;
+    let keep = bounded_batches(
+        read,
+        branch,
+        &items,
+        true,
+        HISTORY_TURN_BYTES,
+        REPLY_FRAME_BYTES,
+    )
+    .await?;
     let kept = items.split_off(keep.start);
     let next_before = kept.first().map(|item| item.sequence);
     let next_after = kept.last().map_or(through, |item| item.sequence);

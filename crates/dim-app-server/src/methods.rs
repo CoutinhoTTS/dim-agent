@@ -167,6 +167,13 @@ impl ManagementMethods {
     pub fn listed(&self) -> Vec<MethodListed> {
         self.table.listed_summary()
     }
+
+    pub(crate) fn is_mutating(&self, name: &str) -> bool {
+        self.table
+            .listed_summary()
+            .into_iter()
+            .any(|decl| decl.name == name && decl.mutating)
+    }
 }
 
 pub struct ManagementMethodsPlugin {
@@ -300,6 +307,18 @@ pub(crate) fn session_listed(
         .into_iter()
         .filter(|decl| !management.holds(&decl.name))
         .collect())
+}
+
+pub(crate) fn session_is_mutating(session: &Session, name: &str) -> bool {
+    session
+        .session_service::<SessionMethods>()
+        .ok()
+        .is_some_and(|table| {
+            table
+                .listed()
+                .into_iter()
+                .any(|decl| decl.name == name && decl.mutating)
+        })
 }
 
 #[cfg(test)]

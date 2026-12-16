@@ -13,6 +13,7 @@ use std::{
 };
 
 pub(crate) const STARTUP_RETRY: &str = "DIMCODE_STARTUP_RETRY";
+pub(crate) const SERVER_BINARY_ENV: &str = "DIMCODE_SERVER_BINARY";
 
 #[derive(Clone, Debug)]
 pub(crate) struct NewerStore {
@@ -32,10 +33,84 @@ pub use dim_client::{
     Client, ConnectionConfig, DaemonProfile, Message, RequestTooLarge, RpcError, Server, app_error,
 };
 
+pub(crate) const RECONNECT_INITIAL_DELAY: Duration = Duration::from_millis(250);
+pub(crate) const RECONNECT_MAX_DELAY: Duration = Duration::from_secs(2);
+const RECONNECT_BUDGET: Duration = Duration::from_secs(60);
+
+pub(crate) fn reconnect_budget() -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(millis) = std::env::var_os("DIM_TEST_RECONNECT_TIMEOUT_MS")
+        .and_then(|value| value.to_str().and_then(|value| value.parse().ok()))
+    {
+        return Duration::from_millis(millis);
+    }
+    RECONNECT_BUDGET
+}
+
+pub(crate) fn is_shutdown_rpc_error(error: &dim_client::RpcError) -> bool {
+    error
+        .data
+        .as_ref()
+        .and_then(|data| data.get("appError"))
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|code| matches!(code, "daemon_draining" | "service_reloading"))
+        || (error.code == -32603 && error.message == "Server is shutting down")
+}
+
+pub(crate) fn is_reconnectable_error(error: &crate::Error) -> bool {
+    error.downcast_ref::<io::Error>().is_some()
+        || error
+            .downcast_ref::<dim_client::RpcError>()
+            .is_some_and(is_shutdown_rpc_error)
+}
+
+pub(crate) fn is_endpoint_unavailable(error: &crate::Error) -> bool {
+    error.downcast_ref::<io::Error>().is_some_and(|io| {
+        matches!(
+            io.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+        )
+    })
+}
+
+pub(crate) async fn reconnect_client(
+    config: &ConnectionConfig,
+    features: &[&str],
+) -> Result<Client> {
+    let mut config = config.clone();
+    loop {
+        let mut client = Client::open(&config, false).await?;
+        let id = client.greet_with_features(features).await?;
+        let greeting = match client
+            .response(id)
+            .await
+            .and_then(|reply| client.complete_hello(reply))
+        {
+            Err(error) if hello_invalid_params(&error) => {
+                let id = client.greet_without_features().await?;
+                client
+                    .response(id)
+                    .await
+                    .and_then(|reply| client.complete_hello(reply))
+            }
+            other => other,
+        };
+        match greeting {
+            Ok(_) => return Ok(client),
+            Err(error)
+                if protocol_refused(&error) && config.protocol_version > CLIENT_PROTOCOL_FLOOR =>
+            {
+                config.protocol_version -= 1;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 pub fn server(options: &Options) -> Result<Server> {
     let Some(path) = &options.server else {
         return Ok(Server {
-            program: std::env::current_exe()?,
+            program: crate::update::launch_exe()?,
             embedded: true,
         });
     };
@@ -54,10 +129,10 @@ pub fn server(options: &Options) -> Result<Server> {
 }
 
 fn is_this_executable(path: &Path) -> bool {
-    std::env::current_exe().is_ok_and(|executable| same_file(path, &executable))
+    crate::update::launch_exe().is_ok_and(|executable| same_file(path, &executable))
 }
 
-fn same_file(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -141,6 +216,44 @@ pub fn resume_can_succeed(error: &crate::Error) -> bool {
     app_error(error) != Some("session_protocol_version")
 }
 
+pub fn startup_failure_text(error: &crate::Error) -> String {
+    let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(error.as_ref());
+    while let Some(current) = cause {
+        if let Some(io) = current.downcast_ref::<std::io::Error>()
+            && let Some((what, advice)) = socket_failure(io)
+        {
+            return format!("Cannot reach the App Server: {what}. {advice} ({io})");
+        }
+        cause = current.source();
+    }
+    error.to_string()
+}
+
+fn socket_failure(error: &std::io::Error) -> Option<(&'static str, &'static str)> {
+    let retry = "Run the command again.";
+    let check_network = "Check the network adapter or VPN state and run the command again.";
+    match error.raw_os_error()? {
+        10055 => Some((
+            "the Windows network stack could not allocate a socket buffer (WSAENOBUFS)",
+            check_network,
+        )),
+        10053 | 10054 => Some((
+            "the connection to the local server was reset (WSAECONNABORTED/WSAECONNRESET)",
+            retry,
+        )),
+        10060 => Some((
+            "the connection to the local server timed out (WSAETIMEDOUT)",
+            retry,
+        )),
+        10061 => Some(("nothing accepted the connection (WSAECONNREFUSED)", retry)),
+        10050 | 10051 | 10065 => Some((
+            "the network is down or unreachable (WSAENETDOWN/WSAENETUNREACH/WSAEHOSTUNREACH)",
+            check_network,
+        )),
+        _ => None,
+    }
+}
+
 pub const SERVER_NAME: &str = if cfg!(windows) {
     "dimcode-server.exe"
 } else {
@@ -164,6 +277,10 @@ pub(crate) fn startup_note_for(database: &Path) -> std::path::PathBuf {
 
 fn daemon_start_timeout() -> Duration {
     test_timeout("DIM_TEST_DAEMON_START_TIMEOUT_MS").unwrap_or(DAEMON_START_TIMEOUT)
+}
+
+fn daemon_shutdown_timeout() -> Duration {
+    test_timeout("DIM_TEST_DAEMON_SHUTDOWN_TIMEOUT_MS").unwrap_or(DAEMON_SHUTDOWN_TIMEOUT)
 }
 
 fn start_lock_timeout() -> Duration {
@@ -231,6 +348,14 @@ impl UpgradeStage {
             "index" => Some(Self::Index),
             "verify" => Some(Self::Verify),
             _ => None,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Images => "images",
+            Self::Index => "index",
+            Self::Verify => "verify",
         }
     }
 }
@@ -463,6 +588,14 @@ impl<'a> StartupWait<'a> {
     fn expired(&self) -> bool {
         tokio::time::Instant::now() >= self.deadline
     }
+
+    fn observed_pid(&self) -> Option<u32> {
+        self.watch.pid
+    }
+
+    fn observed_kind(&self) -> Option<ProgressKind> {
+        self.watch.kind
+    }
     async fn reply(&mut self, client: &mut Client, id: u64) -> Result<Value> {
         let reply = client.response(id);
         tokio::pin!(reply);
@@ -508,10 +641,17 @@ async fn start_lock(native_home: &Path, wait: &mut StartupWait<'_>) -> Result<st
 
 fn server_link(native_home: &Path, exe: &Path) -> PathBuf {
     let link = native_home.join(SERVER_NAME);
-    if same_file(&link, exe) {
+    let reuse = if cfg!(target_os = "macos") {
+        std::fs::symlink_metadata(&link).is_ok_and(|meta| meta.file_type().is_symlink())
+            && same_file(&link, exe)
+    } else {
+        same_file(&link, exe)
+    };
+    if reuse {
         return link;
     }
     let _ = std::fs::remove_file(&link);
+    #[cfg(not(target_os = "macos"))]
     if std::fs::hard_link(exe, &link).is_ok() {
         return link;
     }
@@ -539,7 +679,7 @@ pub async fn shutdown(mut client: Client) -> Result<()> {
     if !client.offers("daemon.shutdown.completed") {
         return Err("Daemon does not support verified shutdown completion; stop the older daemon with its matching CLI before restarting".into());
     }
-    tokio::time::timeout(DAEMON_SHUTDOWN_TIMEOUT, async {
+    tokio::time::timeout(daemon_shutdown_timeout(), async {
         client.rpc("daemon.shutdown", json!({})).await?;
         client.wait_closed().await?;
         Ok::<_, crate::Error>(())
@@ -595,10 +735,11 @@ fn busy_counts(error: &crate::Error) -> Option<BusyCounts> {
     })
 }
 
-async fn shutdown_if_idle(client: &mut Client) -> Result<IdleShutdown> {
-    tokio::time::timeout(DAEMON_SHUTDOWN_TIMEOUT, async {
+async fn shutdown_if_idle(client: &mut Client, accepted: &mut bool) -> Result<IdleShutdown> {
+    tokio::time::timeout(daemon_shutdown_timeout(), async {
         match client.rpc("daemon.shutdown", json!({"ifIdle": true})).await {
             Ok(_) => {
+                *accepted = true;
                 client.wait_closed().await?;
                 Ok(IdleShutdown::Stopped)
             }
@@ -612,40 +753,281 @@ async fn shutdown_if_idle(client: &mut Client) -> Result<IdleShutdown> {
     .map_err(|_| "Daemon shutdown timed out; it is still settling and was not force-killed")?
 }
 
-pub async fn stop_idle_for_update(options: &Options, locale: crate::locale::Locale) -> Result<()> {
+pub enum StopOutcome {
+    NoDaemon,
+    AlreadyCurrent,
+    Stopped,
+    Cancelled {
+        needs_daemon: bool,
+    },
+    Failed {
+        error: crate::Error,
+        needs_daemon: bool,
+    },
+}
+
+#[derive(Default)]
+struct DrainProgress {
+    accepted: bool,
+}
+
+async fn shutdown_draining(
+    client: &mut Client,
+    drain_timeout: Duration,
+    progress: &mut DrainProgress,
+) -> Result<()> {
+    let timeout_ms = u64::try_from(drain_timeout.as_millis()).unwrap_or(u64::MAX);
+    tokio::time::timeout(
+        drain_timeout.saturating_add(daemon_shutdown_timeout()),
+        async {
+            client
+                .rpc(
+                    "daemon.shutdown",
+                    json!({"drain": true, "drainTimeoutMs": timeout_ms}),
+                )
+                .await?;
+            progress.accepted = true;
+            client.wait_closed().await?;
+            Ok::<_, crate::Error>(())
+        },
+    )
+    .await
+    .map_err(|_| "Daemon shutdown timed out; it is still settling and was not force-killed")?
+}
+
+async fn daemon_alive_after_drain(options: &Options, locale: crate::locale::Locale) -> bool {
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+    loop {
+        match connect_inner(options, false, locale).await {
+            Ok(Some(_)) => return true,
+            Ok(None) => return false,
+            Err(error) if app_error(&error) == Some("daemon_draining") => {
+                if tokio::time::Instant::now() >= deadline {
+                    return false;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            Err(_) => return false,
+        }
+    }
+}
+
+pub async fn stop_for_update(
+    options: &Options,
+    locale: crate::locale::Locale,
+    drain_timeout: Duration,
+    target_version: Option<&str>,
+    signals: &mut crate::plugins::Signals,
+) -> StopOutcome {
     let command = invocation(options);
-    let mut options = options.clone();
-    options.action = crate::args::Action::DaemonStop;
-    let Some(Link { mut client, .. }) = connect_inner(&options, false, locale).await? else {
-        return Ok(());
+    let mut stop_options = options.clone();
+    stop_options.action = crate::args::Action::DaemonStop;
+    let linked = tokio::select! {
+        biased;
+        () = signals.received() => return StopOutcome::Cancelled { needs_daemon: false },
+        linked = connect_inner(&stop_options, false, locale) => match linked {
+            Ok(linked) => linked,
+            Err(error) => {
+                return StopOutcome::Failed {
+                    error,
+                    needs_daemon: false,
+                };
+            }
+        },
     };
+    let Some(Link { mut client, .. }) = linked else {
+        return StopOutcome::NoDaemon;
+    };
+    if let Some(target) = target_version {
+        let daemon_version = client.server_version();
+        if daemon_version == target || crate::update::newer(target, daemon_version) {
+            return StopOutcome::AlreadyCurrent;
+        }
+    }
+    if client.offers("daemon.shutdown.drain") {
+        enum DrainWait {
+            Stopped,
+            Cancelled,
+            Failed(crate::Error),
+        }
+        let mut stderr = std::io::stderr();
+        let interactive = stderr.is_terminal() && !drain_timeout.is_zero();
+        let mut progress = DrainProgress::default();
+        let wait = {
+            let draining = shutdown_draining(&mut client, drain_timeout, &mut progress);
+            tokio::pin!(draining);
+            let started = tokio::time::Instant::now();
+            let mut interval = tokio::time::interval(Duration::from_millis(120));
+            let mut drew = false;
+            let wait = loop {
+                tokio::select! {
+                    biased;
+                    () = signals.received() => break DrainWait::Cancelled,
+                    result = &mut draining => break match result {
+                        Ok(()) => DrainWait::Stopped,
+                        Err(error) => DrainWait::Failed(error),
+                    },
+                    _ = interval.tick(), if interactive => {
+                        let elapsed = started.elapsed();
+                        if elapsed < Duration::from_millis(250) {
+                            continue;
+                        }
+                        let frame = ['|', '/', '-', '\\'][(elapsed.as_millis() / 120 % 4) as usize];
+                        let text = format!(
+                            "{frame} Draining active work ({}s / {}s)",
+                            elapsed.as_secs(),
+                            drain_timeout.as_secs()
+                        );
+                        if crossterm::execute!(
+                            stderr,
+                            crossterm::cursor::MoveToColumn(0),
+                            crossterm::terminal::Clear(crossterm::terminal::ClearType::CurrentLine),
+                            crossterm::style::Print(text),
+                        ).is_ok() {
+                            drew = true;
+                        }
+                    }
+                }
+            };
+            if drew {
+                let _ = crossterm::execute!(
+                    stderr,
+                    crossterm::cursor::MoveToColumn(0),
+                    crossterm::terminal::Clear(crossterm::terminal::ClearType::CurrentLine),
+                );
+            }
+            wait
+        };
+        drop(client);
+        return match wait {
+            DrainWait::Stopped => StopOutcome::Stopped,
+            DrainWait::Cancelled => StopOutcome::Cancelled {
+                needs_daemon: progress.accepted
+                    || !daemon_alive_after_drain(&stop_options, locale).await,
+            },
+            DrainWait::Failed(error) => StopOutcome::Failed {
+                error,
+                needs_daemon: progress.accepted
+                    || !daemon_alive_after_drain(&stop_options, locale).await,
+            },
+        };
+    }
     if !client.offers("daemon.shutdown.ifIdle") {
-        return Err(format!(
-            "The running server is too old to stop safely.\nClose all DimCode windows, run `{command} daemon stop`, then run: {command} update"
-        )
-        .into());
+        return StopOutcome::Failed {
+            error: format!(
+                "The running server is too old to stop safely.\nClose all DimCode windows, run `{command} daemon stop`, then run: {command} update"
+            )
+            .into(),
+            needs_daemon: false,
+        };
     }
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     loop {
-        match shutdown_if_idle(&mut client).await? {
-            IdleShutdown::Stopped => return Ok(()),
-            IdleShutdown::Busy(_) if tokio::time::Instant::now() < deadline => {
-                tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut accepted = false;
+        let step = tokio::select! {
+            biased;
+            () = signals.received() => Some(Err(None)),
+            step = shutdown_if_idle(&mut client, &mut accepted) => Some(step.map_err(Some)),
+        };
+        match step.expect("select yields a branch") {
+            Ok(IdleShutdown::Stopped) => return StopOutcome::Stopped,
+            Ok(IdleShutdown::Busy(_)) if tokio::time::Instant::now() < deadline => {
+                tokio::select! {
+                    biased;
+                    () = signals.received() => {
+                        return StopOutcome::Cancelled { needs_daemon: false };
+                    }
+                    () = tokio::time::sleep(Duration::from_millis(100)) => {}
+                }
             }
-            IdleShutdown::Busy(counts) => {
+            Ok(IdleShutdown::Busy(counts)) => {
                 let detail = counts.map_or_else(String::new, |counts| {
                     format!(
                         " (clients: {}, attached sessions: {}, running turns: {})",
                         counts.connections, counts.attached_sessions, counts.running
                     )
                 });
-                return Err(format!(
-                    "Other DimCode windows or tasks are using the server{detail}.\nClose them or let them finish, then run: {command} update"
-                )
-                .into());
+                return StopOutcome::Failed {
+                    error: format!(
+                        "Other DimCode windows or tasks are using the server{detail}.\nClose them or let them finish, then run: {command} update"
+                    )
+                    .into(),
+                    needs_daemon: false,
+                };
+            }
+            Err(None) => {
+                drop(client);
+                return StopOutcome::Cancelled {
+                    needs_daemon: accepted,
+                };
+            }
+            Err(Some(error)) => {
+                drop(client);
+                let needs_daemon =
+                    accepted || !daemon_alive_after_drain(&stop_options, locale).await;
+                return StopOutcome::Failed {
+                    error,
+                    needs_daemon,
+                };
             }
         }
     }
+}
+
+pub async fn start_replacement_daemon(
+    options: &Options,
+    launcher: &std::path::Path,
+) -> std::result::Result<(), String> {
+    let mut command = tokio::process::Command::new(launcher);
+    if options.home_explicit {
+        command.arg("--home").arg(&options.home);
+    }
+    if let Some(path) = &options.server {
+        command.arg("--server").arg(path);
+    }
+    if let Some(path) = &options.model_config {
+        command.arg("--model-config").arg(path);
+    }
+    command
+        .args(["daemon", "start"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("cannot spawn {}: {error}", launcher.display()))?;
+    let deadline = tokio::time::Instant::now() + daemon_start_timeout();
+    let status = loop {
+        if let Some(status) = child
+            .try_wait()
+            .map_err(|error| format!("cannot watch the replacement server: {error}"))?
+        {
+            break status;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err("the replacement server did not start in time".to_owned());
+        }
+        tokio::time::sleep(STARTUP_POLL).await;
+    };
+    if status.success() {
+        return Ok(());
+    }
+    let mut errors = Vec::new();
+    if let Some(mut stderr) = child.stderr.take() {
+        use tokio::io::AsyncReadExt;
+        let _ = stderr.read_to_end(&mut errors).await;
+    }
+    let detail = String::from_utf8_lossy(&errors);
+    let detail = detail.lines().rev().find(|line| !line.trim().is_empty());
+    Err(match detail {
+        Some(line) => format!(
+            "the replacement server did not start: {}",
+            crate::sanitize::safe_line(line.trim())
+        ),
+        None => format!("the replacement server exited without starting ({status})"),
+    })
 }
 
 async fn daemon_in_use(client: &mut Client) -> bool {
@@ -671,7 +1053,6 @@ async fn adopt(
     mut client: Client,
     start: bool,
     server: &Server,
-    startup_note: &Path,
     desired: u32,
     locale: crate::locale::Locale,
     home: &Path,
@@ -679,14 +1060,18 @@ async fn adopt(
     let version = client.server_version().to_owned();
     let protocol = client.connection_config().protocol_version;
     if !(start && server.embedded) {
-        let _ = std::fs::remove_file(startup_note);
+        return Ok(Some(Link {
+            client,
+            notice: None,
+        }));
+    }
+    if crate::update::newer(env!("CARGO_PKG_VERSION"), &version) && protocol >= desired {
         return Ok(Some(Link {
             client,
             notice: None,
         }));
     }
     if version == env!("CARGO_PKG_VERSION") && protocol >= desired {
-        let _ = std::fs::remove_file(startup_note);
         let kind = match (dim_agent_capabilities::build::build_id(), client.build_id()) {
             (Some(ours), Some(daemon)) if ours == daemon => {
                 return Ok(Some(Link {
@@ -713,7 +1098,8 @@ async fn adopt(
         }));
     }
     let counts = if client.offers("daemon.shutdown.ifIdle") {
-        match shutdown_if_idle(&mut client).await? {
+        let mut accepted = false;
+        match shutdown_if_idle(&mut client, &mut accepted).await? {
             IdleShutdown::Busy(counts) => counts,
             IdleShutdown::Stopped => return Ok(None),
         }
@@ -723,7 +1109,6 @@ async fn adopt(
         shutdown(client).await?;
         return Ok(None);
     };
-    let _ = std::fs::remove_file(startup_note);
     if protocol < desired {
         return Err(crate::daemon_too_old(locale, &version, counts, protocol).into());
     }
@@ -737,7 +1122,7 @@ async fn adopt(
 }
 
 pub fn invocation(options: &Options) -> String {
-    let program = shell_word(&crate::update::entry_command());
+    let program = invocation_word(&crate::update::entry_command());
     if options.home_explicit {
         format!(
             "{program} --home {}",
@@ -754,6 +1139,15 @@ fn daemon_stop_command(executable: &Path, home: &Path) -> String {
     format!("{program} --home {home} daemon stop")
 }
 
+pub(crate) fn invocation_word(word: &str) -> String {
+    let quoted = shell_word(word);
+    if cfg!(windows) && quoted.starts_with('\'') {
+        format!("& {quoted}")
+    } else {
+        quoted
+    }
+}
+
 pub(crate) fn shell_word(word: &str) -> String {
     if !word.is_empty()
         && word
@@ -761,18 +1155,57 @@ pub(crate) fn shell_word(word: &str) -> String {
             .all(|byte| byte.is_ascii_alphanumeric() || b"_./-".contains(&byte))
     {
         word.to_owned()
+    } else if cfg!(windows) {
+        format!("'{}'", word.replace('\'', "''"))
     } else {
         format!("'{}'", word.replace('\'', "'\\''"))
     }
 }
 
+#[cfg(test)]
 async fn connect_negotiating(
     config: &ConnectionConfig,
     starting: bool,
     negotiate: bool,
     wait: &mut StartupWait<'_>,
 ) -> Result<Option<Client>> {
+    connect_negotiating_with_features(config, starting, negotiate, false, wait, &[]).await
+}
+
+fn is_hello_shutdown_rpc_error(error: &crate::Error) -> bool {
+    app_error(error) == Some("daemon_draining")
+        || error
+            .downcast_ref::<RpcError>()
+            .is_some_and(|rpc| rpc.code == -32603 && rpc.message == "Server is shutting down")
+}
+
+fn is_transient_disconnect_error(error: &crate::Error) -> bool {
+    error.downcast_ref::<io::Error>().is_some_and(|io| {
+        matches!(
+            io.kind(),
+            io::ErrorKind::UnexpectedEof
+                | io::ErrorKind::BrokenPipe
+                | io::ErrorKind::ConnectionReset
+                | io::ErrorKind::ConnectionAborted
+        )
+    })
+}
+
+fn is_transient_closing_error(error: &crate::Error, saw_shutdown: bool) -> bool {
+    is_hello_shutdown_rpc_error(error) || (saw_shutdown && is_transient_disconnect_error(error))
+}
+
+async fn connect_negotiating_with_features(
+    config: &ConnectionConfig,
+    starting: bool,
+    negotiate: bool,
+    wait_on_closing: bool,
+    wait: &mut StartupWait<'_>,
+    features: &[&str],
+) -> Result<Option<Client>> {
     let mut config = config.clone();
+    let mut closing_extended = false;
+    let mut saw_shutdown = false;
     loop {
         let mut client = match Client::open(&config, starting).await {
             Ok(client) => client,
@@ -784,16 +1217,23 @@ async fn connect_negotiating(
             }
             Err(error) => return Err(error.into()),
         };
-        let id = client.greet().await?;
-        let greeting = wait.reply(&mut client, id).await;
-        let greeting = match greeting.and_then(|reply| client.complete_hello(reply)) {
-            Err(error) if hello_invalid_params(&error) => {
-                let id = client.greet_without_features().await?;
-                wait.reply(&mut client, id)
-                    .await
-                    .and_then(|reply| client.complete_hello(reply))
+        let greeting = match client.greet_with_features(features).await {
+            Ok(id) => {
+                let greeting = wait.reply(&mut client, id).await;
+                match greeting.and_then(|reply| client.complete_hello(reply)) {
+                    Err(error) if hello_invalid_params(&error) => {
+                        match client.greet_without_features().await {
+                            Ok(id) => wait
+                                .reply(&mut client, id)
+                                .await
+                                .and_then(|reply| client.complete_hello(reply)),
+                            Err(error) => Err(error),
+                        }
+                    }
+                    other => other,
+                }
             }
-            other => other,
+            Err(error) => Err(error),
         };
         match greeting {
             Ok(_) => return Ok(Some(client)),
@@ -803,6 +1243,26 @@ async fn connect_negotiating(
                     && config.protocol_version > CLIENT_PROTOCOL_FLOOR =>
             {
                 config.protocol_version -= 1;
+            }
+            Err(error) if wait_on_closing && is_transient_closing_error(&error, saw_shutdown) => {
+                saw_shutdown = true;
+                if !closing_extended && test_timeout("DIM_TEST_DAEMON_START_TIMEOUT_MS").is_none() {
+                    wait.rebind(daemon_shutdown_timeout().saturating_add(DAEMON_START_TIMEOUT));
+                    closing_extended = true;
+                }
+                if wait.expired() {
+                    return Err(error);
+                }
+                tokio::time::sleep(STARTUP_POLL).await;
+            }
+            Err(error)
+                if wait_on_closing
+                    && cfg!(unix)
+                    && is_transient_disconnect_error(&error)
+                    && std::fs::symlink_metadata(&config.endpoint)
+                        .is_err_and(|err| err.kind() == io::ErrorKind::NotFound) =>
+            {
+                return Ok(None);
             }
             Err(error) => return Err(error),
         }
@@ -856,15 +1316,28 @@ pub async fn connect_inner(
     start: bool,
     locale: crate::locale::Locale,
 ) -> Result<Option<Link>> {
+    connect_inner_with_features(options, start, locale, &[]).await
+}
+
+pub async fn connect_inner_with_features(
+    options: &Options,
+    start: bool,
+    locale: crate::locale::Locale,
+    features: &[&str],
+) -> Result<Option<Link>> {
     if let Some(endpoint) = &options.endpoint {
         let config = connection_config(options, endpoint.clone(), server(options)?, None);
-        let client = tokio::time::timeout(DAEMON_START_TIMEOUT, Client::connect(&config)).await??;
+        let client = tokio::time::timeout(
+            DAEMON_START_TIMEOUT,
+            Client::connect_with_features(&config, features),
+        )
+        .await??;
         return Ok(Some(Link {
             client,
             notice: None,
         }));
     }
-    let link = connect_local(options, start, locale).await?;
+    let link = connect_local_with_features(options, start, locale, features).await?;
     if start
         && link.is_some()
         && !matches!(options.action, crate::args::Action::Acp { .. })
@@ -879,6 +1352,15 @@ pub(crate) async fn connect_local(
     options: &Options,
     start: bool,
     locale: crate::locale::Locale,
+) -> Result<Option<Link>> {
+    connect_local_with_features(options, start, locale, &[]).await
+}
+
+pub(crate) async fn connect_local_with_features(
+    options: &Options,
+    start: bool,
+    locale: crate::locale::Locale,
+    features: &[&str],
 ) -> Result<Option<Link>> {
     let profile = if !start {
         None
@@ -940,18 +1422,17 @@ pub(crate) async fn connect_local(
     } else {
         None
     };
-    let found = connect_negotiating(&connection, false, negotiate, &mut wait).await?;
+    let found = connect_negotiating_with_features(
+        &connection,
+        false,
+        negotiate,
+        start,
+        &mut wait,
+        features,
+    )
+    .await?;
     if let Some(client) = found
-        && let Some(link) = adopt(
-            client,
-            start,
-            &server,
-            &startup_note,
-            desired,
-            locale,
-            &home,
-        )
-        .await?
+        && let Some(link) = adopt(client, start, &server, desired, locale, &home).await?
     {
         return Ok(Some(link));
     }
@@ -997,6 +1478,7 @@ pub(crate) async fn connect_local(
     let mut command = Command::new(&program);
     command.args(server.subcommand());
     if server.embedded {
+        command.env(SERVER_BINARY_ENV, binary);
         command.args(["--offline-migration-from", "unconfirmed"]);
         let helper = binary.with_file_name(format!("dim-sharing{}", std::env::consts::EXE_SUFFIX));
         if helper.is_file() {
@@ -1063,18 +1545,17 @@ pub(crate) async fn connect_local(
     let mut child: Option<std::process::Child> = None;
     let mut poll = Duration::from_millis(5);
     loop {
-        if let Some(client) = connect_negotiating(&connection, true, negotiate, &mut wait).await? {
-            match adopt(
-                client,
-                start,
-                &server,
-                &startup_note,
-                desired,
-                locale,
-                &home,
-            )
-            .await?
-            {
+        if let Some(client) = connect_negotiating_with_features(
+            &connection,
+            true,
+            negotiate,
+            false,
+            &mut wait,
+            features,
+        )
+        .await?
+        {
+            match adopt(client, start, &server, desired, locale, &home).await? {
                 Some(link) => return Ok(Some(link)),
                 None => {
                     if let Some(mut child) = child.take() {
@@ -1088,15 +1569,39 @@ pub(crate) async fn connect_local(
         if let Some(pid) = waiting {
             if pid_alive(pid) {
                 wait.observe(None);
+                if let Some(active) = wait.observed_pid().filter(|active| {
+                    *active != pid && *active != std::process::id() && pid_alive(*active)
+                }) {
+                    waiting = Some(active);
+                    tokio::time::sleep(STARTUP_POLL).await;
+                    continue;
+                }
                 if !wait.expired() {
                     tokio::time::sleep(STARTUP_POLL).await;
                     continue;
                 }
+                let kind = wait.observed_kind().or_else(|| {
+                    read_progress_note(&startup_note)
+                        .filter(|note| note.pid == pid)
+                        .map(|note| note.kind)
+                });
+                return Err(stalled_owner_error(pid, kind, &log_path).into());
             }
-            waiting = None;
+            waiting = another_daemon_starting(&startup_note).filter(|next| pid_alive(*next));
+            if waiting.is_some() {
+                wait.rebind(daemon_start_timeout());
+                tokio::time::sleep(STARTUP_POLL).await;
+                continue;
+            }
         }
         if child.is_none() {
-            let _ = std::fs::remove_file(&startup_note);
+            if let Some(active) =
+                another_daemon_starting(&startup_note).filter(|pid| pid_alive(*pid))
+            {
+                waiting = Some(active);
+                wait.rebind(daemon_start_timeout());
+                continue;
+            }
             wait.rebind(daemon_start_timeout());
             child = Some(command.spawn()?);
             poll = Duration::from_millis(5);
@@ -1106,7 +1611,6 @@ pub(crate) async fn connect_local(
         let spawned = child.as_mut().expect("the loop spawned a child");
         if let Some(status) = spawned.try_wait()? {
             let cause = startup_failure(&startup_note, spawned.id());
-            let _ = std::fs::remove_file(&startup_note);
             if let Some((diagnostic, StartupFailure::MigrationRequired(from))) = &cause
                 && server.embedded
             {
@@ -1184,13 +1688,56 @@ fn confirm_offline_migration(options: &Options, home: &Path, diagnostic: &str) -
     }
 }
 
+fn stalled_owner_error(pid: u32, kind: Option<ProgressKind>, log_path: &Path) -> String {
+    let status = match kind {
+        Some(ProgressKind::StoreUpgrade {
+            from,
+            to,
+            stage: Some(stage),
+        }) => format!(
+            "Another dimcode-server (pid {pid}) is still upgrading the local store from format v{from} to v{to} (last stage: {}) and stopped reporting progress.",
+            stage.as_str()
+        ),
+        Some(ProgressKind::StoreUpgrade {
+            from,
+            to,
+            stage: None,
+        }) => format!(
+            "Another dimcode-server (pid {pid}) is still upgrading the local store from format v{from} to v{to} and stopped reporting progress."
+        ),
+        Some(ProgressKind::Assembly) | None => format!(
+            "Another dimcode-server (pid {pid}) is still starting and stopped reporting progress."
+        ),
+    };
+    format!(
+        "{status}\n  Wait for it to finish or inspect that process, then run the command again.\n  Details: {}",
+        log_path.display()
+    )
+}
+
+fn startup_failure_note_for(startup_note: &Path, pid: u32) -> std::path::PathBuf {
+    let mut path = startup_note.as_os_str().to_os_string();
+    path.push(format!(".failure.{pid}"));
+    std::path::PathBuf::from(path)
+}
+
 enum StartupFailure {
     Newer(u32),
     MigrationRequired(u32),
     Other,
 }
 
-fn startup_failure(path: &Path, pid: u32) -> Option<(String, StartupFailure)> {
+fn startup_failure(startup_note: &Path, pid: u32) -> Option<(String, StartupFailure)> {
+    let per_pid = startup_failure_note_for(startup_note, pid);
+    let per_pid_found = parse_startup_failure(&per_pid, pid);
+    let _ = std::fs::remove_file(&per_pid);
+    if per_pid_found.is_some() {
+        return per_pid_found;
+    }
+    parse_startup_failure(startup_note, pid)
+}
+
+fn parse_startup_failure(path: &Path, pid: u32) -> Option<(String, StartupFailure)> {
     let text = read_note(path)?;
     let (header, body) = text.split_once('\n')?;
     if header != format!("dimcode-startup-failure v1 pid={pid}") {
@@ -1551,5 +2098,397 @@ mod hello_fallback_tests {
         assert!(client.offers("session.approval.tool"));
         drop(client);
         server.await.unwrap();
+    }
+}
+
+#[cfg(all(test, unix))]
+mod closing_retry_tests {
+    use super::{
+        ConnectionConfig, RpcError, Server, StartupWait, connect_negotiating_with_features,
+        is_transient_closing_error,
+    };
+    use crate::locale::Locale;
+    use serde_json::{Value, json};
+    use std::{io, os::unix::fs::PermissionsExt, path::PathBuf, time::Duration};
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+        net::UnixListener,
+    };
+
+    fn test_config(endpoint: PathBuf) -> ConnectionConfig {
+        ConnectionConfig {
+            endpoint,
+            server: Server {
+                program: PathBuf::from("dimcode"),
+                embedded: false,
+            },
+            profile: None,
+            client_kind: "cli",
+            client_name: "dimcode",
+            protocol_version: 4,
+        }
+    }
+
+    #[test]
+    fn closing_error_classifier_excludes_service_reloading() {
+        let draining: crate::Error = Box::new(RpcError {
+            code: -32000,
+            message: "Server is draining for shutdown".into(),
+            data: Some(json!({"appError": "daemon_draining"})),
+        });
+        assert!(is_transient_closing_error(&draining, false));
+        assert!(is_transient_closing_error(&draining, true));
+
+        let shutting_down: crate::Error = Box::new(RpcError {
+            code: -32603,
+            message: "Server is shutting down".into(),
+            data: None,
+        });
+        assert!(is_transient_closing_error(&shutting_down, false));
+        assert!(is_transient_closing_error(&shutting_down, true));
+
+        for kind in [
+            io::ErrorKind::UnexpectedEof,
+            io::ErrorKind::BrokenPipe,
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::ConnectionAborted,
+        ] {
+            let err: crate::Error = Box::new(io::Error::new(kind, "disconnect"));
+            assert!(!is_transient_closing_error(&err, false));
+            assert!(is_transient_closing_error(&err, true));
+        }
+
+        for kind in [
+            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::InvalidData,
+            io::ErrorKind::TimedOut,
+            io::ErrorKind::Other,
+        ] {
+            let err: crate::Error = Box::new(io::Error::new(kind, "non-disconnect"));
+            assert!(!is_transient_closing_error(&err, false));
+            assert!(!is_transient_closing_error(&err, true));
+        }
+
+        let reloading: crate::Error = Box::new(RpcError {
+            code: -32000,
+            message: "The App Server is reloading".into(),
+            data: Some(json!({"appError": "service_reloading"})),
+        });
+        assert!(!is_transient_closing_error(&reloading, false));
+        assert!(!is_transient_closing_error(&reloading, true));
+
+        let protocol: crate::Error = Box::new(RpcError {
+            code: -32000,
+            message: "Unsupported protocol version".into(),
+            data: Some(json!({"appError": "protocol_version"})),
+        });
+        assert!(!is_transient_closing_error(&protocol, false));
+
+        let internal: crate::Error = Box::new(RpcError {
+            code: -32603,
+            message: "Internal error".into(),
+            data: None,
+        });
+        assert!(!is_transient_closing_error(&internal, false));
+    }
+
+    #[tokio::test]
+    async fn hello_retries_transient_closing_errors_and_recovers() {
+        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let endpoint = home.path().join("daemon.sock");
+        let listener = UnixListener::bind(&endpoint).unwrap();
+        std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let server = tokio::spawn(async move {
+            let responses = [
+                Some(json!({
+                    "code": -32000,
+                    "message": "Server is draining for shutdown",
+                    "data": {"appError": "daemon_draining"}
+                })),
+                Some(json!({
+                    "code": -32603,
+                    "message": "Server is shutting down"
+                })),
+                None,
+            ];
+            for response in responses {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (read, mut write) = stream.into_split();
+                let mut read = BufReader::new(read).lines();
+                let hello: Value =
+                    serde_json::from_str(&read.next_line().await.unwrap().unwrap()).unwrap();
+                if let Some(error) = response {
+                    let frame = json!({"jsonrpc":"2.0","id":hello["id"],"error":error});
+                    write
+                        .write_all(format!("{frame}\n").as_bytes())
+                        .await
+                        .unwrap();
+                }
+            }
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let mut read = BufReader::new(read).lines();
+            let hello: Value =
+                serde_json::from_str(&read.next_line().await.unwrap().unwrap()).unwrap();
+            let reply = json!({
+                "jsonrpc": "2.0",
+                "id": hello["id"],
+                "result": {
+                    "instanceId": "fixture",
+                    "serverVersion": "fixture",
+                    "protocolVersion": 4,
+                    "daemonProfile": {"kind": "product"},
+                    "features": ["session.create", "session.history"]
+                }
+            });
+            write
+                .write_all(format!("{reply}\n").as_bytes())
+                .await
+                .unwrap();
+        });
+        let config = test_config(endpoint);
+        let startup_note = home.path().join("dimcode.sqlite.startup");
+        let mut wait = StartupWait::new(&startup_note, Duration::from_secs(5), Locale::En);
+        let client = connect_negotiating_with_features(&config, false, true, true, &mut wait, &[])
+            .await
+            .unwrap()
+            .expect("the daemon recovers after transient closing errors");
+        assert_eq!(client.server_version(), "fixture");
+        drop(client);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn hello_returns_none_when_draining_daemon_exits() {
+        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let endpoint = home.path().join("daemon.sock");
+        let listener = UnixListener::bind(&endpoint).unwrap();
+        std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let sock_path = endpoint.clone();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let mut read = BufReader::new(read).lines();
+            let hello: Value =
+                serde_json::from_str(&read.next_line().await.unwrap().unwrap()).unwrap();
+            let frame = json!({
+                "jsonrpc": "2.0",
+                "id": hello["id"],
+                "error": {
+                    "code": -32000,
+                    "message": "Server is draining for shutdown",
+                    "data": {"appError": "daemon_draining"}
+                }
+            });
+            write
+                .write_all(format!("{frame}\n").as_bytes())
+                .await
+                .unwrap();
+            drop(write);
+            drop(read);
+            drop(listener);
+            std::fs::remove_file(&sock_path).unwrap();
+        });
+        let config = test_config(endpoint);
+        let startup_note = home.path().join("dimcode.sqlite.startup");
+        let mut wait = StartupWait::new(&startup_note, Duration::from_secs(5), Locale::En);
+        let client = connect_negotiating_with_features(&config, false, true, true, &mut wait, &[])
+            .await
+            .unwrap();
+        assert!(client.is_none());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn hello_does_not_retry_service_reloading() {
+        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let endpoint = home.path().join("daemon.sock");
+        let listener = UnixListener::bind(&endpoint).unwrap();
+        std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let config = test_config(endpoint);
+        let startup_note = home.path().join("dimcode.sqlite.startup");
+        let mut wait = StartupWait::new(&startup_note, Duration::from_secs(5), Locale::En);
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let mut read = BufReader::new(read).lines();
+            let hello: Value =
+                serde_json::from_str(&read.next_line().await.unwrap().unwrap()).unwrap();
+            let frame = json!({
+                "jsonrpc": "2.0",
+                "id": hello["id"],
+                "error": {
+                    "code": -32000,
+                    "message": "The App Server is reloading",
+                    "data": {"appError": "service_reloading"}
+                }
+            });
+            write
+                .write_all(format!("{frame}\n").as_bytes())
+                .await
+                .unwrap();
+            assert!(read.next_line().await.unwrap().is_none());
+            listener
+        });
+        let error =
+            match connect_negotiating_with_features(&config, false, true, true, &mut wait, &[])
+                .await
+            {
+                Ok(_) => panic!("service_reloading on hello must fail"),
+                Err(error) => error,
+            };
+        assert_eq!(crate::client::app_error(&error), Some("service_reloading"));
+        let listener = server.await.unwrap().into_std().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        assert!(matches!(
+            listener.accept(),
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock
+        ));
+    }
+
+    #[tokio::test]
+    async fn hello_does_not_retry_mid_greeting_disconnect_without_shutdown() {
+        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let endpoint = home.path().join("daemon.sock");
+        let listener = UnixListener::bind(&endpoint).unwrap();
+        std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let config = test_config(endpoint);
+        let startup_note = home.path().join("dimcode.sqlite.startup");
+        let mut wait = StartupWait::new(&startup_note, Duration::from_secs(5), Locale::En);
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, write) = stream.into_split();
+            let mut read = BufReader::new(read).lines();
+            let _hello = read.next_line().await.unwrap().unwrap();
+            drop(write);
+            drop(read);
+            listener
+        });
+        let error =
+            match connect_negotiating_with_features(&config, false, true, true, &mut wait, &[])
+                .await
+            {
+                Ok(_) => panic!("mid-greeting EOF without shutdown must fail fast"),
+                Err(error) => error,
+            };
+        assert_eq!(
+            error.downcast_ref::<io::Error>().map(io::Error::kind),
+            Some(io::ErrorKind::UnexpectedEof)
+        );
+        let listener = server.await.unwrap().into_std().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        assert!(matches!(
+            listener.accept(),
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock
+        ));
+    }
+}
+
+#[cfg(test)]
+mod startup_failure_tests {
+    use super::*;
+
+    #[test]
+    fn an_installed_entry_point_reads_as_typed_and_a_spaced_path_as_a_shell_call() {
+        assert_eq!(invocation_word("dima"), "dima");
+        let spaced = invocation_word("C:\\Program Files\\dimcode\\dimcode.exe");
+        assert_eq!(
+            spaced,
+            if cfg!(windows) {
+                format!(
+                    "& {}",
+                    shell_word("C:\\Program Files\\dimcode\\dimcode.exe")
+                )
+            } else {
+                shell_word("C:\\Program Files\\dimcode\\dimcode.exe")
+            }
+        );
+        assert!(spaced.contains(' '), "{spaced}");
+        assert_eq!(
+            shell_word("C:\\O'Brien\\x y"),
+            if cfg!(windows) {
+                "'C:\\O''Brien\\x y'"
+            } else {
+                "'C:\\O'\\''Brien\\x y'"
+            }
+        );
+    }
+
+    #[test]
+    fn a_windows_socket_code_becomes_a_cause_with_the_os_text_kept() {
+        let error: crate::Error = io::Error::from_raw_os_error(10055).into();
+        let text = startup_failure_text(&error);
+        assert!(text.starts_with("Cannot reach the App Server: "), "{text}");
+        assert!(text.contains("WSAENOBUFS"), "{text}");
+        assert!(text.contains("os error 10055"), "{text}");
+    }
+
+    #[test]
+    fn a_socket_error_behind_another_error_is_still_named() {
+        #[derive(Debug)]
+        struct Attach(std::io::Error);
+        impl std::fmt::Display for Attach {
+            fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("attach failed")
+            }
+        }
+        impl std::error::Error for Attach {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.0)
+            }
+        }
+        let error: crate::Error = Box::new(Attach(io::Error::from_raw_os_error(10061)));
+        let text = startup_failure_text(&error);
+        assert!(
+            text.contains("WSAECONNREFUSED") && text.contains("10061"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn any_other_startup_error_reads_as_itself() {
+        let error: crate::Error = "Session was created by protocol version 5".into();
+        assert_eq!(
+            startup_failure_text(&error),
+            "Session was created by protocol version 5"
+        );
+    }
+
+    #[test]
+    fn startup_failure_prefers_per_pid_note_over_stale_legacy_shared_note() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = dir.path().join("dimcode.sqlite.startup");
+        let pid = std::process::id();
+        let per_pid = startup_failure_note_for(&shared, pid);
+        let stale_shared = format!(
+            "dimcode-startup-failure v1 pid={pid}\nCannot open native store /legacy-shared.\n  Store format: v999999\n"
+        );
+        let current_per_pid = format!(
+            "dimcode-startup-failure v1 pid={pid}\nCannot open native store /current.\n  Store format: v34\n"
+        );
+        std::fs::write(&shared, &stale_shared).unwrap();
+        std::fs::write(&per_pid, &current_per_pid).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o600)).unwrap();
+            std::fs::set_permissions(&per_pid, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        let (body, kind) = startup_failure(&shared, pid)
+            .expect("current per-pid startup failure note must be consumed");
+        assert!(body.contains("Store format: v34"), "{body}");
+        assert!(body.contains("/current"), "{body}");
+        assert!(!body.contains("/legacy-shared"), "{body}");
+        assert!(matches!(kind, StartupFailure::Other));
+        assert!(
+            !per_pid.exists(),
+            "consumed per-pid startup failure note must be removed"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&shared).unwrap(),
+            stale_shared,
+            "reading startup failure must leave the shared startup note untouched"
+        );
     }
 }

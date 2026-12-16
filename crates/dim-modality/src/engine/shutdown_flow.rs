@@ -137,7 +137,7 @@ async fn a_connection_refusal_during_unload_leaves_the_terminal_write_to_shutdow
             })
             .await
             .unwrap();
-        let record = task::create(&shared.files, &store_caller(), queued)
+        let record = task::create(&shared.files, &CancellationToken::new(), queued)
             .await
             .unwrap();
         let slot = Slot::new(1, record);
@@ -162,7 +162,7 @@ async fn a_connection_refusal_during_unload_leaves_the_terminal_write_to_shutdow
         })
         .await
         .unwrap();
-        let persisted = task::load(&shared.files, &store_caller(), id)
+        let persisted = task::load(&shared.files, &CancellationToken::new(), id)
             .await
             .unwrap()
             .unwrap();
@@ -175,7 +175,7 @@ async fn a_connection_refusal_during_unload_leaves_the_terminal_write_to_shutdow
         }
     }
     shared.shutdown().await;
-    let saved = task::load(&shared.files, &store_caller(), "mt_closing")
+    let saved = task::load(&shared.files, &CancellationToken::new(), "mt_closing")
         .await
         .unwrap()
         .unwrap();

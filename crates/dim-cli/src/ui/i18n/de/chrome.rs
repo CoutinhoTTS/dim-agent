@@ -221,6 +221,16 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Fork the session before “{message}”?" => "Sitzung vor „{message}“ forken?",
         "Fork the session after the last turn?" => "Sitzung nach dem letzten Zug forken?",
         "⑂ new line from {id} · Esc cancel" => "⑂ neuer Zweig von {id} · Esc abbrechen",
+        "⑂ new line from {id}" => "⑂ neuer Zweig von {id}",
+        "Title (optional)" => "Titel (optional)",
+        "Task" => "Aufgabe",
+        "Tab switch field · Enter open · Esc cancel" => {
+            "Tab Feld wechseln · Enter öffnen · Esc abbrechen"
+        }
+        "Line title must be a single line" => "Der Zweigtitel muss einzeilig sein",
+        "Line title must be at most {limit} characters" => {
+            "Der Zweigtitel darf höchstens {limit} Zeichen lang sein"
+        }
         "A fork copies main; b opens a line here" => {
             "Ein Fork kopiert main; b öffnet hier einen Zweig"
         }
@@ -381,9 +391,29 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "active session" => "aktive Session",
         "new-session draft" => "Entwurf für neue Session",
         "Tool approvals: {title} ({target})" => "Tool-Freigaben: {title} ({target})",
+        "Reconnecting to App Server…" => "Verbindung zum App Server wird wiederhergestellt…",
+        "Reconnecting to App Server… draft kept" => {
+            "Verbindung zum App Server wird wiederhergestellt… Entwurf behalten"
+        }
+        "Reconnected to App Server." => "Verbindung zum App Server wiederhergestellt.",
+        "Reconnected to App Server; previous turn interrupted. Continue below." => {
+            "Verbindung zum App Server wiederhergestellt; vorheriger Durchlauf unterbrochen. Unten fortfahren."
+        }
         "Disconnected · draft kept" => "Getrennt · Entwurf behalten",
         "The App Server closed this interface: {reason}" => {
             "App Server hat Oberfläche geschlossen: {reason}"
+        }
+        "Could not open this Session; draft kept. Exit and run: {command}" => {
+            "Diese Session lässt sich nicht öffnen; Entwurf behalten. Beenden und ausführen: {command}"
+        }
+        "Could not open this Session; draft kept. Exit and resume this Session." => {
+            "Diese Session lässt sich nicht öffnen; Entwurf behalten. Beenden und Session fortsetzen."
+        }
+        "Could not open this Session; draft kept. Exit and start again." => {
+            "Diese Session lässt sich nicht öffnen; Entwurf behalten. Beenden und neu starten."
+        }
+        "Could not open this Session · draft kept" => {
+            "Diese Session lässt sich nicht öffnen · Entwurf behalten"
         }
         "Disconnected; draft kept. Exit and resume this Session." => {
             "Getrennt; Entwurf behalten. Beenden und Session fortsetzen."
@@ -476,7 +506,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "No active session" => "Keine aktive Session",
         "answer required" => "Antwort nötig",
         "permission required" => "Freigabe nötig",
-        "esc interrupt" => "esc unterbrechen",
         "shift+← edit last · ctrl+s steer now" => {
             "shift+← bearbeiten (letzte) · ctrl+s jetzt steuern"
         }
@@ -781,7 +810,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Shift+Tab newer target while picked · Esc return to composer" => {
             "Bei Auswahl Shift+Tab zum neueren Ziel · Esc zurück zur Eingabe"
         }
-        "(shift+tab to cycle)" => "(Shift+Tab zum Wechseln)",
         "Permission unavailable" => "Berechtigung nicht verfügbar",
         "Fullscreen" => "Vollbild",
         "PageUp/PageDown scroll · Home/End top or bottom (empty draft) · Tab pick a message, e edit it, q quote it" => {

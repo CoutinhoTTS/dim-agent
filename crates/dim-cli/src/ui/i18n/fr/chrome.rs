@@ -221,6 +221,16 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Fork the session before “{message}”?" => "Forker la session avant « {message} » ?",
         "Fork the session after the last turn?" => "Forker la session après le dernier tour ?",
         "⑂ new line from {id} · Esc cancel" => "⑂ nouvelle ligne depuis {id} · Échap annuler",
+        "⑂ new line from {id}" => "⑂ nouvelle ligne depuis {id}",
+        "Title (optional)" => "Titre (facultatif)",
+        "Task" => "Tâche",
+        "Tab switch field · Enter open · Esc cancel" => {
+            "Tab changer de champ · Entrée ouvrir · Échap annuler"
+        }
+        "Line title must be a single line" => "Le titre de la ligne doit tenir sur une seule ligne",
+        "Line title must be at most {limit} characters" => {
+            "Le titre de la ligne ne doit pas dépasser {limit} caractères"
+        }
         "A fork copies main; b opens a line here" => "Un fork copie main ; b ouvre une ligne ici",
         "A line opens from text; images and files were not included" => {
             "Une ligne s'ouvre avec du texte ; images et fichiers non inclus"
@@ -375,9 +385,29 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "active session" => "session active",
         "new-session draft" => "brouillon de nouvelle session",
         "Tool approvals: {title} ({target})" => "Approbations d'outils: {title} ({target})",
+        "Reconnecting to App Server…" => "Reconnexion à l'App Server…",
+        "Reconnecting to App Server… draft kept" => {
+            "Reconnexion à l'App Server… brouillon conservé"
+        }
+        "Reconnected to App Server." => "Reconnecté à l'App Server.",
+        "Reconnected to App Server; previous turn interrupted. Continue below." => {
+            "Reconnecté à l'App Server; le tour précédent a été interrompu. Continuez ci-dessous."
+        }
         "Disconnected · draft kept" => "Déconnecté · brouillon conservé",
         "The App Server closed this interface: {reason}" => {
             "L'App Server a fermé l'interface: {reason}"
+        }
+        "Could not open this Session; draft kept. Exit and run: {command}" => {
+            "Impossible d'ouvrir cette session; brouillon conservé. Quitter et lancer: {command}"
+        }
+        "Could not open this Session; draft kept. Exit and resume this Session." => {
+            "Impossible d'ouvrir cette session; brouillon conservé. Quitter et reprendre la session."
+        }
+        "Could not open this Session; draft kept. Exit and start again." => {
+            "Impossible d'ouvrir cette session; brouillon conservé. Quitter et recommencer."
+        }
+        "Could not open this Session · draft kept" => {
+            "Impossible d'ouvrir cette session · brouillon conservé"
         }
         "Disconnected; draft kept. Exit and resume this Session." => {
             "Déconnecté; brouillon conservé. Quitter et reprendre la session."
@@ -470,7 +500,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "No active session" => "Aucune session active",
         "answer required" => "réponse requise",
         "permission required" => "autorisation requise",
-        "esc interrupt" => "esc interrompre",
         "shift+← edit last · ctrl+s steer now" => {
             "shift+← modifier la dernière · ctrl+s orienter maintenant"
         }
@@ -777,7 +806,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Shift+Tab newer target while picked · Esc return to composer" => {
             "Sélection active : Shift+Tab vers une cible plus récente · Esc retour à la saisie"
         }
-        "(shift+tab to cycle)" => "(Shift+Tab pour changer)",
         "Permission unavailable" => "Autorisation indisponible",
         "Fullscreen" => "Plein écran",
         "PageUp/PageDown scroll · Home/End top or bottom (empty draft) · Tab pick a message, e edit it, q quote it" => {

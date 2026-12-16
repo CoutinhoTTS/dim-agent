@@ -116,7 +116,7 @@ async fn record(
         };
         let spawn_target = target.clone();
         let clock = shared.clock.clone();
-        let run = match runs::update(&shared.files, move |history| {
+        let run = match runs::update(&shared.files, &shared.stop, move |history| {
             if window != MANUAL
                 && history
                     .iter()
@@ -185,6 +185,9 @@ async fn record(
             Ok(run) => run,
             Err(error) => {
                 pending.release().await;
+                if shared.stop.is_cancelled() {
+                    return Err(SchedulerError::service_reloading("Scheduler is closing"));
+                }
                 return Err(error);
             }
         };
@@ -240,7 +243,10 @@ pub async fn tick(shared: &Arc<Shared>) -> Result<(), SchedulerError> {
 async fn tick_inner(shared: &Arc<Shared>) -> Result<(), SchedulerError> {
     let cancel = CancellationToken::new();
     let document = read_document(shared, &cancel).await?.document;
-    let history = runs::read(&shared.files).await?;
+    if !document.jobs.iter().any(|job| job.enabled) {
+        return Ok(());
+    }
+    let history = runs::read(&shared.files, &shared.stop).await?;
     let now = shared.now();
     for job in document.jobs.iter().filter(|job| job.enabled) {
         if let Some(run) = latest_terminal(&history, &job.id)
@@ -395,7 +401,7 @@ async fn update_run(
     change: impl FnOnce(&mut Delivery) + Send + 'static,
 ) -> Result<(), SchedulerError> {
     let run_id = run_id.to_owned();
-    runs::update(&shared.files, move |history| {
+    runs::update(&shared.files, &CancellationToken::new(), move |history| {
         let run = history
             .iter_mut()
             .find(|run| run.run_id == run_id)
@@ -431,7 +437,7 @@ async fn finish(
 ) -> Result<(), SchedulerError> {
     let run_id = run_id.to_owned();
     let clock = shared.clock.clone();
-    let settled = runs::update(&shared.files, move |history| {
+    let settled = runs::update(&shared.files, &CancellationToken::new(), move |history| {
         let run = history
             .iter_mut()
             .find(|run| run.run_id == run_id)
@@ -499,7 +505,7 @@ pub async fn prune(shared: Arc<Shared>) {
 
 async fn prune_once(shared: &Arc<Shared>) -> Result<bool, SchedulerError> {
     let cancel = CancellationToken::new();
-    let runs = runs::read(&shared.files).await?;
+    let runs = runs::read(&shared.files, &shared.stop).await?;
     let document = read_document(shared, &cancel).await?.document;
     let releases: HashSet<(String, String)> = document
         .jobs
@@ -590,7 +596,6 @@ async fn prune_once(shared: &Arc<Shared>) -> Result<bool, SchedulerError> {
                 session_id: session_id.clone(),
             })
             .await
-            .into_option()
         {
             Ok(_) => {}
             Err(_) => {
@@ -614,7 +619,7 @@ async fn prune_once(shared: &Arc<Shared>) -> Result<bool, SchedulerError> {
         .map(|run| run.run_id.clone())
         .collect();
     if !remove.is_empty() || !retire.is_empty() {
-        runs::update(&shared.files, move |history| {
+        runs::update(&shared.files, &shared.stop, move |history| {
             let before = history.len();
             let released = runs::retire_launch_ownership(history, &retire);
             history.retain(|run| !remove.contains(&run.run_id));
@@ -710,7 +715,7 @@ fn ended(shared: &Shared) {
 }
 
 async fn record_exists(shared: &Shared, run_id: &str) -> bool {
-    runs::read(&shared.files)
+    runs::read(&shared.files, &shared.stop)
         .await
         .map(|history| history.iter().any(|run| run.run_id == run_id))
         .unwrap_or(true)
@@ -732,7 +737,6 @@ pub(crate) async fn line(
             args,
         ))
         .await
-        .into_option()
 }
 
 pub(crate) async fn write_published(
@@ -816,7 +820,7 @@ async fn settle_target_gone(
 pub async fn settle_delivering(shared: &Arc<Shared>) {
     let _ = dim_app_server::ProcessActivity::keep_typed(&shared.activity, &shared.ctx, || async {
         let _pass = shared.settling.lock().await;
-        let deliveries = match runs::read(&shared.files).await {
+        let deliveries = match runs::read(&shared.files, &shared.stop).await {
             Ok(deliveries) => deliveries,
             Err(error) => {
                 tracing::warn!(%error, "scheduler lookup pass failed");
@@ -842,7 +846,7 @@ enum LookupStep {
 async fn lookup_once(shared: &Arc<Shared>, run_id: &str) -> Result<(), SchedulerError> {
     let found = run_id.to_owned();
     let clock = shared.clock.clone();
-    let step = runs::update(&shared.files, move |history| {
+    let step = runs::update(&shared.files, &CancellationToken::new(), move |history| {
         let Some(run) = history.iter_mut().find(|run| run.run_id == found) else {
             return Ok((false, LookupStep::Settled));
         };
@@ -943,7 +947,7 @@ async fn settle_delivered(
     let target = run_id.to_owned();
     let input_id = input_id.to_owned();
     let clock = shared.clock.clone();
-    let settled = runs::update(&shared.files, move |history| {
+    let settled = runs::update(&shared.files, &CancellationToken::new(), move |history| {
         let run = history
             .iter_mut()
             .find(|run| run.run_id == target)
@@ -972,7 +976,7 @@ async fn settle_lost(
 ) -> Result<(), SchedulerError> {
     let target = run_id.to_owned();
     let clock = shared.clock.clone();
-    let settled = runs::update(&shared.files, move |history| {
+    let settled = runs::update(&shared.files, &CancellationToken::new(), move |history| {
         let run = history
             .iter_mut()
             .find(|run| run.run_id == target)
@@ -1044,7 +1048,7 @@ async fn launch_target(
         skills: None,
         worktree: None,
     };
-    let launched = match shared.sessions.launch(request).await.into_result() {
+    let launched = match shared.sessions.launch(request).await {
         Ok(reply) => reply,
         Err(error) if error.kind() == SessionsErrorKind::Transport => {
             return finish(

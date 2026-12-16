@@ -3,6 +3,7 @@ mod agent_records;
 mod agents;
 mod approval;
 pub mod cli;
+mod close;
 pub mod codex_oauth;
 pub mod collaboration;
 mod collaboration_model_policy;
@@ -13,16 +14,21 @@ mod connection;
 #[path = "../tests/fixtures/content_encoding.rs"]
 mod content_encoding_fixture;
 mod control;
+pub mod e2b_environment;
+pub mod endpoint;
+pub mod environment;
 mod exec_shell_settings;
 mod execution_settings;
 mod fun_providers;
 pub mod grok_oauth;
 pub mod hooks_settings;
+pub mod link;
 mod managed_oauth;
 pub mod managed_provider;
 pub mod mcp;
 mod mcp_identity;
 pub mod methods;
+mod mobile_projection;
 pub mod model_catalog;
 pub mod model_log;
 mod outbound;
@@ -41,6 +47,7 @@ pub mod provider;
 pub mod provider_settings;
 pub mod runtime_manager;
 mod session_defaults;
+pub mod sandbox_settings;
 pub mod session_grants;
 pub mod session_language;
 mod session_tool_mode;
@@ -51,6 +58,7 @@ pub mod settings_methods;
 mod skills_management;
 pub mod storage;
 mod storage_methods;
+mod threads;
 mod transport;
 mod tree_protocol;
 pub mod ui_extensions;
@@ -67,7 +75,7 @@ use agents::{AgentIndex, AgentsPlugin};
 pub use agents::{
     CallRequest, DefaultBranchReply, ExistsReply, HistoryPage, HistoryRequest, LaunchModelRequest,
     LaunchOrigin, LaunchReply, LaunchRequest, SessionDeleted, SessionPermissions, SessionRef,
-    SessionRequest, Sessions, SessionsError, SessionsErrorKind, SessionsFailure, SessionsReply,
+    SessionRequest, Sessions, SessionsError, SessionsErrorKind,
 };
 use collaboration::CollaborationPlugin;
 pub use connection::{CallChannel, CallChannelError, ClosedRequest, NotifyRequest};
@@ -78,8 +86,8 @@ pub use control::AssemblyProbe;
 pub use control::PublicationHold;
 use control::ServerControlPlugin;
 pub use control::{
-    ProcessActivity, ProcessActivityError, ProcessFault, ShutdownError, ShutdownReply,
-    ShutdownRequest,
+    ProcessActivity, ProcessActivityError, ProcessFault, ProcessPublication, ShutdownError,
+    ShutdownReply, ShutdownRequest,
 };
 use dim_agent_runtime::{
     Agent, AgentBuilder, AgentError, Modules, SessionConfig, StartupProgress, register_part,
@@ -122,6 +130,7 @@ pub struct ServerConfig {
     pub model_catalog: Option<Arc<dim_agent_aimux::AimuxModels>>,
     pub compaction_settings: dim_agent_capabilities::compaction_settings::CompactionSettingsCell,
     pub provider_routes: provider::ProviderRouteCell,
+    pub provider_adoption: provider::CatalogAdoption,
     pub user_agent: Option<String>,
     /// Fun-owned providers. Mutually exclusive with `product_home` and
     /// `model_catalog`; a sync replaces its catalog without a restart.
@@ -141,6 +150,12 @@ pub struct ServerConfig {
     pub publication_hold: Option<Arc<PublicationHold>>,
     #[cfg(feature = "testing")]
     pub assembly_probe: Option<Arc<AssemblyProbe>>,
+    #[cfg(feature = "testing")]
+    pub write_failure: Option<std::io::ErrorKind>,
+    #[cfg(feature = "testing")]
+    pub testing_migration_fault: Option<fn(&str) -> dim_agent_runtime::Result<()>>,
+    #[cfg(feature = "testing")]
+    pub testing_startup_clock: Option<dim_agent_runtime::TestStartupClock>,
 }
 impl Default for ServerConfig {
     fn default() -> Self {
@@ -163,6 +178,7 @@ impl Default for ServerConfig {
             model_catalog: None,
             compaction_settings: Default::default(),
             provider_routes: Default::default(),
+            provider_adoption: Default::default(),
             user_agent: None,
             fun_catalog: None,
             file_roots: vec![],
@@ -180,6 +196,12 @@ impl Default for ServerConfig {
             publication_hold: None,
             #[cfg(feature = "testing")]
             assembly_probe: None,
+            #[cfg(feature = "testing")]
+            write_failure: None,
+            #[cfg(feature = "testing")]
+            testing_migration_fault: None,
+            #[cfg(feature = "testing")]
+            testing_startup_clock: None,
         }
     }
 }
@@ -251,6 +273,48 @@ pub struct BranchesHold {
 pub struct AttachCheckHold {
     pub entered: tokio::sync::Notify,
     pub release: tokio::sync::Notify,
+}
+
+#[cfg(feature = "testing")]
+#[derive(Default)]
+pub struct AttachPublishHold {
+    pub entered: tokio::sync::Notify,
+    pub release: tokio::sync::Notify,
+}
+
+#[cfg(feature = "testing")]
+pub struct ThreadTestHold {
+    entered_tx: tokio::sync::watch::Sender<bool>,
+    entered_rx: tokio::sync::watch::Receiver<bool>,
+    release_tx: tokio::sync::watch::Sender<bool>,
+    release_rx: tokio::sync::watch::Receiver<bool>,
+}
+#[cfg(feature = "testing")]
+impl ThreadTestHold {
+    pub(crate) fn new() -> Self {
+        let (entered_tx, entered_rx) = tokio::sync::watch::channel(false);
+        let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+        Self {
+            entered_tx,
+            entered_rx,
+            release_tx,
+            release_rx,
+        }
+    }
+    pub(crate) fn mark_entered(&self) {
+        let _ = self.entered_tx.send(true);
+    }
+    pub async fn wait_entered(&self) {
+        let mut rx = self.entered_rx.clone();
+        let _ = rx.wait_for(|&entered| entered).await;
+    }
+    pub fn release(&self) {
+        let _ = self.release_tx.send(true);
+    }
+    pub(crate) async fn wait_released(&self) {
+        let mut rx = self.release_rx.clone();
+        let _ = rx.wait_for(|&released| released).await;
+    }
 }
 
 #[cfg(feature = "testing")]
@@ -329,6 +393,9 @@ impl RunningServer {
     pub fn service<T: ?Sized + Send + Sync + 'static>(&self) -> Option<Arc<T>> {
         self.root.get::<T>()
     }
+    pub fn root(&self) -> &Ctx {
+        &self.root
+    }
     pub fn host_dispatch(
         &self,
         name: &str,
@@ -402,6 +469,26 @@ impl RunningServer {
             .map(|managed| managed.hold_next_source())
     }
     #[cfg(feature = "testing")]
+    pub fn hold_next_thread_lookup(&self) -> Option<Arc<ThreadTestHold>> {
+        self.root
+            .get::<threads::Threads>()
+            .map(|threads| threads.hold_next_lookup())
+    }
+    #[cfg(feature = "testing")]
+    pub fn hold_next_thread_read(&self) -> Option<Arc<ThreadTestHold>> {
+        self.root
+            .get::<threads::Threads>()
+            .map(|threads| threads.hold_next_read())
+    }
+    #[cfg(feature = "testing")]
+    pub fn record_next_thread_lookup_reads(
+        &self,
+    ) -> Option<Arc<std::sync::Mutex<storage::ThreadLookupReadTrace>>> {
+        self.root
+            .get::<threads::Threads>()
+            .map(|threads| threads.record_next_lookup_reads())
+    }
+    #[cfg(feature = "testing")]
     pub fn hold_next_follow(&self) -> Option<Arc<FollowHold>> {
         self.root
             .get::<ConnectionHub>()
@@ -420,6 +507,12 @@ impl RunningServer {
             .map(|hub| hub.hold_next_attach_check())
     }
     #[cfg(feature = "testing")]
+    pub fn hold_next_attach_publish(&self) -> Option<Arc<AttachPublishHold>> {
+        self.root
+            .get::<ConnectionHub>()
+            .map(|hub| hub.hold_next_attach_publish())
+    }
+    #[cfg(feature = "testing")]
     pub fn fail_next_attach_before_registration(&self) {
         if let Some(hub) = self.root.get::<ConnectionHub>() {
             hub.fail_next_attach_before_registration();
@@ -436,6 +529,30 @@ impl RunningServer {
         self.root
             .get::<AgentIndex>()
             .map(|index| index.hold_next_close())
+    }
+    #[cfg(feature = "testing")]
+    pub fn hold_next_catalog_read(&self) -> Option<Arc<ThreadTestHold>> {
+        self.root
+            .get::<AgentIndex>()
+            .map(|index| index.hold_next_catalog_read())
+    }
+    #[cfg(feature = "testing")]
+    pub fn session_slot_counts(&self) -> Option<(usize, usize)> {
+        self.root
+            .get::<AgentIndex>()
+            .map(|index| index.session_slot_counts())
+    }
+    #[cfg(feature = "testing")]
+    pub fn has_session_slot(&self, session_id: &str) -> bool {
+        self.root
+            .get::<AgentIndex>()
+            .is_some_and(|index| index.has_session_slot(session_id))
+    }
+    #[cfg(feature = "testing")]
+    pub async fn unload_idle_sessions(&self) {
+        if let Some(index) = self.root.get::<AgentIndex>() {
+            index.unload_idle_now().await;
+        }
     }
     #[cfg(feature = "testing")]
     pub async fn close_session(&self, session_id: &str) -> dim_agent_runtime::Result<()> {
@@ -842,6 +959,14 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         tokio::runtime::Handle::current(),
         Arc::new(|error| tracing::error!(%error, "App Server runtime error")),
     );
+    #[cfg(feature = "testing")]
+    let mut progress = match &config.testing_startup_clock {
+        Some(clock) => StartupProgress::with_testing_clock(&root, config.startup_timeout, clock)?,
+        None => StartupProgress::new(&root, config.startup_timeout)?,
+    };
+    #[cfg(not(feature = "testing"))]
+    let mut progress = StartupProgress::new(&root, config.startup_timeout)?;
+    let startup_progress = progress.external();
     let credential_variables = config
         .model_catalog
         .as_ref()
@@ -887,8 +1012,11 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         move |_| Ok(Box::new(control.clone())),
     )?];
     let native_home = execution_root.filter(|_| config.database_path.is_some());
-    let files =
+    let mut files =
         dim_agent_capabilities::file_storage::FileStoragePlugin::new(config.file_roots.clone());
+    if execution_root.is_some() {
+        files = files.with_mount_target(dim_agent_capabilities::environment::MountTarget::Local);
+    }
     rows.push(register_part(
         &mut builtins,
         builder.catalog(),
@@ -966,8 +1094,11 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         let session_postgres = postgres.clone();
         let path = path.clone();
         let assembly_progress = assembly_progress.clone();
+        let startup_progress = startup_progress.clone();
         let output_root = config.output_root.clone();
         let offline_migration = config.offline_migration;
+        #[cfg(feature = "testing")]
+        let migration_fault = config.testing_migration_fault;
         rows.push(register_part(
             &mut builtins,
             builder.catalog(),
@@ -978,16 +1109,21 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
                     None => storage::SqliteStoragePlugin::new(path.clone()),
                 };
                 let plugin = plugin.with_offline_migration(offline_migration);
+                #[cfg(feature = "testing")]
+                let plugin = plugin.with_testing_migration_fault(migration_fault);
                 let plugin = match &session_postgres {
                     Some(pg) => plugin.with_session_postgres_store(pg.clone()),
                     None => plugin,
                 };
-                Ok(Box::new(match &assembly_progress {
+                let plugin = match &assembly_progress {
                     Some(assembly_progress) => {
                         plugin.with_assembly_progress(assembly_progress.clone())
                     }
                     None => plugin,
-                }))
+                };
+                Ok(Box::new(
+                    plugin.with_startup_progress(startup_progress.clone()),
+                ))
             },
         )?);
         rows.push(register_part(&mut builtins, builder.catalog(), |names| {
@@ -1002,6 +1138,12 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
                 Ok(Box::new(plugin))
             },
         )?);
+        if config.session_execution {
+            builder.require_part(threads::SESSION_PART);
+            rows.push(register_part(&mut builtins, builder.catalog(), |names| {
+                Ok(Box::new(threads::ThreadsPlugin::new(names)?))
+            })?);
+        }
     }
     if let Some(home) = config
         .product_home
@@ -1023,6 +1165,11 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
     }
     rows.push(register_part(&mut builtins, builder.catalog(), |names| {
         Ok(Box::new(methods::ManagementMethodsPlugin::new(names)?))
+    })?);
+    rows.push(register_part(&mut builtins, builder.catalog(), |names| {
+        Ok(Box::new(environment::ExecutionEnvironmentsPlugin::new(
+            names,
+        )?))
     })?);
     if builder.requires_part("WorkspaceTools") {
         let projects = execution_root.or(product_root).is_some();
@@ -1094,6 +1241,7 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
             },
         )?);
         let routes = config.provider_routes.clone();
+        let adoption = config.provider_adoption.clone();
         rows.push(register_part(
             &mut builtins,
             builder.catalog(),
@@ -1101,6 +1249,7 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
                 Ok(Box::new(provider::ProviderPlugin::with_session_lifecycle(
                     names,
                     routes.clone(),
+                    adoption.clone(),
                 )?))
             },
         )?);
@@ -1129,6 +1278,22 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
                 names,
             )?))
         })?);
+        rows.push(register_part(&mut builtins, builder.catalog(), |names| {
+            Ok(Box::new(sandbox_settings::SandboxSettingsPlugin::new(
+                names,
+            )?))
+        })?);
+        let endpoint_cache = config.file_roots[home_root].join("cache").join("endpoints");
+        rows.push(register_part(
+            &mut builtins,
+            builder.catalog(),
+            move |names| {
+                Ok(Box::new(e2b_environment::E2bEnvironmentsPlugin::new(
+                    names,
+                    endpoint_cache.clone(),
+                )?))
+            },
+        )?);
         rows.push(register_part(&mut builtins, builder.catalog(), |names| {
             Ok(Box::new(web::WebPlugin::new(names)?))
         })?);
@@ -1222,6 +1387,21 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
                     )?
                     .with_product_home(product_home.clone()),
                 ))
+            },
+        )?);
+        let local_roots: Vec<String> = config
+            .file_roots
+            .iter()
+            .map(|root| root.to_string_lossy().into_owned())
+            .collect();
+        rows.push(register_part(
+            &mut builtins,
+            builder.catalog(),
+            move |names| {
+                Ok(Box::new(environment::LocalEnvironmentPlugin::new(
+                    names,
+                    local_roots.clone(),
+                )?))
             },
         )?);
         rows.push(register_part(&mut builtins, builder.catalog(), |names| {
@@ -1529,7 +1709,9 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
     });
     let mut resolver = rutis_loader::Chain::new().with(builtins);
     if let Some((_, snapshots, _)) = &sessions {
-        resolver = resolver.with_shared(snapshots.clone());
+        resolver = resolver
+            .with(session_typescript::IsolatedNodeResolver)
+            .with_shared(snapshots.clone());
     }
     let plugin = rutis_loader::LoaderPlugin::new(
         resolver,
@@ -1556,7 +1738,6 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
             ..Default::default()
         }],
     );
-    let mut progress = StartupProgress::new(&root, config.startup_timeout)?;
     if let Some(assembly_progress) = &assembly_progress {
         let assembly_progress = assembly_progress.clone();
         progress.on_progress(move || assembly_progress.progress());
@@ -1709,6 +1890,9 @@ pub(crate) fn register_names(catalog: &mut dim_agent_runtime::names::ServiceCata
     catalog.register_shared(dim_agent_runtime::names::name_of::<
         methods::ManagementMethods,
     >());
+    register::<environment::ExecutionEnvironments>(catalog, None);
+    register::<sandbox_settings::SandboxSettings>(catalog, None);
+    register::<e2b_environment::E2bEnvironments>(catalog, None);
     register::<runtime_manager::RuntimeService>(catalog, None);
     register::<collaboration::CollaborationSession>(catalog, Some(SESSION_GROUP));
     catalog.register_shared_instance("collaborationSession", SESSION_GROUP);
@@ -1736,6 +1920,8 @@ pub fn register_faces(builder: &mut dim_agent_runtime::AgentBuilder) {
         ("contextModelHost", "hot-path"),
         ("contextPreparationOwner", "owner-api"),
         ("contextUsage", "hot-path"),
+        ("e2bEnvironments", "owner-api"),
+        ("executionEnvironments", "owner-api"),
         ("fileReads", "hot-path"),
         ("grokOAuthService", "secret"),
         ("historyRenderer", "hot-path"),
@@ -1746,6 +1932,7 @@ pub fn register_faces(builder: &mut dim_agent_runtime::AgentBuilder) {
         ("prepareContextHost", "hot-path"),
         ("prepareModelHost", "hot-path"),
         ("providerConnectionResolver", "host-resource"),
+        ("sandboxSettings", "secret"),
         ("sessionStore", "owner-api"),
         ("timelineFactory", "control"),
         ("toolBinding", "hot-path"),

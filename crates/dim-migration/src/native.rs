@@ -8,13 +8,11 @@ use dim_agent_capabilities::file_storage::{
 };
 use dim_agent_runtime::{BranchRecord, SessionConfig, StoredEvent};
 use dim_agent_types::*;
-use dim_app_server::storage::SqliteStorage;
+use dim_app_server::storage::{DatabaseLease, SqliteStorage};
 use rusqlite::{Connection, OptionalExtension, params};
-use rutis::{Ctx, host::CtxHost};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
-    fs::File,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -43,7 +41,7 @@ pub(crate) struct Native {
     pub files: Arc<FileStorage>,
     home: PathBuf,
     pub directory: PathBuf,
-    _lease: File,
+    _lease: DatabaseLease,
 }
 
 impl Native {
@@ -70,16 +68,13 @@ impl Native {
             ))
         })?;
         storage.close().await.map_err(failure)?;
-        let lease = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path.with_extension("sqlite.lock"))
-            .map_err(failure)?;
-        lease.try_lock().map_err(|_| {
-            Error::Target("Target store is in use; close target clients before importing".into())
-        })?;
+        let (path, lease) = DatabaseLease::try_acquire_existing(&path)
+            .map_err(failure)?
+            .ok_or_else(|| {
+                Error::Target(
+                    "Target store is in use; close target clients before importing".into(),
+                )
+            })?;
         let (checked, version) = SqliteStorage::open_read_only(path.clone()).map_err(failure)?;
         checked.close().await.map_err(failure)?;
         if version != dim_app_server::storage::STORE_FORMAT {
@@ -123,45 +118,44 @@ impl Native {
         let path = self.home.join(&relative).to_string_lossy().into_owned();
         let bytes = Arc::new(Mutex::new(bytes));
         let offset = Arc::new(Mutex::new(0usize));
-        let cancel = cancel.clone();
-        let written = self
-            .files
-            .write(
-                &Ctx::root().unwrap(),
-                WriteRequest {
-                    path: path.clone(),
-                    permissions: Permissions::PrivateReadOnly,
-                },
-                move || {
-                    let bytes = bytes.clone();
-                    let offset = offset.clone();
-                    let cancel = cancel.clone();
-                    Box::pin(async move {
-                        if cancel.is_cancelled() {
-                            return Err(FileError::cancelled());
-                        }
-                        let bytes = bytes.lock().unwrap();
-                        let mut offset = offset.lock().unwrap();
-                        if *offset == bytes.len() {
-                            return Ok(None);
-                        }
-                        let end = (*offset + 64 * 1024).min(bytes.len());
-                        let chunk = bytes[*offset..end].to_vec();
-                        *offset = end;
-                        Ok(Some(Bytes::new(chunk)))
-                    })
+        let file_cancel = cancel.clone();
+        let written = FileStorage::write_with_cancel(
+            &self.files,
+            &file_cancel,
+            WriteRequest {
+                path: path.clone(),
+                permissions: Permissions::PrivateReadOnly,
+            },
+            move || {
+                let bytes = bytes.clone();
+                let offset = offset.clone();
+                let cancel = cancel.clone();
+                Box::pin(async move {
+                    if cancel.is_cancelled() {
+                        return Err(FileError::cancelled());
+                    }
+                    let bytes = bytes.lock().unwrap();
+                    let mut offset = offset.lock().unwrap();
+                    if *offset == bytes.len() {
+                        return Ok(None);
+                    }
+                    let end = (*offset + 64 * 1024).min(bytes.len());
+                    let chunk = bytes[*offset..end].to_vec();
+                    *offset = end;
+                    Ok(Some(Bytes::new(chunk)))
+                })
+            },
+        )
+        .await;
+        if written.is_err() {
+            FileStorage::remove_with_cancel(
+                &self.files,
+                &CancellationToken::new(),
+                RemoveTarget::Path {
+                    path: self.home.join(&directory).to_string_lossy().into_owned(),
                 },
             )
-            .await;
-        if written.is_err() {
-            self.files
-                .remove(
-                    &Ctx::root().unwrap(),
-                    RemoveTarget::Path {
-                        path: self.home.join(&directory).to_string_lossy().into_owned(),
-                    },
-                )
-                .await?;
+            .await?;
         }
         written?;
         Ok((id, path))
@@ -184,20 +178,20 @@ impl Native {
                 )
                 .map_err(failure)?;
             if !owned {
-                self.files
-                    .remove(
-                        &Ctx::root().unwrap(),
-                        RemoveTarget::Path {
-                            path: self
-                                .home
-                                .join(&self.directory)
-                                .join("dimcode.sqlite.session-files")
-                                .join(id)
-                                .to_string_lossy()
-                                .into_owned(),
-                        },
-                    )
-                    .await?;
+                FileStorage::remove_with_cancel(
+                    &self.files,
+                    &CancellationToken::new(),
+                    RemoveTarget::Path {
+                        path: self
+                            .home
+                            .join(&self.directory)
+                            .join("dimcode.sqlite.session-files")
+                            .join(id)
+                            .to_string_lossy()
+                            .into_owned(),
+                    },
+                )
+                .await?;
             }
         }
         Ok(())
@@ -373,8 +367,7 @@ impl Native {
         let receipt_value = receipt.clone();
         let previous_receipt = previous.clone();
         let plugin = name.to_owned();
-        let cancelled = cancel.clone();
-        if cancelled.is_cancelled() {
+        if cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
         Self::save_document(
@@ -382,62 +375,64 @@ impl Native {
             &receipt_key,
             &json!({"enabled":enabled,"complete":false}),
         )?;
-        self.files
-            .update(
-                &Ctx::root().unwrap(),
-                UpdateRequest { path },
-                move |current| {
-                    let slot = slot.clone();
-                    let plugin = plugin.clone();
-                    let previous_receipt = previous_receipt.clone();
-                    Box::pin(async move {
-                        let mut record: Value = match current {
-                            None => json!({"version":1,"names":{}}),
-                            Some(data) => {
-                                let bytes =
-                                    data.decode().map_err(|error| rejected(error.to_string()))?;
-                                serde_json::from_slice(&bytes).map_err(|_| {
-                                    rejected("Invalid target plugin configuration is preserved")
-                                })?
-                            }
-                        };
-                        if record["version"] != 1
-                            || !record.is_object()
-                            || record.as_object().unwrap().keys().any(|key| {
-                                !["version", "installed", "names"].contains(&key.as_str())
-                            })
-                        {
-                            return Err(rejected(
-                                "Unsupported target plugin configuration is preserved",
-                            ));
+        FileStorage::update_with_cancel(
+            &self.files,
+            &CancellationToken::new(),
+            UpdateRequest { path },
+            move |current| {
+                let slot = slot.clone();
+                let plugin = plugin.clone();
+                let previous_receipt = previous_receipt.clone();
+                Box::pin(async move {
+                    let mut record: Value = match current {
+                        None => json!({"version":1,"names":{}}),
+                        Some(data) => {
+                            let bytes =
+                                data.decode().map_err(|error| rejected(error.to_string()))?;
+                            serde_json::from_slice(&bytes).map_err(|_| {
+                                rejected("Invalid target plugin configuration is preserved")
+                            })?
                         }
-                        if record.get("names").is_none() {
-                            record["names"] = json!({});
-                        }
-                        let names = record["names"].as_object_mut().ok_or_else(|| {
-                            rejected("Invalid target plugin choices are preserved")
-                        })?;
-                        if previous_receipt.is_some() {
-                            if names.get(&plugin) == Some(&json!({"off":!enabled})) {
-                                *slot.lock().unwrap() = Some(Outcome::AlreadyImported);
-                            } else {
-                                *slot.lock().unwrap() = Some(Outcome::Conflict);
-                            }
-                            return Ok(None);
-                        }
-                        if names.contains_key(&plugin) {
+                    };
+                    if record["version"] != 1
+                        || !record.is_object()
+                        || record
+                            .as_object()
+                            .unwrap()
+                            .keys()
+                            .any(|key| !["version", "installed", "names"].contains(&key.as_str()))
+                    {
+                        return Err(rejected(
+                            "Unsupported target plugin configuration is preserved",
+                        ));
+                    }
+                    if record.get("names").is_none() {
+                        record["names"] = json!({});
+                    }
+                    let names = record["names"]
+                        .as_object_mut()
+                        .ok_or_else(|| rejected("Invalid target plugin choices are preserved"))?;
+                    if previous_receipt.is_some() {
+                        if names.get(&plugin) == Some(&json!({"off":!enabled})) {
+                            *slot.lock().unwrap() = Some(Outcome::AlreadyImported);
+                        } else {
                             *slot.lock().unwrap() = Some(Outcome::Conflict);
-                            return Ok(None);
                         }
-                        names.insert(plugin, json!({"off":!enabled}));
-                        *slot.lock().unwrap() = Some(Outcome::Imported);
-                        let bytes = serde_json::to_vec_pretty(&record)
-                            .map_err(|error| rejected(error.to_string()))?;
-                        Ok(Some(Bytes::new(bytes)))
-                    })
-                },
-            )
-            .await?;
+                        return Ok(None);
+                    }
+                    if names.contains_key(&plugin) {
+                        *slot.lock().unwrap() = Some(Outcome::Conflict);
+                        return Ok(None);
+                    }
+                    names.insert(plugin, json!({"off":!enabled}));
+                    *slot.lock().unwrap() = Some(Outcome::Imported);
+                    let bytes = serde_json::to_vec_pretty(&record)
+                        .map_err(|error| rejected(error.to_string()))?;
+                    Ok(Some(Bytes::new(bytes)))
+                })
+            },
+        )
+        .await?;
         let outcome = outcome.lock().unwrap().take().expect("one plugin outcome");
         if outcome == Outcome::Imported {
             Self::save_document(
@@ -449,7 +444,11 @@ impl Native {
         Ok(outcome)
     }
 
-    pub fn session_receipt(&self, id: &str, digest: &str) -> Result<Option<(Outcome, String)>> {
+    pub fn session_receipt(
+        &self,
+        id: &impl serde::Serialize,
+        digest: &str,
+    ) -> Result<Option<(Outcome, String)>> {
         let key = format!("migration/session/{}", fingerprint(&id)?);
         let Some(receipt) = self.document(&key)? else {
             return Ok(None);
@@ -505,8 +504,39 @@ impl Native {
     }
 
     pub fn session(&self, data: &SessionData, digest: &str, files: &[String]) -> Result<String> {
+        let now = dim_agent_runtime::core::unix_millis();
+        let transcript = legacy_transcript(data, now)?;
+        self.write_session(&transcript, Some(data), &data.id, digest, files, now)
+    }
+
+    pub fn import(&self, transcript: &dim_import::ImportedSession) -> Result<Outcome> {
+        let identity = (&transcript.source, &transcript.source_id);
+        let digest = fingerprint(transcript)?;
+        if let Some((outcome, _)) = self.session_receipt(&identity, &digest)? {
+            return Ok(outcome);
+        }
+        self.write_session(
+            transcript,
+            None,
+            &identity,
+            &digest,
+            &[],
+            dim_agent_runtime::core::unix_millis(),
+        )?;
+        Ok(Outcome::Imported)
+    }
+
+    fn write_session(
+        &self,
+        transcript: &dim_import::ImportedSession,
+        legacy: Option<&SessionData>,
+        identity: &impl serde::Serialize,
+        digest: &str,
+        files: &[String],
+        now: u64,
+    ) -> Result<String> {
         let session = uuid::Uuid::new_v4().to_string();
-        let events = history(data)?;
+        let events = facts_for(transcript, now)?;
         let mut connection = self.db.lock().unwrap();
         let tx = connection.transaction().map_err(failure)?;
         let agent: Option<String> = tx
@@ -535,7 +565,7 @@ impl Native {
             }
         };
         let mut config = SessionConfig {
-            cwd: data.cwd.clone(),
+            cwd: transcript.cwd.clone(),
             tools: None,
             permission_policy: PermissionPolicy {
                 preset: PermissionPreset::WorkspaceWrite,
@@ -553,7 +583,7 @@ impl Native {
         let profile: AgentProfile = serde_json::from_str(&profile).map_err(failure)?;
         config.system_prompt = profile.system_prompt;
         config.tools = profile.tools;
-        if let Some(model) = &data.model {
+        if let Some(model) = legacy.and_then(|data| data.model.as_ref()) {
             config.model.provider_id = model.provider_id.clone();
             config.model.model_id = model.model_id.clone();
         } else if let Some(model) = profile.model {
@@ -579,7 +609,11 @@ impl Native {
                 session,
                 serde_json::to_string(&config).map_err(failure)?,
                 i64::try_from(now).map_err(failure)?,
-                data.origin.as_str(),
+                legacy
+                    .map_or(dim_app_server::protocol::SessionOrigin::Unknown, |data| {
+                        data.origin
+                    })
+                    .as_str(),
             ],
         )
         .map_err(failure)?;
@@ -617,7 +651,7 @@ impl Native {
         dim_app_server::storage::initialize_session_member_index(&tx, &session).map_err(failure)?;
         dim_app_server::storage::initialize_session_output_id_index(&tx, &session)
             .map_err(failure)?;
-        if let Some(title) = &data.title {
+        if let Some(title) = &transcript.title {
             tx.execute(
                 "INSERT INTO session_metadata VALUES (?1,1,?2,'manual')",
                 params![session, title],
@@ -635,7 +669,7 @@ impl Native {
         }
         Self::save_document(
             &tx,
-            &format!("migration/session/{}", fingerprint(&data.id)?),
+            &format!("migration/session/{}", fingerprint(identity)?),
             &json!({"digest":digest,"session":session}),
         )?;
         tx.commit().map_err(failure)?;
@@ -697,10 +731,8 @@ fn legacy_transcript(data: &SessionData, now: u64) -> Result<dim_import::Importe
     })
 }
 
-pub(crate) fn history(data: &SessionData) -> Result<Vec<StoredEvent>> {
-    let now = dim_agent_runtime::core::unix_millis();
-    let transcript = legacy_transcript(data, now)?;
-    let facts = dim_import::facts_at(&transcript, now).map_err(|error| {
+fn facts_for(transcript: &dim_import::ImportedSession, now: u64) -> Result<Vec<StoredEvent>> {
+    let facts = dim_import::facts_at(transcript, now).map_err(|error| {
         use dim_import::{ImportError, RefusalKind};
         let oversized = || {
             Error::Object(
@@ -862,11 +894,48 @@ mod tests {
 }
 
 #[cfg(test)]
-mod discard_tests {
+mod native_tests {
     use super::*;
     use dim_agent_capabilities::file_storage::FileStoragePlugin;
     use rutis::Ctx;
     use rutis::host::CtxHost;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn offline_writer_excludes_daemon_on_the_real_database_until_drop() {
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path().canonicalize().unwrap();
+        let database = home.join("history.db");
+        let alias = home.join("dimcode.sqlite");
+        SqliteStorage::open(database.clone())
+            .unwrap()
+            .close()
+            .await
+            .unwrap();
+        std::os::unix::fs::symlink(&database, &alias).unwrap();
+        let root = Ctx::root().unwrap();
+        let plugin = root.plugin(FileStoragePlugin::new(vec![home]));
+        (&plugin).await.unwrap();
+        let files = root.get::<FileStorage>().unwrap();
+        let writer = Native::open(files, Path::new("")).await.unwrap();
+        let Err(error) = SqliteStorage::open(database.clone()) else {
+            panic!("daemon acquired the database while the offline writer was active");
+        };
+        assert!(
+            error.to_string().contains("another process owns"),
+            "{error}"
+        );
+        drop(writer);
+        let daemon = SqliteStorage::open(database).unwrap();
+        assert!(
+            DatabaseLease::try_acquire_existing(&alias)
+                .unwrap()
+                .is_none()
+        );
+        daemon.close().await.unwrap();
+        plugin.dispose().await.unwrap();
+        root.shutdown().await.unwrap();
+    }
 
     #[tokio::test]
     async fn discard_files_uses_the_configured_target_directory() {
@@ -885,6 +954,157 @@ mod discard_tests {
         std::fs::write(&path, b"attachment").unwrap();
         native.discard_files(&["attachments".into()]).await.unwrap();
         assert!(!path.exists());
+        plugin.dispose().await.unwrap();
+        root.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn blocked_plugin_choice_settles_after_interrupt_while_preserving_conflicts() {
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path().canonicalize().unwrap();
+        let root = Ctx::root().unwrap();
+        let plugin = root.plugin(FileStoragePlugin::new(vec![home.clone()]));
+        (&plugin).await.unwrap();
+        let files = root.get::<FileStorage>().unwrap();
+        let native = Native::open(files.clone(), Path::new("rust"))
+            .await
+            .unwrap();
+        let plugins_path = native.at("plugins.json");
+
+        let pre_cancelled = CancellationToken::new();
+        pre_cancelled.cancel();
+        assert!(matches!(
+            native.plugin("pre-cancelled", true, &pre_cancelled).await,
+            Err(Error::Cancelled)
+        ));
+        assert!(
+            native
+                .document("migration/plugin/pre-cancelled")
+                .unwrap()
+                .is_none()
+        );
+        assert!(!Path::new(&plugins_path).exists());
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let entered = Arc::new(Mutex::new(Some(entered_tx)));
+        let release = Arc::new(tokio::sync::Mutex::new(Some(release_rx)));
+        let holder_files = files.clone();
+        let holder_path = plugins_path.clone();
+        let holder = tokio::spawn(async move {
+            FileStorage::update_with_cancel(
+                &holder_files,
+                &CancellationToken::new(),
+                UpdateRequest { path: holder_path },
+                move |_| {
+                    let entered = entered.clone();
+                    let release = release.clone();
+                    Box::pin(async move {
+                        if let Some(tx) = entered.lock().unwrap().take() {
+                            let _ = tx.send(());
+                        }
+                        if let Some(rx) = release.lock().await.take() {
+                            let _ = rx.await;
+                        }
+                        Ok(None)
+                    })
+                },
+            )
+            .await
+        });
+        entered_rx.await.unwrap();
+
+        let cancel = CancellationToken::new();
+        let write = native.plugin("web", true, &cancel);
+        tokio::pin!(write);
+        tokio::select! {
+            biased;
+            result = &mut write => panic!("plugin write did not wait on plugins.json lock: {result:?}"),
+            _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
+        }
+        assert_eq!(
+            native.document("migration/plugin/web").unwrap(),
+            Some(json!({"enabled": true, "complete": false}))
+        );
+
+        cancel.cancel();
+        tokio::select! {
+            biased;
+            result = &mut write => panic!("admitted plugin write aborted on stop while blocked: {result:?}"),
+            _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
+        }
+
+        let _ = release_tx.send(());
+        holder.await.unwrap().unwrap();
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), write)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(outcome, Outcome::Imported);
+        assert_eq!(
+            native.document("migration/plugin/web").unwrap(),
+            Some(json!({"enabled": true, "complete": true}))
+        );
+        let choices: Value =
+            serde_json::from_slice(&std::fs::read(&plugins_path).unwrap()).unwrap();
+        assert_eq!(
+            choices,
+            json!({"version": 1, "names": {"web": {"off": false}}})
+        );
+        assert_eq!(
+            native
+                .plugin("web", true, &CancellationToken::new())
+                .await
+                .unwrap(),
+            Outcome::AlreadyImported
+        );
+
+        FileStorage::update_with_cancel(
+            &files,
+            &CancellationToken::new(),
+            UpdateRequest {
+                path: plugins_path.clone(),
+            },
+            |current| {
+                Box::pin(async move {
+                    let bytes = current.unwrap().decode().unwrap();
+                    let mut record: Value = serde_json::from_slice(&bytes).unwrap();
+                    record["names"]["custom"] = json!({"off": true});
+                    Ok(Some(Bytes::new(
+                        serde_json::to_vec_pretty(&record).unwrap(),
+                    )))
+                })
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            native
+                .plugin("custom", true, &CancellationToken::new())
+                .await
+                .unwrap(),
+            Outcome::Conflict
+        );
+        assert_eq!(
+            native
+                .plugin("custom", true, &CancellationToken::new())
+                .await
+                .unwrap(),
+            Outcome::Conflict
+        );
+        assert_eq!(
+            native
+                .plugin("web", false, &CancellationToken::new())
+                .await
+                .unwrap(),
+            Outcome::Conflict
+        );
+        let after: Value = serde_json::from_slice(&std::fs::read(&plugins_path).unwrap()).unwrap();
+        assert_eq!(
+            after,
+            json!({"version": 1, "names": {"web": {"off": false}, "custom": {"off": true}}})
+        );
+
         plugin.dispose().await.unwrap();
         root.shutdown().await.unwrap();
     }

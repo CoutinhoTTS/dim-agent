@@ -1,6 +1,6 @@
 import { FieldSelect } from "./field-select"
-import { Button } from "@heroui/react"
-import { ChevronRight, RefreshCw } from "lucide-react"
+import { Button, Disclosure, Label, SearchField } from "@heroui/react"
+import { RefreshCw } from "lucide-react"
 import { useEffect, useRef, useState } from "react"
 import { readSkills, type SkillEntry, type SkillsView } from "../rpc/general-settings"
 import { readAck } from "../rpc/read"
@@ -72,10 +72,10 @@ export function SkillSettings({ text, detail }: {
             ...workspaces.map(({ name, cwd }) => ({ value: cwd, label: `${name} — ${cwd}` })),
           ]} />
       </div>
-      <label className="rw-setting-language">
-        {text("Search skills", "搜索技能")}
-        <input type="search" value={search} onChange={(event) => setSearch(event.target.value)} />
-      </label>
+      <SearchField className="min-w-0 flex-[1_1_12rem]" value={search} onChange={setSearch}>
+        <Label>{text("Search skills", "搜索技能")}</Label>
+        <SearchField.Group><SearchField.SearchIcon /><SearchField.Input /><SearchField.ClearButton /></SearchField.Group>
+      </SearchField>
       <Button size="sm" variant="secondary" isDisabled={disabled || !canRefresh} onPress={() => void load(cwd, "refresh")}>
         <RefreshCw size={15} /> {text("Reload skills", "重新加载技能")}
       </Button>
@@ -101,11 +101,13 @@ export function SkillSettings({ text, detail }: {
           </div>
           <p>{skill.description}</p>
           {skill.shadowedBy && <p>{text("Shadowed by", "被以下技能覆盖")} · <code>{skill.shadowedBy}</code></p>}
-          <details open={skill.id === detail ? true : undefined}>
-            <summary><ChevronRight size={14} /> {text("Details", "详情")}</summary>
-            <code>{skill.filePath}</code>
-            {skill.allowedTools.length > 0 && <p>{text("Declared tools", "声明的工具")} · {skill.allowedTools.join(", ")}</p>}
-          </details>
+          <Disclosure key={String(skill.id === detail)} defaultExpanded={skill.id === detail}>
+            <Disclosure.Heading><Disclosure.Trigger className="inline-flex items-center gap-1">{text("Details", "详情")}<Disclosure.Indicator /></Disclosure.Trigger></Disclosure.Heading>
+            <Disclosure.Content><Disclosure.Body>
+              <code>{skill.filePath}</code>
+              {skill.allowedTools.length > 0 && <p>{text("Declared tools", "声明的工具")} · {skill.allowedTools.join(", ")}</p>}
+            </Disclosure.Body></Disclosure.Content>
+          </Disclosure>
         </li>
       })}
     </ul> : catalog && <p role="status" className="rw-muted">{catalog.entries.length > 0

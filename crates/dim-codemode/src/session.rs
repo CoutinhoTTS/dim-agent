@@ -19,20 +19,23 @@ Give every program a title: one short line, at most 20 characters, saying what i
 This request declares only `codemode` at the top level, plus `skill` when that tool is available. Every other tool in tools.list() is not declared at the top level; call it inside the program with tools.call(name, args). A top-level call to one of those tools fails with `Unknown tool`.
 
 tools.list() -> [{name, description}]
-tools.describe(name) -> full declaration | undefined
+tools.describe(name) -> full declaration | undefined (check unfamiliar tools first)
 tools.call(name, args) -> the whole tool result
   args is a JSON object.
   {content, structuredContent?, isError?, and other optional fields}: content is a string or content blocks, structuredContent is the tool's structured data; neither replaces the other.
-  Return content unless you need the structured fields.
-  A failed tool throws ToolCallError with code, message and optional data.
+  Returning an unmodified result, even inside arrays or objects, outputs only {content}.
+  For the value alone, use return (await tools.call(name, args)).content
+  For structured data, select fields from result.structuredContent explicitly.
+  A failed tool throws ToolCallError with code, message and optional data. Catch only expected probe failures.
+  Use Promise.all for independent reads and await edits before tests.
   codemode cannot call itself.
 
 When a program spans several tools or feeds a count, sum, or comparison, compute the result in JavaScript and return a named object whose fields keep each value with its source; do not return a positional array of raw child results for a later step to tally.
 
 No Node, filesystem, network, timers or console. The only host surface is `tools`.
 Return a JSON-serializable value; undefined becomes null. Do not JSON.stringify.
-The returned value becomes the outer result content, serialized as JSON.
-Child results never enter the model context.";
+Only the outer return enters model context. Its JSON must fit the UTF-8 byte limit before images are restored.
+For images, use `return result` on an unmodified tool result or `return result.content` for its block array. Only top-level block arrays and {content: blocks} alone pass images through. Each image must exactly match an image block delivered by a successful tools.call in this program. With a match, text blocks become text and unmatched items stay JSON text. Otherwise the whole return stays JSON text.";
 
 pub struct CodeModeSessionPlugin {
     tools: Key<ToolRegistry>,

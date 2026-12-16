@@ -1,3 +1,4 @@
+use super::launch::{LaunchStart, validate_launch_id};
 use super::{AgentHost, AgentIndex, Session};
 use crate::protocol::{Empty, PROTOCOL_VERSION, SessionOrigin, session_cwd};
 use dim_agent_capabilities::{
@@ -11,12 +12,8 @@ use rutis::host::BoxFuture;
 use rutis_bridge::session::caller_row;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
     future::Future,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, atomic::Ordering},
 };
 
 #[derive(Debug, Clone)]
@@ -234,58 +231,6 @@ fn launch_error(error: super::CreateSessionError) -> SessionsError {
     }
 }
 
-static NEXT_FLIGHT: AtomicU64 = AtomicU64::new(1);
-
-struct LaunchFlight {
-    launch_id: Option<String>,
-    token: u64,
-    flights: Arc<Mutex<HashMap<String, u64>>>,
-}
-
-impl LaunchFlight {
-    fn try_new(
-        flights: Arc<Mutex<HashMap<String, u64>>>,
-        launch_id: Option<String>,
-    ) -> Option<Self> {
-        let token = NEXT_FLIGHT.fetch_add(1, Ordering::AcqRel);
-        if let Some(launch_id) = &launch_id {
-            let mut flights = flights.lock().expect("launch flights");
-            if flights.contains_key(launch_id) {
-                return None;
-            }
-            flights.insert(launch_id.clone(), token);
-        }
-        Some(Self {
-            launch_id,
-            token,
-            flights,
-        })
-    }
-
-    fn token(&self) -> Option<u64> {
-        self.launch_id.as_ref().map(|_| self.token)
-    }
-
-    fn is_other(&self, launch_id: &str, own: Option<u64>) -> bool {
-        self.flights
-            .lock()
-            .expect("launch flights")
-            .get(launch_id)
-            .is_some_and(|token| Some(*token) != own)
-    }
-}
-
-impl Drop for LaunchFlight {
-    fn drop(&mut self) {
-        if let Some(launch_id) = &self.launch_id {
-            let mut flights = self.flights.lock().expect("launch flights");
-            if flights.get(launch_id) == Some(&self.token) {
-                flights.remove(launch_id);
-            }
-        }
-    }
-}
-
 #[derive(Serialize)]
 struct LaunchFingerprint<'a> {
     agent: &'a Option<String>,
@@ -363,13 +308,6 @@ fn unknown_tools(
             .cloned()
             .collect(),
     )
-}
-
-fn unix_millis() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_millis().min(i64::MAX as u128) as i64)
-        .unwrap_or(0)
 }
 
 #[derive(Debug, Deserialize)]
@@ -709,73 +647,27 @@ impl AgentIndex {
         self: &Arc<Self>,
         request: LaunchRequest,
     ) -> Result<LaunchReply, SessionsError> {
-        let mut reserved = false;
-        let mut reserved_at = None;
-        let mut flight = None;
-        let launch = match &request.launch_id {
-            Some(launch_id) => {
-                if launch_id.is_empty() || launch_id.len() > 256 {
+        if self.is_draining() {
+            return Err(SessionsError::reloading("daemon draining"));
+        }
+        let mut launch = None;
+        if let Some(launch_id) = &request.launch_id {
+            validate_launch_id(launch_id).map_err(SessionsError::rejected)?;
+            let fingerprint = launch_fingerprint(&request)?;
+            match self.begin_launch(launch_id, &fingerprint).await? {
+                LaunchStart::Conflict => {
                     return Err(SessionsError::rejected(
-                        "launchId must be 1 to 256 UTF-8 bytes",
+                        "launchId was already used with a different request",
                     ));
                 }
-                let fingerprint = launch_fingerprint(&request)?;
-                let Some(flights) = self.launch_flights() else {
-                    return Err(SessionsError::rejected(
-                        "launchId requires the native store",
-                    ));
-                };
-                let Some(claimed) = LaunchFlight::try_new(flights, Some(launch_id.clone())) else {
-                    return Err(SessionsError::reloading("launch reservation"));
-                };
-                flight = Some(claimed);
-                if let Some(record) = self.launch_key(launch_id.clone()).await? {
-                    if record.fingerprint != fingerprint {
-                        return Err(SessionsError::rejected(
-                            "launchId was already used with a different request",
-                        ));
-                    }
-                    if record.session_id.is_some() {
-                        return self
-                            .launch_from_key(
-                                record,
-                                &fingerprint,
-                                flight.as_ref().and_then(LaunchFlight::token),
-                            )
-                            .await;
-                    }
-                    if flight
-                        .as_ref()
-                        .is_some_and(|flight| flight.is_other(launch_id, flight.token()))
-                    {
-                        return Err(SessionsError::reloading("launch reservation"));
-                    }
-                    let now = unix_millis();
-                    if let Some(record) = self
-                        .reclaim_launch_key(
-                            launch_id.clone(),
-                            fingerprint.clone(),
-                            record.created_at_ms,
-                            now,
-                            0,
-                        )
-                        .await?
-                    {
-                        return self
-                            .launch_from_key(
-                                record,
-                                &fingerprint,
-                                flight.as_ref().and_then(LaunchFlight::token),
-                            )
-                            .await;
-                    }
-                    reserved = true;
-                    reserved_at = Some(now);
+                LaunchStart::Existing { record, flight } => {
+                    return self
+                        .launch_from_key(record, &fingerprint, flight.token())
+                        .await;
                 }
-                Some((launch_id.clone(), fingerprint))
+                LaunchStart::Claimed(claim) => launch = Some(claim),
             }
-            None => None,
-        };
+        }
         crate::ProcessActivity::keep_typed(&self.activity, self.admission_ctx(), || async {
             let (host, config, policy) = self
                 .until_unloaded(async {
@@ -901,48 +793,25 @@ impl AgentIndex {
                     Ok((host, config, policy))
                 })
                 .await?;
-            if !reserved && let Some((launch_id, fingerprint)) = &launch {
-                let now = unix_millis();
-                match self
-                    .reserve_launch_key(launch_id.clone(), fingerprint.clone(), now)
-                    .await
-                {
-                    Ok(Some(record)) => {
-                        return self
-                            .launch_from_key(
-                                record,
-                                fingerprint,
-                                flight.as_ref().and_then(LaunchFlight::token),
-                            )
-                            .await;
-                    }
-                    Ok(None) => {
-                        reserved_at = Some(now);
-                    }
-                    Err(error) => {
-                        return Err(error.into());
-                    }
-                }
+            if let Some(claim) = &mut launch
+                && let Some(record) = self.reserve_launch(claim).await?
+            {
+                return self
+                    .launch_from_key(record, claim.fingerprint(), claim.token())
+                    .await;
             }
             let origin = request.origin.map(LaunchOrigin::session_origin);
             let policy_text =
                 serde_json::to_string(&policy).map_err(|error| SessionsError::Failed {
                     message: format!("the effective launch policy: {error}"),
                 })?;
-            let launch_key =
-                launch
-                    .as_ref()
-                    .map(|(launch_id, fingerprint)| crate::storage::LaunchKeyInput {
-                        launch_id: launch_id.clone(),
-                        fingerprint: fingerprint.clone(),
-                        policy: policy_text.clone(),
-                        worktree: None,
-                        reserved_at_ms: reserved_at.unwrap_or_default(),
-                    });
+            let launch_key = launch
+                .as_ref()
+                .map(|claim| claim.input(policy_text.clone(), None));
             let index = self.clone();
             let requested = request.tools.clone();
             let created = tokio::spawn(async move {
-                let _flight = flight;
+                let _claim = launch;
                 let finish_index = index.clone();
                 let finish = move |session: Session| -> BoxFuture<
                 'static,
@@ -1118,30 +987,37 @@ impl AgentIndex {
 
     pub async fn exists(&self, request: SessionRequest) -> Result<ExistsReply, SessionsError> {
         self.until_unloaded(async {
-            let id = &request.session_id;
-            let (deleted, owned) = {
-                let inner = self.directory.inner.lock().expect("agent index");
-                (
-                    inner
-                        .sessions
-                        .get(id)
-                        .is_some_and(|slot| slot.deleted.load(Ordering::Acquire)),
-                    inner.owner(id).is_some(),
-                )
-            };
-            if deleted {
-                return Ok(ExistsReply { exists: false });
-            }
-            if owned {
-                return Ok(ExistsReply { exists: true });
-            }
-            let exists = match &self.session_store {
-                Some(store) => store.has_records(id).await?,
-                None => false,
-            };
-            Ok(ExistsReply { exists })
+            Ok(ExistsReply {
+                exists: self.session_exists(&request.session_id).await?,
+            })
         })
         .await
+    }
+
+    pub(crate) async fn session_exists(&self, id: &str) -> dim_agent_runtime::Result<bool> {
+        if self.stopping.is_cancelled() {
+            return Err(AgentError::Reloading("the Agents index".into()));
+        }
+        let (deleted, owned) = {
+            let inner = self.directory.inner.lock().expect("agent index");
+            (
+                inner
+                    .sessions
+                    .get(id)
+                    .is_some_and(|slot| slot.deleted.load(Ordering::Acquire)),
+                inner.owner(id).is_some(),
+            )
+        };
+        if deleted {
+            return Ok(false);
+        }
+        if owned {
+            return Ok(true);
+        }
+        match &self.session_store {
+            Some(store) => store.has_records(id).await,
+            None => Ok(false),
+        }
     }
 
     pub async fn default_branch_id(
@@ -1216,12 +1092,15 @@ impl AgentIndex {
 
 #[cfg(feature = "testing")]
 pub trait SessionsTestBackend: Send + Sync {
-    fn exists(&self, request: SessionRequest) -> BoxFuture<'_, SessionsReply<ExistsReply>>;
+    fn exists(&self, request: SessionRequest) -> BoxFuture<'_, Result<ExistsReply, SessionsError>>;
     fn default_branch_id(
         &self,
         request: SessionRequest,
-    ) -> BoxFuture<'_, SessionsReply<DefaultBranchReply>>;
-    fn call(&self, request: CallRequest) -> BoxFuture<'_, SessionsReply<serde_json::Value>>;
+    ) -> BoxFuture<'_, Result<DefaultBranchReply, SessionsError>>;
+    fn call(
+        &self,
+        request: CallRequest,
+    ) -> BoxFuture<'_, Result<Option<serde_json::Value>, SessionsError>>;
 }
 
 enum SessionsBackend {
@@ -1264,153 +1143,70 @@ impl Sessions {
     }
 }
 
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SessionsReply<T> {
-    ok: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    value: Option<T>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    error: Option<SessionsFailure>,
-}
-impl<T> SessionsReply<T> {
-    pub fn value(value: T) -> Self {
-        Self {
-            ok: true,
-            value: Some(value),
-            error: None,
-        }
-    }
-    pub fn done() -> Self {
-        Self {
-            ok: true,
-            value: None,
-            error: None,
-        }
-    }
-    pub fn err(error: SessionsError) -> Self {
-        Self {
-            ok: false,
-            value: None,
-            error: Some(SessionsFailure::new(error)),
-        }
-    }
-    pub fn result(result: Result<T, SessionsError>) -> Self {
-        match result {
-            Ok(value) => Self::value(value),
-            Err(error) => Self::err(error),
-        }
-    }
-
-    pub fn into_option(self) -> Result<Option<T>, SessionsError> {
-        match (self.ok, self.value, self.error) {
-            (true, value, _) => Ok(value),
-            (false, _, Some(failure)) => Err(failure.error),
-            (false, _, None) => Err(SessionsError::Failed {
-                message: "sessions call failed without an error payload".into(),
-            }),
-        }
-    }
-
-    pub fn into_result(self) -> Result<T, SessionsError> {
-        self.into_option()?.ok_or_else(|| SessionsError::Failed {
-            message: "sessions call succeeded without a reply value".into(),
-        })
-    }
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct SessionsFailure {
-    pub retryable: bool,
-    #[serde(flatten)]
-    pub error: SessionsError,
-}
-impl SessionsFailure {
-    fn new(error: SessionsError) -> Self {
-        Self {
-            retryable: error.retryable(),
-            error,
-        }
-    }
-}
-
 #[rutis::service(name = "sessions")]
 impl Sessions {
-    pub async fn launch(&self, request: LaunchRequest) -> SessionsReply<LaunchReply> {
-        SessionsReply::result(match self.index() {
-            Ok(index) => index.launch(request).await,
-            Err(error) => Err(error),
-        })
+    pub async fn launch(&self, request: LaunchRequest) -> Result<LaunchReply, SessionsError> {
+        self.index()?.launch(request).await
     }
 
-    pub async fn validate_launch_model(&self, request: LaunchModelRequest) -> SessionsReply<()> {
-        SessionsReply::result(match self.index() {
-            Ok(index) => index.validate_launch_model(request).await,
-            Err(error) => Err(error),
-        })
+    pub async fn validate_launch_model(
+        &self,
+        request: LaunchModelRequest,
+    ) -> Result<(), SessionsError> {
+        self.index()?.validate_launch_model(request).await
     }
 
-    pub async fn exists(&self, request: SessionRequest) -> SessionsReply<ExistsReply> {
+    pub async fn exists(&self, request: SessionRequest) -> Result<ExistsReply, SessionsError> {
         #[cfg(feature = "testing")]
         if let SessionsBackend::Mock(backend) = &self.backend {
             return backend.exists(request).await;
         }
-        SessionsReply::result(match self.index() {
-            Ok(index) => index.exists(request).await,
-            Err(error) => Err(error),
-        })
+        self.index()?.exists(request).await
     }
 
-    pub async fn delete(&self, request: SessionRequest) -> SessionsReply<Empty> {
-        SessionsReply::result(match self.index() {
-            Ok(index) => index
-                .delete(&request.session_id)
-                .await
-                .map(|_| Empty {})
-                .map_err(SessionsError::from),
-            Err(error) => Err(error),
-        })
+    pub async fn delete(&self, request: SessionRequest) -> Result<Empty, SessionsError> {
+        self.index()?
+            .delete(&request.session_id)
+            .await
+            .map(|_| Empty {})
+            .map_err(SessionsError::from)
     }
 
-    pub async fn permission_defaults(&self, _request: Empty) -> SessionsReply<PermissionPolicy> {
-        SessionsReply::result(match self.index() {
-            Ok(index) => {
-                index
-                    .until_unloaded(async { Ok(index.session_defaults.permission_policy.clone()) })
-                    .await
-            }
-            Err(error) => Err(error),
-        })
+    pub async fn permission_defaults(
+        &self,
+        _request: Empty,
+    ) -> Result<PermissionPolicy, SessionsError> {
+        let index = self.index()?;
+        index
+            .until_unloaded(async { Ok(index.session_defaults.permission_policy.clone()) })
+            .await
     }
 
     pub async fn default_branch_id(
         &self,
         request: SessionRequest,
-    ) -> SessionsReply<DefaultBranchReply> {
+    ) -> Result<DefaultBranchReply, SessionsError> {
         #[cfg(feature = "testing")]
         if let SessionsBackend::Mock(backend) = &self.backend {
             return backend.default_branch_id(request).await;
         }
-        SessionsReply::result(match self.index() {
-            Ok(index) => index.default_branch_id(request).await,
-            Err(error) => Err(error),
-        })
+        self.index()?.default_branch_id(request).await
     }
 
-    pub async fn history(&self, request: HistoryRequest) -> SessionsReply<HistoryPage> {
-        SessionsReply::result(match self.index() {
-            Ok(index) => index.history(request).await,
-            Err(error) => Err(error),
-        })
+    pub async fn history(&self, request: HistoryRequest) -> Result<HistoryPage, SessionsError> {
+        self.index()?.history(request).await
     }
 
-    pub async fn call(&self, request: CallRequest) -> SessionsReply<serde_json::Value> {
+    pub async fn call(
+        &self,
+        request: CallRequest,
+    ) -> Result<Option<serde_json::Value>, SessionsError> {
         #[cfg(feature = "testing")]
         if let SessionsBackend::Mock(backend) = &self.backend {
             return backend.call(request).await;
         }
         let row = request.caller.0.clone();
-        let result = match self.index() {
+        match self.index() {
             Ok(index) => {
                 let migrated = request.service == "inputQueue";
                 let operation = async {
@@ -1429,11 +1225,6 @@ impl Sessions {
                 Ok(ctx) => held_read(&ctx.get::<crate::agents::AgentDirectory>(), request).await,
                 Err(error) => Err(error),
             },
-        };
-        match result {
-            Ok(Some(value)) => SessionsReply::value(value),
-            Ok(None) => SessionsReply::done(),
-            Err(error) => SessionsReply::err(error),
         }
     }
 }

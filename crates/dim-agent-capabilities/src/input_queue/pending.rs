@@ -80,6 +80,7 @@ pub(super) async fn original_input(
 pub(super) async fn read(
     tree: &TimelineTree,
     value: Value,
+    thread_ref: bool,
     cancel: &CancellationToken,
 ) -> std::result::Result<Value, RpcError> {
     let p: Params = params(value)?;
@@ -137,6 +138,7 @@ pub(super) async fn read(
                     "data.mode",
                     "data.user",
                     "data.blocks[0].type",
+                    "data.references",
                 ]
                 .map(String::from)
                 .to_vec(),
@@ -165,6 +167,7 @@ pub(super) async fn read(
             mode,
             user,
             first_block_type,
+            references,
         ] = row.values.as_slice()
         else {
             unreachable!("input identity")
@@ -182,6 +185,17 @@ pub(super) async fn read(
             _ if user.is_some() => InputMode::Queue,
             _ => InputMode::Append,
         };
+        let references = if thread_ref {
+            match references {
+                QueryValue::Value { value } if !value.is_null() => {
+                    serde_json::from_value::<Vec<InputReference>>(value.clone())
+                        .expect("stored input references")
+                }
+                _ => Vec::new(),
+            }
+        } else {
+            Vec::new()
+        };
         inputs.push(PendingInput {
             input_id: id.as_str().expect("input id").into(),
             sequence: sequence.as_u64().expect("input sequence"),
@@ -191,6 +205,7 @@ pub(super) async fn read(
             has_raw_blocks: p
                 .include_block_presence
                 .then_some(matches!(first_block_type, QueryValue::Value { .. })),
+            references,
         });
     }
     if !inputs.is_empty() {

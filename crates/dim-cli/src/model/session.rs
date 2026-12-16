@@ -8,6 +8,8 @@ pub const DIM_OAUTH_ID: &str = "dimcode-api-oauth";
 
 pub const ACCOUNT_NAMESPACE: &str = "account";
 
+pub const BRANCH_CREATE_TITLE_FEATURE: &str = "session.branch_create.title";
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum DraftPart {
     File {
@@ -261,6 +263,7 @@ pub enum Command {
         parent: String,
         at: u64,
         prompt: String,
+        title: Option<String>,
     },
     Fork {
         session_id: String,
@@ -330,6 +333,7 @@ pub enum Command {
         expected_revision: String,
         enabled: bool,
         max_chars: u32,
+        max_unused: u32,
     },
     ReadCompactionSetting,
     SaveCompactionSetting {
@@ -831,6 +835,8 @@ pub struct Usage {
     pub plan: Option<UsagePlan>,
     pub credits: Option<UsageCredits>,
     #[serde(default)]
+    pub top_ups: Vec<UsageCredits>,
+    #[serde(default)]
     pub windows: Vec<UsageWindow>,
     #[serde(default)]
     pub features: Vec<UsageFeature>,
@@ -853,6 +859,8 @@ pub struct UsageCredits {
     pub remaining_units: Option<u64>,
     pub unlimited: Option<bool>,
     pub resets_at: Option<String>,
+    pub status: Option<String>,
+    pub expires_at: Option<String>,
 }
 #[derive(Debug, Clone, Default, PartialEq, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1083,6 +1091,14 @@ pub enum Update {
     Exported {
         format: crate::export::Format,
         path: std::path::PathBuf,
+    },
+    DaemonCapabilities {
+        can_drain: bool,
+    },
+    Reconnecting,
+    Reconnected {
+        same_instance: bool,
+        interrupted: bool,
     },
     Ready(Configuration),
     NoModel,

@@ -219,6 +219,16 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Fork the session before “{message}”?" => "¿Bifurcar la sesión antes de «{message}»?",
         "Fork the session after the last turn?" => "¿Bifurcar la sesión tras el último turno?",
         "⑂ new line from {id} · Esc cancel" => "⑂ nueva línea desde {id} · Esc cancelar",
+        "⑂ new line from {id}" => "⑂ nueva línea desde {id}",
+        "Title (optional)" => "Título (opcional)",
+        "Task" => "Tarea",
+        "Tab switch field · Enter open · Esc cancel" => {
+            "Tab cambiar campo · Enter abrir · Esc cancelar"
+        }
+        "Line title must be a single line" => "El título de la línea debe ser de una sola línea",
+        "Line title must be at most {limit} characters" => {
+            "El título de la línea debe tener como máximo {limit} caracteres"
+        }
         "A fork copies main; b opens a line here" => {
             "Una bifurcación copia main; b abre una línea aquí"
         }
@@ -377,9 +387,29 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "active session" => "sesión activa",
         "new-session draft" => "borrador de nueva sesión",
         "Tool approvals: {title} ({target})" => "Aprobaciones: {title} ({target})",
+        "Reconnecting to App Server…" => "Reconectando al App Server…",
+        "Reconnecting to App Server… draft kept" => {
+            "Reconectando al App Server… borrador guardado"
+        }
+        "Reconnected to App Server." => "Reconectado al App Server.",
+        "Reconnected to App Server; previous turn interrupted. Continue below." => {
+            "Reconectado al App Server; el turno anterior se interrumpió. Continúa abajo."
+        }
         "Disconnected · draft kept" => "Desconectado · borrador guardado",
         "The App Server closed this interface: {reason}" => {
             "El App Server cerró esta interfaz: {reason}"
+        }
+        "Could not open this Session; draft kept. Exit and run: {command}" => {
+            "No se puede abrir esta Sesión; borrador guardado. Sal y ejecuta: {command}"
+        }
+        "Could not open this Session; draft kept. Exit and resume this Session." => {
+            "No se puede abrir esta Sesión; borrador guardado. Sal y reanuda esta Sesión."
+        }
+        "Could not open this Session; draft kept. Exit and start again." => {
+            "No se puede abrir esta Sesión; borrador guardado. Sal y vuelve a empezar."
+        }
+        "Could not open this Session · draft kept" => {
+            "No se puede abrir esta Sesión · borrador guardado"
         }
         "Disconnected; draft kept. Exit and resume this Session." => {
             "Desconectado; borrador guardado. Sal y reanuda esta Sesión."
@@ -476,7 +506,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "No active session" => "Sin sesión activa",
         "answer required" => "respuesta requerida",
         "permission required" => "permiso requerido",
-        "esc interrupt" => "esc interrumpir",
         "shift+← edit last · ctrl+s steer now" => {
             "shift+← editar la última · ctrl+s steer ahora"
         }
@@ -783,7 +812,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Shift+Tab newer target while picked · Esc return to composer" => {
             "Con selección, Shift+Tab al siguiente elemento más reciente · Esc volver a la entrada"
         }
-        "(shift+tab to cycle)" => "(Shift+Tab para cambiar)",
         "Permission unavailable" => "Permiso no disponible",
         "Fullscreen" => "Pantalla completa",
         "PageUp/PageDown scroll · Home/End top or bottom (empty draft) · Tab pick a message, e edit it, q quote it" => {

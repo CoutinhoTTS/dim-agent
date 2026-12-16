@@ -3,14 +3,17 @@ use dim_agent_capabilities::{
     host::ToolExecutionContext,
     tool_executor::{NestedGate, ToolExecutor},
 };
-use dim_agent_types::{JsonObject, ToolCall, ToolEffect, ToolResult};
+use dim_agent_types::{
+    JsonObject, ToolCall, ToolContent, ToolContentBlock, ToolEffect, ToolResult,
+};
 use rquickjs::{AsyncContext, AsyncRuntime, Function, Object, Promise, prelude::*};
-use serde_json::json;
+use serde_json::{Value, json, value::RawValue};
+use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
     io::{self, Write},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
@@ -25,8 +28,10 @@ const CODEMODE_TOOL: &str = "codemode";
 const EFFECTS_WARNING: &str =
     "Some child calls may have completed; check their effects before retrying.";
 
-const TOOLS_FACTORY: &str = r#"
-(function (__host) {
+const RUN_PROGRAM: &str = r#"
+(async function (__host, program) {
+  const results = new WeakMap();
+  const stringify = JSON.stringify;
   const resultText = (content) => {
     if (typeof content === "string") return content;
     if (Array.isArray(content)) {
@@ -36,14 +41,30 @@ const TOOLS_FACTORY: &str = r#"
     }
     return "";
   };
-  return {
+  const tools = {
     list: () => JSON.parse(__host.list()),
     describe: (name) => {
       const value = __host.describe(String(name));
       return value === null ? undefined : JSON.parse(value);
     },
     call: async (name, args) => {
-      const value = JSON.parse(await __host.call(String(name), JSON.stringify(args ?? {})));
+      const json = await __host.call(String(name), JSON.stringify(args ?? {}));
+      const invalidate = (operation) => (...args) => {
+        const changed = operation(...args);
+        if (changed) handler.modified = true;
+        return changed;
+      };
+      const handler = {
+        __proto__: null,
+        modified: false,
+        defineProperty: invalidate(Reflect.defineProperty),
+        deleteProperty: invalidate(Reflect.deleteProperty),
+        setPrototypeOf: invalidate(Reflect.setPrototypeOf),
+        preventExtensions: invalidate(Reflect.preventExtensions),
+      };
+      const value = JSON.parse(json, (_, item) =>
+        item !== null && typeof item === "object" ? new Proxy(item, handler) : item
+      );
       if (value.isError) {
         const error = new Error(value.message || resultText(value.content) || "tool failed");
         error.name = "ToolCallError";
@@ -51,9 +72,14 @@ const TOOLS_FACTORY: &str = r#"
         if (value.structuredContent !== undefined) error.data = value.structuredContent;
         throw error;
       }
+      results.set(value, handler);
       return value;
     },
   };
+  const output = await program(tools);
+  return stringify(output === undefined ? null : output, (_, item) =>
+    results.get(item)?.modified === false ? {content: item.content} : item
+  );
 })
 "#;
 
@@ -114,6 +140,8 @@ pub(crate) async fn run_program(
                 message: format!("context: {error}"),
             })?;
     let output_limit = config.max_output_bytes;
+    let images = Arc::new(Mutex::new(HashSet::new()));
+    let child_images = images.clone();
     let cancel_after = cancel.clone();
     let calls_after = calls.clone();
     let gate_after = gate.clone();
@@ -154,6 +182,7 @@ pub(crate) async fn run_program(
             deadline,
             max_calls,
             single_limit: config.max_single_result_bytes,
+            images: child_images,
         };
         let call = Function::new(
             ctx.clone(),
@@ -164,23 +193,13 @@ pub(crate) async fn run_program(
         .map_err(js_error)?;
         host_tools.set("call", call).map_err(js_error)?;
 
-        let factory: Function = ctx.eval(TOOLS_FACTORY).map_err(js_error)?;
-        let tools: Object = factory.call((host_tools,)).map_err(js_error)?;
-
-        let program = format!(
-            r#"
-(async function(tools) {{
-  const __value = await (async () => {{
-{code}
-  }})();
-  return JSON.stringify(__value === undefined ? null : __value);
-}})
-"#
-        );
-        let runner: Function = ctx
-            .eval(program)
+        let runner: Function = ctx.eval(RUN_PROGRAM).map_err(js_error)?;
+        let program: Function = ctx
+            .eval(format!(
+                "(function(tools) {{ return (async () => {{\n{code}\n}})(); }})"
+            ))
             .map_err(|error| rquickjs::CaughtError::from_error(&ctx, error).to_string())?;
-        let promise: Promise = runner.call((tools,)).map_err(js_error)?;
+        let promise: Promise = runner.call((host_tools, program)).map_err(js_error)?;
         match promise.into_future::<String>().await {
             Ok(output) => Ok(output),
             Err(error) => Err(rquickjs::CaughtError::from_error(&ctx, error).to_string()),
@@ -204,7 +223,7 @@ pub(crate) async fn run_program(
                 warn,
             )
         } else {
-            with_effects(ToolResult::text(output), effects)
+            with_effects(outer_result(output, &images.lock().unwrap()), effects)
         }),
         Some(Err(message)) => {
             let warn = calls_after.load(Ordering::SeqCst) > 0 || !effects.is_empty();
@@ -241,6 +260,7 @@ struct CallScope {
     deadline: Instant,
     max_calls: u64,
     single_limit: usize,
+    images: Arc<Mutex<HashSet<[u8; 32]>>>,
 }
 
 async fn call_nested_tool(
@@ -290,24 +310,88 @@ async fn call_nested_tool(
     };
     let result = scope.gate.invoke(call).await;
     drop(permit);
-    match result {
-        Ok(result) => {
-            let mut writer = LimitedWriter {
-                limit: scope.single_limit,
-                bytes: Vec::new(),
-            };
-            match serde_json::to_writer(&mut writer, &result) {
-                Ok(()) => match String::from_utf8(writer.bytes) {
-                    Ok(text) => Ok(text),
-                    Err(error) => Ok(error_json("invalid_result", &error.to_string())),
-                },
-                Err(error) => Ok(error_json(
-                    "result_too_large",
-                    &format!("the tool result exceeded the Code Mode per-call limit: {error}"),
-                )),
+    let result = match result {
+        Ok(result) => result,
+        Err(error) => return Ok(error_json("tool_error", &error.to_string())),
+    };
+    let mut writer = LimitedWriter {
+        limit: scope.single_limit,
+        bytes: Vec::new(),
+    };
+    if let Err(error) = serde_json::to_writer(&mut writer, &result) {
+        return Ok(error_json(
+            "result_too_large",
+            &format!("the tool result exceeded the Code Mode per-call limit: {error}"),
+        ));
+    }
+    let text = match String::from_utf8(writer.bytes) {
+        Ok(text) => text,
+        Err(error) => return Ok(error_json("invalid_result", &error.to_string())),
+    };
+    if result.is_error != Some(true)
+        && let ToolContent::Blocks(blocks) = result.content
+    {
+        for block in blocks {
+            if matches!(block, ToolContentBlock::Image { .. }) {
+                let digest =
+                    image_digest(serde_json::to_value(block).expect("image blocks serialize"));
+                scope.images.lock().unwrap().insert(digest);
             }
         }
-        Err(error) => Ok(error_json("tool_error", &error.to_string())),
+    }
+    Ok(text)
+}
+
+fn image_digest(mut block: Value) -> [u8; 32] {
+    block.sort_all_objects();
+    let mut digest = Sha256::new();
+    serde_json::to_writer(&mut digest, &block).expect("hashing JSON cannot fail");
+    digest.finalize().into()
+}
+
+fn outer_result(output: String, images: &HashSet<[u8; 32]>) -> ToolResult {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Projected<'a> {
+        #[serde(borrow)]
+        content: Vec<&'a RawValue>,
+    }
+
+    if images.is_empty() || !output.contains("\"image\"") {
+        return ToolResult::text(output);
+    }
+    let items = if output.starts_with('[') {
+        serde_json::from_str::<Vec<&RawValue>>(&output)
+    } else {
+        serde_json::from_str::<Projected>(&output).map(|result| result.content)
+    };
+    let Ok(items) = items else {
+        return ToolResult::text(output);
+    };
+    let mut blocks = Vec::new();
+    let mut matched = false;
+    for item in items {
+        let block = match serde_json::from_str::<ToolContentBlock>(item.get()) {
+            Ok(block @ ToolContentBlock::Text { .. }) => block,
+            Ok(block @ ToolContentBlock::Image { .. })
+                if serde_json::from_str(item.get())
+                    .is_ok_and(|value| images.contains(&image_digest(value))) =>
+            {
+                matched = true;
+                block
+            }
+            _ => ToolContentBlock::Text {
+                text: item.get().into(),
+            },
+        };
+        blocks.push(block);
+    }
+    if !matched {
+        return ToolResult::text(output);
+    }
+    ToolResult {
+        content: ToolContent::Blocks(blocks),
+        ..ToolResult::text("")
     }
 }
 

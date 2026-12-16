@@ -162,7 +162,8 @@ impl ManagedProvider for Provider {
     fn catalog(&self, _: &str, _: CancellationToken) -> ManagedFuture<ManagedCatalog> {
         let entry: ModelEntry = serde_json::from_value(json!({"modelId":"fixture-model",
         "displayName":"Fixture model","status":"active",
-        "metadata":{"reasoning":{"supported":true,"effortOptions":["low","high"]}},
+        "metadata":{"reasoning":{"supported":true,"effortOptions":["low","high"]},
+            "capabilityOverrideFields":["contextWindow","maxOutputTokens"]},
         "capabilities":dim_agent_types::CatalogCapabilities {
             reasoning: true,
             ..dim_agent_types::CatalogCapabilities::with_limits(32_000, 128)
@@ -177,6 +178,8 @@ impl ManagedProvider for Provider {
         match *self.0.limited.lock().unwrap() {
             Limited::Evolved => {
                 let entry = &mut models[0].entry;
+                entry.capabilities.context_window = Some(64_000);
+                entry.capabilities.max_output_tokens = Some(256);
                 entry.capabilities.reasoning = true;
                 entry.capabilities.vision = true;
                 entry.capabilities.modalities =
@@ -1811,6 +1814,8 @@ async fn an_explicit_capability_edit_survives_a_same_account_refresh() {
         .await;
     assert_ok(&refreshed);
     let model = &refreshed["result"]["models"][0];
+    assert_eq!(model["capabilities"]["contextWindow"], 64_000);
+    assert_eq!(model["capabilities"]["maxOutputTokens"], 256);
     assert_eq!(
         model["capabilities"]["reasoning"], false,
         "the explicit reasoning edit wins over the refreshed declaration"
@@ -1833,6 +1838,15 @@ async fn an_explicit_capability_edit_survives_a_same_account_refresh() {
         model["capabilities"]["modalities"],
         json!(["text", "image"])
     );
+    *fixture.limited.lock().unwrap() = Limited::Absent;
+    let refreshed = client
+        .rpc("provider.refresh", json!({"providerId":"managed-fixture"}))
+        .await;
+    assert_ok(&refreshed);
+    let model = &refreshed["result"]["models"][0];
+    assert_eq!(model["capabilities"]["contextWindow"], 32_000);
+    assert_eq!(model["capabilities"]["maxOutputTokens"], 128);
+    assert_eq!(model["capabilities"]["reasoning"], false);
     assert_ok(&client.rpc("daemon.shutdown", json!({})).await);
     server.join().await.unwrap();
     std::fs::remove_dir_all(home).unwrap();

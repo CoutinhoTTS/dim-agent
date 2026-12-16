@@ -963,7 +963,9 @@ async fn image_questions_follow_current_defaults_and_reuse_only_completed_own_an
         assert!(
             serde_json::to_string(requests[0].system.as_ref().unwrap())
                 .unwrap()
-                .contains("image_understand")
+                .contains(
+                    "image_understand takes `image` (the exact img: reference) and `question`"
+                )
         );
         assert!(
             request_images(&requests[0])

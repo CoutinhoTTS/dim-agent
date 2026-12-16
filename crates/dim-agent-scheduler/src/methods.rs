@@ -370,20 +370,24 @@ impl DynPlugin for SchedulerPlugin {
                     ],
                     handler(shared.clone()),
                 )?;
-                let active = runs::read(&shared.files).await.map_err(|error| {
-                    rutis::Error::from(rutis::host::ErrorKind::PluginFailed(
-                        format!("scheduler delivery history: {error}").into(),
-                    ))
-                })?;
+                let active = runs::read(&shared.files, &shared.stop)
+                    .await
+                    .map_err(|error| {
+                        rutis::Error::from(rutis::host::ErrorKind::PluginFailed(
+                            format!("scheduler delivery history: {error}").into(),
+                        ))
+                    })?;
                 shared
                     .deliveries
                     .reconcile(&active, &apply_ctx, &apply_activity)
                     .await;
-                let looped = crate::loops::read(&shared.files).await.map_err(|error| {
-                    rutis::Error::from(rutis::host::ErrorKind::PluginFailed(
-                        format!("scheduler loops: {error}").into(),
-                    ))
-                })?;
+                let looped = crate::loops::read(&shared.files, &shared.stop)
+                    .await
+                    .map_err(|error| {
+                        rutis::Error::from(rutis::host::ErrorKind::PluginFailed(
+                            format!("scheduler loops: {error}").into(),
+                        ))
+                    })?;
                 loops.note_live(&looped);
                 crate::engine::recover(
                     &shared,
@@ -533,7 +537,6 @@ impl Shared {
                 session_id: session_id.to_owned(),
             })
             .await
-            .into_result()
             .map(|reply| reply.default_branch_id)
             .map_err(|error| {
                 let kind = error.kind();
@@ -904,7 +907,7 @@ pub(crate) fn window_after(shared: &Shared, job: &Job, runs: &[Delivery]) -> Tim
 
 async fn list(shared: &Shared, cancel: &CancellationToken) -> Result<JobListReply, SchedulerError> {
     let document = read_document(shared, cancel).await?.document;
-    let runs = runs::read(&shared.files).await?;
+    let runs = runs::read(&shared.files, cancel).await?;
     let jobs = document
         .jobs
         .iter()
@@ -997,7 +1000,7 @@ async fn release_owned_runs(shared: &Shared, job: &Job) -> Result<(), SchedulerE
         return Err(SchedulerError::io("injected release failure"));
     }
     let job_id = job.id.clone();
-    runs::update(&shared.files, move |history| {
+    runs::update(&shared.files, &CancellationToken::new(), move |history| {
         let retire: HashSet<String> = history
             .iter()
             .filter(|run| {
@@ -1064,7 +1067,7 @@ async fn save_job(
             _ = cancel.cancelled() => return Err(SchedulerError::service_reloading("Launch model validation was interrupted")),
             answer = shared.sessions.validate_launch_model(request) => answer,
         };
-        if let Err(error) = answer.into_result() {
+        if let Err(error) = answer {
             let kind = error.kind();
             let message = error.to_string();
             return Err(match kind {
@@ -1243,14 +1246,18 @@ async fn set_enabled(
     Ok(job)
 }
 
-async fn history(shared: &Shared, input: HistoryParams) -> Result<JobHistoryReply, SchedulerError> {
+async fn history(
+    shared: &Shared,
+    input: HistoryParams,
+    cancel: &CancellationToken,
+) -> Result<JobHistoryReply, SchedulerError> {
     let limit = input.limit.unwrap_or(DEFAULT_HISTORY_LIMIT);
     if !(1..=MAX_HISTORY_LIMIT).contains(&limit) {
         return Err(SchedulerError::schedule_invalid(format!(
             "limit must be between 1 and {MAX_HISTORY_LIMIT}"
         )));
     }
-    let mut own: Vec<Delivery> = runs::read(&shared.files)
+    let mut own: Vec<Delivery> = runs::read(&shared.files, cancel)
         .await?
         .into_iter()
         .filter(|run| run.job_id == input.job_id)
@@ -1460,13 +1467,14 @@ impl ScheduleJobs {
             read_until_cancelled(
                 cancelled,
                 || SchedulerError::cancelled("scheduleJobs.history cancelled"),
-                |_cancel| async move {
+                |cancel| async move {
                     history(
                         &self.shared,
                         HistoryParams {
                             job_id: request.job_id,
                             limit: request.limit,
                         },
+                        &cancel,
                     )
                     .await
                 },

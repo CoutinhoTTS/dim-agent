@@ -459,3 +459,140 @@ async fn a_source_chunk_above_eight_mebibytes_is_too_large() {
     );
     assert!(!target.exists());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn token_cancelled_file_operations_cancel_cleanly_and_do_not_leak_tasks() {
+    let directory = Directory::new();
+    let root = directory.root();
+    let (ctx, _plugin, storage, roots) = mount(root.clone()).await;
+    let (_index, path) = root_of(&storage, &roots, &root).await;
+    let target = path.join("token-ops.json");
+
+    let cancelled = tokio_util::sync::CancellationToken::new();
+    cancelled.cancel();
+    let refused = FileStorage::update_with_cancel(
+        &storage,
+        &cancelled,
+        UpdateRequest {
+            path: text(&target),
+        },
+        whole(b"never-written"),
+    )
+    .await;
+    assert!(
+        matches!(refused, Err(FileError::Cancelled { .. })),
+        "{refused:?}"
+    );
+    assert!(!target.exists());
+
+    let (entered, entered_rx) = tokio::sync::oneshot::channel();
+    let entered = Arc::new(std::sync::Mutex::new(Some(entered)));
+    let (release, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let release_rx = Arc::new(tokio::sync::Mutex::new(Some(release_rx)));
+    let hold_token = tokio_util::sync::CancellationToken::new();
+    let holder_path = text(&target);
+    let writer = storage.clone();
+    let holder_cancel = hold_token.clone();
+    let holder = tokio::spawn(async move {
+        FileStorage::write_with_cancel(
+            &writer,
+            &holder_cancel,
+            WriteRequest {
+                path: holder_path,
+                permissions: Permissions::Preserve,
+            },
+            move || {
+                let entered = entered.clone();
+                let release_rx = release_rx.clone();
+                Box::pin(async move {
+                    if let Some(entered) = entered.lock().unwrap().take() {
+                        let _ = entered.send(());
+                    }
+                    if let Some(rx) = release_rx.lock().await.take() {
+                        let _ = rx.await;
+                    }
+                    Err(FileError::cancelled())
+                })
+            },
+        )
+        .await
+    });
+    entered_rx.await.unwrap();
+
+    let wait_cancel = tokio_util::sync::CancellationToken::new();
+    let queued = FileStorage::update_with_cancel(
+        &storage,
+        &wait_cancel,
+        UpdateRequest {
+            path: text(&target),
+        },
+        whole(b"cancelled-waiter"),
+    );
+    tokio::pin!(queued);
+    tokio::select! {
+        result = &mut queued => panic!("the update did not wait: {result:?}"),
+        _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
+    }
+    wait_cancel.cancel();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), queued)
+        .await
+        .unwrap();
+    assert!(
+        matches!(result, Err(FileError::Cancelled { .. })),
+        "{result:?}"
+    );
+    let _ = release.send(());
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), holder)
+        .await
+        .unwrap();
+    assert!(!target.exists());
+
+    let live = tokio_util::sync::CancellationToken::new();
+    let metrics = tokio::runtime::Handle::current().metrics();
+    FileStorage::write_with_cancel(
+        &storage,
+        &live,
+        WriteRequest {
+            path: text(&target),
+            permissions: Permissions::Preserve,
+        },
+        source(vec![Some(b"seed"), None]),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let baseline = metrics.num_alive_tasks();
+
+    for round in 0..40u32 {
+        let payload = format!("round-{round}").into_bytes();
+        FileStorage::update_with_cancel(
+            &storage,
+            &live,
+            UpdateRequest {
+                path: text(&target),
+            },
+            move |_| {
+                let payload = payload.clone();
+                Box::pin(async move { Ok(Some(Bytes::new(payload))) })
+            },
+        )
+        .await
+        .unwrap();
+    }
+    FileStorage::remove_with_cancel(
+        &storage,
+        &live,
+        RemoveTarget::Path {
+            path: text(&target),
+        },
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let after = metrics.num_alive_tasks();
+    assert!(
+        after <= baseline + 2,
+        "token-based FileStorage operations leaked tasks: baseline={baseline}, after={after}"
+    );
+    ctx.shutdown().await.unwrap();
+}

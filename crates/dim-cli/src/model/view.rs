@@ -185,11 +185,31 @@ pub struct MemberCard {
 pub struct LineView {
     pub id: String,
     pub parent: Option<String>,
+    pub title: Option<String>,
     pub purpose: String,
     pub state: LineState,
     pub running: Option<bool>,
     pub branch_point: Option<u64>,
     pub cut: Option<LineCut>,
+}
+
+impl LineView {
+    pub fn label(&self) -> Option<&str> {
+        line_label(self.title.as_deref(), &self.purpose)
+    }
+}
+
+pub(crate) fn line_label<'a>(title: Option<&'a str>, purpose: &'a str) -> Option<&'a str> {
+    title
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+        .or_else(|| {
+            purpose
+                .lines()
+                .next()
+                .map(str::trim)
+                .filter(|purpose| !purpose.is_empty())
+        })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -208,6 +228,7 @@ pub enum LineState {
     EndedByOperation,
     EndedWith(String),
     CreationFailed,
+    CreationInterrupted,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -409,6 +430,7 @@ pub struct ViewSnapshot {
     pub task_history_errors: Vec<String>,
     pub workflow: WorkflowInventory,
     pub workflow_control: bool,
+    pub branch_create_title: bool,
     pub ended: Option<(u64, TurnEnd)>,
     pub lines: Vec<LineView>,
     pub unread_lines: std::collections::BTreeSet<String>,
@@ -422,7 +444,14 @@ pub struct ViewSnapshot {
 #[derive(Debug, Clone, PartialEq)]
 pub struct SideLine {
     pub id: String,
+    pub title: Option<String>,
     pub purpose: String,
     pub state: LineState,
     pub rows: Vec<std::sync::Arc<ViewRow>>,
+}
+
+impl SideLine {
+    pub fn label(&self) -> Option<&str> {
+        line_label(self.title.as_deref(), &self.purpose)
+    }
 }

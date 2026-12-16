@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import {readStoreFormats} from '../store-formats.mjs';
 import {rpc} from './native-rpc.mjs';
 import {draftDelivery} from './draft-delivery.mjs';
 import {waitUntil} from './harness.mjs';
@@ -14,6 +15,49 @@ function sleep(ms) {
 
 function quote(value) {
   return `'${String(value).replace(/'/g, "'\\''")}'`;
+}
+
+function installUpdateFixture(tui) {
+  const prefix = path.join(tui.root, 'prefix');
+  const pkg = 'lib/node_modules/dimcode-alpha';
+  const platform = `${process.platform}-${process.arch}`;
+  const platformDir = `${pkg}/node_modules/dimcode-${platform}`;
+  const payload = `${platformDir}/bin/dimcode`;
+  const binary = path.join(prefix, payload);
+  fs.mkdirSync(path.dirname(binary), {recursive: true});
+  fs.copyFileSync(tui.binary, binary, fs.constants.COPYFILE_FICLONE);
+  tui.binary = binary;
+  fs.mkdirSync(path.join(prefix, 'bin'));
+  fs.writeFileSync(path.join(prefix, 'bin/npm'), `#!/bin/sh
+set -eu
+while [ "$1" != --prefix ]; do shift; done
+case "$2" in ${quote(prefix)}/*) ;; *) exit 1 ;; esac
+mv ${quote(path.join(tui.root, 'candidate'))}/lib "$2/"
+mkdir -p "$2/bin"
+ln -s ../${pkg}/launcher "$2/bin/dima"
+`, {mode: 0o700});
+  return (current) => {
+    const next = current.replace(/\d+$/, (n) => String(Number(n) + 1));
+    const candidate = path.join(tui.root, 'candidate');
+    fs.mkdirSync(path.dirname(path.join(candidate, payload)), {recursive: true});
+    fs.copyFileSync(binary, path.join(candidate, payload), fs.constants.COPYFILE_FICLONE);
+    const storage = new URL('../../crates/dim-app-server/src/storage/sqlite.rs', import.meta.url);
+    fs.writeFileSync(path.join(candidate, platformDir, 'release-manifest.json'), JSON.stringify({
+      schemaVersion: 1, platform, version: next, storeFormats: readStoreFormats(fs.readFileSync(storage, 'utf8')),
+    }));
+    const manifest = (version) => JSON.stringify({name: 'dimcode-alpha', version, bin: {dima: 'launcher'}});
+    const live = path.join(prefix, pkg, 'package.json');
+    fs.writeFileSync(live, manifest(current));
+    fs.writeFileSync(path.join(candidate, pkg, 'package.json'), manifest(next));
+    const ready = path.join(tui.root, 'start-replacement');
+    fs.writeFileSync(path.join(candidate, pkg, 'launcher'), `#!/bin/sh
+set -eu
+if [ "$1" = --version ]; then echo ${quote(next)}; exit 0; fi
+while [ ! -e ${quote(ready)} ]; do sleep 0.05; done
+exec ${quote(binary)} "$@"
+`, {mode: 0o700});
+    return {live, next, ready};
+  };
 }
 
 function lastMessage(request) {
@@ -534,7 +578,7 @@ const scenarios = [
       const terminal = await tui.launch([], {waitForComposer: true});
 
       await terminal.waitFor('Welcome to DIM');
-      await terminal.waitFor('Workspace write (shift+tab to cycle)');
+      await terminal.waitFor('⏵⏵ Workspace write');
       const startup = terminal.raw();
       assert(!startup.includes('\u001b[?1049h'), 'scrollback must not take the alternate screen');
 
@@ -652,7 +696,7 @@ const scenarios = [
       await terminal.waitFor('▾ ✓ Ran 1 command');
       await terminal.waitFor('▸ $ seq 1 15');
 
-      const outputRow = (n) => new RegExp(`^ {4,}${n}(?:\\s*[\\u2581-\\u2588])?\\s*$`, 'm');
+      const outputRow = (n) => new RegExp(`^ {4,}${n}(?:\\s*[\\u2502\\u2503])?\\s*$`, 'm');
       click(cellOf('▸ $ seq 1 15', 'seq 1 15'));
       await terminal.waitFor('▾ $ seq 1 15');
       await terminal.waitFor(outputRow(5), {describe: 'expanded seq output row 5'});
@@ -2396,6 +2440,171 @@ const scenarios = [
     },
   },
   {
+    name: 'branch_title_entry_and_lines_display',
+    area: 'commands',
+    title: 'Branch title input works via b and /branch, cancels cleanly, and /lines pairs titles with line IDs in both layouts',
+    async run(tui) {
+      await tui.setup({
+        respond: (request) => {
+          if ((request.tools ?? []).length === 0) return {text: 'Fixture'};
+          if (userText(request).includes('Compare')) return {text: 'Parser baseline ready.'};
+          return {text: ANSWER};
+        },
+      });
+      const scrollback = await tui.launch([], {cols: 120, rows: 36, waitForComposer: true});
+      await scrollback.sendPrompt('Initial baseline');
+      await scrollback.waitFor(ANSWER);
+      await scrollback.sendPrompt('Compare the two parser versions.');
+      await scrollback.waitFor('Parser baseline ready.');
+
+      scrollback.send('/timeline');
+      scrollback.key('Enter');
+      await scrollback.waitFor('Timeline');
+      scrollback.key('b');
+      await scrollback.waitFor('Title (optional)');
+      await scrollback.waitFor('Tab switch field · Enter open · Esc cancel');
+      scrollback.paste('\nReport the first differing token.');
+      await scrollback.waitFor('Report the first differing token.');
+      scrollback.key('Tab');
+      scrollback.send('Parser regression');
+      await scrollback.waitFor('Parser regression');
+      scrollback.key('Enter');
+      await scrollback.waitFor(/⑂ Parser regression · [0-9a-f]{8}/);
+      scrollback.key('Escape');
+      await scrollback.waitForAbsent('Esc close');
+
+      scrollback.send('/branch Verify the existing fixtures');
+      await scrollback.waitFor('Title (optional)');
+      scrollback.key('Enter');
+      await scrollback.waitFor(/⑂ Verify the existing fixtures · [0-9a-f]{8}/);
+      scrollback.key('Escape');
+      await scrollback.waitForAbsent('Esc close');
+
+      scrollback.send('/branch Cancelled line');
+      await scrollback.waitFor('Title (optional)');
+      scrollback.key('Tab');
+      scrollback.send('Should not create');
+      await scrollback.waitFor('Should not create');
+      scrollback.key('Escape');
+      await scrollback.waitForAbsent('Should not create');
+
+      const inspectServer = async () => {
+        const client = await rpc(path.join(tui.home, 'rust', 'daemon.sock'));
+        try {
+          assert(
+            client.hello.features.includes('session.branch_create.title'),
+            `daemon advertises session.branch_create.title: ${JSON.stringify(client.hello.features)}`,
+          );
+          const catalog = (await client.call('session.catalog', {limit: 5})).result;
+          const sessionId = catalog.sessions[0]?.sessionId;
+          assert(sessionId, `catalog lists the active session: ${JSON.stringify(catalog)}`);
+          const directory = (await client.call('session.branches', {sessionId})).result;
+          return {sessionId, directory, client};
+        } catch (error) {
+          client.stream.destroy();
+          throw error;
+        }
+      };
+
+      const {sessionId, directory, client} = await inspectServer();
+      let titled;
+      let untitled;
+      try {
+        assert.equal(
+          directory.branches.length,
+          3,
+          `Esc cancel created no extra line: ${JSON.stringify(directory.branches.map((b) => [b.branchId, b.title]))}`,
+        );
+        titled = directory.branches.find((branch) => branch.title === 'Parser regression');
+        untitled = directory.branches.find((branch) => branch.title === 'Verify the existing fixtures');
+        assert(titled, `titled line persisted: ${JSON.stringify(directory.branches)}`);
+        assert(untitled, `untitled line persisted: ${JSON.stringify(directory.branches)}`);
+        assert(
+          titled.branchPoint != null && untitled.branchPoint != null && titled.branchPoint < untitled.branchPoint,
+          `b cuts before /branch: titled=${titled.branchPoint} untitled=${untitled.branchPoint}`,
+        );
+        const detail = (await client.call('session.branch.get', {sessionId, branchId: titled.branchId})).result;
+        assert.equal(detail.title, 'Parser regression');
+        const history = (await client.call('session.history', {sessionId, branchId: titled.branchId})).result;
+        const firstPrompt = history.events.find((event) => event.type === 'input' && event.name === 'message')
+          ?.data?.user?.content?.[0]?.text;
+        assert.equal(
+          firstPrompt,
+          'Compare the two parser versions.\nReport the first differing token.',
+          'multiline task body stays intact as the child line first input',
+        );
+      } finally {
+        client.stream.destroy();
+      }
+
+      const titledShort = titled.branchId.slice(0, 8);
+      const untitledShort = untitled.branchId.slice(0, 8);
+      const assertLinesScreen = async (terminal, mode) => {
+        terminal.send('/lines');
+        terminal.key('Enter');
+        await terminal.waitFor('Enter show');
+        const panelRows = await waitUntil(
+          () => {
+            const lines = terminal.capture({join: false}).split('\n');
+            const start = lines.findIndex((row) => row.includes('╭─ Lines '));
+            const end = lines.findIndex((row, index) => index > start && row.includes('Enter show'));
+            if (start < 0 || end < 0) return false;
+            const panel = lines.slice(start, end + 1);
+            const hasTitled = panel.some(
+              (row) => row.includes('Parser regression') && row.includes(titledShort),
+            );
+            const hasUntitled = panel.some(
+              (row) => row.includes('Verify the existing fixtures') && row.includes(untitledShort),
+            );
+            return hasTitled && hasUntitled ? panel : false;
+          },
+          {describe: `${mode} /lines panel pairing titles and short IDs`},
+        );
+        const titledRow = panelRows.find((row) => row.includes(titledShort));
+        assert(
+          titledRow && !titledRow.includes('Compare the two parser versions.'),
+          `${mode} titled row prefers title over prompt: ${titledRow}`,
+        );
+        assert(
+          !panelRows.some((row) => row.includes('Should not create') || row.includes('Cancelled line')),
+          `${mode} /lines panel omits cancelled drafts:\n${panelRows.join('\n')}`,
+        );
+        terminal.key('Escape');
+        await terminal.waitForAbsent('Enter show');
+        terminal.key('Escape');
+        terminal.key('Escape');
+        await terminal.waitFor('Ask anything...');
+      };
+
+      await assertLinesScreen(scrollback, 'scrollback');
+      await exitWith(scrollback);
+
+      const fullscreen = await tui.launch(['--fullscreen', '--resume', sessionId], {
+        cols: 120,
+        rows: 36,
+        waitForComposer: true,
+      });
+      await fullscreen.waitFor('Compare the two parser versions.');
+      fullscreen.send('/branch Fullscreen check');
+      await fullscreen.waitFor('Title (optional)');
+      fullscreen.key('Tab');
+      fullscreen.send('Fullscreen title');
+      await fullscreen.waitFor('Fullscreen title');
+      fullscreen.key('Escape');
+      await fullscreen.waitForAbsent('Fullscreen title');
+
+      await assertLinesScreen(fullscreen, 'fullscreen');
+      const afterClient = await rpc(path.join(tui.home, 'rust', 'daemon.sock'));
+      try {
+        const afterDirectory = (await afterClient.call('session.branches', {sessionId})).result;
+        assert.equal(afterDirectory.branches.length, 3, 'fullscreen Esc cancel created no extra line');
+      } finally {
+        afterClient.stream.destroy();
+      }
+      await exitWith(fullscreen);
+    },
+  },
+  {
     name: 'streaming_status_reports_and_interrupts',
     area: 'runs',
     title: 'A streaming run reports its state and Escape interrupts it',
@@ -2417,7 +2626,6 @@ const scenarios = [
       terminal.send('slow run');
       terminal.key('Enter');
       await terminal.waitFor('working…');
-      await terminal.waitFor('esc interrupt');
       await terminal.waitForRaw((raw) => raw.includes('state=working'), {describe: 'the working status'});
       await terminal.waitForRaw((raw) => raw.includes(bar('3')), {describe: 'the working progress bar'});
 
@@ -2477,10 +2685,11 @@ const scenarios = [
         assert(chrome.top.includes('local / fixture-model'), `model on top border (${ctx})`);
         assert(!chrome.top.includes('thinking…'), `status not on top border (${ctx})`);
         assert(chrome.bottom.includes('thinking…'), `thinking status on bottom border (${ctx})`);
-        assert(chrome.bottom.includes('esc interrupt'), `esc interrupt on bottom border (${ctx})`);
+        assert(!chrome.bottom.includes('esc interrupt'), `no esc interrupt on bottom border (${ctx})`);
         assert(USAGE.test(chrome.bottom), `context usage on bottom border (${ctx})`);
         assert(chrome.footer.includes('Workspace write'), `permission preset on footer (${ctx})`);
         assert(!chrome.footer.includes('esc interrupt'), `no esc interrupt on footer (${ctx})`);
+        assert(!chrome.footer.includes('(shift+tab to cycle)'), `no cycle hint on footer (${ctx})`);
         assert(!chrome.footer.includes('local / fixture-model'), `no model on footer (${ctx})`);
         assert(!USAGE.test(chrome.footer), `no usage on footer (${ctx})`);
       };
@@ -2518,7 +2727,6 @@ const scenarios = [
         terminal.send('slow think');
         terminal.key('Enter');
         await terminal.waitFor('thinking…');
-        await terminal.waitFor('esc interrupt');
         assertRunningChrome(composerChrome(terminal), mode, 100);
 
         // Shrink to 60 columns while the slow-thinking turn is running.
@@ -2533,7 +2741,6 @@ const scenarios = [
             chrome.bottom.trimEnd().endsWith('╯') &&
             chrome.top.includes('local / fixture-model') &&
             chrome.bottom.includes('thinking…') &&
-            chrome.bottom.includes('esc interrupt') &&
             USAGE.test(chrome.bottom)
           ) {
             narrow = chrome;
@@ -2571,7 +2778,7 @@ const scenarios = [
 
       terminal.send('slow run');
       terminal.key('Enter');
-      await terminal.waitFor('esc interrupt');
+      await terminal.waitFor('working…');
 
       terminal.send('first follow-up');
       terminal.key('Enter');
@@ -2607,7 +2814,7 @@ const scenarios = [
       terminal.key('Escape');
       await terminal.untilComposer();
 
-      await terminal.waitForAbsent('esc interrupt', {timeout: 40_000});
+      await terminal.waitForAbsent('working…', {timeout: 40_000});
       await exitWith(terminal);
     },
   },
@@ -2991,7 +3198,7 @@ const scenarios = [
       terminal.key('a');
       await terminal.waitFor('✓ Fixture background work · sleep');
       await terminal.waitFor('Started the fixture task.');
-      await terminal.waitForAbsent('esc interrupt');
+      await terminal.waitForAbsent('working…');
       const chip = /^ *([\u2801-\u28ff]) 1 task\b/m;
       const first = (await terminal.waitFor(chip)).match(chip)[1];
       await waitUntil(() => {
@@ -3546,7 +3753,7 @@ const scenarios = [
   {
     name: 'daemon_stop_reports_disconnect_and_resume_replays_history',
     area: 'daemon',
-    title: 'A stopped daemon keeps the draft in the same process, names the resume command, and the resumed session replays history',
+    title: 'A stopped daemon tries to reconnect while keeping the draft, then names the resume command and replays history on resume',
     async run(tui) {
       const RESUMED_ANSWER = 'The resumed session answered the new prompt, not a replay.';
       await tui.setup({
@@ -3555,7 +3762,10 @@ const scenarios = [
             ? {text: RESUMED_ANSWER}
             : {text: ANSWER},
       });
-      const terminal = await tui.launch([], {waitForComposer: true});
+      const terminal = await tui.launch([], {
+        waitForComposer: true,
+        env: {DIM_TEST_RECONNECT_TIMEOUT_MS: '500'},
+      });
 
       await terminal.sendPrompt('remember this');
       await terminal.waitFor(ANSWER);
@@ -3563,6 +3773,7 @@ const scenarios = [
       await terminal.waitFor('unfinished follow-up');
 
       tui.stopDaemon();
+      await terminal.waitFor('Reconnecting to App Server…');
       await terminal.waitFor('Disconnected; draft kept');
       assert(
         terminal.capture().includes('unfinished follow-up'),
@@ -3571,6 +3782,7 @@ const scenarios = [
       const screen = await terminal.waitFor('dimcode --resume');
       const resume = /dimcode --resume ([0-9a-f-]{36})/.exec(screen);
       assert(resume, `the notice names the resume command: ${screen}`);
+      terminal.key('C-c');
       assert.equal((await terminal.waitForExit()).status, 0);
       assert(restoreTail(terminal.raw()).includes('\u001b[?25h'), 'the terminal is restored when the daemon leaves');
 
@@ -3584,6 +3796,145 @@ const scenarios = [
       assert.equal(lastTurnText(tui.model), 'after restart', 'the resumed session sent the new prompt, not a replay');
 
       await exitWith(resumed);
+    },
+  },
+  {
+    name: 'daemon_drained_handover_recovers_two_windows_in_place',
+    area: 'daemon',
+    title: 'Staged update drains active work and automatically restores two windows and their draft before a second, immediate shutdown',
+    async run(tui) {
+      const DRAINED_ANSWER = 'The drained turn finished before handover.';
+      const AFTER_HANDOVER = 'The preserved draft ran on the replacement daemon.';
+      const AFTER_INTERRUPT = 'Conversation continued cleanly after drain timeout.';
+      let releaseDrained;
+      const drainedGate = new Promise((resolve) => {
+        releaseDrained = resolve;
+      });
+      let releaseBlocked;
+      const blockedGate = new Promise((resolve) => {
+        releaseBlocked = resolve;
+      });
+      await tui.setup({
+        respond: async (request) => {
+          if ((request.tools ?? []).length === 0) return {text: ANSWER};
+          const text = userText(request);
+          if (text.includes('slow drained turn')) {
+            await drainedGate;
+            return {text: DRAINED_ANSWER};
+          }
+          if (text.includes('follow-up from window B')) {
+            return {text: AFTER_HANDOVER};
+          }
+          if (text.includes('blocked turn')) {
+            await blockedGate;
+            return {text: 'never reached'};
+          }
+          if (text.includes('after interruption')) {
+            return {text: AFTER_INTERRUPT};
+          }
+          return {text: ANSWER};
+        },
+      });
+      const prepareUpdate = installUpdateFixture(tui);
+      const socket = path.join(tui.home, 'rust', 'daemon.sock');
+      const windowA = await tui.launch([], {cols: 120, rows: 30, waitForComposer: true});
+      await windowA.sendPrompt('before handover');
+      await windowA.waitFor(ANSWER);
+
+      const inspect = await rpc(socket);
+      const listed = await inspect.call('session.summaries', {});
+      assert(!listed.error, `session.summaries failed: ${JSON.stringify(listed.error)}`);
+      const sessionId = listed.result[0]?.sessionId;
+      assert(sessionId, 'expected an active session id');
+
+      const windowB = await tui.launch(['--resume', sessionId], {cols: 120, rows: 30, waitForComposer: true});
+      await windowB.waitFor('before handover', {history: true});
+      await windowB.waitFor(ANSWER, {history: true});
+      windowB.send('follow-up from window B');
+      await windowB.waitFor('follow-up from window B');
+
+      const beforeDrained = tui.model.requests.length;
+      windowA.send('slow drained turn');
+      windowA.key('Enter');
+      await waitForRequest(tui.model, (body) => userText(body).includes('slow drained turn'), {
+        after: beforeDrained,
+        describe: 'the active turn before drain',
+      });
+
+      const {live, next, ready} = prepareUpdate(inspect.hello.serverVersion);
+      const update = tui.runCommandAsync(['--home', tui.home, '--model-config', tui.modelFile, 'update'], {
+        env: {DIMCODE_NPM_PACKAGE: 'dimcode-alpha', PATH: '/usr/bin:/bin'},
+      });
+      try {
+        await Promise.race([
+          update.then(() => assert.fail('update finished before the active turn')),
+          waitUntil(async () => {
+            const reply = await inspect.call('session.attach', {sessionId: 'drain-probe'});
+            return reply.error?.data?.appError === 'daemon_draining';
+          }, {describe: 'update to reject new attaches during drain'}),
+        ]);
+        assert.equal(JSON.parse(fs.readFileSync(live)).version, inspect.hello.serverVersion);
+        releaseDrained();
+        await windowA.waitFor('Reconnecting to App Server…');
+        await windowB.waitFor('Reconnecting to App Server…');
+        assert(windowA.alive(), 'window A stays open while reconnecting');
+        assert(windowB.alive(), 'window B stays open while reconnecting');
+        assert(
+          windowB.capture().includes('follow-up from window B'),
+          'window B keeps its composer draft while reconnecting',
+        );
+      } finally {
+        inspect.stream.destroy();
+        releaseDrained();
+        fs.writeFileSync(ready, '');
+        await update;
+      }
+      assert.equal(JSON.parse(fs.readFileSync(live)).version, next);
+      await windowA.waitFor('Reconnected to App Server.');
+      await windowB.waitFor('Reconnected to App Server.');
+      await windowA.waitFor(DRAINED_ANSWER, {history: true});
+      await windowB.waitFor(DRAINED_ANSWER, {history: true});
+
+      windowB.key('Enter');
+      await windowB.waitFor(AFTER_HANDOVER);
+      await windowA.waitFor(AFTER_HANDOVER);
+
+      const replacement = await rpc(socket);
+      assert(replacement.hello.instanceId && replacement.hello.instanceId !== inspect.hello.instanceId);
+      const history = await replacement.call('session.history', {sessionId, branchId: 'main'});
+      replacement.stream.destroy();
+      assert(!history.error, `session.history failed: ${JSON.stringify(history.error)}`);
+      const prompts = history.result.events.filter((event) => event.type === 'input' && event.data.user);
+      assert.deepEqual(prompts.map((event) => event.data.user.content[0].text), [
+        'before handover', 'slow drained turn', 'follow-up from window B',
+      ]);
+
+      const beforeBlocked = tui.model.requests.length;
+      windowA.send('blocked turn');
+      windowA.key('Enter');
+      await waitForRequest(tui.model, (body) => userText(body).includes('blocked turn'), {
+        after: beforeBlocked,
+        describe: 'the blocked turn before immediate handover',
+      });
+
+      const cutClient = await rpc(socket);
+      const cutReply = await cutClient.call('daemon.shutdown', {drain: true, drainTimeoutMs: 0});
+      cutClient.stream.destroy();
+      assert(!cutReply.error, `immediate drained shutdown failed: ${JSON.stringify(cutReply.error)}`);
+      releaseBlocked();
+
+      await windowA.waitFor('Reconnecting to App Server…');
+      await windowB.waitFor('Reconnecting to App Server…');
+      await tui.runCommandAsync(['--home', tui.home, '--model-config', tui.modelFile, 'daemon', 'start']);
+      await windowA.waitFor('Reconnected to App Server; previous turn interrupted.');
+      await windowB.waitFor('Reconnected to App Server; previous turn interrupted.');
+
+      await windowA.sendPrompt('after interruption');
+      await windowA.waitFor(AFTER_INTERRUPT);
+      await windowB.waitFor(AFTER_INTERRUPT);
+
+      await exitWith(windowB);
+      await exitWith(windowA);
     },
   },
   {

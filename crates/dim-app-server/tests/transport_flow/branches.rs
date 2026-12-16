@@ -24,6 +24,16 @@ async fn through(client: &mut Client, session: &str, branch: &str) -> u64 {
 
 async fn open_line(client: &mut Client, session: &str, parent: &str, prompt: &str) -> String {
     let at = through(client, session, parent).await;
+    open_line_at(client, session, parent, at, prompt).await
+}
+
+async fn open_line_at(
+    client: &mut Client,
+    session: &str,
+    parent: &str,
+    at: u64,
+    prompt: &str,
+) -> String {
     let created = client
         .rpc(
             "session.branch_create",
@@ -376,26 +386,30 @@ impl HoldModel {
                 .join("\n"),
         }
     }
-    fn call(id: &str, name: &str, input: Value) -> Vec<dim_agent_capabilities::host::ModelChunk> {
+    fn calls(
+        message_id: &str,
+        calls: &[(&str, &str, Value)],
+    ) -> Vec<dim_agent_capabilities::host::ModelChunk> {
         use dim_agent_capabilities::host::{ModelChunk, ModelStopReason};
-        vec![
-            ModelChunk::MessageStart {
-                message_id: id.into(),
-            },
-            ModelChunk::ToolStart {
-                id: id.into(),
-                name: name.into(),
-            },
-            ModelChunk::ToolUse(dim_agent_types::ToolCall {
-                id: id.into(),
-                name: name.into(),
-                input: serde_json::from_value(input).expect("tool input"),
-            }),
-            ModelChunk::MessageStop {
-                message_id: id.into(),
-                reason: ModelStopReason::ToolUse,
-            },
-        ]
+        let mut chunks = vec![ModelChunk::MessageStart {
+            message_id: message_id.into(),
+        }];
+        for (id, name, input) in calls {
+            chunks.push(ModelChunk::ToolStart {
+                id: (*id).into(),
+                name: (*name).into(),
+            });
+            chunks.push(ModelChunk::ToolUse(dim_agent_types::ToolCall {
+                id: (*id).into(),
+                name: (*name).into(),
+                input: serde_json::from_value(input.clone()).expect("tool input"),
+            }));
+        }
+        chunks.push(ModelChunk::MessageStop {
+            message_id: message_id.into(),
+            reason: ModelStopReason::ToolUse,
+        });
+        chunks
     }
 }
 impl dim_agent_capabilities::host::ModelDriver for HoldModel {
@@ -405,15 +419,6 @@ impl dim_agent_capabilities::host::ModelDriver for HoldModel {
         connection: dim_agent_capabilities::host::ModelConnection,
         cancel: CancellationToken,
     ) -> HostFuture<'_, dim_agent_capabilities::host::ModelStream> {
-        let messages: Vec<&dim_agent_types::Message> =
-            request.messages.iter().map(AsRef::as_ref).collect();
-        let held = messages.iter().any(|message| {
-            message.role == dim_agent_types::Role::User && Self::text(message).trim() == "hold"
-        });
-        let results = messages
-            .iter()
-            .filter(|message| message.role == dim_agent_types::Role::ToolResult)
-            .count();
         let holding = dim_agent_capabilities::adapters::EchoModel::last_message(&request)
             .is_some_and(|message| {
                 message.role == dim_agent_types::Role::User && Self::text(message).trim() == "hold"
@@ -421,23 +426,19 @@ impl dim_agent_capabilities::host::ModelDriver for HoldModel {
         if holding {
             return Box::pin(async {
                 Ok(Box::pin(futures_util::stream::iter(
-                    Self::call(
-                        "hold-end",
-                        "branch",
-                        json!({"action":"end","content":"the work is done"}),
+                    Self::calls(
+                        "hold-batch",
+                        &[
+                            (
+                                "hold-end",
+                                "branch",
+                                json!({"action":"end","content":"the work is done"}),
+                            ),
+                            ("hold-wait", "wait", json!({"millis":20000})),
+                        ],
                     )
                     .into_iter()
                     .map(Ok),
-                ))
-                    as dim_agent_capabilities::host::ModelStream)
-            });
-        }
-        if held && results == 1 {
-            return Box::pin(async {
-                Ok(Box::pin(futures_util::stream::iter(
-                    Self::call("hold-wait", "wait", json!({"millis":20000}))
-                        .into_iter()
-                        .map(Ok),
                 ))
                     as dim_agent_capabilities::host::ModelStream)
             });
@@ -583,17 +584,8 @@ async fn launch_prompt_sources(
     store: &Store,
     today: Arc<std::sync::Mutex<String>>,
 ) -> (RunningServer, dim_agent_runtime::Agent, std::path::PathBuf) {
-    let home = std::env::temp_dir().join(format!(
-        "dp-{}",
-        &uuid::Uuid::new_v4().simple().to_string()[..8]
-    ));
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&home)
-            .unwrap();
-    }
+    let home_dir = private_temp_dir("dp-");
+    let home = home_dir.path().to_path_buf();
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(Arc::new(
         dim_agent_runtime::MemoryTimelineStore::default(),
@@ -618,6 +610,7 @@ async fn launch_prompt_sources(
     let mut config = store.config();
     config.unix_path = Some(home.join("server.sock"));
     let server = serve(builder, config).await.unwrap();
+    hold_temp_dir(home_dir);
     let agent = server.agent().unwrap();
     (server, agent, home)
 }
@@ -722,6 +715,101 @@ async fn last_request(
             _ => None,
         })
         .expect("the branch made a model request")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn passive_operator_inputs_are_inherited_at_the_submission_cut() {
+    use dim_agent_runtime::testing::branch_events;
+    use dim_agent_types::{Message, Role};
+
+    let store = Store::new();
+    let (server, agent) = launch_with_agent(Arc::new(MockTools), store.config()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let created = client.rpc("session.create", create_with_branch()).await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap();
+    let session = agent.get_session(id).unwrap();
+    let observations = ["build passed", "release tagged"];
+    let mut cuts = Vec::new();
+    for text in observations {
+        let reply = client
+            .rpc(
+                "session.submit",
+                json!({"sessionId":id,"branchId":"main","mode":"append","text":text}),
+            )
+            .await;
+        assert_ok(&reply);
+        cuts.push(reply["result"]["event"]["sequence"].as_u64().unwrap());
+    }
+    let expected = observations.map(|text| Arc::new(Message::text(Role::User, text)));
+    let early = open_line_at(&mut client, id, "main", cuts[0], "early").await;
+    let first = open_line_at(&mut client, id, "main", cuts[1], "summarize").await;
+    let second = open_line_at(&mut client, id, "main", cuts[1], "explain").await;
+    for (child, prompt, count) in [
+        (&early, "early", 1),
+        (&first, "summarize", 2),
+        (&second, "explain", 2),
+    ] {
+        session.idle(child).await.unwrap();
+        let request = last_request(&session, child).await;
+        assert_eq!(
+            serde_json::to_string(&request.messages[..count]).unwrap(),
+            serde_json::to_string(&expected[..count]).unwrap()
+        );
+        let suffix = &request.messages[count..];
+        assert!(suffix.contains(&Arc::new(Message::text(Role::User, prompt))));
+        assert!(!suffix.iter().any(|message| expected.contains(message)));
+    }
+    session.idle("main").await.unwrap();
+    let parent = branch_events(&session, "main", ..).await.unwrap();
+    assert!(!parent.iter().any(|event| matches!(
+        event.kind,
+        EventKind::TurnStart(_) | EventKind::ModelCall(_) | EventKind::InputConsumed(_)
+    )));
+    drop(client);
+    drop(session);
+    drop(agent);
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let (server, agent) = launch_with_agent(Arc::new(MockTools), store.config()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    assert_ok(&client.rpc("session.attach", json!({"sessionId":id})).await);
+    let session = agent.get_session(id).unwrap();
+    let nested = open_line(&mut client, id, &first, "nested").await;
+    session.idle(&nested).await.unwrap();
+    let request = last_request(&session, &nested).await;
+    assert!(request.messages.starts_with(&expected));
+
+    for mode in ["queue", "steer"] {
+        let text = format!("parent only {mode}");
+        let reply = client
+            .rpc(
+                "session.submit",
+                json!({"sessionId":id,"branchId":"main","text":text,"mode":mode}),
+            )
+            .await;
+        assert_ok(&reply);
+        let at = reply["result"]["event"]["sequence"].as_u64().unwrap();
+        session.idle("main").await.unwrap();
+        let child = open_line_at(&mut client, id, "main", at, "inspect").await;
+        session.idle(&child).await.unwrap();
+        let request = last_request(&session, &child).await;
+        assert!(!sent_text(&request).contains(&text));
+        for request in [last_request(&session, "main").await, request] {
+            assert!(
+                request
+                    .messages
+                    .iter()
+                    .filter(|m| expected.contains(m))
+                    .eq(expected.iter())
+            );
+        }
+    }
+    drop(client);
+    drop(agent);
+    server.shutdown();
+    server.join().await.unwrap();
 }
 
 const NEW_DAY: &str = "<dim-state source=\"dim/environment/date\">2026-10-01</dim-state>";

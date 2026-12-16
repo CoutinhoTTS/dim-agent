@@ -24,6 +24,7 @@ pub fn state_label(state: &LineState) -> String {
         LineState::EndedByOperation => t("ended by an operation").to_owned(),
         LineState::EndedWith(ancestor) => tf("ended with {id}", &[("id", ancestor)]),
         LineState::CreationFailed => t("creation failed").to_owned(),
+        LineState::CreationInterrupted => format!("{} · Enter to retry", t("creation failed")),
     }
 }
 
@@ -162,12 +163,13 @@ impl LinesPanel {
                     ));
                     detail.push_str(" · ");
                 }
-                let title = if line.purpose.is_empty() {
-                    safe(short_id(&line.id))
-                } else {
-                    detail.push_str(&safe(short_id(&line.id)));
-                    detail.push_str(" · ");
-                    safe(&line.purpose)
+                let title = match line.label() {
+                    Some(label) => {
+                        detail.push_str(&safe(short_id(&line.id)));
+                        detail.push_str(" · ");
+                        safe(label)
+                    }
+                    None => safe(short_id(&line.id)),
                 };
                 detail.push_str(&state);
                 detail.push_str(&mark);
@@ -245,6 +247,7 @@ impl LinesPanel {
                                     | LineState::EndedByOperation
                                     | LineState::EndedWith(_)
                                     | LineState::CreationFailed
+                                    | LineState::CreationInterrupted
                             )
                         })
                         .map(|_| format!("{} {id}", t("Line has ended:")))
@@ -374,6 +377,7 @@ mod tests {
                 LineView {
                     id: "main".into(),
                     parent: None,
+                    title: None,
                     purpose: String::new(),
                     state: LineState::Main,
                     running: Some(false),
@@ -383,6 +387,7 @@ mod tests {
                 LineView {
                     id: "b-7c".into(),
                     parent: Some("main".into()),
+                    title: None,
                     purpose: "parser race".into(),
                     state: LineState::Working,
                     running: Some(true),
@@ -395,6 +400,7 @@ mod tests {
                 LineView {
                     id: "b-02".into(),
                     parent: Some("main".into()),
+                    title: None,
                     purpose: "docs pass".into(),
                     state: LineState::EndedItself,
                     running: None,
@@ -407,6 +413,7 @@ mod tests {
                 LineView {
                     id: "b-91".into(),
                     parent: Some("b-7c".into()),
+                    title: None,
                     purpose: "review".into(),
                     state: LineState::Waiting,
                     running: Some(false),
@@ -751,5 +758,124 @@ mod tests {
             "the panel keeps its own paragraph: {drawn:#?}"
         );
         assert!(!panel.refuse(4, "b-7c", "another attachment".into()));
+    }
+
+    #[test]
+    fn lines_panel_prefers_title_over_purpose_and_falls_back_to_first_line_or_short_id() {
+        let mut projection = crate::projection::Projection::default();
+        projection.directory(&dim_client::wire::BranchEntry {
+            title: Some("Parser regression".into()),
+            purpose: Some("Compare two parser versions.\nReport the first token.".into()),
+            cut_messages: Some(7),
+            end: None,
+            branch_id: "a1b2c3d4-1111".into(),
+            parent_branch_id: Some("main".into()),
+            branch_point: Some(1),
+            state: "open".into(),
+            head: 2,
+        });
+        let live_titled: crate::wire::Event = serde_json::from_value(serde_json::json!({
+            "id": "create-live", "sequence": 3, "create_at": 2000,
+            "type": "branch", "name": "create", "title": "Parser regression",
+            "data": {
+                "branch": "e5f6a7b8-2222", "at": {"kind": "sequence", "sequence": 2},
+                "source": {"kind": "user", "operation_id": "op-1"},
+                "prompt": "Duplicate title line\nSecond paragraph",
+            },
+        }))
+        .unwrap();
+        projection.line_event("main", &live_titled);
+        let untitled: crate::wire::Event = serde_json::from_value(serde_json::json!({
+            "id": "create-untitled", "sequence": 4, "create_at": 2001,
+            "type": "branch", "name": "create",
+            "data": {
+                "branch": "b2c3d4e5-3333", "at": {"kind": "sequence", "sequence": 3},
+                "source": {"kind": "user", "operation_id": "op-2"},
+                "prompt": "Verify the existing fixtures\nSecond line details",
+            },
+        }))
+        .unwrap();
+        projection.line_event("main", &untitled);
+        let title_only_later: crate::wire::Event = serde_json::from_value(serde_json::json!({
+            "id": "create-later", "sequence": 5, "create_at": 2002,
+            "type": "branch", "name": "create",
+            "data": {
+                "branch": "f6a7b8c9-4444", "at": {"kind": "sequence", "sequence": 4},
+                "source": {"kind": "user", "operation_id": "op-3"},
+                "prompt": "Fallback prompt line",
+            },
+        }))
+        .unwrap();
+        projection.line_event("main", &title_only_later);
+        projection.directory(&dim_client::wire::BranchEntry {
+            title: Some("Directory title".into()),
+            purpose: None,
+            cut_messages: None,
+            end: None,
+            branch_id: "f6a7b8c9-4444".into(),
+            parent_branch_id: Some("main".into()),
+            branch_point: Some(4),
+            state: "open".into(),
+            head: 6,
+        });
+        let nameless: crate::wire::Event = serde_json::from_value(serde_json::json!({
+            "id": "create-empty", "sequence": 6, "create_at": 2003,
+            "type": "branch", "name": "create",
+            "data": {
+                "branch": "c3d4e5f6-5555", "at": {"kind": "sequence", "sequence": 5},
+                "source": {"kind": "user", "operation_id": "op-4"},
+                "prompt": "",
+            },
+        }))
+        .unwrap();
+        projection.line_event("main", &nameless);
+
+        let mut snap = snapshot("main");
+        snap.lines.truncate(1);
+        snap.lines.extend(projection.line_views().iter().cloned());
+        snap.unread_lines.insert("e5f6a7b8-2222".into());
+        let mut panel = LinesPanel::new(&snap);
+        let drawn = rows(&panel);
+        let row = |id: &str| {
+            drawn
+                .iter()
+                .find(|row| row.contains(id))
+                .unwrap_or_else(|| panic!("{id} is listed: {drawn:#?}"))
+                .clone()
+        };
+
+        let first = row("a1b2c3d4");
+        assert!(
+            first.contains("Parser regression") && !first.contains("Compare two"),
+            "titled directory entry prefers title over purpose: {first}"
+        );
+        let second = row("e5f6a7b8");
+        assert!(
+            second.contains("* Parser regression") && !second.contains("Duplicate title"),
+            "titled branch/create event keeps title and unread marker follows ID: {second}"
+        );
+        let third = row("b2c3d4e5");
+        assert!(
+            third.contains("Verify the existing fixtures") && !third.contains("Second line"),
+            "untitled line falls back to the first line of purpose: {third}"
+        );
+        let fourth = row("f6a7b8c9");
+        assert!(
+            fourth.contains("Directory title") && !fourth.contains("Fallback prompt"),
+            "title-only directory update replaces fallback display name: {fourth}"
+        );
+        let fifth = row("c3d4e5f6");
+        assert!(
+            fifth.contains("c3d4e5f6"),
+            "nameless line falls back to short ID: {fifth}"
+        );
+
+        match panel.handle_key(key(KeyCode::Enter)) {
+            Effect::FocusLine(id) => assert_eq!(
+                id, "e5f6a7b8-2222",
+                "preselection and focus follow branch ID even with duplicate titles"
+            ),
+            other => panic!("expected FocusLine for unread duplicate-titled line, got {other:?}"),
+        }
     }
 }

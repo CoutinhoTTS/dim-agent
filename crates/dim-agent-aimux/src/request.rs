@@ -421,6 +421,36 @@ pub(crate) fn convert_on_route(
             .get_or_insert_default()
             .entry("openai".into())
             .or_default();
+        if openai.get("reasoningEffort").and_then(Value::as_str) == Some("ultra") {
+            let effort = request
+                .capability_snapshot
+                .as_ref()
+                .and_then(|snapshot| snapshot.capabilities.provider_state.as_ref())
+                .and_then(|state| state.get(crate::MULTI_AGENT_EFFORT))
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    HostError::classified(
+                        HostErrorKind::InvalidRequest,
+                        "ChatGPT does not offer Ultra for this model",
+                    )
+                })?;
+            openai.insert("reasoningEffort".into(), Value::String(effort.into()));
+            if let Some(tools) = options.tools.as_mut() {
+                for tool in Arc::make_mut(tools) {
+                    if let Tool::Function(tool) = tool
+                        && tool.name == "agent"
+                        && tool.input_schema["properties"]["action"]["enum"]
+                            .as_array()
+                            .is_some_and(|actions| actions.iter().any(|action| action == "request"))
+                    {
+                        tool.description.get_or_insert_default().push_str(
+                            "\nProactively delegate independent work in parallel when permitted \
+                             and useful. Verify and integrate the results before answering.",
+                        );
+                    }
+                }
+            }
+        }
         openai.remove("serviceTier");
         openai.remove("forceServiceTier");
         openai.insert("store".into(), Value::Bool(false));

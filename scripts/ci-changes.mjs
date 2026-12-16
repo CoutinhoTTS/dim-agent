@@ -25,8 +25,8 @@ const windowsNative=[
   /^crates\/dim-agent-capabilities\/src\/workspace_tools\/files(?:\.rs|\/(?:edit|write)\.rs)$/,
   /^crates\/dim-agent-capabilities\/tests\/(?:capabilities_flow|file_storage_flow|host_platform_windows_flow|workspace_files)\.rs$/,
   /^crates\/dim-app-server\/src\/(?:lib|transport|pipe_client|cli|worktrees)\.rs$/,
-  /^crates\/dim-app-server\/src\/storage\/timeline\.rs$/,
-  /^crates\/dim-app-server\/tests\/(?:app_server_flow|named_pipe_flow|worktree_removal_flow|windows_output_isolation_flow)\.rs$/,
+  /^crates\/dim-app-server\/src\/storage\/(?:migrate|timeline)\.rs$/,
+  /^crates\/dim-app-server\/tests\/(?:app_server_flow|named_pipe_flow|storage_flow|worktree_removal_flow|windows_output_isolation_flow)\.rs$/,
   /^scripts\/test-windows-native\.mjs$/,
 ];
 
@@ -34,6 +34,7 @@ const rules=[
   [/^benchmarks\/baselines\/[^/]+\.json$/,[]],
   [/^(?:models|assets)\//,[]],
   [/^\.agents\/|^\.github\/(?:ISSUE_TEMPLATE\/|pull_request_template\.md$|PULL_REQUEST_TEMPLATE\.md$)/,[]],
+  [/^docs\/.*\.md$|^[^/]+\.md$/,['static']],
   [documentation,[]],
   [/^deny\.toml$|^LICENSE$/,['dependencies']],
   [/^web\/src\/features\/chat\/quote-cases\.json$/,['web','rust','windows']],
@@ -41,7 +42,7 @@ const rules=[
   [/^web\//,['web']],
   [/^runtime\/native-sharing\/|^crates\/dim-terminal-transport\//,['rust','sharing']],
   [/^crates\/dim-cli\/src\/(?:sharing|ui\/remote_access)\.rs$/,['rust','windows','sharing']],
-  [/^scripts\/(?:build-sharing|native-sharing-flow)\.mjs$/,['rust','scripts','sharing']],
+  [/^scripts\/(?:build-sharing|ci-sharing-modules|native-sharing-flow)\.mjs$/,['rust','scripts','sharing']],
   [/^scripts\/run-rust-test\.mjs$/,groups],
   [/^scripts\/test-macos-native(?:\.test)?\.mjs$/,['rust','scripts']],
   [/^scripts\/stage-web\.mjs$/,['scripts','web']],
@@ -120,9 +121,7 @@ if (import.meta.main) {
         if (files.length) {
           console.log(JSON.stringify(files));
           const selected=classify(files);
-          // Stage ADR 026 D5 rollout: skip main pushes that select no check
-          // group, and keep code pushes full until the daily sweep is verified.
-          if (!Object.values(selected).includes(true)) result=selected;
+          if (groups.every(group=>group==='static' || !selected[group])) result=selected;
         }
       } catch {
         console.log('Could not compare the push base; running all check groups.');

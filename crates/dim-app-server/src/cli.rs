@@ -10,7 +10,7 @@ use dim_agent_capabilities::{
     context_model::ProductContextModel,
     defaults,
     history::HistoryRenderer,
-    host::{IdentityContext, PrepareContextHost},
+    host::PrepareContextHost,
     model_provider::ModelProviderPlugin,
     summary_strategy::ProductSummaryStrategyConfig,
     workspace_tools::WorkspaceToolsConfig,
@@ -332,8 +332,11 @@ pub fn run_with(
         );
         return Ok(());
     }
+    let filter = std::env::var("RUST_LOG")
+        .map(tracing_subscriber::EnvFilter::new)
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("error,dim_app_server=warn"));
     tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_env_filter(filter)
         .with_span_events(tracing_subscriber::fmt::format::FmtSpan::CLOSE)
         .with_writer(std::io::stderr)
         .init();
@@ -658,7 +661,9 @@ pub fn run_with(
             dim_agent_capabilities::file_access::install(&mut builder);
             builder
                 .session_value(Arc::new(HistoryRenderer::default()))
-                .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))));
+                .session_value(Arc::new(PrepareContextHost(Arc::new(
+                    crate::provider::CatalogContext::new(config.provider_adoption.clone()),
+                ))));
             if let Some(fun) = &fun {
                 defaults::install_compaction(
                     &mut builder,
@@ -681,6 +686,7 @@ pub fn run_with(
                             Arc::new(crate::provider::RouteContextModel::new(
                                 Arc::new(ProductContextModel),
                                 config.provider_routes.clone(),
+                                config.provider_adoption.clone(),
                             )),
                             config.compaction_settings.clone(),
                         ),

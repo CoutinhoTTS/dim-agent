@@ -99,6 +99,23 @@ impl ProcessActivity {
     }
 }
 
+pub struct ProcessPublication(Arc<ProcessActivity>);
+
+impl ProcessPublication {
+    pub fn pending() -> (Arc<ProcessActivity>, Self) {
+        let activity = Arc::new(ProcessActivity::new());
+        (activity.clone(), Self(activity))
+    }
+
+    pub fn publish(&self) {
+        open(&self.0);
+    }
+
+    pub fn close(&self) {
+        let _ = request_shutdown(&self.0, false);
+    }
+}
+
 pub(crate) fn open(activity: &ProcessActivity) {
     activity.ready.send_replace(true);
 }
@@ -138,6 +155,10 @@ pub(crate) async fn shutdown_requested(activity: &ProcessActivity) {
 
 pub(crate) fn closing_token(activity: &ProcessActivity) -> CancellationToken {
     activity.shutdown.clone()
+}
+
+pub(crate) fn is_shutdown_requested(activity: &ProcessActivity) -> bool {
+    activity.requested.load(Ordering::Acquire) || activity.shutdown.is_cancelled()
 }
 
 pub(crate) fn forced(activity: &ProcessActivity) -> bool {

@@ -1098,7 +1098,7 @@ dependencies = [
 
 [[package]]
 name = "dim-acp"
-version = "0.1.0-alpha.34"
+version = "0.1.0-alpha.36"
 dependencies = [
  "agent-client-protocol",
  "base64 0.22.1",
@@ -1117,7 +1117,7 @@ dependencies = [
 
 [[package]]
 name = "dim-agent-aimux"
-version = "0.1.0-alpha.34"
+version = "0.1.0-alpha.36"
 dependencies = [
  "aimux-core",
  "aimux-provider",
@@ -1147,7 +1147,7 @@ dependencies = [
 
 [[package]]
 name = "dim-agent-attachments"
-version = "0.1.0-alpha.34"
+version = "0.1.0-alpha.36"
 dependencies = [
  "base64 0.22.1",
  "dim-agent-capabilities",
@@ -1164,7 +1164,7 @@ dependencies = [
 
 [[package]]
 name = "dim-agent-capabilities"
-version = "0.1.0-alpha.34"
+version = "0.1.0-alpha.36"
 dependencies = [
  "base64 0.23.1",
  "dim-agent-capabilities",
@@ -1199,7 +1199,7 @@ dependencies = [
 
 [[package]]
 name = "dim-agent-integration-tests"
-version = "0.1.0-alpha.34"
+version = "0.1.0-alpha.36"
 dependencies = [
  "dim-agent-capabilities",
  "dim-agent-runtime",
@@ -1218,7 +1218,7 @@ dependencies = [
 
 [[package]]
 name = "dim-agent-questions"
-version = "0.1.0-alpha.34"
+version = "0.1.0-alpha.36"
 dependencies = [
  "dim-agent-capabilities",
  "dim-agent-runtime",
@@ -1233,7 +1233,7 @@ dependencies = [
 
 [[package]]
 name = "dim-agent-runtime"
-version = "0.1.0-alpha.34"
+version = "0.1.0-alpha.36"
 dependencies = [
  "dim-agent-runtime",
  "dim-agent-types",
@@ -1253,7 +1253,7 @@ dependencies = [
 
 [[package]]
 name = "dim-agent-scheduler"
-version = "0.1.0-alpha.34"
+version = "0.1.0-alpha.36"
 dependencies = [
  "croner",
  "dim-agent-capabilities",
@@ -1287,7 +1287,7 @@ dependencies = [
 
 [[package]]
 name = "dim-app-server"
-version = "0.1.0-alpha.34"
+version = "0.1.0-alpha.36"
 dependencies = [
  "async-trait",
  "axum",
@@ -1303,6 +1303,7 @@ dependencies = [
  "dim-app-server",
  "dim-client",
  "dim-codemode",
+ "dim-endpoint",
  "dim-modality",
  "dim-provider-fun",
  "encoding_rs",
@@ -1329,6 +1330,7 @@ dependencies = [
  "rustls-pki-types",
  "rutis",
  "rutis-bridge",
+ "rutis-link-e2b",
  "rutis-loader",
  "serde",
  "serde_jcs",
@@ -1357,7 +1359,7 @@ dependencies = [
 
 [[package]]
 name = "dim-cli"
-version = "0.1.0-alpha.34"
+version = "0.1.0-alpha.36"
 dependencies = [
  "anstyle",
  "base64 0.22.1",
@@ -1365,7 +1367,9 @@ dependencies = [
  "dim-acp",
  "dim-agent-capabilities",
  "dim-agent-types",
+ "dim-app-server",
  "dim-client",
+ "dim-import-openwebui",
  "dim-migration",
  "flate2",
  "ignore",
@@ -1400,7 +1404,7 @@ dependencies = [
 
 [[package]]
 name = "dim-client"
-version = "0.1.0-alpha.34"
+version = "0.1.0-alpha.36"
 dependencies = [
  "dim-agent-types",
  "libc",
@@ -1414,7 +1418,7 @@ dependencies = [
 
 [[package]]
 name = "dim-codemode"
-version = "0.1.0-alpha.34"
+version = "0.1.0-alpha.36"
 dependencies = [
  "dim-agent-capabilities",
  "dim-agent-questions",
@@ -1426,6 +1430,8 @@ dependencies = [
  "rutis-bridge",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
  "thiserror 2.0.20",
  "tokio",
  "tokio-util",
@@ -1434,8 +1440,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "dim-endpoint"
+version = "0.1.0-alpha.36"
+dependencies = [
+ "dim-agent-capabilities",
+ "libc",
+ "rutis",
+ "rutis-bridge",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.20",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "dim-event-hub"
-version = "0.1.0-alpha.34"
+version = "0.1.0-alpha.36"
 dependencies = [
  "dim-agent-capabilities",
  "dim-agent-runtime",
@@ -1462,7 +1483,7 @@ dependencies = [
 
 [[package]]
 name = "dim-goal"
-version = "0.1.0-alpha.34"
+version = "0.1.0-alpha.36"
 dependencies = [
  "dim-agent-aimux",
  "dim-agent-capabilities",
@@ -1485,7 +1506,7 @@ dependencies = [
 
 [[package]]
 name = "dim-image-understanding"
-version = "0.1.0-alpha.34"
+version = "0.1.0-alpha.36"
 dependencies = [
  "base64 0.22.1",
  "dim-agent-capabilities",
@@ -1504,7 +1525,7 @@ dependencies = [
 
 [[package]]
 name = "dim-import"
-version = "0.1.0-alpha.34"
+version = "0.1.0-alpha.36"
 dependencies = [
  "dim-agent-types",
  "rutis",
@@ -1517,7 +1538,7 @@ dependencies = [
 
 [[package]]
 name = "dim-import-openwebui"
-version = "0.1.0-alpha.34"
+version = "0.1.0-alpha.36"
 dependencies = [
  "base64 0.23.1",
  "dim-agent-types",
@@ -1529,7 +1550,7 @@ dependencies = [
 
 [[package]]
 name = "dim-migration"
-version = "0.1.0-alpha.34"
+version = "0.1.0-alpha.36"
 dependencies = [
  "base64 0.23.1",
  "crossterm",
@@ -1559,7 +1580,7 @@ dependencies = [
 
 [[package]]
 name = "dim-modality"
-version = "0.1.0-alpha.34"
+version = "0.1.0-alpha.36"
 dependencies = [
  "base64 0.22.1",
  "dim-agent-capabilities",
@@ -1585,7 +1606,7 @@ dependencies = [
 
 [[package]]
 name = "dim-modality-aimux"
-version = "0.1.0-alpha.34"
+version = "0.1.0-alpha.36"
 dependencies = [
  "aimux-core",
  "aimux-provider",
@@ -1618,7 +1639,7 @@ dependencies = [
 
 [[package]]
 name = "dim-oauth"
-version = "0.1.0-alpha.34"
+version = "0.1.0-alpha.36"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -1648,7 +1669,7 @@ dependencies = [
 
 [[package]]
 name = "dim-ocr"
-version = "0.1.0-alpha.34"
+version = "0.1.0-alpha.36"
 dependencies = [
  "libc",
  "objc2",
@@ -1665,7 +1686,7 @@ dependencies = [
 
 [[package]]
 name = "dim-provider-fun"
-version = "0.1.0-alpha.34"
+version = "0.1.0-alpha.36"
 dependencies = [
  "dim-agent-capabilities",
  "dim-agent-runtime",
@@ -1680,7 +1701,7 @@ dependencies = [
 
 [[package]]
 name = "dim-report"
-version = "0.1.0-alpha.34"
+version = "0.1.0-alpha.36"
 dependencies = [
  "base64 0.22.1",
  "dim-agent-capabilities",
@@ -1707,7 +1728,7 @@ dependencies = [
 
 [[package]]
 name = "dim-session-title"
-version = "0.1.0-alpha.34"
+version = "0.1.0-alpha.36"
 dependencies = [
  "axum",
  "dim-agent-aimux",
@@ -1732,7 +1753,7 @@ dependencies = [
 
 [[package]]
 name = "dim-terminal-transport"
-version = "0.1.0-alpha.34"
+version = "0.1.0-alpha.36"
 dependencies = [
  "base64 0.22.1",
  "dim-client",
@@ -1751,7 +1772,7 @@ dependencies = [
 
 [[package]]
 name = "dim-workflow"
-version = "0.1.0-alpha.34"
+version = "0.1.0-alpha.36"
 dependencies = [
  "dim-agent-capabilities",
  "dim-agent-runtime",
@@ -1777,7 +1798,7 @@ dependencies = [
 
 [[package]]
 name = "dimcode"
-version = "0.1.0-alpha.34"
+version = "0.1.0-alpha.36"
 dependencies = [
  "agent-client-protocol-schema",
  "base64 0.22.1",
@@ -3962,6 +3983,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 
 [[package]]
+name = "ra-ap-rustc_lexer"
+version = "0.150.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "798846b5bb9cf4e514e5edc27fa897d5f1c839716fe216bd6c2ca172d678c4d0"
+dependencies = [
+ "memchr",
+ "unicode-ident",
+ "unicode-properties",
+]
+
+[[package]]
 name = "radium"
 version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4545,6 +4577,27 @@ dependencies = [
  "serde_json",
  "shuttle",
  "tokio",
+ "url",
+]
+
+[[package]]
+name = "rutis-link-e2b"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "626787a0d96fef42da5537e004bbb75fe37db9f8e67ecbf1c6d07576e6d97a48"
+dependencies = [
+ "base64 0.22.1",
+ "bytes",
+ "futures-util",
+ "reqwest 0.12.28",
+ "rutis",
+ "rutis-bridge",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.20",
+ "tokio",
+ "tokio-util",
+ "tracing",
  "url",
 ]
 
@@ -5327,7 +5380,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix 1.1.6",
  "windows-sys 0.61.2",
@@ -5335,7 +5388,7 @@ dependencies = [
 
 [[package]]
 name = "test-extension-a"
-version = "0.1.0-alpha.34"
+version = "0.1.0-alpha.36"
 dependencies = [
  "dim-agent-runtime",
  "rutis",
@@ -5343,7 +5396,7 @@ dependencies = [
 
 [[package]]
 name = "test-extension-b"
-version = "0.1.0-alpha.34"
+version = "0.1.0-alpha.36"
 dependencies = [
  "dim-agent-runtime",
  "rutis",
@@ -6593,7 +6646,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.1.0-alpha.34"
+version = "0.1.0-alpha.36"
 dependencies = [
  "axum",
  "dim-agent-aimux",
@@ -6628,13 +6681,15 @@ dependencies = [
 
 [[package]]
 name = "xtask-check"
-version = "0.1.0-alpha.34"
+version = "0.1.0-alpha.36"
 dependencies = [
  "proc-macro2",
+ "ra-ap-rustc_lexer",
  "rutis-types",
  "serde",
  "serde_json",
  "syn 2.0.119",
+ "tempfile",
 ]
 
 [[package]]

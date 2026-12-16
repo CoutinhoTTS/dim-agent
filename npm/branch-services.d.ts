@@ -100,6 +100,21 @@ export interface ContextPreparation {
   usage(): Promise<ContextUsage>
 }
 
+export type Os = "darwin" | "linux" | "win32"
+
+export type EnvironmentManifest = {
+  target: string
+  os: Os
+  arch: string
+  home: string
+  roots: string[]
+  services: string[]
+}
+
+export interface EnvManifestService {
+  describe(): Promise<EnvironmentManifest>
+}
+
 export type SessionPresenceRequest = {
   sessionId: string
 }
@@ -122,6 +137,7 @@ export interface Connection {
 export type Switches = {
   sandbox: boolean
   network: boolean
+  env?: string[]
 }
 
 export type ExecutionSettingsError = { code: "failed"; message: string } | { code: "cancelled"; message: string }
@@ -418,8 +434,6 @@ export type ShellStatus =
 
 export type SandboxBackend = { state: "available" } | { state: "unavailable"; reason: string }
 
-export type Os = "darwin" | "linux" | "win32"
-
 export type HostInfo = {
   os: Os
   arch: string
@@ -684,6 +698,8 @@ export type InputHandover = {
   request_id: string
 }
 
+export type InputReference = { kind: "session"; sessionId: string }
+
 export type InputMessageData = {
   submission_id?: string | null
   user?: UserInput | null
@@ -691,6 +707,7 @@ export type InputMessageData = {
   mode?: InputMode | null
   web_search?: boolean
   handover?: InputHandover | null
+  references?: InputReference[]
 }
 
 export type InputWithdrawData = {
@@ -701,9 +718,22 @@ export type InputWithdrawData = {
 
 export type Withdrawal = { status: "deleted"; sequence: number | bigint } | { status: "notHeld" }
 
+export type ThreadRefWarningCode =
+  | "closed"
+  | "deleted"
+  | "self"
+  | "internal"
+  | "automation"
+  | "acp"
+  | "cross_workspace"
+  | "running"
+  | "truncated"
+  | "over_limit"
+
 export type SubmitWarning = {
   check: string
   message: string
+  code?: ThreadRefWarningCode | null
 }
 
 export type WithdrawalOutcome = {
@@ -714,6 +744,7 @@ export type WithdrawalOutcome = {
 export type InputUpdateRequest = {
   inputId: string
   user: UserInput
+  references?: InputReference[]
 }
 
 export type InputUpdate =
@@ -749,6 +780,7 @@ export type SubmitCheckRequest = {
   branchId: string
   user?: UserInput | null
   mode: InputMode
+  references?: InputReference[]
 }
 
 export type SubmitCheckReply =
@@ -763,6 +795,7 @@ export type SubmitCheckRegistrationError =
 export type SubmitCheckAnswer = {
   user?: UserInput | null
   warnings: SubmitWarning[]
+  references?: InputReference[]
 }
 
 export type SubmitCheckError =
@@ -1221,6 +1254,7 @@ export interface PromptSources {
 export type PromptSuggestionConfig = {
   enabled: boolean
   maxChars: number
+  maxUnused?: number
 }
 
 export type PromptSuggestionSettingsError = { code: "failed"; message: string } | { code: "cancelled"; message: string }
@@ -1502,23 +1536,36 @@ export type PluginRoot = {
   plugin: string
 }
 
+export type SkillSummary = {
+  id: string
+  name: string
+  description: string
+  userInvocable: boolean
+}
+
+export type SetSkillEnabled = {
+  id: string
+  enabled: boolean
+}
+
 export interface SkillsCatalog {
   /** @throws {SkillsFaceErrorThrown} */
   register(request: SkillRoot): Promise<import('./plugin.js').SkillIssue[]>
   /** @throws {SkillsFaceErrorThrown} */
   withdraw(request: PluginRoot): Promise<void>
   /** @throws {SkillsFaceErrorThrown} */
+  registerRuntime(request: SkillRoot): Promise<import('./plugin.js').SkillIssue[]>
+  /** @throws {SkillsFaceErrorThrown} */
+  withdrawRuntime(request: PluginRoot): Promise<void>
+  /** @throws {SkillsFaceErrorThrown} */
+  pluginSkills(request: PluginRoot): Promise<SkillSummary[]>
+  /** @throws {SkillsFaceErrorThrown} */
+  setSkillEnabled(request: SetSkillEnabled): Promise<void>
+  /** @throws {SkillsFaceErrorThrown} */
   plugins(): Promise<string[]>
   /** @throws {SkillsFaceErrorThrown} */
   issues(request: PluginRoot): Promise<import('./plugin.js').SkillIssue[]>
   instructions(): Promise<string | null>
-}
-
-export type SkillSummary = {
-  id: string
-  name: string
-  description: string
-  userInvocable: boolean
 }
 
 export interface SkillsBranch {
@@ -1841,11 +1888,25 @@ export type ToolchainSourceReply = {
   toolchains: ToolchainView[]
 }
 
-export type ToolchainSourceError = { code: "failed"; message: string }
+export type ToolchainSourceError = { code: "invalid"; message: string } | { code: "failed"; message: string }
+
+export type RegisterToolchainRequest = {
+  plugin: string
+  bin: string
+  root: string
+}
+
+export type WithdrawToolchainRequest = {
+  plugin: string
+}
 
 export interface ToolchainSourceHost {
   /** @throws {ToolchainSourceErrorThrown} */
   list(request: Empty): Promise<ToolchainSourceReply>
+  /** @throws {ToolchainSourceErrorThrown} */
+  registerRuntime(request: RegisterToolchainRequest): Promise<void>
+  /** @throws {ToolchainSourceErrorThrown} */
+  withdrawRuntime(request: WithdrawToolchainRequest): Promise<void>
 }
 
 export type WaitCallRequest = {
@@ -2804,12 +2865,6 @@ export type LaunchRequest = {
   worktree?: CreateWorktree | null
 }
 
-export type SessionsFailure = {
-  retryable: boolean
-} & SessionsError
-
-export type SessionsReply<T> = { ok: true; value: T } | { ok: false; error: SessionsFailure }
-
 export type CreatedWorktreeReply = {
   taskId: string
   root: string
@@ -2871,13 +2926,20 @@ export type CallRequest = {
 }
 
 export interface Sessions {
-  launch(request: LaunchRequest): Promise<SessionsReply<LaunchReply>>
-  validateLaunchModel(request: LaunchModelRequest): Promise<SessionsReply<null>>
-  exists(request: SessionRequest): Promise<SessionsReply<ExistsReply>>
-  delete(request: SessionRequest): Promise<SessionsReply<Empty2>>
-  permissionDefaults(request: Empty2): Promise<SessionsReply<import('./plugin.js').PermissionPolicy>>
-  defaultBranchId(request: SessionRequest): Promise<SessionsReply<DefaultBranchReply>>
-  history(request: HistoryRequest): Promise<SessionsReply<HistoryPage>>
+  /** @throws {SessionsErrorThrown} */
+  launch(request: LaunchRequest): Promise<LaunchReply>
+  /** @throws {SessionsErrorThrown} */
+  validateLaunchModel(request: LaunchModelRequest): Promise<void>
+  /** @throws {SessionsErrorThrown} */
+  exists(request: SessionRequest): Promise<ExistsReply>
+  /** @throws {SessionsErrorThrown} */
+  delete(request: SessionRequest): Promise<Empty2>
+  /** @throws {SessionsErrorThrown} */
+  permissionDefaults(request: Empty2): Promise<import('./plugin.js').PermissionPolicy>
+  /** @throws {SessionsErrorThrown} */
+  defaultBranchId(request: SessionRequest): Promise<DefaultBranchReply>
+  /** @throws {SessionsErrorThrown} */
+  history(request: HistoryRequest): Promise<HistoryPage>
 }
 
 export type AgentDescriptionsReply = {
@@ -2925,10 +2987,7 @@ export interface CallChannel {
    * @throws {CallChannelErrorThrown}
    */
   notify(request: NotifyRequest): Promise<void>
-  /**
-   * Resolves when the connection closes or its admitting RPC load unloads,
-   * or immediately if it is already closed.
-   */
+  /** @throws {CallChannelErrorThrown} */
   closed(request: ClosedRequest): Promise<void>
 }
 
@@ -3009,6 +3068,10 @@ export interface HooksService {
   /** @throws {HooksFaceErrorThrown} */
   withdraw(request: HooksPluginRequest): Promise<void>
   /** @throws {HooksFaceErrorThrown} */
+  registerRuntime(request: RegisterHooksPlugin): Promise<void>
+  /** @throws {HooksFaceErrorThrown} */
+  withdrawRuntime(request: HooksPluginRequest): Promise<void>
+  /** @throws {HooksFaceErrorThrown} */
   plugins(): Promise<string[]>
   refusal(request: HooksPluginRequest): Promise<HookRefusal | null>
   /** @throws {HooksFaceErrorThrown} */
@@ -3038,6 +3101,10 @@ export interface McpService {
   register(request: RegisterMcpPlugin): Promise<void>
   /** @throws {McpFaceErrorThrown} */
   withdraw(request: McpPluginRequest): Promise<void>
+  /** @throws {McpFaceErrorThrown} */
+  registerRuntime(request: RegisterMcpPlugin): Promise<void>
+  /** @throws {McpFaceErrorThrown} */
+  withdrawRuntime(request: McpPluginRequest): Promise<void>
   /** @throws {McpFaceErrorThrown} */
   plugins(): Promise<string[]>
   refusal(request: McpPluginRequest): Promise<[string, string | null] | null>
@@ -4184,7 +4251,7 @@ export type ToolErrorThrown = RustError<"ToolError", "invalid" | "duplicate" | "
 export type ToolSourcesObserveErrorThrown = RustError<"ToolSourcesObserveError", "callback", ToolSourcesObserveError>
 
 /** What a method returning `Err(ToolchainSourceError)` throws. */
-export type ToolchainSourceErrorThrown = RustError<"ToolchainSourceError", "failed", ToolchainSourceError>
+export type ToolchainSourceErrorThrown = RustError<"ToolchainSourceError", "invalid" | "failed", ToolchainSourceError>
 
 /** What a method returning `Err(UiExtensionsError)` throws. */
 export type UiExtensionsErrorThrown = RustError<"UiExtensionsError", "invalid_params" | "closed" | "unsupported_version" | "rejected" | "resource_gone" | "resource_unavailable", UiExtensionsError>
@@ -4203,6 +4270,7 @@ export interface Services {
   agentLoop: AgentLoop
   approval: Approval
   contextPreparation: ContextPreparation
+  envManifest: EnvManifestService
   connection: Connection
   executionSettings: ExecutionSettings
   worktreeAssociations: WorktreeAssociations
@@ -4377,5 +4445,5 @@ export interface SessionMethods {
 }
 
 export interface Sessions {
-  call<C extends SessionsCall>(request: C): Promise<SessionsReply<RoutedReply<C>>>
+  call<C extends SessionsCall>(request: C): Promise<RoutedReply<C>>
 }

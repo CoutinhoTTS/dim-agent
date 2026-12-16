@@ -1142,11 +1142,18 @@ async fn ag_refuses_only_the_directories_its_words_scan() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn commands_see_the_service_environment_with_forced_variables() {
-    let harness = Harness::new(
-        platform(&[("FORCE_COLOR", "1"), ("DIM_SERVICE_MARK", "kept")]).await,
-        Hook::None,
-    )
+    let mut facts = platform(&[
+        ("FORCE_COLOR", "1"),
+        ("DIM_SERVICE_MARK", "kept"),
+        ("DIM_HIDDEN_MARK", "synthetic-hidden"),
+    ])
     .await;
+    facts.execution = Some(Arc::new(ExecutionSettings::fixed(Switches {
+        sandbox: false,
+        network: false,
+        env: vec!["DIM_SERVICE_MARK".into()],
+    })));
+    let harness = Harness::new(facts, Hook::None).await;
     let session = harness.session().await;
     harness
         .run(
@@ -1181,7 +1188,8 @@ async fn commands_see_the_service_environment_with_forced_variables() {
                 "{forced}: {output}"
             );
         }
-        assert!(output.contains("DIM_SERVICE_MARK="));
+        assert!(output.contains("DIM_SERVICE_MARK=kept"), "{output}");
+        assert!(!output.contains("DIM_HIDDEN_MARK"), "{output}");
         assert!(!output.contains("FORCE_COLOR"));
     }
     session.close().await.unwrap();
@@ -1444,6 +1452,97 @@ async fn exec_reads_background_markers_by_shell_syntax() {
         text(&results[2])
     );
     assert_eq!(results[2].effects, None, "a refusal starts no command");
+    session.close().await.unwrap();
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sandboxed_background_commands_keep_distinct_temporary_directories_until_exit() {
+    use dim_agent_capabilities::host_platform::SandboxBackend;
+    use std::os::unix::fs::PermissionsExt;
+
+    let cwd = scratch("sandbox");
+    let mut facts = platform(&[]).await;
+    facts.home = cwd.clone();
+    facts.env = vec![
+        ("HOME".into(), cwd.clone().into_os_string()),
+        ("PATH".into(), "/usr/bin:/bin".into()),
+        ("TMPDIR".into(), "/unavailable".into()),
+    ];
+    facts.execution = Some(Arc::new(ExecutionSettings::fixed(Switches {
+        sandbox: true,
+        ..Default::default()
+    })));
+    let host = platform_testing::platform_with(facts);
+    if !matches!(host.sandbox_backend(), SandboxBackend::Available) {
+        return;
+    }
+    let harness = Harness::with_platform(test_platform(host), Hook::None, cwd).await;
+    let session = harness.session().await;
+    let start = |id| {
+        let command = format!(
+            r#"set -e
+file=$(mktemp)
+test "${{file%/*}}" = "$TMPDIR"
+cat > "$file" <<EOF
+{id}
+EOF
+echo "$file" > {id}.path
+touch {id}.ready
+while [ ! -f release ]; do sleep 0.05; done
+test "$(cat "$file")" = {id}"#
+        );
+        (
+            "exec",
+            json!({"command": command, "runInBackground": true, "timeoutMs": 20000}),
+        )
+    };
+    harness.run(&session, &[start(1), start(2)]).await;
+    let events = until(&session, "both handoffs", |events| {
+        results(events).len() == 2
+    })
+    .await;
+    for result in results(&events) {
+        assert!(
+            text(&result).starts_with("Command started in background"),
+            "{result:?}"
+        );
+    }
+    let mut directories = Vec::new();
+    for id in [1, 2] {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !harness.cwd.join(format!("{id}.ready")).exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let path = std::fs::read_to_string(harness.cwd.join(format!("{id}.path"))).unwrap();
+        let file = Path::new(path.trim());
+        let directory = std::env::temp_dir().join(file.parent().unwrap().file_name().unwrap());
+        assert_eq!(
+            directory.metadata().unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::read_to_string(directory.join(file.file_name().unwrap())).unwrap(),
+            format!("{id}\n")
+        );
+        directories.push(directory);
+    }
+    assert_ne!(directories[0], directories[1]);
+    std::fs::write(harness.cwd.join("release"), "").unwrap();
+    let events = until(&session, "both exits", |events| ended(events).len() == 2).await;
+    for (_, end) in ended(&events) {
+        assert_eq!(end.status, ExecStatus::Completed);
+    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while directories.iter().any(|dir| dir.exists()) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
     session.close().await.unwrap();
     harness.shutdown().await;
 }

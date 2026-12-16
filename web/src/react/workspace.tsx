@@ -1,13 +1,14 @@
-import { Button, Drawer, ListBox, Modal, Popover } from "@heroui/react"
-import { ArrowLeft, ArrowUp, ArrowUpLeft, Check, ChevronDown, ChevronRight, FileText, Folder, GitBranch, Menu, PanelLeftClose, PanelRight, Paperclip, Search, SquarePen, X } from "lucide-react"
+import { Button, Drawer, Form, Input, Label, Link, ListBox, Modal, Popover, ProgressBar, SearchField, TextArea, Tooltip } from "@heroui/react"
+import { ArrowLeft, ArrowUp, ArrowUpLeft, Check, ChevronDown, ChevronRight, FileText, Folder, GitBranch, Menu, PanelLeftClose, PanelRight, Paperclip, SquarePen, X } from "lucide-react"
 import { useCallback, useEffect, useId, useRef, useState, type CSSProperties, type FormEvent, type ReactNode } from "react"
 import { translate } from "./i18n"
+import { useConfirmation } from "./confirmation"
 import { dimMarkPath } from "../components/brand-mark"
 import homeIcon from "../components/home-icon.png"
 import { useNewSessionModel } from "../features/chat/new-session-model"
 import { linkMentions, type FileMention } from "../mentions"
 import { readSkills } from "../rpc/general-settings"
-import { ROOT_BRANCH_ID } from "../rpc/protocol"
+import { BRANCH_CREATE_TITLE_FEATURE, ROOT_BRANCH_ID } from "../rpc/protocol"
 import { SKILL_TOKEN_PREFIX } from "../skill-token"
 import type { SessionView } from "../stores/chat"
 import { useModels } from "../stores/models"
@@ -31,9 +32,9 @@ import { ModalitySettings } from "./modality-settings"
 import { PermissionsSettings } from "./permissions-settings"
 import { PluginSettings } from "./plugin-settings"
 import { ProviderSettings } from "./provider-settings"
-import { archive, chat, connection, errorMessage, readHiddenBranches, readLocale, readPhase, sessions, useStoreValue } from "./stores"
+import { archive, chat, connection, errorMessage, readFixedModelConfig, readHiddenBranches, readLocale, readPhase, sessions, useStoreValue } from "./stores"
 import { SessionDirectory, titleFor, type BranchDirectory } from "./sidebar"
-import { Lines } from "../lines"
+import { BRANCH_TITLE_LIMIT, lineDisplayName, Lines, prepareBranchTitle } from "../lines"
 import { readBranchDetail, readBranches, readDisplayHistory } from "../rpc/read"
 import { SkillSettings } from "./skill-settings"
 import { ScheduledSettings, type SchedulePage } from "./scheduled-settings"
@@ -49,6 +50,7 @@ const readDirectorySettled = () => sessions.loaded || sessions.error !== ""
 const readSidebarCollapsed = () => ui.sidebarCollapsed
 const readExtensionSelection = () => ui.detailOpen ? ui.extension : undefined
 const readDetailWidth = () => ui.detailWidth
+const readBranchTitleSupport = () => connection.supports(BRANCH_CREATE_TITLE_FEATURE)
 const SIDEBAR_READ_CONCURRENCY = 4
 
 const settingsPages = [
@@ -103,6 +105,10 @@ function workspaceReturnPath(): string {
   return typeof path === "string" && /^\/(?:chat\/[^?#]+(?:\?[^#]*)?)?$/.test(path) ? path : "/"
 }
 
+function historyPosition(): number {
+  return history.state?.workspacePosition ?? 0
+}
+
 export function WorkspaceApp() {
   const directory = useStoreValue(readSessions)
   const directoryError = useStoreValue(readDirectoryError)
@@ -121,10 +127,11 @@ export function WorkspaceApp() {
   const settingsIndex = route.kind === "settings" && route.page === "index"
   const settingsPage = route.kind === "settings" ? (route.page === "index" ? "appearance" : route.page) : undefined
   const settingsDirty = useRef(false)
-  const lastPathState = useRef<unknown>(history.state)
+  const lastPosition = useRef(historyPosition())
   const markSettingsDirty = useCallback((dirty: boolean) => { settingsDirty.current = dirty }, [])
-  const confirmDiscard = useCallback(() => !settingsDirty.current || window.confirm(locale === "zh-CN"
-    ? "放弃未保存的设置？" : "Discard unsaved settings?"), [locale])
+  const [confirm, dialog] = useConfirmation()
+  const confirmDiscard = useCallback(() => confirm(locale === "zh-CN"
+    ? "放弃未保存的设置？" : "Discard unsaved settings?"), [confirm, locale])
 
   function navigate(path: string, replace: boolean) {
     if (path === lastPath.current) return
@@ -137,11 +144,12 @@ export function WorkspaceApp() {
     const indexDistance = history.state?.settingsIndexDistance
     const settingsIndexDistance = path === "/settings" ? 0
       : settingsOpen && Number.isSafeInteger(indexDistance) ? indexDistance + (replace ? 0 : 1) : undefined
-    const state = inSettings ? { workspaceReturn: settingsReturn.current, settingsDepth, settingsIndexDistance } : null
+    const workspacePosition = historyPosition() + (replace ? 0 : 1)
+    const state = inSettings ? { workspacePosition, workspaceReturn: settingsReturn.current, settingsDepth, settingsIndexDistance } : { workspacePosition }
     if (replace) history.replaceState(state, "", path)
     else history.pushState(state, "", path)
     lastPath.current = path
-    lastPathState.current = state
+    lastPosition.current = workspacePosition
     settingsDirty.current = false
   }
   const active = route.kind === "session" ? route.id : undefined
@@ -151,11 +159,11 @@ export function WorkspaceApp() {
   const [collapsedSessions, setCollapsedSessions] = useState<ReadonlySet<string>>(() => new Set())
   const [discoveredBranches, setDiscoveredBranches] = useState<ReadonlyMap<string, BranchDirectory>>(() => new Map())
   const [branchErrors, setBranchErrors] = useState<ReadonlyMap<string, string>>(() => new Map())
-  const [branchPurposes, setBranchPurposes] = useState<ReadonlyMap<string, ReadonlyMap<string, string>>>(() => new Map())
+  const [branchNames, setBranchNames] = useState<ReadonlyMap<string, ReadonlyMap<string, string>>>(() => new Map())
   const [forkedSessions, setForkedSessions] = useState<ReadonlySet<string>>(() => new Set())
   const checkedForkMarkers = useRef(new Set<string>())
   const loadingBranches = useRef(new Set<string>())
-  const loadingBranchPurposes = useRef(new Set<string>())
+  const loadingBranchNames = useRef(new Set<string>())
   const sidebarReads = useRef({ active: 0, waiting: [] as (() => void)[] })
   const attachedBranches = useStoreValue(readAttachedBranches)
   const branchDirectories = new Map([...discoveredBranches, ...attachedBranches])
@@ -172,14 +180,23 @@ export function WorkspaceApp() {
   }
 
   useEffect(() => {
-    function restore() {
-      if (!confirmDiscard()) {
-        history.pushState(lastPathState.current, "", lastPath.current)
-        return
+    async function restore() {
+      const destination = location.pathname + location.search
+      const position = historyPosition()
+      if (position === lastPosition.current && destination === lastPath.current) return
+      if (settingsDirty.current) {
+        const accepted = await confirmDiscard()
+        if (position !== historyPosition() || destination !== location.pathname + location.search) return
+        if (!accepted) {
+          const distance = lastPosition.current - position
+          if (distance) history.go(distance)
+          else history.replaceState({ workspaceReturn: settingsReturn.current }, "", lastPath.current)
+          return
+        }
       }
       settingsDirty.current = false
-      lastPath.current = location.pathname + location.search
-      lastPathState.current = history.state
+      lastPath.current = destination
+      lastPosition.current = position
       const next = currentRoute()
       if (next.kind === "settings") {
         settingsReturn.current = workspaceReturnPath()
@@ -233,7 +250,7 @@ export function WorkspaceApp() {
     checkedForkMarkers.current.clear()
     setDiscoveredBranches((previous) => previous.size ? new Map() : previous)
     setBranchErrors((previous) => previous.size ? new Map() : previous)
-    setBranchPurposes((previous) => previous.size ? new Map() : previous)
+    setBranchNames((previous) => previous.size ? new Map() : previous)
   }, [phase])
 
   useEffect(() => {
@@ -254,9 +271,9 @@ export function WorkspaceApp() {
     return () => compact.removeEventListener("change", closeOnDesktop)
   }, [])
 
-  function select(id: string | undefined, replace = false, cwd?: string, branchId?: string) {
+  async function select(id: string | undefined, replace = false, cwd?: string, branchId?: string) {
     const path = id === undefined ? `/chat/new${cwd === undefined ? "" : `?${new URLSearchParams({ cwd })}`}` : sessionPath(id, branchId)
-    if (!confirmDiscard()) return
+    if (settingsDirty.current && !await confirmDiscard()) return
     navigate(path, replace)
     setRoute(id === undefined ? { kind: "new", cwd } : { kind: "session", id, branchId })
     setDrawer(false)
@@ -290,8 +307,8 @@ export function WorkspaceApp() {
 
   const attachedBranchesRef = useRef(attachedBranches)
   attachedBranchesRef.current = attachedBranches
-  const branchPurposesRef = useRef(branchPurposes)
-  branchPurposesRef.current = branchPurposes
+  const branchNamesRef = useRef(branchNames)
+  branchNamesRef.current = branchNames
 
   const discoverBranches = useCallback(async (id: string) => {
     if (loadingBranches.current.has(id) || attachedBranchesRef.current.has(id)) return
@@ -314,17 +331,17 @@ export function WorkspaceApp() {
     }
   }, [readSidebar])
 
-  const loadBranchPurpose = useCallback(async (sessionId: string, branchId: string) => {
-    if (!connection.supports("session.branch.get") || branchPurposesRef.current.get(sessionId)?.has(branchId)) return
+  const loadBranchName = useCallback(async (sessionId: string, branchId: string) => {
+    if (!connection.supports("session.branch.get") || branchNamesRef.current.get(sessionId)?.has(branchId)) return
     const key = JSON.stringify([sessionId, branchId])
-    if (loadingBranchPurposes.current.has(key)) return
-    loadingBranchPurposes.current.add(key)
+    if (loadingBranchNames.current.has(key)) return
+    loadingBranchNames.current.add(key)
     try {
-      const purpose = await readSidebar(() => connection.client.call("session.branch.get", { sessionId, branchId }, readBranchDetail))
-        .then((detail) => detail.purpose ?? "", () => "")
-      setBranchPurposes((previous) => new Map(previous).set(sessionId, new Map(previous.get(sessionId)).set(branchId, purpose)))
+      const name = await readSidebar(() => connection.client.call("session.branch.get", { sessionId, branchId }, readBranchDetail))
+        .then((detail) => lineDisplayName(detail), () => "")
+      setBranchNames((previous) => new Map(previous).set(sessionId, new Map(previous.get(sessionId)).set(branchId, name)))
     } finally {
-      loadingBranchPurposes.current.delete(key)
+      loadingBranchNames.current.delete(key)
     }
   }, [readSidebar])
 
@@ -356,23 +373,23 @@ export function WorkspaceApp() {
     if (active === id) select(undefined, true)
   }
 
-  function openSettings(page: SettingsPage | "index") {
+  async function openSettings(page: SettingsPage | "index") {
     if (route.kind !== "settings" || route.page !== page || route.detail !== undefined) {
-      if (!confirmDiscard()) return
+      if (settingsDirty.current && !await confirmDiscard()) return
       navigate(page === "index" ? "/settings" : `/settings/${page}`, false)
       setRoute({ kind: "settings", page })
     }
     setDrawer(false)
   }
 
-  function openSettingsPath(path: string, replace = false, saved = false) {
-    if (!saved && !confirmDiscard()) return
+  async function openSettingsPath(path: string, replace = false, saved = false) {
+    if (!saved && settingsDirty.current && !await confirmDiscard()) return
     navigate(path, replace)
     setRoute(currentRoute())
   }
 
-  function returnToWorkspace() {
-    if (!confirmDiscard()) return
+  async function returnToWorkspace() {
+    if (settingsDirty.current && !await confirmDiscard()) return
     const depth = history.state?.settingsDepth
     if (Number.isSafeInteger(depth) && depth > 0) {
       settingsDirty.current = false
@@ -383,8 +400,8 @@ export function WorkspaceApp() {
     setRoute(currentRoute())
   }
 
-  function returnToSettingsIndex() {
-    if (!confirmDiscard()) return
+  async function returnToSettingsIndex() {
+    if (settingsDirty.current && !await confirmDiscard()) return
     const distance = history.state?.settingsIndexDistance
     if (Number.isSafeInteger(distance) && distance > 0) {
       settingsDirty.current = false
@@ -428,10 +445,14 @@ export function WorkspaceApp() {
 
   const newSession = (cwd: string | undefined = selected?.cwd) => select(undefined, false, cwd)
   const newSessionLabel = text("New session", "新建会话")
-  const newSessionButton = <button type="button" className="rw-sidebar-icon rw-new-session"
-    aria-label={newSessionLabel} title={newSessionLabel} onClick={() => newSession()}><SquarePen size={15} aria-hidden="true" /></button>
+  const newSessionButton = <Tooltip>
+    <Button isIconOnly className="rw-sidebar-icon rw-new-session" aria-label={newSessionLabel} onPress={() => newSession()}>
+      <SquarePen size={15} aria-hidden="true" />
+    </Button>
+    <Tooltip.Content>{newSessionLabel}</Tooltip.Content>
+  </Tooltip>
   const directoryProps = {
-    workspaces, collapsedSessions, branchDirectories, branchErrors, branchPurposes, loadBranchPurpose, forkedSessions, loadForkMarker, active, activeBranch, phase, loaded: directorySettled, error: directoryError || archiveError,
+    workspaces, collapsedSessions, branchDirectories, branchErrors, branchNames, loadBranchName, forkedSessions, loadForkMarker, active, activeBranch, phase, loaded: directorySettled, error: directoryError || archiveError,
     query, setQuery, runningOnly, setRunningOnly, select, newSession, archiveSession, openArchive: () => openSettings("archived"),
     openSettings: () => openSettings("index"),
     settingsLabel: text("Settings", "设置"),
@@ -459,10 +480,11 @@ export function WorkspaceApp() {
           else ui.sidebarCollapsed = !collapsed
         }
       }}>
+      {dialog}
       <aside className="rw-sidebar" aria-label="Workspace sessions" hidden={settingsOpen}>
         <div className="rw-sidebar-header">
           <strong className="rw-sidebar-title">Dim</strong>
-          <button type="button" className="rw-sidebar-icon" aria-label="Hide workspace sidebar" onClick={() => { ui.sidebarCollapsed = true }}><PanelLeftClose size={16} aria-hidden="true" /></button>
+          <Button variant="ghost" isIconOnly className="rw-sidebar-icon" aria-label="Hide workspace sidebar" onPress={() => { ui.sidebarCollapsed = true }}><PanelLeftClose size={16} aria-hidden="true" /></Button>
           {newSessionButton}
         </div>
         <SessionDirectory {...directoryProps} activeSurface={!settingsOpen && !collapsed && !compactSettings} />
@@ -493,7 +515,7 @@ export function WorkspaceApp() {
                 <Drawer.Dialog className="rw-sidebar-drawer-dialog" aria-label="Workspace sessions">
                   <header className="rw-sidebar-header">
                     <Drawer.Heading className="rw-sidebar-title">Dim</Drawer.Heading>
-                    <button type="button" className="rw-sidebar-icon" aria-label="Close workspace sidebar" onClick={() => setDrawer(false)}><X size={16} aria-hidden="true" /></button>
+                    <Button variant="ghost" isIconOnly className="rw-sidebar-icon" aria-label="Close workspace sidebar" onPress={() => setDrawer(false)}><X size={16} aria-hidden="true" /></Button>
                     {newSessionButton}
                   </header>
                   <SessionDirectory {...directoryProps} activeSurface={!settingsOpen && drawer} />
@@ -518,21 +540,21 @@ export function WorkspaceApp() {
             openScheduled={(cwd) => openSettingsPath(`/settings/scheduled?${new URLSearchParams({ cwd })}`)} />}
           {route.kind === "settings" && <div className="rw-settings-layout" data-index={settingsIndex}>
             <header className="rw-settings-header">
-              <button type="button" className="rw-sidebar-action rw-settings-back-workspace" onClick={returnToWorkspace}>
+              <Button variant="ghost" size="sm" className="rw-sidebar-action rw-settings-back-workspace" onPress={returnToWorkspace}>
                 <ArrowLeft size={16} aria-hidden="true" /> {text("Back to workspace", "返回工作区")}
-              </button>
-              <button type="button" className="rw-sidebar-action rw-settings-back-index" onClick={returnToSettingsIndex}>
+              </Button>
+              <Button variant="ghost" size="sm" className="rw-sidebar-action rw-settings-back-index" onPress={returnToSettingsIndex}>
                 <ArrowLeft size={16} aria-hidden="true" /> {text("Back to settings", "返回设置目录")}
-              </button>
+              </Button>
               <strong ref={settingsHeading} tabIndex={-1}>{text("Settings", "设置")}</strong>
             </header>
             <nav className="rw-settings-nav" aria-label={text("Settings", "设置")}>
-              {settingsPages.map(({ id, en, zh }) => <a key={id} href={`/settings/${id}`}
+              {settingsPages.map(({ id, en, zh }) => <Link key={id} href={`/settings/${id}`}
                 aria-current={settingsPage === id && !(compactSettings && settingsIndex) ? "page" : undefined} onClick={(event) => {
                   if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return
                   event.preventDefault()
                   openSettings(id)
-                }}>{text(en, zh)}<ChevronRight size={15} aria-hidden="true" /></a>)}
+                }}>{text(en, zh)}<ChevronRight size={15} aria-hidden="true" /></Link>)}
             </nav>
             <div className="rw-settings-content">
               {settingsPage === "account" && <AccountSettings text={text} onDirty={markSettingsDirty} />}
@@ -579,11 +601,11 @@ export function WorkspaceApp() {
 function ParentSessionLink({ id, title, open }: { id: string; title: string; open: (id: string) => void }) {
   const locale = useStoreValue(readLocale)
   const text = (en: string, zh: string) => locale === "zh-CN" ? zh : en
-  return <a className="rw-parent-session" href={sessionPath(id)} onClick={(event) => {
+  return <Link className="rw-parent-session" href={sessionPath(id)} onClick={(event) => {
     if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return
     event.preventDefault()
     open(id)
-  }}>{text(`Parent · ${title}`, `父会话 · ${title}`)}</a>
+  }}>{text(`Parent · ${title}`, `父会话 · ${title}`)}</Link>
 }
 
 function ConversationLoading() {
@@ -596,7 +618,7 @@ function ConversationLoading() {
   </p>
 }
 
-function SessionPane({ id, active, branch, readOnly, memberParentId, sessionDirectoryError, connected, openSession, openMember, openBranch, newSession, scheduled, openSettings }: {
+export function SessionPane({ id, active, branch, readOnly, memberParentId, sessionDirectoryError, connected, openSession, openMember, openBranch, newSession, scheduled, openSettings }: {
   id: string
   active: boolean
   branch?: string
@@ -640,7 +662,7 @@ function SessionPane({ id, active, branch, readOnly, memberParentId, sessionDire
   const parentBranch = centerLine?.parentId
   const centerName = center === ROOT_BRANCH_ID
     ? view && view.defaultBranchId !== ROOT_BRANCH_ID ? translate("lines.rootBranch") : undefined
-    : centerLine?.purpose || center
+    : (centerLine && lineDisplayName(centerLine)) || center
   const parentBranchLabel = text("Go to parent branch", "跳转到父分支")
   const conversations = new Set([ROOT_BRANCH_ID, ...visited])
   if (centerExists) conversations.add(center)
@@ -682,15 +704,17 @@ function SessionPane({ id, active, branch, readOnly, memberParentId, sessionDire
   const details = <>
     {hasBranches && <section className="rw-details-section" aria-labelledby={branchHeading}>
       <h2 id={branchHeading}>{text("Branches", "分支")}</h2>
-      <ul>{visibleLines.map((line) => <li key={line.id}>
-        <button type="button" className="rw-branch-shortcut" aria-current={line.id === center ? "page" : undefined}
-          title={line.id === ROOT_BRANCH_ID ? translate("lines.rootBranch") : line.purpose || translate("lines.untitledBranch")}
-          disabled={line.state.kind === "creation-failed"} onClick={() => { setSheet(false); openBranch(line.id) }}>
-          <GitBranch size={15} aria-hidden="true" />
-          <span>{line.id === ROOT_BRANCH_ID ? translate("lines.rootBranch") : line.purpose || translate("lines.untitledBranch")}</span>
-          {line.id === center ? <Check size={14} aria-hidden="true" /> : <ChevronRight size={14} aria-hidden="true" />}
-        </button>
-      </li>)}</ul>
+      <ul>{visibleLines.map((line) => {
+        const name = line.id === ROOT_BRANCH_ID ? translate("lines.rootBranch") : lineDisplayName(line) || translate("lines.untitledBranch")
+        return <li key={line.id}>
+          <Button variant="ghost" className="rw-branch-shortcut" aria-current={line.id === center ? "page" : undefined}
+            isDisabled={line.state.kind === "creation-failed"} onPress={() => { setSheet(false); openBranch(line.id) }}>
+            <GitBranch size={15} aria-hidden="true" />
+            <span title={name}>{name}</span>
+            {line.id === center ? <Check size={14} aria-hidden="true" /> : <ChevronRight size={14} aria-hidden="true" />}
+          </Button>
+        </li>
+      })}</ul>
     </section>}
     {(hasChanges || hasExtensions) && <div className="rw-overview-links">
       {hasChanges && active && <WorkspaceChangesShortcut sessionId={id} connected={connected} />}
@@ -715,12 +739,12 @@ function SessionPane({ id, active, branch, readOnly, memberParentId, sessionDire
           </aside>}
           <div className="rw-conversation">
             <header className="rw-session-heading">
-              {centerName && (parentBranch != null ? <a className="rw-centered-line" href={sessionPath(id, parentBranch)}
-                title={parentBranchLabel} aria-label={`${centerName} · ${parentBranchLabel}`} onClick={(event) => {
+              {centerName && (parentBranch != null ? <Link className="rw-centered-line" href={sessionPath(id, parentBranch)}
+                aria-label={`${centerName} · ${parentBranchLabel}`} onClick={(event) => {
                   if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return
                   event.preventDefault()
                   openBranch(parentBranch)
-                }}><GitBranch size={15} aria-hidden="true" /> <span>{centerName}</span> <ArrowUpLeft size={13} aria-hidden="true" /></a>
+                }}><GitBranch size={15} aria-hidden="true" /> <span title={parentBranchLabel}>{centerName}</span> <ArrowUpLeft size={13} aria-hidden="true" /></Link>
                 : <p className="rw-centered-line" title={centerName}><GitBranch size={15} aria-hidden="true" /> <span>{centerName}</span></p>)}
               {(parent || readOnly || sessionDirectoryError || compactDetails && showDetails) && <div className="rw-conversation-header rw-conversation-tools">
                 {parent && <ParentSessionLink {...parent} open={openSession} />}
@@ -748,12 +772,12 @@ function SessionPane({ id, active, branch, readOnly, memberParentId, sessionDire
               {!centerExists && (view.status === "loading" && !view.retryingCentre ? <ConversationLoading /> : <p className="rw-branch-unavailable">
                 {view.retryingCentre || view.status === "failed" ? <>
                   {view.error && <span className="rw-error" role="alert">{view.error}</span>}
-                  <button type="button" disabled={!connected || view.retryingCentre} onClick={() => chat.retryCentre(id)}>
+                  <Button variant="secondary" size="sm" isDisabled={!connected || view.retryingCentre} onPress={() => chat.retryCentre(id)}>
                     {translate(view.retryingCentre ? "lines.retrying" : "lines.retryLoading")}
-                  </button>
+                  </Button>
                 </> : <>
                   <span role="status">{text("This branch is unavailable.", "此分支不可用。")}</span>
-                  <button type="button" onClick={() => openSession(id)}>{text("Return to conversation", "返回会话")}</button>
+                  <Button variant="secondary" size="sm" onPress={() => openSession(id)}>{text("Return to conversation", "返回会话")}</Button>
                 </>}
               </p>)}
               {[...conversations].map((branchId) => <div key={branchId} hidden={branchId !== center}>
@@ -818,9 +842,9 @@ function BranchConversation({ session, branchId, active, sessionReadOnly, connec
   const canReport = active && connected && session.status === "ready" &&
     ["session.report.prepare", "session.report.plan", "session.report.generate", "session.report.cancel"].every((method) => session.methods.includes(method))
 
-  async function perform(selected: ConversationAction, prompt: string, form: HTMLFormElement) {
+  async function perform(selected: ConversationAction, prompt: string, title: string | undefined, form: HTMLFormElement) {
     if (selected.kind === "branch") {
-      const child = await chat.createLine(session.sessionId, branchId, selected.cut, prompt)
+      const child = await chat.createLine(session.sessionId, branchId, selected.cut, prompt, title)
       if (form.isConnected) openLine(child)
     } else {
       const forked = await chat.fork(session.sessionId, selected.cut)
@@ -830,7 +854,7 @@ function BranchConversation({ session, branchId, active, sessionReadOnly, connec
     setAction(undefined)
   }
 
-  return <><Timeline ref={timeline} sessionId={session.sessionId} active={active} rows={branch?.rows ?? []} queued={branch?.queued ?? []} earlier={branch?.earlier ?? false}
+  return <><Timeline ref={timeline} sessionId={session.sessionId} lines={session.lines} active={active} rows={branch?.rows ?? []} queued={branch?.queued ?? []} earlier={branch?.earlier ?? false}
     working={ready && branch?.running && !branch.stopping && !pending}
     loadingEarlier={branch?.loadingEarlier ?? false} historyError={branch?.historyError} connected={connected} readOnly={sessionReadOnly || readOnly} retry={branch?.retry}
     actions={{
@@ -872,21 +896,33 @@ function BranchConversation({ session, branchId, active, sessionReadOnly, connec
 function ConversationActionDialog({ action, close, run }: {
   action: ConversationAction
   close: () => void
-  run: (action: ConversationAction, prompt: string, form: HTMLFormElement) => Promise<void>
+  run: (action: ConversationAction, prompt: string, title: string | undefined, form: HTMLFormElement) => Promise<void>
 }) {
+  const supportsTitle = useStoreValue(readBranchTitleSupport)
+  const [titleDraft, setTitleDraft] = useState("")
   const [draft, setDraft] = useState(action.kind === "branch" ? action.text : "")
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState("")
+  const titleInputId = useId()
+  const titleErrorId = useId()
   const branch = action.kind === "branch"
-  const prompt = draft.trim()
+  const showTitle = branch && supportsTitle
+  const hasPrompt = draft.trim() !== ""
+  const titleState = showTitle ? prepareBranchTitle(titleDraft) : {}
+  const titleProblem = titleState.problem
+  const titleError = titleProblem === "line-break"
+    ? translate("lines.titleSingleLine")
+    : titleProblem === "too-long"
+      ? translate("lines.titleTooLong", { max: BRANCH_TITLE_LIMIT })
+      : ""
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (busy || (branch && !prompt)) return
+    if (busy || (branch && (!hasPrompt || titleProblem !== undefined))) return
     setBusy(true)
     setError("")
     try {
-      await run(action, prompt, event.currentTarget)
+      await run(action, draft, titleState.title, event.currentTarget)
       if (action.kind === "fork") action.onApply?.()
     } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)) }
     finally { setBusy(false) }
@@ -896,11 +932,26 @@ function ConversationActionDialog({ action, close, run }: {
     <Modal.Backdrop isDismissable={!busy}>
       <Modal.Container>
         <Modal.Dialog className="rw-conversation-action">
-          <form onSubmit={(event) => { void submit(event) }}>
+          <Form onSubmit={(event) => { void submit(event) }}>
             <Modal.Header><Modal.Heading>{branch ? "Create branch" : "Fork session"}</Modal.Heading></Modal.Header>
             <Modal.Body>
               {branch ? <>
                 <p>{translate("chat.branchDescription")}</p>
+                {showTitle && <div className="rw-branch-title">
+                  <Label htmlFor={titleInputId}>{translate("lines.titleLabel")}</Label>
+                  <Input id={titleInputId} type="text" placeholder={translate("lines.titlePlaceholder")}
+                    value={titleDraft} readOnly={busy}
+                    aria-invalid={titleError !== "" || undefined}
+                    aria-describedby={titleError ? titleErrorId : undefined}
+                    onChange={(event) => setTitleDraft(event.target.value)}
+                    onKeyDown={(event) => {
+                      if (event.key !== "Enter") return
+                      event.preventDefault()
+                      if (event.nativeEvent.isComposing || event.keyCode === 229 || event.shiftKey || event.altKey) return
+                      event.currentTarget.form?.requestSubmit()
+                    }} />
+                  {titleError && <p id={titleErrorId} className="rw-error" role="alert">{titleError}</p>}
+                </div>}
                 <div className="rw-composer rw-new-composer">
                   <OpeningPrompt value={draft} onChange={setDraft} readOnly={busy} autoFocus />
                 </div>
@@ -912,9 +963,9 @@ function ConversationActionDialog({ action, close, run }: {
             </Modal.Body>
             <Modal.Footer>
               <Button variant="tertiary" isDisabled={busy} onPress={close}>Cancel</Button>
-              <Button type="submit" isPending={busy} isDisabled={branch && !prompt}>{branch ? "Create branch" : "Fork"}</Button>
+              <Button type="submit" isPending={busy} isDisabled={branch && (!hasPrompt || titleProblem !== undefined)}>{branch ? "Create branch" : "Fork"}</Button>
             </Modal.Footer>
-          </form>
+          </Form>
         </Modal.Dialog>
       </Modal.Container>
     </Modal.Backdrop>
@@ -927,7 +978,7 @@ function OpeningPrompt({ value, onChange, readOnly, autoFocus }: {
   readOnly: boolean
   autoFocus?: boolean
 }) {
-  return <textarea aria-label={translate("chat.composer")} placeholder={translate("composer.sendMessage")}
+  return <TextArea aria-label={translate("chat.composer")} placeholder={translate("composer.sendMessage")}
     value={value} rows={4} readOnly={readOnly} autoFocus={autoFocus} onChange={(event) => onChange(event.target.value)}
     onKeyDown={(event) => {
       if (event.nativeEvent.isComposing || event.keyCode === 229) return
@@ -976,6 +1027,7 @@ function NewSession({ workspaces, preferredWorkspace, enabled, onCreated, openSc
   const text = linkMentions(draft.trim(), fileMentions)
   const canSend = enabled && absolute && (text !== "" || files.length > 0)
   const setupLocked = busy || created !== undefined
+  const fixedModelConfig = useStoreValue(readFixedModelConfig)
   const canChooseModel = connection.supports("provider.models.query")
   const canReadSkills = enabled && absolute && connection.supports("skills.catalog")
   const autocomplete = enabled && !busy && !composing
@@ -1085,7 +1137,7 @@ function NewSession({ workspaces, preferredWorkspace, enabled, onCreated, openSc
       addFiles(event.dataTransfer.files)
     }} onSubmit={(event) => { void send(event) }}>
       {palette.open ? <CommandPalette {...palette} /> : <FileMentions state={mentions} />}
-      <textarea ref={messageField} aria-label={translate("chat.composer")} placeholder={translate("composer.sendMessage")}
+      <TextArea ref={messageField} aria-label={translate("chat.composer")} placeholder={translate("composer.sendMessage")}
         aria-controls={palette.open ? palette.id : fileOptionsOpen ? mentions.listId : undefined}
         aria-activedescendant={palette.open ? palette.activeOption : fileOptionsOpen ? mentions.activeId : undefined}
         value={draft} rows={4} readOnly={busy}
@@ -1111,10 +1163,13 @@ function NewSession({ workspaces, preferredWorkspace, enabled, onCreated, openSc
             aria-label={translate("composer.removeFile", { name: file.name })} onPress={() => setFiles(current => current.filter((_, i) => i !== index))}><X size={13} /></Button>
         </li>)}
       </ul>}
-      {uploadProgress !== undefined && <progress className="rw-upload-progress" aria-label={translate("composer.uploadingFiles")} max={100} value={uploadProgress} />}
+      {uploadProgress !== undefined && <ProgressBar className="rw-upload-progress" aria-label={translate("composer.uploadingFiles")} value={uploadProgress}>
+        <ProgressBar.Track><ProgressBar.Fill /></ProgressBar.Track>
+      </ProgressBar>}
       {!absolute && <p className="rw-muted">{translate("newThread.workspaceRequired")}</p>}
       {resolution.state === "failed" && <p className="rw-muted">{resolution.message}</p>}
       {error && <p className="rw-error" role="alert">{error}</p>}
+      {fixedModelConfig && <p className="rw-muted">{translate("composer.fixedModelConfig")}</p>}
       <div className="rw-composer-bar rw-new-toolbar">
         <input ref={picker} type="file" multiple hidden onChange={(event) => {
           addFiles(event.target.files)
@@ -1130,11 +1185,10 @@ function NewSession({ workspaces, preferredWorkspace, enabled, onCreated, openSc
           </Button>
           <Popover.Content placement="bottom start" shouldFlip={false} className="rw-controls-menu rw-workspace-picker">
             <Popover.Dialog aria-label={translate("new.workspace")}>
-              <label className="rw-model-search">
-                <Search size={16} aria-hidden="true" />
-                <input autoFocus autoComplete="off" spellCheck={false} aria-label={translate("new.findWorkspace")}
-                  placeholder={translate("new.findWorkspace")} value={workspaceQuery} onChange={(event) => setWorkspaceQuery(event.target.value)}
-                  onKeyDown={(event) => {
+              <SearchField autoFocus aria-label={translate("new.findWorkspace")} value={workspaceQuery} onChange={setWorkspaceQuery}>
+                <SearchField.Group>
+                  <SearchField.SearchIcon />
+                  <SearchField.Input autoComplete="off" spellCheck={false} placeholder={translate("new.findWorkspace")} onKeyDown={(event) => {
                     if (event.nativeEvent.isComposing || event.keyCode === 229) return
                     if (event.key === "Enter") {
                       event.preventDefault()
@@ -1145,7 +1199,9 @@ function NewSession({ workspaces, preferredWorkspace, enabled, onCreated, openSc
                       if (first) { event.preventDefault(); first.focus() }
                     }
                   }} />
-              </label>
+                  <SearchField.ClearButton />
+                </SearchField.Group>
+              </SearchField>
               <ListBox ref={workspaceOptions} className="rw-workspace-options" aria-label={translate("new.workspace")}
                 selectionMode="single" selectedKeys={paths.includes(directory) ? [directory] : []}
                 onSelectionChange={(keys) => {

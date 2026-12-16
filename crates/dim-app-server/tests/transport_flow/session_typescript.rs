@@ -18,8 +18,6 @@ use dim_app_server::session_typescript::SessionTypeScriptConfig;
 use rutis::host::{CtxHost, InstanceId};
 use std::path::PathBuf;
 
-const FLOW_GUARD: Duration = Duration::from_secs(60);
-
 async fn guard<T>(what: &str, step: impl std::future::Future<Output = T>) -> T {
     tokio::time::timeout(FLOW_GUARD, step)
         .await
@@ -399,13 +397,11 @@ async fn node_session_typescript_broadcast_isolation_fences_and_cleanup() {
     );
     let mut parts = observers(&audit);
     parts.rows.extend(fixture().rows);
+    let socket_dir = private_temp_dir("dm-ts-");
     let server = serve(
         builder,
         ServerConfig {
-            unix_path: Some(std::env::temp_dir().join(format!(
-                "dm-ts-{}/server.sock",
-                &uuid::Uuid::new_v4().simple().to_string()[..8]
-            ))),
+            unix_path: Some(socket_dir.path().join("server.sock")),
             database_path: Some(home.join("sessions.sqlite")),
             session_typescript: Some(parts),
             ..Default::default()
@@ -742,13 +738,11 @@ async fn node_session_row_hold_lasts_until_released_or_its_row_unloads() {
     let (mut builder, _requests, _) = setup();
     let (send, mut controls) = tokio::sync::mpsc::unbounded_channel();
     builder.require_feature(ControlledGate::feature(send));
+    let socket_dir = private_temp_dir("dm-ts-");
     let server = serve(
         builder,
         ServerConfig {
-            unix_path: Some(std::env::temp_dir().join(format!(
-                "dm-ts-{}/server.sock",
-                &uuid::Uuid::new_v4().simple().to_string()[..8]
-            ))),
+            unix_path: Some(socket_dir.path().join("server.sock")),
             database_path: Some(home.join("sessions.sqlite")),
             session_typescript: Some(observers(&audit)),
             ..Default::default()
@@ -1078,13 +1072,11 @@ async fn node_session_typescript_creation_config_and_misplaced_rows() {
         let (mut builder, mut requests, _) = setup();
         let (send, mut controls) = tokio::sync::mpsc::unbounded_channel();
         builder.require_feature(ControlledGate::feature(send));
+        let socket_dir = private_temp_dir("dm-ts-");
         let server = serve(
             builder,
             ServerConfig {
-                unix_path: Some(std::env::temp_dir().join(format!(
-                    "dm-ts-{}/server.sock",
-                    &uuid::Uuid::new_v4().simple().to_string()[..8]
-                ))),
+                unix_path: Some(socket_dir.path().join("server.sock")),
                 session_typescript: Some(parts),
                 ..Default::default()
             },
@@ -1295,7 +1287,9 @@ pub(super) async fn start_with(
 ) -> (RunningServer, ModelRequests, Arc<tokio::sync::Notify>) {
     let (mut builder, requests, release, _) = setup_recording();
     install(&mut builder);
-    let server = serve(builder, prepare(config)).await.unwrap();
+    let (config, socket_dir) = prepare(config);
+    let server = serve(builder, config).await.unwrap();
+    hold_temp_dir(socket_dir);
     (server, requests, release)
 }
 
@@ -1308,16 +1302,16 @@ pub(super) async fn start_recording(
     RecordedTools,
 ) {
     let (builder, requests, release, tools) = setup_recording();
-    let server = serve(builder, prepare(config)).await.unwrap();
+    let (config, socket_dir) = prepare(config);
+    let server = serve(builder, config).await.unwrap();
+    hold_temp_dir(socket_dir);
     (server, requests, release, tools)
 }
 
-fn prepare(mut config: ServerConfig) -> ServerConfig {
-    config.unix_path = Some(std::env::temp_dir().join(format!(
-        "dm-ts-{}/server.sock",
-        &uuid::Uuid::new_v4().simple().to_string()[..8]
-    )));
-    config
+fn prepare(mut config: ServerConfig) -> (ServerConfig, tempfile::TempDir) {
+    let socket_dir = private_temp_dir("dm-ts-");
+    config.unix_path = Some(socket_dir.path().join("server.sock"));
+    (config, socket_dir)
 }
 
 pub(super) fn setup() -> (AgentBuilder, ModelRequests, Arc<tokio::sync::Notify>) {
@@ -1753,12 +1747,9 @@ async fn node_session_typescript_tools_methods_and_generation_lifetimes() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_session_typescript_restore_fork_delete_and_disabled_parts() {
-    let home = std::env::temp_dir().join(format!(
-        "dm-ts-{}",
-        &uuid::Uuid::new_v4().simple().to_string()[..8]
-    ));
+    let home = temp_dir("dm-ts-");
     let config = ServerConfig {
-        database_path: Some(home.join("sessions.sqlite")),
+        database_path: Some(home.path().join("sessions.sqlite")),
         session_typescript: Some(fixture()),
         ..Default::default()
     };
@@ -1887,7 +1878,6 @@ async fn node_session_typescript_restore_fork_delete_and_disabled_parts() {
     );
     server.shutdown();
     server.join().await.unwrap();
-    std::fs::remove_dir_all(home).unwrap();
 }
 
 pub(super) type Control = (
@@ -1970,13 +1960,11 @@ async fn node_session_typescript_pending_parts_keep_native_sessions_available() 
     let (mut builder, mut requests, _) = setup();
     let (send, mut controls) = tokio::sync::mpsc::unbounded_channel();
     builder.require_feature(ControlledGate::feature(send));
+    let socket_dir = private_temp_dir("dm-ts-");
     let server = serve(
         builder,
         ServerConfig {
-            unix_path: Some(std::env::temp_dir().join(format!(
-                "dm-ts-{}/server.sock",
-                &uuid::Uuid::new_v4().simple().to_string()[..8]
-            ))),
+            unix_path: Some(socket_dir.path().join("server.sock")),
             session_typescript: Some(parts),
             ..Default::default()
         },
@@ -2079,13 +2067,11 @@ async fn node_session_typescript_rejects_invalid_boundaries_without_disabling_na
         let (mut builder, mut requests, _) = setup();
         let (send, mut controls) = tokio::sync::mpsc::unbounded_channel();
         builder.require_feature(ControlledGate::feature(send));
+        let socket_dir = private_temp_dir("dm-ts-");
         let server = serve(
             builder,
             ServerConfig {
-                unix_path: Some(std::env::temp_dir().join(format!(
-                    "dm-ts-{}/server.sock",
-                    &uuid::Uuid::new_v4().simple().to_string()[..8]
-                ))),
+                unix_path: Some(socket_dir.path().join("server.sock")),
                 session_typescript: Some(parts),
                 ..Default::default()
             },
@@ -2139,13 +2125,11 @@ async fn node_session_typescript_rejects_invalid_boundaries_without_disabling_na
         let (mut builder, _, _) = setup();
         let (send, mut controls) = tokio::sync::mpsc::unbounded_channel();
         builder.require_feature(ControlledGate::feature(send));
+        let socket_dir = private_temp_dir("dm-ts-");
         let server = serve(
             builder,
             ServerConfig {
-                unix_path: Some(std::env::temp_dir().join(format!(
-                    "dm-ts-{}/server.sock",
-                    &uuid::Uuid::new_v4().simple().to_string()[..8]
-                ))),
+                unix_path: Some(socket_dir.path().join("server.sock")),
                 session_typescript: Some(parts),
                 ..Default::default()
             },
@@ -2348,13 +2332,11 @@ async fn node_session_typescript_failed_part_namespace_stays_unknown() {
     let (mut builder, _requests, _) = setup();
     let (send, mut controls) = tokio::sync::mpsc::unbounded_channel();
     builder.require_feature(ControlledGate::feature(send));
+    let socket_dir = private_temp_dir("dm-ts-");
     let server = serve(
         builder,
         ServerConfig {
-            unix_path: Some(std::env::temp_dir().join(format!(
-                "dm-ts-{}/server.sock",
-                &uuid::Uuid::new_v4().simple().to_string()[..8]
-            ))),
+            unix_path: Some(socket_dir.path().join("server.sock")),
             session_typescript: Some(parts),
             ..Default::default()
         },
@@ -2414,13 +2396,11 @@ async fn node_session_typescript_required_tool_only_part_is_in_the_first_request
     for text in ["created", "restored"] {
         let (mut builder, mut requests, _) = setup();
         builder.require_part("SessionToolOnlyFixture");
+        let socket_dir = private_temp_dir("dm-ts-");
         let server = serve(
             builder,
             ServerConfig {
-                unix_path: Some(std::env::temp_dir().join(format!(
-                    "dm-ts-{}/server.sock",
-                    &uuid::Uuid::new_v4().simple().to_string()[..8]
-                ))),
+                unix_path: Some(socket_dir.path().join("server.sock")),
                 ..config.clone()
             },
         )
@@ -2550,13 +2530,11 @@ async fn node_session_typescript_row_reload_settles_tools_and_rejects_retained_h
     let (send, mut controls) = tokio::sync::mpsc::unbounded_channel();
     builder.require_feature(ControlledGate::feature(send));
     builder.require_part("SessionTypeScriptFixture");
+    let socket_dir = private_temp_dir("dm-ts-");
     let server = serve(
         builder,
         ServerConfig {
-            unix_path: Some(std::env::temp_dir().join(format!(
-                "dm-ts-{}/server.sock",
-                &uuid::Uuid::new_v4().simple().to_string()[..8]
-            ))),
+            unix_path: Some(socket_dir.path().join("server.sock")),
             session_typescript: Some(fixture()),
             ..Default::default()
         },
@@ -2984,7 +2962,8 @@ async fn node_session_typescript_call_channel_checks_the_call_and_the_connection
             json!({"sessionId": session}),
         )
         .await;
-    assert_eq!(unknown["result"]["code"], "gone", "{unknown}");
+    assert_eq!(unknown["result"]["notify"], "gone", "{unknown}");
+    assert_eq!(unknown["result"]["closed"], "gone", "{unknown}");
     server.shutdown();
     server.join().await.unwrap();
 }

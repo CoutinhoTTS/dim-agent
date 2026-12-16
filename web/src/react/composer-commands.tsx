@@ -1,8 +1,10 @@
+import { Kbd, ListBox } from "@heroui/react"
 import { useEffect, useId, useRef, useState } from "react"
 import { goalCall, goalObjective, parseGoalRequest } from "../goal"
 import { translate } from "./i18n"
 import { intervalSeconds, loopReport, parseLoopRequest } from "../loop"
 import { namesSkillToken, SKILL_TOKEN_PREFIX, skillCommandQuery } from "../skill-token"
+import { candidateListProps, renderCandidate } from "./composer-controls"
 import type { PromptSelection } from "./prompt-editor"
 import { chat } from "./stores"
 
@@ -88,24 +90,23 @@ export function CommandPalette({ id, choices, selected, skillsOnly, choose }: {
   skillsOnly: boolean
   choose: (index: number) => void
 }) {
-  const active = useRef<HTMLLIElement>(null)
+  const active = useRef<HTMLDivElement>(null)
   useEffect(() => { active.current?.scrollIntoView({ block: "nearest" }) }, [selected])
   return <div className="rw-command-palette">
-    <ul id={id} role="listbox" aria-label={translate(skillsOnly ? "composer.skills" : "composer.commands")}>
+    <ListBox {...candidateListProps} id={id} selectedKeys={[selected]}
+      aria-label={translate(skillsOnly ? "composer.skills" : "composer.commands")}>
       {choices.map((choice, index) => {
         const name = skillsOnly ? choice.name : `${choice.skill ? SKILL_TOKEN_PREFIX : "/"}${choice.name}`
         const description = choice.skill ? choice.description : translate(`composer.command.${choice.name}`)
-        return <li
-          key={`${choice.skill ? "skill" : "command"}:${choice.name}`}
-          id={`${id}-${index}`} role="option" aria-selected={selected === index} ref={selected === index ? active : undefined}
-          onMouseDown={(event) => event.preventDefault()} onClick={() => choose(index)}>
+        return <ListBox.Item key={index} id={index} textValue={name} ref={selected === index ? active : undefined}
+          render={renderCandidate(`${id}-${index}`)} onPress={() => choose(index)}>
           <code title={name}>{name}</code>
           <span title={description}>{description}</span>
-        </li>
+        </ListBox.Item>
       })}
-    </ul>
+    </ListBox>
     {skillsOnly && choices.length === 0 && <p className="rw-command-empty" role="status">{translate("composer.noMatchingSkills")}</p>}
-    <small><kbd>↑ ↓</kbd><kbd>Enter</kbd><kbd>Tab</kbd><kbd>Esc</kbd></small>
+    <small><Kbd>↑ ↓</Kbd><Kbd>Enter</Kbd><Kbd>Tab</Kbd><Kbd>Esc</Kbd></small>
   </div>
 }
 

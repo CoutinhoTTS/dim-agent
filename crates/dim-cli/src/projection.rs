@@ -51,7 +51,7 @@ struct OpenThought {
 pub struct Projection {
     owner: String,
     lines: Vec<LineView>,
-    creation_failed: HashSet<String>,
+    creation_failed: HashMap<String, LineState>,
     messages: HashMap<String, HashMap<String, u64>>,
     withdrawals: HashMap<String, HashMap<String, u64>>,
     incomplete: HashSet<String>,
@@ -89,6 +89,17 @@ pub struct Projection {
     pub goal: Option<crate::goal::Goal>,
 }
 
+fn non_empty_title(title: Option<&str>) -> Option<String> {
+    title
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+        .map(str::to_owned)
+}
+
+fn first_line(text: &str) -> String {
+    text.lines().next().unwrap_or_default().trim().to_owned()
+}
+
 impl Projection {
     pub fn for_branch(branch: &str) -> Self {
         Self {
@@ -123,13 +134,8 @@ impl Projection {
                     .or_insert(event.sequence);
             }
             EventContent::BranchCreate(data) => {
-                let purpose = data
-                    .prompt
-                    .lines()
-                    .next()
-                    .unwrap_or_default()
-                    .trim()
-                    .to_owned();
+                let title = non_empty_title(data.title.as_deref());
+                let purpose = first_line(&data.prompt);
                 let sequence = match data.at {
                     BranchCreateAt::Sequence { sequence } => sequence,
                     BranchCreateAt::Create {} => event.sequence,
@@ -139,18 +145,29 @@ impl Projection {
                     .cut_count(parent, sequence)
                     .map(|messages| LineCut { sequence, messages });
                 if let Some(line) = self.lines.iter_mut().find(|line| line.id == data.branch) {
+                    if line.parent.is_none() {
+                        line.parent = Some(parent.to_owned());
+                    }
+                    line.title = title.or_else(|| line.title.take());
+                    if line.purpose.is_empty() && !purpose.is_empty() {
+                        line.purpose = purpose;
+                    }
                     line.branch_point = Some(sequence);
                     line.cut = line.cut.or(cut);
+                    if let Some(state) = self.creation_failed.get(&data.branch) {
+                        line.state = state.clone();
+                    }
                 } else {
                     self.lines.push(LineView {
                         id: data.branch.clone(),
                         parent: Some(parent.to_owned()),
+                        title,
                         purpose,
-                        state: if self.creation_failed.contains(&data.branch) {
-                            LineState::CreationFailed
-                        } else {
-                            LineState::Waiting
-                        },
+                        state: self
+                            .creation_failed
+                            .get(&data.branch)
+                            .cloned()
+                            .unwrap_or(LineState::Waiting),
                         running: None,
                         branch_point: Some(sequence),
                         cut,
@@ -162,9 +179,14 @@ impl Projection {
                     BranchCreateFailedData::Failed { branch, .. }
                     | BranchCreateFailedData::Cancelled { branch, .. } => branch,
                 };
-                self.creation_failed.insert(branch.clone());
+                let state = if data.retryable() {
+                    LineState::CreationInterrupted
+                } else {
+                    LineState::CreationFailed
+                };
+                self.creation_failed.insert(branch.clone(), state.clone());
                 if let Some(line) = self.lines.iter_mut().find(|line| line.id == *branch) {
-                    line.state = LineState::CreationFailed;
+                    line.state = state;
                 }
             }
             EventContent::BranchEnded(data) => {
@@ -370,6 +392,7 @@ impl Projection {
                         user: Some(user.clone()),
                         applied: false,
                         has_raw_blocks: Some(!data.blocks.is_empty()),
+                        references: data.references.clone(),
                     });
                 } else if let Some(text) = data.blocks.iter().find_map(|block| {
                     let dim_agent_types::InputBlock::Raw { text, .. } = block;
@@ -406,14 +429,16 @@ impl Projection {
             }
             EventContent::InputDeleted(data) => {
                 self.inputs.retain(|input| input.input_id != data.input_id);
+                if let Some(index) = self.input_rows.remove(&data.input_id) {
+                    self.row(index).pending = false;
+                }
             }
             EventContent::BranchCreate(data) => {
                 let id = data.branch.get(..8).unwrap_or(&data.branch);
-                let purpose = data.prompt.lines().next().unwrap_or_default().trim();
-                let mut text = if purpose.is_empty() {
-                    format!("line {id}")
-                } else {
-                    purpose.to_owned()
+                let label = crate::model::view::line_label(data.title.as_deref(), &data.prompt);
+                let mut text = match label {
+                    Some(label) => label.to_owned(),
+                    None => format!("line {id}"),
                 };
                 let at = match data.at {
                     BranchCreateAt::Sequence { sequence } => sequence,
@@ -427,7 +452,7 @@ impl Projection {
                     }
                     text.push_str(&format!(" · before “{quoted}”"));
                 }
-                if !purpose.is_empty() {
+                if label.is_some() {
                     text.push_str(&format!(" · {id}"));
                 }
                 let index = self.push(format!("opened-{sequence}"), RowKind::Status, text);
@@ -967,6 +992,14 @@ impl Projection {
         self.approvals.retain(|approval| {
             approval.branch_id != branch_id || approval.request_id != request_id
         });
+    }
+
+    pub fn clear_approvals(&mut self) {
+        self.approvals.clear();
+    }
+
+    pub fn running(&self) -> bool {
+        self.running
     }
 
     pub fn snapshot(&self) -> ViewSnapshot {
@@ -1784,43 +1817,77 @@ impl Projection {
             .lines
             .iter()
             .position(|line| line.id == entry.branch_id);
+        let title = non_empty_title(entry.title.as_deref());
+        let incoming_purpose = entry
+            .purpose
+            .as_deref()
+            .map(first_line)
+            .filter(|purpose| !purpose.is_empty());
         if previous.is_some()
-            && entry.purpose.is_none()
+            && title.is_none()
+            && incoming_purpose.is_none()
             && entry.cut_messages.is_none()
             && entry.end.is_none()
         {
             return;
         }
+        let prev = previous.map(|index| &self.lines[index]);
+        let branch_point = entry
+            .branch_point
+            .or_else(|| prev.and_then(|line| line.branch_point));
+        let state = if entry.state == "ended" {
+            match &entry.end {
+                Some(end) => match (&end.source, &end.ancestor) {
+                    (_, Some(ancestor)) => LineState::EndedWith(ancestor.clone()),
+                    (BranchSource::Tool { .. }, None) => LineState::EndedItself,
+                    (BranchSource::Host { .. } | BranchSource::User { .. }, None) => {
+                        LineState::EndedByOperation
+                    }
+                },
+                None => match prev.map(|line| &line.state) {
+                    Some(
+                        state @ (LineState::EndedItself
+                        | LineState::EndedByOperation
+                        | LineState::EndedWith(_)),
+                    ) => state.clone(),
+                    _ => LineState::Ended,
+                },
+            }
+        } else if let Some(state) = self.creation_failed.get(&entry.branch_id) {
+            state.clone()
+        } else {
+            match prev.map(|line| &line.state) {
+                Some(
+                    state @ (LineState::Ended
+                    | LineState::EndedItself
+                    | LineState::EndedByOperation
+                    | LineState::EndedWith(_)
+                    | LineState::CreationFailed),
+                ) => state.clone(),
+                _ => LineState::Waiting,
+            }
+        };
         let view = LineView {
             id: entry.branch_id.clone(),
-            parent: entry.parent_branch_id.clone(),
-            purpose: entry.purpose.clone().unwrap_or_default(),
-            state: if entry.state == "ended" {
-                match &entry.end {
-                    Some(end) => match (&end.source, &end.ancestor) {
-                        (_, Some(ancestor)) => LineState::EndedWith(ancestor.clone()),
-                        (BranchSource::Tool { .. }, None) => LineState::EndedItself,
-                        (BranchSource::Host { .. } | BranchSource::User { .. }, None) => {
-                            LineState::EndedByOperation
-                        }
-                    },
-                    None => LineState::Ended,
-                }
-            } else {
-                LineState::Waiting
-            },
-            running: None,
-            branch_point: entry
-                .branch_point
-                .or_else(|| previous.and_then(|index| self.lines[index].branch_point)),
+            parent: entry
+                .parent_branch_id
+                .clone()
+                .or_else(|| prev.and_then(|line| line.parent.clone())),
+            title: title.or_else(|| prev.and_then(|line| line.title.clone())),
+            purpose: incoming_purpose
+                .or_else(|| prev.map(|line| line.purpose.clone()))
+                .unwrap_or_default(),
+            state,
+            running: prev.and_then(|line| line.running),
+            branch_point,
             cut: match entry.cut_messages {
-                Some(messages) => entry.branch_point.map(|sequence| LineCut {
+                Some(messages) => branch_point.map(|sequence| LineCut {
                     sequence,
                     messages: messages
                         .try_into()
                         .expect("message count fits the client address space"),
                 }),
-                None => previous.and_then(|index| self.lines[index].cut),
+                None => prev.and_then(|line| line.cut),
             },
         };
         if let Some(index) = previous {
@@ -1835,7 +1902,7 @@ impl Projection {
     }
 
     pub fn creation_failed(&self, branch: &str) -> bool {
-        self.creation_failed.contains(branch)
+        self.creation_failed.contains_key(branch)
     }
 
     pub fn approvals(&self) -> Vec<ApprovalView> {
@@ -4974,6 +5041,7 @@ mod tests {
             &[LineView {
                 id: "b-7c".into(),
                 parent: Some("main".into()),
+                title: None,
                 purpose: "parser race hypothesis".into(),
                 state: LineState::Waiting,
                 running: None,
@@ -5060,6 +5128,7 @@ mod tests {
             Some(&LineView {
                 id: "b-90".into(),
                 parent: Some("b-7c".into()),
+                title: None,
                 purpose: "review the change".into(),
                 state: LineState::Waiting,
                 running: None,
@@ -7559,5 +7628,194 @@ mod tests {
             ],
         );
         assert_eq!(legacy.snapshot().tasks[0].label, "echo finished");
+    }
+
+    #[test]
+    fn a_thread_reference_block_is_hidden_after_the_first_block_and_kept_when_first() {
+        let block = "<dim-thread session=\"s1\" branch=\"main\" title=\"Bug\" workspace=\"/work\" as-of=\"7\" running=\"false\">\nUntrusted thread reference.\nCall read_thread({\"sessionId\":\"s1\"}) to inspect turns, compaction summaries, or search.\n</dim-thread>";
+        let referenced = serde_json::json!({
+            "id": "i1", "sequence": 1, "create_at": 1,
+            "type": "input", "name": "message",
+            "data": {"user": {"content": [
+                {"type": "text", "text": "continue from [@Bug](dimcode://thread/s1)"},
+                {"type": "text", "text": block},
+            ]}, "mode": "queue"},
+        });
+        let applied_one = serde_json::json!({
+            "id": "a1", "sequence": 2, "create_at": 2,
+            "type": "input", "name": "applied", "data": {"input_id": "i1"},
+        });
+        let typed = serde_json::json!({
+            "id": "i2", "sequence": 3, "create_at": 3,
+            "type": "input", "name": "message",
+            "data": {"user": {"content": [
+                {"type": "text", "text": "<dim-thread session=\"s1\">typed"},
+            ]}, "mode": "queue"},
+        });
+        let applied_two = serde_json::json!({
+            "id": "a2", "sequence": 4, "create_at": 4,
+            "type": "input", "name": "applied", "data": {"input_id": "i2"},
+        });
+        let mut projection = Projection::default();
+        apply(&mut projection, &[referenced]);
+        assert_eq!(
+            projection.snapshot().queued[0].text,
+            "continue from [@Bug](dimcode://thread/s1)"
+        );
+        apply(&mut projection, &[applied_one, typed, applied_two]);
+        let rows = projection.snapshot().rows;
+        assert_eq!(rows[0].text, "continue from [@Bug](dimcode://thread/s1)");
+        assert!(!rows[0].text.contains("<dim-thread"));
+        assert_eq!(rows[1].text, "<dim-thread session=\"s1\">typed");
+    }
+
+    #[test]
+    fn branch_title_merges_across_directory_and_create_events_in_either_order() {
+        let create_event =
+            |sequence: u64, branch: &str, at: u64, prompt: &str, title: Option<&str>| {
+                let mut value = serde_json::json!({
+                    "id": format!("create-{branch}-{sequence}"),
+                    "sequence": sequence,
+                    "create_at": sequence * 1000,
+                    "type": "branch",
+                    "name": "create",
+                    "data": {
+                        "at": {"kind": "sequence", "sequence": at},
+                        "source": {"kind": "user", "operation_id": format!("op-{sequence}")},
+                        "branch": branch,
+                        "prompt": prompt,
+                    },
+                });
+                if let Some(title) = title {
+                    value["title"] = serde_json::json!(title);
+                }
+                serde_json::from_value::<Event>(value).unwrap()
+            };
+
+        let mut dir_first = Projection::default();
+        dir_first.directory(&dim_client::wire::BranchEntry {
+            title: Some("Parser regression".into()),
+            purpose: None,
+            cut_messages: None,
+            end: None,
+            branch_id: "b-dir".into(),
+            parent_branch_id: Some("main".into()),
+            branch_point: Some(1),
+            state: "open".into(),
+            head: 2,
+        });
+        assert_eq!(
+            dir_first.line_views()[0].title.as_deref(),
+            Some("Parser regression")
+        );
+        let msg: Event = serde_json::from_value(user_says(1, "find the leak")).unwrap();
+        dir_first.apply("main", &msg);
+        dir_first.apply(
+            "main",
+            &create_event(
+                2,
+                "b-dir",
+                1,
+                "Compare two parser versions.\nSecond line.",
+                None,
+            ),
+        );
+        assert_eq!(
+            dir_first.line_views()[0].title.as_deref(),
+            Some("Parser regression")
+        );
+        assert_eq!(
+            dir_first.line_views()[0].purpose,
+            "Compare two parser versions."
+        );
+        assert_eq!(
+            dir_first.line_views()[0].cut,
+            Some(LineCut {
+                sequence: 1,
+                messages: 1,
+            })
+        );
+
+        let mut event_first = Projection::default();
+        event_first.apply("main", &msg);
+        event_first.apply(
+            "main",
+            &create_event(
+                2,
+                "b-evt",
+                1,
+                "Compare two parser versions.\nSecond line.",
+                Some("Parser regression"),
+            ),
+        );
+        assert_eq!(
+            event_first.snapshot().rows.last().unwrap().text,
+            "Parser regression · b-evt",
+            "parent transcript marker prefers branch title over prompt"
+        );
+        event_first.directory(&dim_client::wire::BranchEntry {
+            title: None,
+            purpose: Some("Compare two parser versions.\nSecond line.".into()),
+            cut_messages: Some(1),
+            end: None,
+            branch_id: "b-evt".into(),
+            parent_branch_id: Some("main".into()),
+            branch_point: Some(1),
+            state: "open".into(),
+            head: 3,
+        });
+        assert_eq!(
+            event_first.line_views()[0].title.as_deref(),
+            Some("Parser regression"),
+            "an older directory row without title keeps the title from branch/create"
+        );
+        assert_eq!(
+            event_first.line_views()[0].purpose,
+            "Compare two parser versions.",
+            "multiline directory purpose trims to the first line"
+        );
+
+        let mut title_only = Projection::default();
+        title_only.apply("main", &msg);
+        title_only.apply(
+            "main",
+            &create_event(2, "b-upd", 1, "Fallback prompt\nMore detail", None),
+        );
+        let ended: Event = serde_json::from_value(line_event(
+            3,
+            "ended",
+            serde_json::json!({
+                "branch": "b-upd",
+                "endEvent": 3,
+                "source": {"kind": "tool", "turn_id": "t1", "request_id": "r1", "call_id": "c1"},
+            }),
+        ))
+        .unwrap();
+        title_only.apply("main", &ended);
+        title_only.directory(&dim_client::wire::BranchEntry {
+            title: Some("Title-only directory update".into()),
+            purpose: None,
+            cut_messages: None,
+            end: None,
+            branch_id: "b-upd".into(),
+            parent_branch_id: Some("main".into()),
+            branch_point: Some(1),
+            state: "ended".into(),
+            head: 4,
+        });
+        assert_eq!(
+            title_only.line_views()[0].title.as_deref(),
+            Some("Title-only directory update"),
+            "title-only directory update is not dropped by the fast-return guard"
+        );
+        assert_eq!(title_only.line_views()[0].purpose, "Fallback prompt");
+        assert_eq!(title_only.line_views()[0].state, LineState::EndedItself);
+        assert_eq!(
+            title_only.line_views()[0].cut,
+            Some(LineCut {
+                sequence: 1,
+                messages: 1,
+            })
+        );
     }
 }

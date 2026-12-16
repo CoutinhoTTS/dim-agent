@@ -1,4 +1,4 @@
-import { Button, Modal } from "@heroui/react"
+import { Button, Disclosure, Link, Modal } from "@heroui/react"
 import { useEffect, useRef, useState } from "react"
 import { version as clientVersion } from "../../../npm/package.json"
 import type { TimelineFailure } from "../projection"
@@ -114,14 +114,14 @@ export function ErrorReport({ sessionId, branchId, target, connected, close }: {
             {!connected && !result ? <p role="alert">{translate("report.disconnected")}</p>
               : error ? <p className="rw-error" role="alert">{error}</p>
               : busy && <p role="status">{translate("common.loading")}</p>}
-            {Object.entries(result?.files ?? plan?.files ?? {}).map(([name, text]) => <details key={name}>
-              <summary className="cursor-pointer font-mono">{name}</summary>
-              <pre className="mt-1 max-h-56 overflow-auto whitespace-pre-wrap break-words">{text}</pre>
-            </details>)}
+            {Object.entries(result?.files ?? plan?.files ?? {}).map(([name, text]) => <Disclosure key={name}>
+              <Disclosure.Trigger className="flex items-center gap-1 font-mono"><Disclosure.Indicator />{name}</Disclosure.Trigger>
+              <Disclosure.Content><pre className="mt-1 max-h-56 overflow-auto whitespace-pre-wrap break-words">{text}</pre></Disclosure.Content>
+            </Disclosure>)}
           </Modal.Body>
           <Modal.Footer>
             <Button variant="tertiary" onPress={close}>{translate("common.close")}</Button>
-            {result ? <a href={result.href} download={result.filename} className="underline">{translate("report.download")}</a>
+            {result ? <Link href={result.href} download={result.filename} className="underline">{translate("report.download")}</Link>
               : error ? <Button isDisabled={busy || !connected} onPress={() => void preview()}>{translate("report.refresh")}</Button>
               : <Button isPending={busy} isDisabled={!plan || !connected} onPress={() => void generate()}>{translate("report.generate")}</Button>}
           </Modal.Footer>

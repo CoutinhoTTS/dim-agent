@@ -1,3 +1,4 @@
+use crate::close::{CloseReason, CloseRecorder};
 use crate::outbound::MAX_FRAME_BYTES;
 use crate::session_tree::{default_line, ended_head, lines};
 use crate::{
@@ -12,7 +13,7 @@ use axum::extract::ws::{Message, WebSocket};
 use dim_agent_capabilities::{
     environment_clients::{ClientChannel, DeclaredClientKind},
     host::{HostError, HostErrorKind, ModelPortError},
-    methods::{Accepted, CallSite, CallerConnection, Callers, NotifyError, RpcError},
+    methods::{Accepted, CallSite, CallerConnection, Callers, ErrorData, NotifyError, RpcError},
     permission::{Permission, PermissionState, PermissionUpdateError},
     provider_service::{
         AdoptStartupAdopted, AdoptStartupRequest, PreferencesRequest,
@@ -21,9 +22,10 @@ use dim_agent_capabilities::{
     skills::SkillsBranch,
     workspace_tools::background::{BackgroundExec, TaskError},
 };
-use dim_agent_runtime::{AgentError, Names, Session};
+use dim_agent_runtime::{AgentError, Names, Session, TimelineKey, TimelineStore};
 use dim_agent_types::{
-    ContentBlock, DEFAULT_BRANCH_ID, InputMessageData, ROOT_BRANCH_ID, UserInput,
+    ContentBlock, DEFAULT_BRANCH_ID, InputMessageData, ModelProtocol, PermissionPolicy,
+    ROOT_BRANCH_ID, UserInput,
 };
 use futures_util::{
     SinkExt, StreamExt,
@@ -38,14 +40,16 @@ mod upload_staging;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use rutis::{Ctx, Error};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     io,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock, RwLock, Weak,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
+    time::Duration,
 };
 use subscription::Attachment;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, ReadHalf, WriteHalf};
@@ -69,6 +73,251 @@ fn rpc_line(
     line: &str,
 ) -> Result<dim_agent_runtime::Line, RpcError> {
     index.line(session, line).map_err(RpcError::from)
+}
+
+#[derive(serde::Serialize)]
+struct CreateModelSelection<'a> {
+    provider: &'a Option<String>,
+    model_id: &'a Option<String>,
+}
+
+#[derive(serde::Serialize)]
+struct CreateLaunchFingerprint<'a> {
+    entry: &'static str,
+    protocol_version: u32,
+    cwd: &'a str,
+    model: Option<CreateModelSelection<'a>>,
+    model_from_session: &'a Option<String>,
+    model_preferences: &'a Option<ModelPreferenceUpdate>,
+    startup: Option<CreateStartupFingerprint>,
+    system_prompt_sha256: Option<String>,
+    append_system_prompt_sha256: Option<String>,
+    tools: &'a Option<Vec<String>>,
+    permission_policy: &'a Option<PermissionPolicy>,
+    agent_id: &'a Option<String>,
+    interactive: &'a Option<bool>,
+    origin: &'a Option<SessionOrigin>,
+    language: &'a Option<dim_agent_runtime::ReplyLanguage>,
+    tool_mode: &'a Option<dim_agent_runtime::ToolMode>,
+    worktree: &'a Option<CreateWorktree>,
+}
+
+#[derive(serde::Serialize)]
+struct CreateStartupFingerprint {
+    connection: Option<CreateConnectionFingerprint>,
+    context_window: Option<u64>,
+    max_output_tokens: Option<u64>,
+    auto_compact_window: Option<crate::provider::AutoCompactWindow>,
+}
+
+#[derive(serde::Serialize)]
+struct CreateConnectionFingerprint {
+    api_format: ModelProtocol,
+    base_url: String,
+    api_key_sha256: Option<String>,
+    auth_token_sha256: Option<String>,
+    headers_sha256: String,
+}
+
+pub(crate) fn create_launch_fingerprint(
+    params: &Create,
+    protocol_version: u32,
+) -> Result<String, RpcError> {
+    let startup = params
+        .startup
+        .as_ref()
+        .map(|startup| CreateStartupFingerprint {
+            connection: startup
+                .connection
+                .as_ref()
+                .map(|connection| CreateConnectionFingerprint {
+                    api_format: connection.api_format,
+                    base_url: connection.base_url.clone(),
+                    api_key_sha256: connection.api_key.as_deref().map(sha256_hex),
+                    auth_token_sha256: connection.auth_token.as_deref().map(sha256_hex),
+                    headers_sha256: headers_sha256(&connection.headers),
+                }),
+            context_window: startup.context_window,
+            max_output_tokens: startup.max_output_tokens,
+            auto_compact_window: startup.auto_compact_window.clone(),
+        });
+    let model = params.model.as_ref().map(|model| CreateModelSelection {
+        provider: &model.provider,
+        model_id: &model.model_id,
+    });
+    let fingerprint = CreateLaunchFingerprint {
+        entry: "session.create",
+        protocol_version,
+        cwd: &params.cwd,
+        model,
+        model_from_session: &params.model_from_session,
+        model_preferences: &params.model_preferences,
+        startup,
+        system_prompt_sha256: params.system_prompt.as_deref().map(sha256_hex),
+        append_system_prompt_sha256: params.append_system_prompt.as_deref().map(sha256_hex),
+        tools: &params.tools,
+        permission_policy: &params.permission_policy,
+        agent_id: &params.agent_id,
+        interactive: &params.interactive,
+        origin: &params.origin,
+        language: &params.language,
+        tool_mode: &params.tool_mode,
+        worktree: &params.worktree,
+    };
+    serde_json::to_string(&fingerprint)
+        .map_err(|error| RpcError::invalid(format!("launchId fingerprint: {error}")))
+}
+
+fn sha256_hex(value: &str) -> String {
+    format!("{:x}", Sha256::digest(value.as_bytes()))
+}
+
+fn headers_sha256(headers: &HashMap<String, String>) -> String {
+    let ordered: BTreeMap<&str, &str> = headers
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect();
+    format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&ordered).expect("a header map serializes"))
+    )
+}
+
+fn launch_conflict() -> RpcError {
+    RpcError::app(
+        -32000,
+        "session_launch_conflict",
+        "launchId was already used with different Session creation content",
+    )
+}
+
+fn session_closed_with_id(session_id: &str) -> RpcError {
+    let mut details = BTreeMap::new();
+    details.insert("sessionId".into(), Value::String(session_id.into()));
+    RpcError {
+        code: -32000,
+        message: format!("Session {session_id} is closed"),
+        data: Some(ErrorData {
+            app_error: "session_closed".into(),
+            details,
+            daemon_busy: None,
+        }),
+    }
+}
+
+async fn create_result_from_key(
+    rpc: &RpcService,
+    record: crate::storage::LaunchKeyRecord,
+    fingerprint: &str,
+) -> Result<CreateResult, RpcError> {
+    if record.fingerprint != fingerprint {
+        return Err(launch_conflict());
+    }
+    let Some(session_id) = record.session_id.clone() else {
+        return Err(RpcError::reloading());
+    };
+    if rpc.index.closing(&session_id) || rpc.index.closed(&session_id) {
+        return Err(session_closed_with_id(&session_id));
+    }
+    let exists = rpc
+        .index
+        .session_exists(&session_id)
+        .await
+        .map_err(RpcError::from)?;
+    if !record.published {
+        if !exists {
+            rpc.index
+                .delete_launch_key(
+                    record.launch_id.clone(),
+                    session_id.clone(),
+                    record.created_at_ms,
+                )
+                .await
+                .map_err(RpcError::from)?;
+            return Err(RpcError::reloading());
+        }
+        rpc.index
+            .set_launch_published(record.launch_id.clone(), session_id.clone())
+            .await
+            .map_err(RpcError::from)?;
+    } else if !exists {
+        return Err(session_closed_with_id(&session_id));
+    }
+    stored_create_result(rpc, &session_id, record.worktree.as_deref()).await
+}
+
+async fn stored_create_result(
+    rpc: &RpcService,
+    session_id: &str,
+    worktree: Option<&str>,
+) -> Result<CreateResult, RpcError> {
+    let store = rpc
+        .index
+        .session_store()
+        .ok_or_else(|| RpcError::invalid("launchId requires the native store"))?;
+    let config = store
+        .session_config(session_id)
+        .await
+        .map_err(RpcError::from)?
+        .ok_or_else(|| session_closed_with_id(session_id))?;
+    let sequence = store
+        .timeline_store()
+        .head(&TimelineKey {
+            session_id: session_id.to_owned(),
+            branch_id: ROOT_BRANCH_ID.to_owned(),
+        })
+        .await
+        .map_err(RpcError::from)?;
+    let worktree = worktree
+        .map(serde_json::from_str::<crate::worktrees::CreatedWorktreeReply>)
+        .transpose()
+        .map_err(|error| {
+            RpcError::from(AgentError::Storage(format!(
+                "the stored create worktree is invalid: {error}"
+            )))
+        })?;
+    Ok(CreateResult {
+        session_id: session_id.to_owned(),
+        model: dim_agent_types::ModelId {
+            provider_id: config.model.provider_id.clone(),
+            model_id: config.model.model_id.clone(),
+        },
+        model_preferences: crate::provider::adopted_selection_preferences(
+            config.model.config.as_ref(),
+            config.model.metadata.as_ref(),
+        ),
+        sequence,
+        worktree,
+        auto_compact_window_elevation: None,
+    })
+}
+
+enum CreateLaunchReservation {
+    None,
+    Reserved(crate::storage::LaunchKeyInput),
+    Replay(Box<CreateResult>),
+}
+
+async fn reserve_create_launch(
+    rpc: &RpcService,
+    launch: &mut Option<crate::agents::LaunchClaim>,
+) -> Result<CreateLaunchReservation, RpcError> {
+    let Some(claim) = launch.as_mut() else {
+        return Ok(CreateLaunchReservation::None);
+    };
+    if let Some(record) = rpc
+        .index
+        .reserve_launch(claim)
+        .await
+        .map_err(RpcError::from)?
+    {
+        return create_result_from_key(rpc, record, claim.fingerprint())
+            .await
+            .map(|result| CreateLaunchReservation::Replay(Box::new(result)));
+    }
+    Ok(CreateLaunchReservation::Reserved(
+        claim.input("{}".into(), None),
+    ))
 }
 
 fn summary_record(
@@ -144,6 +393,10 @@ pub(crate) enum Writer {
     #[cfg(any(unix, windows))]
     Local(WriteHalf<LocalStream>),
     Ws(SplitSink<WebSocket, Message>),
+    #[cfg(any(test, feature = "testing"))]
+    Failing(io::ErrorKind),
+    #[cfg(test)]
+    Stalled,
 }
 
 impl Reader {
@@ -209,6 +462,10 @@ impl Writer {
                 ))
                 .await
                 .map_err(io::Error::other),
+            #[cfg(any(test, feature = "testing"))]
+            Self::Failing(kind) => Err(io::Error::from(*kind)),
+            #[cfg(test)]
+            Self::Stalled => std::future::pending().await,
         }
     }
 }
@@ -223,7 +480,9 @@ pub(crate) struct Connection {
     hub: Arc<ConnectionHub>,
     pub(crate) closed: CancellationToken,
     pub(crate) sender: Sender,
-    shutdown_reply: Mutex<Option<RequestId>>,
+    close: CloseRecorder,
+    finished: AtomicBool,
+    shutdown_reply: Mutex<Option<(RequestId, Option<Arc<DrainControl>>)>>,
     ids: Mutex<HashMap<RequestId, Option<CancellationToken>>>,
     attachments: Mutex<HashMap<String, Attachment>>,
     transitions: tokio::sync::Mutex<()>,
@@ -253,9 +512,13 @@ pub(crate) struct DirectConnection {
 }
 impl DirectConnection {
     fn new(connection: &Arc<Connection>, unloading: &CancellationToken) -> Arc<Self> {
+        let mut features = connection.features.get().cloned().unwrap_or_default();
+        if connection.version.get().copied().unwrap_or(0) < 3 {
+            features.retain(|feature| feature != dim_agent_types::THREAD_REF_FEATURE);
+        }
         Arc::new(Self {
             id: connection.id.clone(),
-            features: connection.features.get().cloned().unwrap_or_default(),
+            features,
             connection: Arc::downgrade(connection),
             closed: connection.closed.clone(),
             unloading: unloading.clone(),
@@ -277,7 +540,7 @@ impl DirectConnection {
             .hold(Outbound::message(method.to_owned(), params))
             .map_err(|admission| match admission {
                 Admission::TooLarge => NotifyError::TooLarge,
-                Admission::Full => NotifyError::Gone,
+                Admission::Full { .. } | Admission::Closed => NotifyError::Gone,
             })
     }
     fn write(&self, frame: Frame) -> Result<(), NotifyError> {
@@ -384,7 +647,8 @@ impl Connection {
         closing: CancellationToken,
     ) -> (Arc<Self>, tokio::sync::mpsc::UnboundedReceiver<Frame>) {
         let closed = closing.child_token();
-        let (sender, receiver) = Sender::new(closed.clone());
+        let close = CloseRecorder::default();
+        let (sender, receiver) = Sender::new(closed.clone(), close.clone());
         let connection = Arc::new(Self {
             id: uuid::Uuid::new_v4().to_string(),
             version: OnceLock::new(),
@@ -394,6 +658,8 @@ impl Connection {
             entry,
             closed,
             sender,
+            close,
+            finished: AtomicBool::new(false),
             shutdown_reply: Mutex::new(None),
             hub,
             ids: Mutex::new(HashMap::new()),
@@ -413,34 +679,19 @@ impl Connection {
     async fn run(
         self: Arc<Self>,
         mut reader: Reader,
-        mut writer: Writer,
-        mut outbound: tokio::sync::mpsc::UnboundedReceiver<Frame>,
+        writer: Writer,
+        outbound: tokio::sync::mpsc::UnboundedReceiver<Frame>,
     ) {
         let local = self.entry == Entry::Local;
         let closed = self.closed.clone();
         let timeout = self.hub.config().write_timeout;
-        let writer_task = tokio::spawn(async move {
-            loop {
-                let mut frame = tokio::select! {
-                    biased;
-                    _ = closed.cancelled() => break,
-                    frame = outbound.recv() => match frame {
-                        Some(frame) => frame,
-                        None => break,
-                    },
-                };
-                let bytes = std::mem::take(&mut frame.bytes);
-                let result = tokio::time::timeout(timeout, writer.write(bytes)).await;
-                if !matches!(result, Ok(Ok(()))) {
-                    closed.cancel();
-                    return None;
-                }
-                if let Some(ack) = frame.written.take() {
-                    let _ = ack.send(());
-                }
-            }
-            Some(writer)
-        });
+        let writer_task = tokio::spawn(Self::write_loop(
+            closed.clone(),
+            timeout,
+            self.close.clone(),
+            outbound,
+            writer,
+        ));
         let deadline = tokio::time::Instant::now() + self.hub.config().hello_timeout;
         let mut hello = false;
         let mut first_operation = true;
@@ -448,8 +699,21 @@ impl Connection {
             let frame = tokio::select! {
                 biased;
                 _=self.closed.cancelled()=>break,
-                _=tokio::time::sleep_until(deadline),if !hello=>break,
-                result=reader.next()=>match result{Ok(Some(frame))=>frame,_=>break},
+                _=tokio::time::sleep_until(deadline),if !hello=>{
+                    self.close.record(CloseReason::HelloTimeout);
+                    break;
+                },
+                result=reader.next()=>match result{
+                    Ok(Some(frame))=>frame,
+                    Ok(None)=>{
+                        self.close.record(CloseReason::ReadEof);
+                        break;
+                    }
+                    Err(error)=>{
+                        self.close.record(CloseReason::ReadError{kind:error.kind()});
+                        break;
+                    }
+                },
             };
             let request = match decode(&frame) {
                 Ok(request) => request,
@@ -472,59 +736,71 @@ impl Connection {
                             && (self.entry != Entry::Web
                                 || params.protocol_version == PROTOCOL_VERSION) =>
                     {
-                        let _admitted = match self.hub.admit() {
-                            Ok(admitted) => admitted,
-                            Err(error) => {
-                                let _ = self
-                                    .sender
-                                    .send(Outbound::result(request.id, Err(error)), false);
-                                break;
+                        let handshake = {
+                            match self.hub.admit() {
+                                Err(error) => Err((true, error)),
+                                Ok(_admitted) => {
+                                    let declared = match &params.client_kind {
+                                        ClientKind::Cli => DeclaredClientKind::Cli,
+                                        ClientKind::Web => DeclaredClientKind::Web,
+                                        ClientKind::Other => DeclaredClientKind::Other,
+                                    };
+                                    self.client
+                                        .set(ClientIdentity {
+                                            channel: ClientChannel::declared(
+                                                declared,
+                                                params.client_name.as_deref(),
+                                            ),
+                                            label: params.client_name.clone(),
+                                        })
+                                        .ok();
+                                    self.hub
+                                        .with_rpc(|rpc| {
+                                            if rpc.stopping.is_cancelled() {
+                                                return Err(RpcError::reloading());
+                                            }
+                                            if params.protocol_version == PROTOCOL_VERSION
+                                                && self.entry != Entry::Bare
+                                            {
+                                                self.follow_ui_extensions().map_err(|error| {
+                                                    RpcError::service(
+                                                        "service_unavailable",
+                                                        error.to_string(),
+                                                    )
+                                                })?;
+                                            }
+                                            let instance =
+                                                rpc.index.server_instance_id().to_owned();
+                                            self.instance
+                                                .set(instance.clone())
+                                                .expect("first handshake");
+                                            Ok((
+                                                instance,
+                                                rpc.management
+                                                    .listed()
+                                                    .into_iter()
+                                                    .map(|decl| decl.name)
+                                                    .collect::<Vec<_>>(),
+                                            ))
+                                        })
+                                        .and_then(|instance| instance)
+                                        .map_err(|error| (false, error))
+                                }
                             }
                         };
-                        let declared = match &params.client_kind {
-                            ClientKind::Cli => DeclaredClientKind::Cli,
-                            ClientKind::Web => DeclaredClientKind::Web,
-                            ClientKind::Other => DeclaredClientKind::Other,
-                        };
-                        self.client
-                            .set(ClientIdentity {
-                                channel: ClientChannel::declared(
-                                    declared,
-                                    params.client_name.as_deref(),
-                                ),
-                                label: params.client_name.clone(),
-                            })
-                            .ok();
-                        let instance = self
-                            .hub
-                            .with_rpc(|rpc| {
-                                if rpc.stopping.is_cancelled() {
-                                    return Err(RpcError::reloading());
-                                }
-                                if params.protocol_version == PROTOCOL_VERSION
-                                    && self.entry != Entry::Bare
-                                {
-                                    self.follow_ui_extensions().map_err(|error| {
-                                        RpcError::service("service_unavailable", error.to_string())
-                                    })?;
-                                }
-                                let instance = rpc.index.server_instance_id().to_owned();
-                                self.instance
-                                    .set(instance.clone())
-                                    .expect("first handshake");
-                                Ok((
-                                    instance,
-                                    rpc.management
-                                        .listed()
-                                        .into_iter()
-                                        .map(|decl| decl.name)
-                                        .collect::<Vec<_>>(),
-                                ))
-                            })
-                            .and_then(|instance| instance);
-                        let (instance_id, methods) = match instance {
+                        let (instance_id, methods) = match handshake {
                             Ok(instance) => instance,
-                            Err(error) => {
+                            Err((closing, error)) => {
+                                if closing {
+                                    self.close.record(CloseReason::ServerStopping);
+                                    if let Ok(Some(written)) = self
+                                        .sender
+                                        .send(Outbound::result(request.id, Err(error)), true)
+                                    {
+                                        let _ = tokio::time::timeout(timeout, written).await;
+                                    }
+                                    break;
+                                }
                                 let _ = self
                                     .sender
                                     .send(Outbound::result(request.id, Err(error)), false);
@@ -554,6 +830,7 @@ impl Connection {
                                                     "session.active",
                                                     "daemon.shutdown.completed",
                                                     "daemon.shutdown.ifIdle",
+                                                    "daemon.shutdown.drain",
                                                 ];
                                                 if self.hub.config().database_path.is_some() {
                                                     methods.push("session.catalog");
@@ -589,6 +866,7 @@ impl Connection {
                                                 "session.create",
                                                 "session.delete",
                                                 "session.model.progress",
+                                                dim_agent_types::SESSION_LAGGED_FEATURE,
                                                 "session.methods",
                                                 "session.branch_create",
                                                 BRANCH_CREATE_TITLE_FEATURE,
@@ -601,9 +879,25 @@ impl Connection {
                                                 "session.attach.expectedCwd",
                                                 "session.attach.expectedConfig",
                                             ]);
+                                            if self.hub.config().database_path.is_some() {
+                                                features.push("session.create.launchId");
+                                            }
                                             if self.hub.config().product_home.is_some() {
                                                 features
                                                     .push("session.create.clearModelPreferences");
+                                                if self.entry == Entry::Local
+                                                    && params.protocol_version == 4
+                                                {
+                                                    use crate::protocol::{
+                                                        STORE_SUBMIT_ATTACHMENTS_FEATURE,
+                                                        STORE_SUBMIT_METHOD,
+                                                    };
+                                                    features.extend([
+                                                        "session.model.update.expectedModel",
+                                                        STORE_SUBMIT_METHOD,
+                                                        STORE_SUBMIT_ATTACHMENTS_FEATURE,
+                                                    ]);
+                                                }
                                             }
                                             if self.hub.config().database_path.is_some()
                                                 && self.hub.config().product_home.is_some()
@@ -636,11 +930,25 @@ impl Connection {
                                                 features.push("session.fork.expectedConfig");
                                                 features.push("session.history.latestTurn");
                                                 if params.protocol_version >= 3 {
+                                                    features
+                                                        .push(dim_agent_types::THREAD_REF_FEATURE);
                                                     features.push("session.history.display.tail");
                                                     features
                                                         .push("session.history.display.transcript");
                                                     features
                                                         .push("session.history.display.entries");
+                                                    if local && params.protocol_version == 4 {
+                                                        features.push("session.history.mobile");
+                                                        features.push("session.fork.resolve");
+                                                        features
+                                                            .push("session.history.mobile.forward");
+                                                        features.push(
+                                                            "session.attach.mobile.approvals",
+                                                        );
+                                                        features.push(
+                                                            "session.attach.mobile.questions",
+                                                        );
+                                                    }
                                                 }
                                             }
                                         }
@@ -660,7 +968,8 @@ impl Connection {
                                         }
                                         if local {
                                             if params.protocol_version == PROTOCOL_VERSION
-                                                && self.hub.config().session_execution
+                                                && self.hub.config().local_execution()
+                                                && self.hub.config().database_path.is_some()
                                             {
                                                 features
                                                     .push(dim_agent_types::native_files::UPLOAD);
@@ -693,7 +1002,10 @@ impl Connection {
                         self.features.set(params.features).expect("first handshake");
                         hello = true;
                     }
-                    Call::Hello(_) => {
+                    Call::Hello(params) => {
+                        self.close.record(CloseReason::UnsupportedProtocol {
+                            requested: params.protocol_version,
+                        });
                         if let Ok(Some(ack)) = self.sender.send(
                             Outbound::result(
                                 request.id,
@@ -743,6 +1055,7 @@ impl Connection {
                 {
                     let _ = tokio::time::timeout(timeout, written).await;
                 }
+                self.close.record(CloseReason::UploadComplete);
                 break;
             } else if !crate::control::is_ready(&self.hub.control) {
                 let _ = self.sender.send(
@@ -760,9 +1073,14 @@ impl Connection {
                 }
             }
         }
+        if self.hub.closing.is_cancelled() {
+            self.close.record(CloseReason::HubShutdown);
+        }
         self.finish().await;
         let mut writer = writer_task.await.unwrap_or_default();
-        if let Some(id) = self.shutdown_reply.lock().expect("shutdown reply").take() {
+        if let Some((id, drain)) = self.shutdown_reply.lock().expect("shutdown reply").take()
+            && !drain.is_some_and(|drain| drain.aborted.load(Ordering::Acquire))
+        {
             let control = self.hub.control.clone();
             self.hub.replies.spawn(async move {
                 let success = crate::control::settled(&control).await;
@@ -783,6 +1101,45 @@ impl Connection {
                 }
             });
         }
+    }
+    async fn write_loop(
+        closed: CancellationToken,
+        timeout: Duration,
+        close: CloseRecorder,
+        mut outbound: tokio::sync::mpsc::UnboundedReceiver<Frame>,
+        mut writer: Writer,
+    ) -> Option<Writer> {
+        loop {
+            let mut frame = tokio::select! {
+                biased;
+                _ = closed.cancelled() => break,
+                frame = outbound.recv() => match frame {
+                    Some(frame) => frame,
+                    None => break,
+                },
+            };
+            let bytes = std::mem::take(&mut frame.bytes);
+            match tokio::time::timeout(timeout, writer.write(bytes)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    close.record(CloseReason::WriteError { kind: error.kind() });
+                    closed.cancel();
+                    return None;
+                }
+                Err(_) => {
+                    close.record(CloseReason::WriteTimeout);
+                    closed.cancel();
+                    return None;
+                }
+            }
+            if let Some(ack) = frame.written.take() {
+                let _ = ack.send(());
+            }
+            if let Some(after_write) = frame.after_write.take() {
+                after_write();
+            }
+        }
+        Some(writer)
     }
     fn is_attached(&self, id: &str) -> bool {
         self.attachments
@@ -834,7 +1191,28 @@ impl Connection {
             .and_then(|identity| identity.label.clone())
     }
     async fn finish(&self) {
+        if self.finished.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        if self.hub.abort_drain_on_close(&self.id) {
+            *self.shutdown_reply.lock().expect("shutdown reply") = None;
+        }
         self.closed.cancel();
+        let attached_sessions = self.attachments.lock().expect("attachments").len();
+        let reason = self.close.take().unwrap_or(CloseReason::Cancelled);
+        let instance_changed = matches!(reason, CloseReason::ServerInstanceChanged);
+        let channel = self.channel();
+        let client = self.label().unwrap_or_else(|| "unknown".to_owned());
+        tracing::warn!(
+            connection_id = %self.id,
+            entry = ?self.entry,
+            channel = channel.as_str(),
+            %client,
+            attached_sessions,
+            instance_changed,
+            reason = %reason,
+            "App Server connection closed",
+        );
         let _ = self
             .hub
             .with_rpc(|rpc| rpc.callers.close_connection(&self.id));
@@ -928,6 +1306,15 @@ impl Connection {
         let usage = rpc.index.acquire(&session_id).await?;
         if rpc.stopping.is_cancelled() {
             return Err(RpcError::reloading());
+        }
+        if self.hub.is_draining()
+            && !matches!(
+                method.as_str(),
+                "session.question.respond" | "shell.stop" | "session.input.withdraw"
+            )
+            && crate::methods::session_is_mutating(&usage.session, &method)
+        {
+            return Err(daemon_draining_error());
         }
         let accepted = crate::methods::session_call(
             &rpc.loader,
@@ -1046,6 +1433,9 @@ impl Connection {
     pub(crate) fn web_search_input(&self) -> bool {
         self.offers(dim_agent_types::WEB_SEARCH_FEATURE)
     }
+    pub(crate) fn thread_ref_input(&self) -> bool {
+        self.protocol_version() >= 3 && self.offers(dim_agent_types::THREAD_REF_FEATURE)
+    }
     fn unnamed_branch(&self, session: &Session) -> Result<String, AgentError> {
         if self.projection_carries_the_root_alone() {
             Ok(ROOT_BRANCH_ID.to_owned())
@@ -1057,6 +1447,24 @@ impl Connection {
         self.protocol_version() == 1
     }
     fn validate_call(&self, rpc: &RpcService, call: &Call) -> Result<(), RpcError> {
+        if self.hub.is_draining()
+            && matches!(
+                call,
+                Call::Create(_)
+                    | Call::Fork(_)
+                    | Call::AgentCreate(_)
+                    | Call::Attach(_)
+                    | Call::Submit(..)
+                    | Call::BranchCreate(_)
+                    | Call::WebOpen(_)
+                    | Call::WebToggle(_)
+                    | Call::UiOpen(_)
+                    | Call::UiAttach(_)
+                    | Call::UiReplace(_)
+            )
+        {
+            return Err(daemon_draining_error());
+        }
         if call.is_web_entry() || call.is_ui_host() {
             if self.protocol_version() < 3 {
                 return Err(RpcError::app(
@@ -1109,6 +1517,16 @@ impl Connection {
         {
             return Err(integration_pending());
         }
+        if matches!(
+            call,
+            Call::HistoryDisplay(_, crate::protocol::DisplayOptions { mobile: true, .. })
+                | Call::Attach(Attach { mobile: true, .. })
+        ) && (self.protocol_version() != 4 || self.entry != Entry::Local)
+        {
+            return Err(RpcError::invalid(
+                "Mobile projection requires a local v4 connection",
+            ));
+        }
         if self.protocol_version() < 3
             && matches!(
                 call,
@@ -1154,7 +1572,18 @@ impl Connection {
             ));
         }
         let (session_id, branch) = match call {
-            Call::Submit(p) => {
+            Call::Submit(p, identity) => {
+                if identity.is_some()
+                    && (self.entry != Entry::Local
+                        || self.protocol_version() != 4
+                        || rpc.config.product_home.is_none())
+                {
+                    return Err(RpcError::app(
+                        -32601,
+                        "unknown_method",
+                        "Store submission requires a local v4 product connection",
+                    ));
+                }
                 if p.submission_id.is_some() && self.protocol_version() < 3 {
                     return Err(RpcError::invalid("submissionId requires protocol v3"));
                 }
@@ -1264,6 +1693,24 @@ impl Connection {
                         -32601,
                         "unknown_method",
                         "Method requires native storage",
+                    ));
+                }
+                (Some(&p.session_id), None)
+            }
+            Call::ForkPoint(p) => {
+                if rpc.config.database_path.is_none()
+                    || self.protocol_version() != 4
+                    || self.entry != Entry::Local
+                {
+                    return Err(RpcError::app(
+                        -32601,
+                        "unknown_method",
+                        "Fork resolution requires a local v4 connection with native storage",
+                    ));
+                }
+                if p.branch_id != ROOT_BRANCH_ID || !self.is_attached(&p.session_id) {
+                    return Err(RpcError::invalid(
+                        "The fork position must belong to an attached root branch",
                     ));
                 }
                 (Some(&p.session_id), None)
@@ -1554,17 +2001,48 @@ impl Connection {
                 Reply::SessionSkills(SessionSkillsResult { skills })
             }
             Call::ModelUpdate(p) => {
+                if p.expected_model.is_some()
+                    && (self.entry != Entry::Local
+                        || self.protocol_version() != 4
+                        || rpc.config.product_home.is_none()
+                        || p.branch_id.is_none()
+                        || p.provider_id.is_some()
+                        || p.model_id.is_some()
+                        || p.startup.is_some()
+                        || p.model_preferences.is_empty())
+                {
+                    return Err(RpcError::invalid(
+                        "expectedModel requires a local v4 branch preference update",
+                    ));
+                }
                 let branch = match p.branch_id {
                     Some(branch) => branch,
                     None => self.unnamed_branch(session).map_err(RpcError::from)?,
                 };
                 let route_owner = rpc.ctx.get::<crate::provider::ProviderService>();
-                let current = session
-                    .line(&branch)
-                    .map(|owner| {
-                        owner.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>()
-                    })?
-                    .and_then(|state| state.configuration);
+                let _update = rpc.index.model_update(session.id()).await;
+                let current = if let Some(expected) = &p.expected_model {
+                    use dim_agent_capabilities::prompt::{Prompt, adopted_configuration};
+                    let prompt = session.line(&branch)?.service::<Prompt>()?;
+                    let (adopted, through) = adopted_configuration(&prompt).await?;
+                    if through != expected.through
+                        || !adopted.as_ref().is_some_and(|model| {
+                            model.provider_id == expected.provider_id
+                                && model.model_id == expected.model_id
+                        })
+                    {
+                        return Err(RpcError::service(
+                            "configuration_superseded",
+                            "The branch or model has changed",
+                        ));
+                    }
+                    adopted
+                } else {
+                    session
+                        .line(&branch)?
+                        .get::<dim_agent_capabilities::prompt_state::PromptSnapshot>()
+                        .and_then(|state| state.configuration)
+                };
                 let scoped_target = p.startup.is_none() && p.provider_id.is_some();
                 if p.require_expired_route
                     && (self.entry != Entry::Local || !scoped_target || p.model_id.is_none())
@@ -1777,12 +2255,16 @@ impl Connection {
                         if p.model_preferences.is_empty() {
                             return Err(RpcError::invalid("Supply at least one model preference"));
                         }
-                        use dim_agent_capabilities::prompt_state::PromptSnapshot;
-                        let state = session
-                            .line(&branch)?
-                            .get::<PromptSnapshot>()
-                            .ok_or_else(RpcError::reloading)?;
-                        let current = state.configuration.ok_or_else(|| {
+                        let current = if p.expected_model.is_some() {
+                            current.clone()
+                        } else {
+                            session
+                                .line(&branch)?
+                                .get::<dim_agent_capabilities::prompt_state::PromptSnapshot>()
+                                .ok_or_else(RpcError::reloading)?
+                                .configuration
+                        }
+                        .ok_or_else(|| {
                             RpcError::invalid(
                                 "No model configuration is adopted; supply providerId and modelId",
                             )
@@ -1979,6 +2461,28 @@ impl Connection {
                 "modelFromSession cannot be combined with model, startup or modelPreferences",
             ));
         }
+        let mut launch = None;
+        if let Some(launch_id) = &params.launch_id {
+            crate::agents::validate_launch_id(launch_id).map_err(RpcError::invalid)?;
+            if !rpc.index.has_session_store() {
+                return Err(RpcError::invalid("launchId requires the native store"));
+            }
+            let fingerprint = create_launch_fingerprint(&params, self.protocol_version())?;
+            match rpc
+                .index
+                .begin_launch(launch_id, &fingerprint)
+                .await
+                .map_err(RpcError::from)?
+            {
+                crate::agents::LaunchStart::Conflict => return Err(launch_conflict()),
+                crate::agents::LaunchStart::Existing { record, flight } => {
+                    let result = create_result_from_key(rpc, record, &fingerprint).await;
+                    drop(flight);
+                    return result.map(Reply::Create);
+                }
+                crate::agents::LaunchStart::Claimed(claim) => launch = Some(claim),
+            }
+        }
         let source = if let Some(id) = &params.model_from_session {
             self.authorize(rpc, id)?;
             Some(rpc.index.acquire(id).await?)
@@ -2086,6 +2590,14 @@ impl Connection {
                     .ctx
                     .get::<ProviderFace>()
                     .ok_or_else(RpcError::reloading)?;
+                let launch_input = match reserve_create_launch(rpc, &mut launch).await? {
+                    CreateLaunchReservation::None => None,
+                    CreateLaunchReservation::Reserved(input) => Some(input),
+                    CreateLaunchReservation::Replay(result) => {
+                        return Ok(Reply::Create(*result));
+                    }
+                };
+                let release_key = launch_input.clone();
                 let target = params.model.or(defaults_model).unwrap_or_else(|| {
                     host.profile
                         .model
@@ -2124,6 +2636,7 @@ impl Connection {
                     let host = adopt_host.clone();
                     let pending_slot = adopt_pending.clone();
                     let adopt_error = adopt_error.clone();
+                    let launch_input = launch_input.clone();
                     Box::pin(async move {
                         let (mut config, worktree) = state
                             .lock()
@@ -2138,7 +2651,7 @@ impl Connection {
                                 adopt_version,
                                 origin,
                                 worktree,
-                                None,
+                                launch_input.clone(),
                                 |_| Box::pin(async { Ok(()) }),
                             )
                             .await
@@ -2181,6 +2694,12 @@ impl Connection {
                         let pending = pending_slot.lock().unwrap().take();
                         if let Some(pending) = pending {
                             pending.discard().await;
+                        }
+                        if let Some(input) = &release_key {
+                            let _ = rpc
+                                .index
+                                .release_launch_key(input.launch_id.clone(), input.reserved_at_ms)
+                                .await;
                         }
                         let rpc_error = adopt_error_slot.lock().unwrap().take();
                         if let Some(rpc_error) = rpc_error {
@@ -2313,7 +2832,15 @@ impl Connection {
                         Ok(())
                     })
                 };
-                let (session, worktree) = rpc
+                let launch_input = match reserve_create_launch(rpc, &mut launch).await? {
+                    CreateLaunchReservation::None => None,
+                    CreateLaunchReservation::Reserved(input) => Some(input),
+                    CreateLaunchReservation::Replay(result) => {
+                        return Ok(Reply::Create(*result));
+                    }
+                };
+                let release_key = launch_input.clone();
+                let created = rpc
                     .index
                     .create_with_worktree(
                         &host,
@@ -2321,12 +2848,35 @@ impl Connection {
                         self.protocol_version(),
                         origin,
                         params.worktree,
-                        None,
+                        launch_input,
                         finish,
                     )
-                    .await?;
+                    .await;
+                let (session, worktree) = match created {
+                    Ok(created) => created,
+                    Err(error) => {
+                        if let Some(input) = &release_key
+                            && !matches!(
+                                &error,
+                                crate::agents::CreateSessionError::Agent(AgentError::Reloading(_))
+                            )
+                        {
+                            let _ = rpc
+                                .index
+                                .release_launch_key(input.launch_id.clone(), input.reserved_at_ms)
+                                .await;
+                        }
+                        return Err(error.into());
+                    }
+                };
                 (session, worktree, None)
             };
+        if let Some(claim) = &launch {
+            rpc.index
+                .set_launch_published(claim.launch_id().to_owned(), session.id().to_owned())
+                .await
+                .map_err(RpcError::from)?;
+        }
         rpc.index.retain_versions();
         // An explicit selection becomes the default for the Sessions created
         // afterwards; the Session just created keeps what it adopted.
@@ -2554,7 +3104,7 @@ pub(crate) struct ConnectionHub {
     pub(crate) control: Arc<ProcessActivity>,
     pub(crate) ctx: Ctx,
     connections: Mutex<HashMap<String, Weak<Connection>>>,
-    admission: Mutex<IdleAdmission>,
+    admission: Mutex<ShutdownAdmission>,
     pub(crate) tasks: TaskTracker,
     pub(crate) shutdown_requests: TaskTracker,
     pub(crate) replies: TaskTracker,
@@ -2572,11 +3122,30 @@ pub(crate) struct ConnectionHub {
     #[cfg(feature = "testing")]
     attach_check_hold: Mutex<Option<Arc<crate::AttachCheckHold>>>,
     #[cfg(feature = "testing")]
+    attach_publish_hold: Mutex<Option<Arc<crate::AttachPublishHold>>>,
+    #[cfg(feature = "testing")]
     fail_attach_before_registration: std::sync::atomic::AtomicBool,
 }
+const DEFAULT_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
+const DRAIN_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+fn daemon_draining_error() -> RpcError {
+    RpcError::app(-32000, "daemon_draining", "Server is draining for shutdown")
+}
+
+pub(crate) struct DrainControl {
+    requester: String,
+    wake: CancellationToken,
+    aborted: AtomicBool,
+}
+
 #[derive(Default)]
-pub(crate) struct IdleAdmission {
-    closing_for_idle: bool,
+pub(crate) enum ShutdownAdmission {
+    #[default]
+    Open,
+    Draining(Arc<DrainControl>),
+    ClosingForIdle,
+    ClosingForDrain,
 }
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct IdleBusy {
@@ -2598,6 +3167,11 @@ impl ConnectionHub {
         entry: Entry,
         closing: CancellationToken,
     ) -> tokio::task::JoinHandle<()> {
+        #[cfg(feature = "testing")]
+        let writer = match (self.config.write_failure, writer) {
+            (Some(kind), Writer::Local(_)) => Writer::Failing(kind),
+            (_, writer) => writer,
+        };
         let (connection, outbound) = Connection::new(self.clone(), entry, closing);
         self.tasks.spawn(connection.run(reader, writer, outbound))
     }
@@ -2656,7 +3230,7 @@ impl ConnectionHub {
             ui,
             ui_presence: Mutex::new(UiPresence::default()),
             connections: Mutex::new(HashMap::new()),
-            admission: Mutex::new(IdleAdmission::default()),
+            admission: Mutex::new(ShutdownAdmission::Open),
             uploads: tokio::sync::Semaphore::new(4),
             staging: Default::default(),
             tasks: TaskTracker::new(),
@@ -2673,6 +3247,8 @@ impl ConnectionHub {
             branches_hold: Mutex::new(None),
             #[cfg(feature = "testing")]
             attach_check_hold: Mutex::new(None),
+            #[cfg(feature = "testing")]
+            attach_publish_hold: Mutex::new(None),
             #[cfg(feature = "testing")]
             fail_attach_before_registration: std::sync::atomic::AtomicBool::new(false),
         }
@@ -2709,6 +3285,7 @@ impl ConnectionHub {
                 .get()
                 .is_some_and(|instance| *instance != rpc.index.server_instance_id())
             {
+                connection.close.record(CloseReason::ServerInstanceChanged);
                 connection.closed.cancel();
             }
         }
@@ -2745,7 +3322,9 @@ impl ConnectionHub {
         running: usize,
     ) -> std::result::Result<(), IdleRefusal> {
         let mut admission = self.admission.lock().expect("admission");
-        if admission.closing_for_idle {
+        if !matches!(*admission, ShutdownAdmission::Open)
+            || crate::control::is_shutdown_requested(&self.control)
+        {
             return Err(IdleRefusal::AlreadyRequested);
         }
         let connections = self
@@ -2783,15 +3362,108 @@ impl ConnectionHub {
         if !crate::control::try_pause(&self.control) {
             return Err(IdleRefusal::ProcessWork);
         }
-        admission.closing_for_idle = true;
+        *admission = ShutdownAdmission::ClosingForIdle;
         Ok(())
     }
-    pub(crate) fn admit(&self) -> Result<std::sync::MutexGuard<'_, IdleAdmission>, RpcError> {
-        let admission = self.admission.lock().expect("admission");
-        if admission.closing_for_idle {
-            return Err(RpcError::wire(-32603, "Server is shutting down"));
+    pub(crate) fn begin_drain(
+        &self,
+        requester: &str,
+        index: &AgentIndex,
+        connection_closed: &CancellationToken,
+    ) -> Option<Arc<DrainControl>> {
+        let mut admission = self.admission.lock().expect("admission");
+        if !matches!(*admission, ShutdownAdmission::Open)
+            || crate::control::is_shutdown_requested(&self.control)
+            || connection_closed.is_cancelled()
+        {
+            return None;
         }
-        Ok(admission)
+        index.begin_drain();
+        let drain = Arc::new(DrainControl {
+            requester: requester.to_owned(),
+            wake: CancellationToken::new(),
+            aborted: AtomicBool::new(false),
+        });
+        *admission = ShutdownAdmission::Draining(drain.clone());
+        Some(drain)
+    }
+    pub(crate) fn cancel_drain(&self) {
+        let admission = self.admission.lock().expect("admission");
+        if let ShutdownAdmission::Draining(drain) = &*admission {
+            drain.wake.cancel();
+        }
+    }
+    pub(crate) fn abort_drain_on_close(&self, requester: &str) -> bool {
+        let mut admission = self.admission.lock().expect("admission");
+        let abort = matches!(
+            &*admission,
+            ShutdownAdmission::Draining(drain)
+                if drain.requester == requester
+                    && !self.closing.is_cancelled()
+                    && !crate::control::is_shutdown_requested(&self.control)
+        );
+        if !abort {
+            return false;
+        }
+        if let ShutdownAdmission::Draining(drain) = &*admission {
+            drain.aborted.store(true, Ordering::Release);
+            drain.wake.cancel();
+        }
+        if let Some(index) = self.ctx.get::<AgentIndex>() {
+            index.abort_drain();
+        }
+        *admission = ShutdownAdmission::Open;
+        true
+    }
+    pub(crate) fn finish_drain(
+        &self,
+        drain: &Arc<DrainControl>,
+        index: &AgentIndex,
+        connection_closed: &CancellationToken,
+    ) -> bool {
+        let mut admission = self.admission.lock().expect("admission");
+        if drain.aborted.load(Ordering::Acquire) {
+            return false;
+        }
+        if connection_closed.is_cancelled()
+            && !self.closing.is_cancelled()
+            && !crate::control::is_shutdown_requested(&self.control)
+            && !drain.wake.is_cancelled()
+        {
+            drain.aborted.store(true, Ordering::Release);
+            if matches!(
+                &*admission,
+                ShutdownAdmission::Draining(current) if Arc::ptr_eq(current, drain)
+            ) {
+                index.abort_drain();
+                *admission = ShutdownAdmission::Open;
+            }
+            return false;
+        }
+        if matches!(
+            &*admission,
+            ShutdownAdmission::Draining(current) if Arc::ptr_eq(current, drain)
+        ) {
+            *admission = ShutdownAdmission::ClosingForDrain;
+        }
+        crate::control::request_shutdown(&self.control, false);
+        true
+    }
+    pub(crate) fn is_draining(&self) -> bool {
+        matches!(
+            *self.admission.lock().expect("admission"),
+            ShutdownAdmission::Draining(_)
+        )
+    }
+    pub(crate) fn admit(&self) -> Result<std::sync::MutexGuard<'_, ShutdownAdmission>, RpcError> {
+        let admission = self.admission.lock().expect("admission");
+        match *admission {
+            ShutdownAdmission::Open => Ok(admission),
+            ShutdownAdmission::Draining(_) => Err(daemon_draining_error()),
+            ShutdownAdmission::ClosingForIdle | ShutdownAdmission::ClosingForDrain => {
+                Err(RpcError::wire(-32603, "Server is shutting down"))
+            }
+        }
     }
     fn attached_clients(&self, session: &str) -> usize {
         self.connections
@@ -2833,6 +3505,22 @@ impl ConnectionHub {
         self.attach_check_hold
             .lock()
             .expect("attach check hold")
+            .take()
+    }
+    #[cfg(feature = "testing")]
+    pub(crate) fn hold_next_attach_publish(&self) -> Arc<crate::AttachPublishHold> {
+        let hold = Arc::new(crate::AttachPublishHold::default());
+        *self
+            .attach_publish_hold
+            .lock()
+            .expect("attach publish hold") = Some(hold.clone());
+        hold
+    }
+    #[cfg(feature = "testing")]
+    pub(crate) fn take_attach_publish_hold(&self) -> Option<Arc<crate::AttachPublishHold>> {
+        self.attach_publish_hold
+            .lock()
+            .expect("attach publish hold")
             .take()
     }
     #[cfg(feature = "testing")]
@@ -3036,6 +3724,9 @@ impl RpcService {
                 if self.stopping.is_cancelled() {
                     return Err(RpcError::reloading());
                 }
+                if connection.hub.is_draining() && self.management.is_mutating(&method) {
+                    return Err(daemon_draining_error());
+                }
                 let rpc = self.clone();
                 let hub_ctx = this.hub.ctx.clone();
                 let progress = this.progress(&id, &method);
@@ -3141,7 +3832,7 @@ impl RpcService {
             return Some(connection.ui(call).await);
         }
         let session_id = match &call {
-            Call::Submit(p) => Some(&p.session_id),
+            Call::Submit(p, _) => Some(&p.session_id),
             Call::InputLookup(p) => Some(&p.session_id),
             Call::History(p) | Call::HistoryDisplay(p, ..) => Some(&p.session_id),
             Call::HistoryDetail(p) => Some(&p.session_id),
@@ -3245,6 +3936,69 @@ impl RpcService {
                 server_version: SERVER_VERSION,
             })),
             Call::Shutdown(params) => {
+                if params.drain && params.if_idle {
+                    return Some(Err(RpcError::invalid(
+                        "daemon.shutdown cannot set both ifIdle and drain",
+                    )));
+                }
+                if params.drain && params.force {
+                    return Some(Err(RpcError::invalid(
+                        "daemon.shutdown cannot set both force and drain",
+                    )));
+                }
+                if params.drain_timeout_ms.is_some() && !params.drain {
+                    return Some(Err(RpcError::invalid(
+                        "drainTimeoutMs requires drain: true",
+                    )));
+                }
+                if params.drain {
+                    let drain = {
+                        let mut reply = connection.shutdown_reply.lock().expect("shutdown reply");
+                        if reply.is_some() {
+                            return Some(Err(RpcError::invalid("Shutdown already requested")));
+                        }
+                        let Some(drain) = connection.hub.begin_drain(
+                            &connection.id,
+                            &self.index,
+                            &connection.closed,
+                        ) else {
+                            return Some(Err(RpcError::invalid("Shutdown already requested")));
+                        };
+                        *reply = Some((id, Some(drain.clone())));
+                        drain
+                    };
+                    let timeout = params
+                        .drain_timeout_ms
+                        .map(Duration::from_millis)
+                        .unwrap_or(DEFAULT_DRAIN_TIMEOUT);
+                    let deadline = tokio::time::Instant::now() + timeout;
+                    loop {
+                        if self.index.running_sessions() == 0
+                            || tokio::time::Instant::now() >= deadline
+                            || drain.wake.is_cancelled()
+                            || connection.closed.is_cancelled()
+                            || crate::control::is_shutdown_requested(&self.control)
+                        {
+                            break;
+                        }
+                        let sleep_until = (tokio::time::Instant::now() + DRAIN_POLL_INTERVAL)
+                            .min(deadline);
+                        tokio::select! {
+                            biased;
+                            _ = self.control.closing() => break,
+                            _ = drain.wake.cancelled() => break,
+                            _ = connection.closed.cancelled() => break,
+                            _ = tokio::time::sleep_until(sleep_until) => {}
+                        }
+                    }
+                    if !connection
+                        .hub
+                        .finish_drain(&drain, &self.index, &connection.closed)
+                    {
+                        *connection.shutdown_reply.lock().expect("shutdown reply") = None;
+                    }
+                    return None;
+                }
                 if params.if_idle && !params.force {
                     let running = self.index.running_sessions();
                     match connection.hub.close_for_idle(&connection.id, running) {
@@ -3273,7 +4027,9 @@ impl RpcService {
                     if reply.is_some() {
                         return Some(Err(RpcError::invalid("Shutdown already requested")));
                     }
-                    *reply = Some(id);
+                    *reply = Some((id, None));
+                    drop(reply);
+                    connection.hub.cancel_drain();
                     crate::control::request_shutdown(&self.control, false);
                     return None;
                 }
@@ -3283,6 +4039,7 @@ impl RpcService {
                 if let Ok(Some(ack)) = ack {
                     let _ = tokio::time::timeout(self.config.write_timeout, ack).await;
                 }
+                connection.hub.cancel_drain();
                 crate::control::request_shutdown(&self.control, true);
                 return None;
             }
@@ -3528,7 +4285,7 @@ impl RpcService {
                 }
                 Ok(Reply::empty())
             }
-            Call::Submit(params) => connection.submit(self, params).await,
+            Call::Submit(params, identity) => connection.submit(self, params, identity).await,
             Call::InputLookup(params) => connection.input_lookup(self, params).await,
             Call::History(params) => {
                 connection
@@ -3565,7 +4322,7 @@ impl RpcService {
                         .stop(
                             params
                                 .reason
-                                .unwrap_or_else(|| "User requested stop".into()),
+                                .unwrap_or_else(|| "User interrupted the run.".into()),
                         )
                         .await
                         .map_err(|error| {
@@ -3672,6 +4429,11 @@ impl RpcService {
                     }),
                 Err(error) => Err(error),
             },
+            Call::ForkPoint(params) => self
+                .index
+                .resolve_fork_point(&params.session_id, params.anchor.as_ref())
+                .await
+                .map(|at| Reply::ForkPoint(ForkPointResult { at })),
             Call::ApprovalRespond(params) => {
                 let branch = params
                     .branch_id
@@ -4104,6 +4866,12 @@ pub enum CallChannelError {
 }
 
 impl CallChannelError {
+    fn gone(connection: &str) -> Self {
+        Self::Gone {
+            message: format!("connection {connection} is closed or was not served by this row"),
+        }
+    }
+
     fn from_notify(method: &str, connection: &str, error: NotifyError) -> Self {
         match error {
             NotifyError::Undeclared => Self::Undeclared {
@@ -4111,9 +4879,7 @@ impl CallChannelError {
                     "notification {method} is not declared by a namespace the calling row registered"
                 ),
             },
-            NotifyError::Gone => Self::Gone {
-                message: format!("connection {connection} is closed or was not served by this row"),
-            },
+            NotifyError::Gone => Self::gone(connection),
             NotifyError::TooLarge => Self::TooLarge {
                 message: format!("notification {method} exceeds the frame limit"),
             },
@@ -4138,15 +4904,16 @@ impl CallChannel {
             })
     }
 
-    /// Resolves when the connection closes or its admitting RPC load unloads,
-    /// or immediately if it is already closed.
-    pub async fn closed(&self, caller: &Ctx, request: ClosedRequest) {
-        if let Some(closed) = self
-            .callers
+    pub async fn closed(
+        &self,
+        caller: &Ctx,
+        request: ClosedRequest,
+    ) -> Result<(), CallChannelError> {
+        self.callers
             .closed(caller.instance(), &request.connection_id)
-        {
-            closed.await;
-        }
+            .ok_or_else(|| CallChannelError::gone(&request.connection_id))?
+            .await;
+        Ok(())
     }
 }
 
@@ -4165,5 +4932,68 @@ impl DynPlugin for CallChannelPlugin {
             ctx.provide_as::<Callers>(callers)?;
             Ok(Effect::Done)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::sync::mpsc;
+
+    fn admitted(
+        closed: &CancellationToken,
+        close: &CloseRecorder,
+    ) -> (Sender, Frame, mpsc::UnboundedReceiver<Frame>) {
+        let (sender, outbound) = Sender::new(closed.clone(), close.clone());
+        let frame = sender
+            .hold(Outbound::message(
+                "probe".to_owned(),
+                serde_json::Map::new(),
+            ))
+            .expect("an admitted frame");
+        (sender, frame, outbound)
+    }
+
+    #[tokio::test]
+    async fn a_writer_failure_records_the_error_kind_once() {
+        let closed = CancellationToken::new();
+        let close = CloseRecorder::default();
+        let (sender, frame, outbound) = admitted(&closed, &close);
+        sender.push(frame);
+        let writer = Connection::write_loop(
+            closed.clone(),
+            Duration::from_secs(1),
+            close.clone(),
+            outbound,
+            Writer::Failing(io::ErrorKind::BrokenPipe),
+        )
+        .await;
+        assert!(writer.is_none());
+        assert!(closed.is_cancelled());
+        assert_eq!(
+            close.take(),
+            Some(CloseReason::WriteError {
+                kind: io::ErrorKind::BrokenPipe,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stalled_writer_records_the_timeout_once() {
+        let closed = CancellationToken::new();
+        let close = CloseRecorder::default();
+        let (sender, frame, outbound) = admitted(&closed, &close);
+        sender.push(frame);
+        let writer = Connection::write_loop(
+            closed.clone(),
+            Duration::from_millis(10),
+            close.clone(),
+            outbound,
+            Writer::Stalled,
+        )
+        .await;
+        assert!(writer.is_none());
+        assert!(closed.is_cancelled());
+        assert_eq!(close.take(), Some(CloseReason::WriteTimeout));
     }
 }

@@ -1,6 +1,6 @@
 import { appLocale } from "./i18n"
-import { Button, Modal, buttonVariants } from "@heroui/react"
-import { ArrowUpRight, CalendarDays, Check, CircleAlert, Copy, ExternalLink, Gift, Globe, RefreshCw, RotateCcw, ShoppingCart } from "lucide-react"
+import { Button, Link, Modal, ProgressBar, buttonVariants } from "@heroui/react"
+import { ArrowUpRight, CalendarDays, Check, CircleAlert, Copy, ExternalLink, Gift, Globe, RefreshCw, RotateCcw, ShoppingCart, Zap } from "lucide-react"
 import { useEffect, useRef, useState } from "react"
 import { copyText } from "../clipboard"
 import { dimMarkPath } from "../components/brand-mark"
@@ -10,6 +10,7 @@ import {
 } from "../rpc/management"
 import { readAck } from "../rpc/read"
 import { ProviderAuth } from "./provider-auth"
+import { topUpExpired, topUpsDepleted } from "./top-ups"
 import { connection, errorMessage, readOnline, useDirtyGuard, useStoreValue } from "./stores"
 import { randomId } from "../uuid"
 
@@ -17,7 +18,7 @@ const providerErrorId = "dimcode-api-oauth"
 type Text = (en: string, zh: string) => string
 type ResetKind = keyof NonNullable<AccountUsage["resets"]>
 type Reset = { providerId: string; subscriptionId: number; resetType: "window" | "monthly_full"; idempotencyKey: string }
-type Meter = { id: string; label: string; used?: number; total?: number; remaining?: number; unlimited?: boolean; expires?: string; unit?: string }
+type Meter = { id: string; label: string; used?: number; total?: number; remaining?: number; unlimited?: boolean; expires?: string; unit?: string; topUpExpired?: boolean }
 const day = 86_400_000
 
 function formatDate(value?: string, rolling = false) {
@@ -29,25 +30,33 @@ function formatDate(value?: string, rolling = false) {
     : { dateStyle: "long" }).format(date)
 }
 
-function usedRatio({ used, total, remaining }: Meter) {
+function usedPercent({ used, total, remaining }: Meter) {
   if (total === undefined || total <= 0) return
   const usedUnits = used ?? (remaining === undefined ? undefined : total - remaining)
-  return usedUnits === undefined ? undefined : Math.min(1, Math.max(0, usedUnits / total))
+  return usedUnits === undefined ? undefined : Math.min(100, Math.max(0, Math.floor(usedUnits * 100 / total)))
 }
 
 function AccountMeter({ meter, text, rolling = false }: { meter: Meter; text: Text; rolling?: boolean }) {
-  const { label, used, total, remaining, unlimited, expires, unit } = meter
-  const ratio = unlimited ? undefined : usedRatio(meter)
-  const percent = ratio === undefined ? undefined : Math.floor(ratio * 100)
+  const { label, used, total, remaining, unlimited, expires, unit, topUpExpired } = meter
+  const percent = unlimited ? undefined : usedPercent(meter)
   const amount = new Intl.NumberFormat(appLocale.value, { notation: "compact", maximumFractionDigits: 1 })
   const current = used ?? (total !== undefined && remaining !== undefined ? Math.max(0, total - remaining) : undefined)
-  const resetDate = formatDate(expires, rolling)
-  return <div className="rw-account-meter" data-tone={percent === undefined ? undefined : percent >= 90 ? "danger" : percent >= 70 ? "warning" : undefined}>
-    <div className="rw-account-meter-head"><strong>{label}</strong>{resetDate && <small>{text("Resets", "重置于")} · {resetDate}</small>}</div>
-    {unlimited ? <span className="rw-muted">{text("Unlimited", "不限量")}</span> : <div className="rw-account-meter-values">
-      {(current !== undefined || total !== undefined) && <span>{current === undefined ? "—" : amount.format(current)} / {total === undefined ? "—" : amount.format(total)}{unit && ` ${unit}`}</span>}
-      {percent !== undefined && <><progress max={100} value={percent} aria-label={label} />
-        <span>{text(`${percent}% used`, `已使用 ${percent}%`)}</span></>}
+  const hasUsage = current !== undefined || total !== undefined
+  const showBalance = topUpExpired !== undefined && (!hasUsage || (remaining !== undefined && percent === undefined))
+  const date = formatDate(expires, rolling)
+  const dateLabel = topUpExpired === undefined ? text("Resets", "重置于") : topUpExpired ? text("Expired", "已到期") : text("Expires", "到期于")
+  return <div className="rw-account-meter">
+    <div className="rw-account-meter-head"><strong>{label}</strong>{(date || topUpExpired) && <small>{dateLabel}{date && ` · ${date}`}</small>}</div>
+    {unlimited ? !topUpExpired && <span className="rw-muted">{text("Unlimited", "不限量")}</span> : <div className="rw-account-meter-values">
+      {showBalance
+        ? <span>{text("Balance", "余额")} {remaining?.toLocaleString(appLocale.value) ?? "—"}</span>
+        : hasUsage && <span>{current === undefined ? "—" : amount.format(current)} / {total === undefined ? "—" : amount.format(total)}{unit && ` ${unit}`}</span>}
+      {percent !== undefined && <>
+        <span>{text(`${percent}% used`, `已使用 ${percent}%`)}</span>
+        <ProgressBar className="basis-full" size="sm" color={percent >= 90 ? "danger" : percent >= 70 ? "warning" : "accent"} value={percent} aria-label={label}>
+          <ProgressBar.Track><ProgressBar.Fill /></ProgressBar.Track>
+        </ProgressBar>
+      </>}
     </div>}
   </div>
 }
@@ -149,7 +158,6 @@ export function AccountSettings({ text, onDirty }: { text: Text; onDirty: (dirty
 
   async function accountAction(method: "account.logout" | "account.recover" | "provider.refresh", providerId: string) {
     if (!permitted(method)) return
-    if (method === "account.logout" && !window.confirm(text("Sign out of this account?", "退出此账户？"))) return
     setBusy(true)
     setNotice("")
     setError("")
@@ -228,13 +236,19 @@ export function AccountSettings({ text, onDirty }: { text: Text; onDirty: (dirty
     id: "credits", label: text("Monthly credits", "月度额度"), used: usage.credits.usedUnits, total: usage.credits.totalUnits,
     remaining: usage.credits.remainingUnits, unlimited: usage.credits.unlimited, expires: usage.credits.resetsAt,
   } : undefined
+  const topUps = (usage?.topUps ?? []).map((pack, index, packs) => ({
+    id: `top-up-${index}`, label: text("Top-up", "加油包") + (packs.length > 1 ? ` ${index + 1}` : ""),
+    used: pack.usedUnits, total: pack.totalUnits, remaining: pack.remainingUnits, unlimited: pack.unlimited, expires: pack.expiresAt,
+    topUpExpired: topUpExpired(pack),
+  }))
   const windows: Meter[] = [...usage?.windows ?? []].sort((a, b) => a.durationHours - b.durationHours)
     .map(({ durationHours, tokenUsed, tokenCap, expiresAt }) => ({
       id: `window-${durationHours}`, label: durationHours >= 168 && durationHours % 168 === 0 ? `${durationHours / 168}${text("w", " 周")}`
         : durationHours >= 24 && durationHours % 24 === 0 ? `${durationHours / 24}${text("d", " 天")}` : `${durationHours}${text("h", " 小时")}`,
       used: tokenUsed, total: tokenCap, expires: expiresAt,
     }))
-  const depleted = Boolean(plan && credits && !credits.unlimited && !expired && (credits.remaining === 0 || usedRatio(credits) === 1))
+  const depleted = Boolean(plan && credits && !credits.unlimited && !expired && (credits.remaining === 0 || usedPercent(credits) === 100))
+  const suggestTopUp = depleted && usage && topUpsDepleted(usage)
   const subscriptionUrl = usage?.subscriptionUrl
   const pricingUrl = usage?.pricingUrl
   const name = identity?.name || identity?.email || provider?.displayName || text("Dim account", "Dim 账户")
@@ -272,7 +286,7 @@ export function AccountSettings({ text, onDirty }: { text: Text; onDirty: (dirty
       {expired && <div className="rw-account-alert" role="status">
         <CircleAlert size={17} aria-hidden="true" /><div><strong>{text("Your plan has expired", "套餐已到期")}</strong>
           <p>{text("Choose a plan to restore your subscription benefits.", "选购套餐以恢复订阅权益。")}</p></div>
-        {subscriptionUrl && <a className={buttonVariants({ size: "sm" })} href={subscriptionUrl} target="_blank" rel="noopener noreferrer"><ShoppingCart size={15} />{text("Choose a plan", "选购套餐")}</a>}
+        {subscriptionUrl && <Link className={buttonVariants({ size: "sm" })} href={subscriptionUrl} target="_blank" rel="noopener noreferrer"><ShoppingCart size={15} />{text("Choose a plan", "选购套餐")}</Link>}
       </div>}
       <section className="rw-account-card rw-account-identity">
         <span className="rw-account-avatar" aria-hidden="true">{initials || "D"}</span>
@@ -285,10 +299,19 @@ export function AccountSettings({ text, onDirty }: { text: Text; onDirty: (dirty
           </div> : provider.account?.state.preview && <p className="rw-muted">{provider.account.state.preview}</p>}
         </div>
         <div className="rw-setting-options rw-account-actions">
-          {subscriptionUrl && <a className={buttonVariants({ size: "sm", variant: "secondary" })} href={subscriptionUrl} target="_blank" rel="noopener noreferrer">
-            <ExternalLink size={14} />{text("View plan", "查看套餐")}</a>}
-          <Button size="sm" variant="ghost" isDisabled={!permitted("account.logout")}
-            onPress={() => void accountAction("account.logout", provider.providerId)}>{text("Sign out", "退出登录")}</Button>
+          {subscriptionUrl && <Link className={buttonVariants({ size: "sm", variant: "secondary" })} href={subscriptionUrl} target="_blank" rel="noopener noreferrer">
+            <ExternalLink size={14} />{text("View plan", "查看套餐")}</Link>}
+          <Modal key={online ? identity?.subject ?? provider.providerId : null}>
+            <Button size="sm" variant="ghost" isDisabled={!permitted("account.logout")}>{text("Sign out", "退出登录")}</Button>
+            <Modal.Backdrop><Modal.Container size="sm"><Modal.Dialog>
+              <Modal.Header><Modal.Heading>{text("Sign out of this account?", "退出此账户？")}</Modal.Heading></Modal.Header>
+              <Modal.Footer>
+                <Button autoFocus size="sm" variant="ghost" slot="close">{text("Cancel", "取消")}</Button>
+                <Button size="sm" variant="danger" slot="close" isDisabled={!permitted("account.logout")}
+                  onPress={() => void accountAction("account.logout", provider.providerId)}>{text("Sign out", "退出登录")}</Button>
+              </Modal.Footer>
+            </Modal.Dialog></Modal.Container></Modal.Backdrop>
+          </Modal>
         </div>
         {refreshError && <p role="alert" className="rw-error">{text("Model list refresh failed", "刷新模型列表失败")} · {refreshError}</p>}
       </section>
@@ -332,9 +355,12 @@ export function AccountSettings({ text, onDirty }: { text: Text; onDirty: (dirty
           {resetError && <p className="rw-error" role="alert">{resetError}</p>}
           {depleted && <div className="rw-account-alert" role="status"><CircleAlert size={17} aria-hidden="true" />
             <div><strong>{text("Monthly credits used up", "月度额度已用完")}</strong>
-              <p>{text("Buy a top-up to keep using this plan.", "购买加油包可继续使用当前套餐。")}</p></div></div>}
-          {(credits || windows.length > 0) && <div className="rw-account-meter-box">
+              {suggestTopUp && <p>{text("Buy a top-up to keep using this plan.", "购买加油包可继续使用当前套餐。")}</p>}</div></div>}
+          {(credits || topUps.length > 0 || windows.length > 0) && <div className="rw-account-meter-box">
             {credits && <div className="rw-account-meter-section"><CalendarDays size={15} aria-hidden="true" /><AccountMeter meter={credits} text={text} /></div>}
+            {topUps.map(meter => <div key={meter.id} className="rw-account-meter-section">
+              <Zap size={15} aria-hidden="true" /><AccountMeter text={text} meter={meter} />
+            </div>)}
             {windows.length > 0 && <div className="rw-account-windows">
               <strong>{text("Rolling windows", "滚动窗口")}</strong>
               {windows.map(meter => <AccountMeter key={meter.id} meter={meter} text={text} rolling />)}
@@ -349,10 +375,10 @@ export function AccountSettings({ text, onDirty }: { text: Text; onDirty: (dirty
           {usage && !plan && !credits && <p className="rw-muted">{windows.length ? text("No monthly credit balance.", "没有月度额度余额。")
             : text("No active subscription.", "暂无有效订阅。")}</p>}
           {usage && <div className="rw-setting-options rw-account-actions">
-            {depleted && subscriptionUrl && <a className={buttonVariants({ size: "sm" })} href={subscriptionUrl} target="_blank" rel="noopener noreferrer">
-              <ShoppingCart size={15} />{text("Buy top-up", "购买加油包")}</a>}
-            {pricingUrl && <a className={buttonVariants({ size: "sm", variant: depleted && subscriptionUrl ? "secondary" : "primary" })} href={pricingUrl} target="_blank" rel="noopener noreferrer">
-              <ArrowUpRight size={15} />{!plan || expired ? text("Choose a plan", "选购套餐") : text("Renew or upgrade", "续订 / 升级")}</a>}
+            {suggestTopUp && subscriptionUrl && <Link className={buttonVariants({ size: "sm" })} href={subscriptionUrl} target="_blank" rel="noopener noreferrer">
+              <ShoppingCart size={15} />{text("Buy top-up", "购买加油包")}</Link>}
+            {pricingUrl && <Link className={buttonVariants({ size: "sm", variant: suggestTopUp && subscriptionUrl ? "secondary" : "primary" })} href={pricingUrl} target="_blank" rel="noopener noreferrer">
+              <ArrowUpRight size={15} />{!plan || expired ? text("Choose a plan", "选购套餐") : text("Renew or upgrade", "续订 / 升级")}</Link>}
           </div>}
         </div>
       </section>

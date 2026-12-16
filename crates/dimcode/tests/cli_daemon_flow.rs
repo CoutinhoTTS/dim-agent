@@ -279,6 +279,9 @@ echo 'Installed package'
             .output()
             .unwrap()
     };
+    let live_manifest = prefix.join("lib/node_modules/dimcode-alpha/package.json");
+    let before_manifest = fs::read_to_string(&live_manifest).unwrap();
+    let staging = prefix.join(".dimcode-staging/dimcode-alpha");
     let lease = fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -295,7 +298,16 @@ echo 'Installed package'
             && stderr.contains(&format!("`dima --home {} daemon stop`", home.0.display())),
         "{output:?}"
     );
-    assert!(!recorded.exists(), "a live consumer must block the install");
+    assert!(
+        !staging.exists(),
+        "a refused staged switch must clear its staging directory"
+    );
+    assert_eq!(
+        fs::read_to_string(&live_manifest).unwrap(),
+        before_manifest,
+        "a live lock holder must block switching the installed package"
+    );
+    let _ = fs::remove_file(&recorded);
     drop(lease);
     fs::set_permissions(
         prefix.join(".dimcode-update.lock"),
@@ -311,15 +323,23 @@ echo 'Installed package'
         output.status.success(),
         "version is answered before any registration: {output:?}"
     );
+    let unreadable_home = Home::new();
+    let unreadable_daemon_home = unreadable_home.0.join("rust");
     let output = Command::new(&executable)
-        .args(["--home", home.0.to_str().unwrap(), "daemon", "stop"])
+        .arg("app-server")
+        .arg("--unix")
+        .arg(unreadable_daemon_home.join("daemon.sock"))
+        .args(["--no-ws", "--home"])
+        .arg(&unreadable_daemon_home)
+        .arg("--product-home")
+        .arg(&unreadable_home.0)
         .env("DIMCODE_NPM_PACKAGE", "dimcode-alpha")
         .output()
         .unwrap();
     assert!(!output.status.success(), "{output:?}");
     assert!(
         String::from_utf8_lossy(&output.stderr).contains("Cannot register with installation"),
-        "an unreadable lock must stop a recognised consumer: {output:?}"
+        "an unreadable lock must stop a packaged App Server: {output:?}"
     );
     fs::set_permissions(
         prefix.join(".dimcode-update.lock"),
@@ -351,7 +371,13 @@ echo 'Installed package'
         String::from_utf8_lossy(&output.stderr).contains("DimCode is currently running"),
         "a running packaged App Server must block the update: {output:?}"
     );
-    assert!(!recorded.exists());
+    assert!(!staging.exists());
+    assert_eq!(
+        fs::read_to_string(&live_manifest).unwrap(),
+        before_manifest,
+        "a running packaged App Server must block switching the installed package"
+    );
+    let _ = fs::remove_file(&recorded);
     daemon.kill().unwrap();
     daemon.wait().unwrap();
     let output = refuse(&[]);
@@ -4077,4 +4103,48 @@ fn piped_prompt_runs_once_and_model_failure_has_a_distinct_exit_code() {
                 .contains("App Server request exceeds 16 MiB after JSON encoding")
         );
     }
+}
+
+#[test]
+fn daemon_log_records_connection_closes_without_rust_log() {
+    let home = Home::new();
+    let output = home
+        .command()
+        .env_remove("RUST_LOG")
+        .env_remove("NO_COLOR")
+        .args(["skills", "list"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let log_path = home.0.join("rust/daemon.log");
+    let deadline = Instant::now() + PATIENCE;
+    let log = loop {
+        let log = fs::read_to_string(&log_path).unwrap_or_default();
+        if log.contains("App Server connection closed") {
+            break log;
+        }
+        assert!(Instant::now() < deadline, "no close warning in {log}");
+        thread::sleep(Duration::from_millis(10));
+    };
+    let log = strip_ansi(&log);
+    assert!(log.contains("reason="), "{log}");
+    assert!(log.contains("connection_id="), "{log}");
+    assert!(log.contains("attached_sessions=0"), "{log}");
+
+    let filtered = Home::new();
+    let output = filtered
+        .command()
+        .env("RUST_LOG", "error")
+        .args(["skills", "list"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stopped = filtered
+        .command()
+        .args(["daemon", "stop"])
+        .output()
+        .unwrap();
+    assert!(stopped.status.success(), "{stopped:?}");
+    let log = fs::read_to_string(filtered.0.join("rust/daemon.log")).unwrap_or_default();
+    assert!(!log.contains("App Server connection closed"), "{log}");
 }

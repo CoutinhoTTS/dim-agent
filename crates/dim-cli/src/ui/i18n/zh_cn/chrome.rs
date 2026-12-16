@@ -191,6 +191,12 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Fork the session before “{message}”?" => "在“{message}”之前派生会话？",
         "Fork the session after the last turn?" => "在最近一个回合之后派生会话？",
         "⑂ new line from {id} · Esc cancel" => "⑂ 从 {id} 开新线 · Esc 取消",
+        "⑂ new line from {id}" => "⑂ 从 {id} 开新线",
+        "Title (optional)" => "标题（可选）",
+        "Task" => "任务",
+        "Tab switch field · Enter open · Esc cancel" => "Tab 切换字段 · Enter 创建 · Esc 取消",
+        "Line title must be a single line" => "工作线标题必须为单行",
+        "Line title must be at most {limit} characters" => "工作线标题最多 {limit} 个字符",
         "A fork copies main; b opens a line here" => "派生只复制 main；按 b 在这里开线",
         "A line opens from text; images and files were not included" => {
             "线只用文字开场；图片和文件未包含在内"
@@ -346,8 +352,24 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "active session" => "活动会话",
         "new-session draft" => "新会话草稿",
         "Tool approvals: {title} ({target})" => "工具审批：{title}（{target}）",
+        "Reconnecting to App Server…" => "正在重新连接 App Server…",
+        "Reconnecting to App Server… draft kept" => "正在重新连接 App Server… 草稿已保留",
+        "Reconnected to App Server." => "已重新连接到 App Server。",
+        "Reconnected to App Server; previous turn interrupted. Continue below." => {
+            "已重新连接到 App Server；上一轮已中断，可在下方继续对话。"
+        }
         "Disconnected · draft kept" => "连接已断开 · 草稿已保留",
         "The App Server closed this interface: {reason}" => "App Server 关闭了此界面：{reason}",
+        "Could not open this Session; draft kept. Exit and run: {command}" => {
+            "无法打开此会话，草稿已保留。请退出后运行：{command}"
+        }
+        "Could not open this Session; draft kept. Exit and resume this Session." => {
+            "无法打开此会话，草稿已保留。请退出后恢复此会话。"
+        }
+        "Could not open this Session; draft kept. Exit and start again." => {
+            "无法打开此会话，草稿已保留。请退出后重新开始。"
+        }
+        "Could not open this Session · draft kept" => "无法打开此会话 · 草稿已保留",
         "Disconnected; draft kept. Exit and resume this Session." => {
             "连接已断开，草稿已保留。请退出后恢复此会话。"
         }
@@ -423,7 +445,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "No active session" => "没有活动会话",
         "answer required" => "需要回答",
         "permission required" => "需要授权",
-        "esc interrupt" => "Esc 中断",
         "shift+← edit last · ctrl+s steer now" => "shift+← 编辑最后一条 · ctrl+s 立即 steer",
         "+{count} more · shift+← edit last · ctrl+s steer now" => {
             "还有 {count} 条 · shift+← 编辑最后一条 · ctrl+s 立即 steer"
@@ -886,7 +907,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Shift+Tab newer target while picked · Esc return to composer" => {
             "选中历史项时 Shift+Tab 选择较新项 · Esc 返回输入框"
         }
-        "(shift+tab to cycle)" => "(Shift+Tab 切换)",
         "Permission unavailable" => "权限不可用",
         "Fullscreen" => "全屏",
         "PageUp/PageDown scroll · Home/End top or bottom (empty draft) · Tab pick a message, e edit it, q quote it" => {

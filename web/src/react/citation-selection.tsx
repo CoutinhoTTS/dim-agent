@@ -1,3 +1,4 @@
+import { Button } from "@heroui/react"
 import { Quote } from "lucide-react"
 import { type RefObject, useEffect, useLayoutEffect, useRef, useState } from "react"
 import { createPortal } from "react-dom"
@@ -152,12 +153,12 @@ export function CitationSelection({ viewportRef, quote }: {
 
   if (!selection) return null
   const tooLong = selection.target.excerpt.length > maxLength
-  return createPortal(<button type="button" className="rw-selection-cite" ref={button} disabled={tooLong}
+  return createPortal(<Button type="button" size="sm" variant="secondary" className="rw-selection-cite" ref={button} isDisabled={tooLong}
     aria-label={translate(tooLong ? "chat.shortenCitation" : "chat.citeSelection")}
-    onPointerDown={(event) => event.preventDefault()} onClick={() => {
+    preventFocusOnPress onPress={() => {
       const { excerpt, ...origin } = selection.target
       window.getSelection()?.removeAllRanges()
       setSelection(undefined)
       quote(excerpt, origin)
-    }}><Quote size={14} aria-hidden="true" />{translate(tooLong ? "chat.shortenCitation" : "chat.cite")}</button>, document.body)
+    }}><Quote size={14} aria-hidden="true" />{translate(tooLong ? "chat.shortenCitation" : "chat.cite")}</Button>, document.body)
 }

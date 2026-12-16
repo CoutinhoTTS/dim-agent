@@ -6,7 +6,7 @@ use dim_agent_types::{
     ApprovalCallView, ApprovalDecision, DEFAULT_BRANCH_ID, ModelId, ModelPreferences,
     ROOT_BRANCH_ID,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::time::Instant;
@@ -52,6 +52,9 @@ use workflow::WorkflowReads;
 
 const PUBLISH_INTERVAL: Duration = Duration::from_millis(16);
 const OUTPUT_INTERVAL: Duration = Duration::from_secs(1);
+const SHELL_LIST_INTERVAL: Duration = Duration::from_millis(500);
+const LEAF_CLOSE_DRAIN: Duration = Duration::from_millis(100);
+const LEAF_PING_TIMEOUT: Duration = Duration::from_millis(500);
 const STARTUP_PREVIEW_BUDGET: Duration = Duration::from_secs(5);
 const PROVIDER_METHODS: [&str; 5] = [
     "provider.management",
@@ -162,10 +165,8 @@ const USAGE_MISSING: &str = "This account plugin does not report usage";
 const QUEUE_LEFT: &str = "That message has already left the queue.";
 
 pub struct SessionHost {
-    leaf_closed: std::cell::RefCell<tokio::sync::oneshot::Receiver<()>>,
     root: rutis::Ctx,
     runtime: tokio::runtime::Handle,
-    remote: bool,
     commands: UnboundedSender<Command>,
     updates: mpsc::Receiver<Update>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -176,17 +177,7 @@ impl SessionPort for SessionHost {
         let _ = self.commands.send(command);
     }
     fn drain(&self) -> Vec<Update> {
-        let mut updates: Vec<_> = self.updates.try_iter().collect();
-        if self.leaf_closed.borrow_mut().try_recv().is_ok() {
-            if self.remote {
-                updates.push(Update::Failed("Remote interface disconnected".into()));
-            } else {
-                updates.push(Update::Shutdown {
-                    reason: "Interface closed".into(),
-                });
-            }
-        }
-        updates
+        self.updates.try_iter().collect()
     }
     fn shutdown(self: Box<Self>) {
         SessionHost::shutdown(*self);
@@ -209,8 +200,6 @@ impl SessionHost {
         let runtime = tokio::runtime::Handle::current();
         let root = rutis::Ctx::root_with_sink(runtime.clone(), std::sync::Arc::new(|_| {}));
         let ctx = root.clone();
-        let (leaf_end, leaf_closed) = tokio::sync::oneshot::channel();
-        let remote = options.endpoint.is_some();
         let (commands, command_rx) = unbounded_channel();
         let (update_tx, updates) = mpsc::channel();
         let thread = std::thread::Builder::new()
@@ -227,16 +216,12 @@ impl SessionHost {
                         return;
                     }
                 };
-                runtime.block_on(run(
-                    options, client, notice, command_rx, update_tx, ctx, leaf_end,
-                ));
+                runtime.block_on(run(options, client, notice, command_rx, update_tx, ctx));
             })
             .expect("spawn session thread");
         Self {
             root,
             runtime,
-            remote,
-            leaf_closed: std::cell::RefCell::new(leaf_closed),
             commands,
             updates,
             thread: Some(thread),
@@ -296,9 +281,12 @@ struct Worker {
     client: Client,
     updates: mpsc::Sender<Update>,
     ctx: rutis::Ctx,
-    leaf_end: Option<tokio::sync::oneshot::Sender<()>>,
+    leaf_node: Option<rutis::host::FiberView>,
+    leaf_closed: Option<tokio::sync::oneshot::Receiver<()>>,
     ui_identity: Option<crate::leaf::Opened>,
     session_id: String,
+    shutdown_interrupted: bool,
+    startup_pending: bool,
     session_title: Option<String>,
     title_revision: u64,
     session_cwd: Option<String>,
@@ -336,7 +324,8 @@ struct Worker {
     account_expiration_request: Option<(u64, Instant, tokio::sync::oneshot::Sender<()>)>,
     expired_account: Option<AccountGeneration>,
     publish_at: Option<tokio::time::Instant>,
-    shell: Option<(u64, String)>,
+    shell: Option<ShellState>,
+    shell_list_request: Option<u64>,
     ui_id: Option<String>,
     shell_stops: Vec<u64>,
     model: Option<Configuration>,
@@ -359,6 +348,7 @@ struct Worker {
     compact_requests: Vec<u64>,
     suggestion_methods: Option<bool>,
     suggestion_throttle_noted: bool,
+    isolation_env: Option<Vec<String>>,
 }
 
 struct MemberDetailRead {
@@ -366,6 +356,114 @@ struct MemberDetailRead {
     branch_id: String,
     request_id: String,
     allow: bool,
+}
+
+enum ShellState {
+    Request {
+        id: u64,
+        run_id: String,
+        branch_id: String,
+        command: String,
+        private: bool,
+        after_seq: u64,
+        stop_requested: bool,
+        recorded_seq: Option<u64>,
+    },
+    Detached {
+        run_id: String,
+        branch_id: String,
+        command: String,
+        private: bool,
+        after_seq: u64,
+        stop_requested: bool,
+        poll_at: Instant,
+    },
+}
+
+impl ShellState {
+    fn run_id(&self) -> &str {
+        match self {
+            Self::Request { run_id, .. } | Self::Detached { run_id, .. } => run_id,
+        }
+    }
+
+    fn stop_requested(&self) -> bool {
+        match self {
+            Self::Request { stop_requested, .. } | Self::Detached { stop_requested, .. } => {
+                *stop_requested
+            }
+        }
+    }
+
+    fn set_stop_requested(&mut self, value: bool) {
+        match self {
+            Self::Request { stop_requested, .. } | Self::Detached { stop_requested, .. } => {
+                *stop_requested = value;
+            }
+        }
+    }
+
+    fn take_recorded(&mut self) -> Option<u64> {
+        match self {
+            Self::Request { recorded_seq, .. } => recorded_seq.take(),
+            Self::Detached { .. } => None,
+        }
+    }
+
+    fn into_detached(self, poll_at: Instant) -> Self {
+        match self {
+            Self::Request {
+                run_id,
+                branch_id,
+                command,
+                private,
+                after_seq,
+                stop_requested,
+                ..
+            }
+            | Self::Detached {
+                run_id,
+                branch_id,
+                command,
+                private,
+                after_seq,
+                stop_requested,
+                ..
+            } => Self::Detached {
+                run_id,
+                branch_id,
+                command,
+                private,
+                after_seq,
+                stop_requested,
+                poll_at,
+            },
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ShellList {
+    runs: Vec<ShellListRun>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ShellListRun {
+    run_id: String,
+}
+
+fn recorded_shell_result(sequence: u64) -> crate::model::shell::ShellResult {
+    crate::model::shell::ShellResult {
+        status: "completed".into(),
+        exit_code: None,
+        signal: None,
+        reason: None,
+        output: String::new(),
+        truncated: false,
+        recorded: Some(crate::model::shell::Recorded::Written { sequence }),
+    }
 }
 
 struct OutputWatch {
@@ -513,7 +611,6 @@ async fn run(
     mut commands: UnboundedReceiver<Command>,
     updates: mpsc::Sender<Update>,
     ctx: rutis::Ctx,
-    leaf_end: tokio::sync::oneshot::Sender<()>,
 ) {
     if let Some(notice) = notice {
         let _ = updates.send(Update::Notice(notice));
@@ -521,7 +618,8 @@ async fn run(
     if update::enabled() && options.endpoint.is_none() {
         let offers = updates.clone();
         let home = options.home.clone();
-        let managed = options.server.is_none() && client.offers("daemon.shutdown.ifIdle");
+        let managed = options.server.is_none()
+            && (client.offers("daemon.shutdown.drain") || client.offers("daemon.shutdown.ifIdle"));
         tokio::spawn(async move {
             if let Some(mut offer) = update::available(&home, env!("CARGO_PKG_VERSION")).await {
                 offer.direct &= managed;
@@ -529,7 +627,11 @@ async fn run(
             }
         });
     }
-    let mut worker = Worker::new(options, client, updates.clone(), ctx, leaf_end);
+    let can_drain = options.endpoint.is_none()
+        && options.server.is_none()
+        && client.offers("daemon.shutdown.drain");
+    let _ = updates.send(Update::DaemonCapabilities { can_drain });
+    let mut worker = Worker::new(options, client, updates.clone(), ctx);
     worker.send(Update::Permissions(Ok(dim_agent_types::PermissionPolicy {
         preset: worker
             .options
@@ -539,20 +641,39 @@ async fn run(
     })));
     if let Err(error) = worker.open().await {
         let _ = updates.send(Update::StartupFailed {
-            message: error.to_string(),
+            message: client::startup_failure_text(&error),
             resumable: client::resume_can_succeed(&error),
         });
         return;
     }
+    worker.startup_pending = worker.session_id.is_empty();
     let mut preparation = tokio::task::JoinSet::new();
     loop {
         if let Err(error) = worker.poll_member().await {
-            worker.send(Update::Failed(error.to_string()));
-            break;
+            match worker
+                .recover_or_fail(error, &mut commands, &mut preparation)
+                .await
+            {
+                ReconnectOutcome::Restored => continue,
+                ReconnectOutcome::Exited => break,
+                ReconnectOutcome::Failed(error) => {
+                    worker.fail(error);
+                    break;
+                }
+            }
         }
         if let Err(error) = worker.poll_task_history().await {
-            worker.send(Update::Failed(error.to_string()));
-            break;
+            match worker
+                .recover_or_fail(error, &mut commands, &mut preparation)
+                .await
+            {
+                ReconnectOutcome::Restored => continue,
+                ReconnectOutcome::Exited => break,
+                ReconnectOutcome::Failed(error) => {
+                    worker.fail(error);
+                    break;
+                }
+            }
         }
         worker.poll_task_stops().await;
         worker.poll_workflow().await;
@@ -561,6 +682,7 @@ async fn run(
         worker.poll_compaction().await;
         let workflow_poll = worker.workflow.next_at.filter(|_| worker.workflow_ready());
         let login_poll = worker.login.as_ref().and_then(|login| login.poll_at);
+        let shell_poll = worker.shell_poll_at();
         let output_poll = worker
             .output
             .as_ref()
@@ -577,29 +699,67 @@ async fn run(
                             | Command::SubmitDraft { .. }
                             | Command::ShellRun { .. }
                     )
-                    && let Err(error) = worker.start_session().await
                 {
-                    if !worker.session_id.is_empty() {
-                        worker.send(Update::StartupFailed {
-                            message: error.to_string(),
-                            resumable: client::resume_can_succeed(&error),
-                        });
-                        break;
+                    let started = worker.start_session().await;
+                    if started.is_ok() {
+                        worker.startup_pending = false;
                     }
-                    let error =
-                        if worker.options.startup.is_some() || worker.model_session.is_some() {
-                            error.to_string()
-                        } else {
-                            no_session(&error)
-                        };
-                    worker.send(match command {
-                        Command::ShellRun { run_id, .. } => Update::ShellDone {
-                            run_id,
-                            result: Err(error),
-                        },
-                        _ => Update::SubmitNotSent(error),
-                    });
-                    continue;
+                    if let Err(error) = started {
+                        if client::is_reconnectable_error(&error) {
+                            let lost_command = match command {
+                                Command::Submit { text, .. } => Some(Update::DraftNotSent {
+                                    parts: vec![DraftPart::Text(text)],
+                                    message: "Reconnecting to App Server".into(),
+                                }),
+                                Command::SubmitDraft { parts, preparation: None, .. } => {
+                                    Some(Update::DraftNotSent {
+                                        parts,
+                                        message: "Reconnecting to App Server".into(),
+                                    })
+                                }
+                                Command::ShellRun { run_id, .. } => Some(Update::ShellDone {
+                                    run_id,
+                                    result: Err("Reconnecting to App Server".into()),
+                                }),
+                                _ => Some(Update::SubmitNotSent("Reconnecting to App Server".into())),
+                            };
+                            if let Some(update) = lost_command {
+                                worker.send(update);
+                            }
+                            match worker
+                                .recover_or_fail(error, &mut commands, &mut preparation)
+                                .await
+                            {
+                                ReconnectOutcome::Restored => continue,
+                                ReconnectOutcome::Exited => break,
+                                ReconnectOutcome::Failed(error) => {
+                                    worker.fail(error);
+                                    break;
+                                }
+                            }
+                        }
+                        if !worker.session_id.is_empty() {
+                            worker.send(Update::StartupFailed {
+                                message: client::startup_failure_text(&error),
+                                resumable: client::resume_can_succeed(&error),
+                            });
+                            break;
+                        }
+                        let error =
+                            if worker.options.startup.is_some() || worker.model_session.is_some() {
+                                error.to_string()
+                            } else {
+                                no_session(&error)
+                            };
+                        worker.send(match command {
+                            Command::ShellRun { run_id, .. } => Update::ShellDone {
+                                run_id,
+                                result: Err(error),
+                            },
+                            _ => Update::SubmitNotSent(error),
+                        });
+                        continue;
+                    }
                 }
                 let submitted_line = match &command {
                     Command::Submit { line, .. } | Command::SubmitDraft { line, .. } => {
@@ -655,8 +815,17 @@ async fn run(
                         }
                     });
                 } else if let Err(error) = worker.command(command).await {
-                    let _ = updates.send(Update::Failed(error.to_string()));
-                    break;
+                    match worker
+                        .recover_or_fail(error, &mut commands, &mut preparation)
+                        .await
+                    {
+                        ReconnectOutcome::Restored => continue,
+                        ReconnectOutcome::Exited => break,
+                        ReconnectOutcome::Failed(error) => {
+                            worker.fail(error);
+                            break;
+                        }
+                    }
                 }
             }
             Some(result) = preparation.join_next(), if !preparation.is_empty() => {
@@ -669,24 +838,156 @@ async fn run(
                 let message = match message {
                     Ok(message) => message,
                     Err(error) => {
-                        let _ = updates.send(Update::Failed(error.to_string()));
-                        break;
+                        match worker
+                            .recover_or_fail(error, &mut commands, &mut preparation)
+                            .await
+                        {
+                            ReconnectOutcome::Restored => continue,
+                            ReconnectOutcome::Exited => break,
+                            ReconnectOutcome::Failed(error) => {
+                                worker.fail(error);
+                                break;
+                            }
+                        }
                     }
                 };
                 if let Err(error) = worker.message(message).await {
-                    let _ = updates.send(Update::Failed(error.to_string()));
-                    break;
+                    match worker
+                        .recover_or_fail(error, &mut commands, &mut preparation)
+                        .await
+                    {
+                        ReconnectOutcome::Restored => continue,
+                        ReconnectOutcome::Exited => break,
+                        ReconnectOutcome::Failed(error) => {
+                            worker.fail(error);
+                            break;
+                        }
+                    }
                 }
             }
             Some(callback) = worker.mcp_callbacks.1.recv() => worker.mcp_callback(callback).await,
             Some(callback) = worker.login_callbacks.1.recv() => {
                 worker.login_callback(callback).await
             },
+            leaf = async {
+                match &mut worker.leaf_closed {
+                    Some(receiver) => receiver.await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                worker.leaf_closed = None;
+                worker.ui_identity = None;
+                if leaf.is_ok() {
+                    let mut closed = false;
+                    let mut reconnect = None;
+                    let mut ping_id = None;
+                    let mut deadline = tokio::time::Instant::now() + LEAF_CLOSE_DRAIN;
+                    loop {
+                        match tokio::time::timeout_at(deadline, worker.client.next()).await {
+                            Ok(Ok(message)) => {
+                                if let Message::Response { id: reply, result } = &message
+                                    && Some(*reply) == ping_id
+                                {
+                                    if let Err(error) = result
+                                        && client::is_shutdown_rpc_error(error)
+                                    {
+                                        reconnect = Some(crate::Error::from(dim_client::RpcError {
+                                            code: error.code,
+                                            message: error.message.clone(),
+                                            data: error.data.clone(),
+                                        }));
+                                    }
+                                    break;
+                                }
+                                let is_shutdown = matches!(
+                                    &message,
+                                    Message::Notice { method, .. } if method == "ui.shutdown"
+                                );
+                                if let Err(error) = worker.message(message).await {
+                                    reconnect = Some(error);
+                                    break;
+                                }
+                                if is_shutdown {
+                                    closed = true;
+                                    break;
+                                }
+                            }
+                            Ok(Err(error)) => {
+                                reconnect = Some(error);
+                                break;
+                            }
+                            Err(_) if ping_id.is_none() => {
+                                match worker.client.send("daemon.ping", json!({})).await {
+                                    Ok(id) => {
+                                        ping_id = Some(id);
+                                        deadline = tokio::time::Instant::now() + LEAF_PING_TIMEOUT;
+                                    }
+                                    Err(error) => {
+                                        reconnect = Some(error);
+                                        break;
+                                    }
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    if let Some(error) = reconnect {
+                        match worker
+                            .recover_or_fail(error, &mut commands, &mut preparation)
+                            .await
+                        {
+                            ReconnectOutcome::Restored => continue,
+                            ReconnectOutcome::Exited => break,
+                            ReconnectOutcome::Failed(error) => {
+                                worker.fail(error);
+                                break;
+                            }
+                        }
+                    }
+                    if !closed {
+                        if worker.options.endpoint.is_some() {
+                            let _ = updates.send(Update::Failed(
+                                "Remote interface disconnected".into(),
+                            ));
+                        } else {
+                            let _ = updates.send(Update::Shutdown {
+                                reason: "Interface closed".into(),
+                            });
+                        }
+                        break;
+                    }
+                }
+            }
             _ = tokio::time::sleep_until(output_poll.unwrap_or_else(tokio::time::Instant::now)),
                 if output_poll.is_some() => {
                     if let Err(error) = worker.poll_task_output().await {
-                        worker.send(Update::Failed(error.to_string()));
-                        break;
+                        match worker
+                            .recover_or_fail(error, &mut commands, &mut preparation)
+                            .await
+                        {
+                            ReconnectOutcome::Restored => continue,
+                            ReconnectOutcome::Exited => break,
+                            ReconnectOutcome::Failed(error) => {
+                                worker.fail(error);
+                                break;
+                            }
+                        }
+                    }
+                },
+            _ = tokio::time::sleep_until(shell_poll.unwrap_or_else(tokio::time::Instant::now)),
+                if shell_poll.is_some() => {
+                    if let Err(error) = worker.poll_detached_shell().await {
+                        match worker
+                            .recover_or_fail(error, &mut commands, &mut preparation)
+                            .await
+                        {
+                            ReconnectOutcome::Restored => continue,
+                            ReconnectOutcome::Exited => break,
+                            ReconnectOutcome::Failed(error) => {
+                                worker.fail(error);
+                                break;
+                            }
+                        }
                     }
                 },
             _ = tokio::time::sleep_until(login_poll.unwrap_or_else(tokio::time::Instant::now)),
@@ -699,6 +1000,19 @@ async fn run(
                 if worker.publish_at.is_some() => worker.publish(),
         }
     }
+}
+
+enum ReconnectOutcome {
+    Restored,
+    Exited,
+    Failed(crate::Error),
+}
+
+#[derive(Default)]
+struct CatchUp {
+    through: u64,
+    turn_completed: bool,
+    turn_interrupted: bool,
 }
 
 #[derive(Deserialize)]
@@ -871,16 +1185,18 @@ impl Worker {
         client: Client,
         updates: mpsc::Sender<Update>,
         ctx: rutis::Ctx,
-        leaf_end: tokio::sync::oneshot::Sender<()>,
     ) -> Self {
         Self {
             options,
             client,
             updates,
             ctx,
-            leaf_end: Some(leaf_end),
+            leaf_node: None,
+            leaf_closed: None,
             ui_identity: None,
             session_id: String::new(),
+            shutdown_interrupted: false,
+            startup_pending: true,
             session_title: None,
             title_revision: 0,
             session_cwd: None,
@@ -920,6 +1236,7 @@ impl Worker {
             expired_account: None,
             publish_at: None,
             shell: None,
+            shell_list_request: None,
             ui_id: None,
             shell_stops: Vec::new(),
             model: None,
@@ -941,6 +1258,7 @@ impl Worker {
             compact_requests: Vec::new(),
             suggestion_methods: None,
             suggestion_throttle_noted: false,
+            isolation_env: None,
         }
     }
 
@@ -1200,6 +1518,7 @@ impl Worker {
                     && self.client.offers("report.prepare")
                     && crate::report::session_admission_failed(&error) =>
             {
+                self.startup_pending = true;
                 self.send(Update::Switched {
                     session_id: String::new(),
                     kind,
@@ -1235,6 +1554,7 @@ impl Worker {
         self.session_title = stored_title(attached.title.as_deref()).map(str::to_owned);
         self.title_revision = attached.title_revision;
         self.session_id = session_id.clone();
+        self.shutdown_interrupted = false;
         self.model_session = Some(session_id.clone());
         self.unreadable_line = None;
         self.methods.clear();
@@ -1317,6 +1637,7 @@ impl Worker {
         }
         self.send(catalog_features(None));
         self.send(Update::Skills(Vec::new()));
+        self.startup_pending = false;
         self.send(Update::Switched {
             session_id: session_id.clone(),
             kind,
@@ -1513,6 +1834,675 @@ impl Worker {
         let attached_session = self.invalidate_projection();
         self.enter(session_id, None, kind, attached_session, register)
             .await
+    }
+
+    fn discard_stale_session_notices(&mut self, session_id: &str) {
+        const LOSSY: [&str; 9] = [
+            "session.event",
+            "session.display",
+            "session.state",
+            "session.model.progress",
+            "approval.request",
+            "approval.cancelled",
+            "approval.resolved",
+            "session.notice",
+            "session.lagged",
+        ];
+        self.client.notices.retain(|message| match message {
+            Message::Notice { method, params } => {
+                params["sessionId"].as_str() != Some(session_id)
+                    || !LOSSY.contains(&method.as_str())
+            }
+            Message::Response { .. } => true,
+        });
+    }
+
+    async fn recover_or_fail(
+        &mut self,
+        cause: crate::Error,
+        commands: &mut UnboundedReceiver<Command>,
+        preparation: &mut tokio::task::JoinSet<Update>,
+    ) -> ReconnectOutcome {
+        if !client::is_reconnectable_error(&cause) {
+            return ReconnectOutcome::Failed(cause);
+        }
+        let was_running = !self.session_id.is_empty()
+            && (self.projection.running()
+                || self.lines.values().any(|line| line.projection.running()));
+        let was_interrupted = std::mem::take(&mut self.shutdown_interrupted);
+        let old_instance = self.client.instance_id().to_owned();
+        let config = self.client.connection_config().clone();
+        preparation.abort_all();
+        self.leaf_closed = None;
+        self.ui_identity = None;
+        self.ui_id = None;
+        if let Some(node) = self.leaf_node.take() {
+            let _ = node.dispose().await;
+        }
+        self.send(Update::Reconnecting);
+        let budget = client::reconnect_budget();
+        let deadline = Instant::now() + budget;
+        let mut delay = client::RECONNECT_INITIAL_DELAY.min(budget);
+        let mut next_attempt = Instant::now() + delay;
+        let mut last_error = cause;
+        loop {
+            if Instant::now() >= deadline {
+                return ReconnectOutcome::Failed(last_error);
+            }
+            let wake = next_attempt.min(deadline);
+            tokio::select! {
+                biased;
+                command = commands.recv() => {
+                    let Some(command) = command else {
+                        return ReconnectOutcome::Exited;
+                    };
+                    match command {
+                        Command::SubmitDraft { parts, .. } => {
+                            self.send(Update::DraftNotSent {
+                                parts,
+                                message: "Reconnecting to App Server".into(),
+                            });
+                        }
+                        Command::Submit { .. } => {
+                            self.send(Update::SubmitNotSent("Reconnecting to App Server".into()));
+                        }
+                        Command::SubmitNow { .. } => {
+                            self.send(Update::Stopped {
+                                error: Some("Reconnecting to App Server".into()),
+                            });
+                        }
+                        Command::ShellRun { run_id, .. } => {
+                            self.send(Update::ShellDone {
+                                run_id,
+                                result: Err("Reconnecting to App Server".into()),
+                            });
+                        }
+                        Command::ShellStop { run_id } => {
+                            if let Some(shell) = &mut self.shell
+                                && shell.run_id() == run_id
+                            {
+                                shell.set_stop_requested(true);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                () = tokio::time::sleep_until(wake) => {
+                    if Instant::now() >= deadline {
+                        return ReconnectOutcome::Failed(last_error);
+                    }
+                    match client::reconnect_client(
+                        &config,
+                        &[dim_agent_types::SESSION_LAGGED_FEATURE],
+                    )
+                    .await
+                    {
+                        Ok(fresh) => {
+                            self.client = fresh;
+                            let restored = self
+                                .restore_after_reconnect(
+                                    &old_instance,
+                                    was_running,
+                                    was_interrupted,
+                                )
+                                .await;
+                            match restored {
+                                Ok(()) => return ReconnectOutcome::Restored,
+                                Err(error) if client::is_reconnectable_error(&error) => {
+                                    last_error = error;
+                                }
+                                Err(error) => return ReconnectOutcome::Failed(error),
+                            }
+                        }
+                        Err(error) if client::is_reconnectable_error(&error) => {
+                            if !client::is_endpoint_unavailable(&error) {
+                                last_error = error;
+                            }
+                        }
+                        Err(error) => return ReconnectOutcome::Failed(error),
+                    }
+                    delay = (delay * 2).min(client::RECONNECT_MAX_DELAY);
+                    next_attempt = Instant::now() + delay;
+                }
+            }
+        }
+    }
+
+    async fn restore_after_reconnect(
+        &mut self,
+        old_instance: &str,
+        was_running: bool,
+        was_interrupted: bool,
+    ) -> crate::Result<()> {
+        let same_instance = self.client.instance_id() == old_instance;
+        self.opening_reads.clear();
+        self.catalog_request = None;
+        self.task_history_request = None;
+        self.context_request = None;
+        self.output_request = None;
+        self.shell_list_request = None;
+        self.repository_request = None;
+        self.account_read = None;
+        self.account_expiration_request = None;
+        self.compact_requests.clear();
+        self.question_responses.clear();
+        self.approval_details.clear();
+        let had_pending_shell_stop = !self.shell_stops.is_empty();
+        self.shell_stops.clear();
+        if had_pending_shell_stop && let Some(shell) = &mut self.shell {
+            shell.set_stop_requested(true);
+        }
+        self.mcp_attempt = None;
+        self.login = None;
+        self.methods.clear();
+        let can_drain = self.options.endpoint.is_none()
+            && self.options.server.is_none()
+            && self.client.offers("daemon.shutdown.drain");
+        self.send(Update::DaemonCapabilities { can_drain });
+        if self.session_id.is_empty() {
+            if let Some(shell) = self.shell.take() {
+                self.send(Update::ShellDone {
+                    run_id: shell.run_id().to_owned(),
+                    result: Err("App Server connection closed".into()),
+                });
+            }
+            if self.client.offers("session.model.preview") {
+                let _ = self
+                    .preview_model(Instant::now() + STARTUP_PREVIEW_BUDGET)
+                    .await;
+            }
+            self.read_skills().await;
+            self.send(Update::Reconnected {
+                same_instance,
+                interrupted: false,
+            });
+            return Ok(());
+        }
+        let caught = self.reattach_after_reconnect(same_instance).await?;
+        self.restore_shell_after_reconnect(same_instance).await?;
+        self.register_ui().await?;
+        self.startup_pending = false;
+        self.read_skills().await;
+        while let Some(notice) = self.client.next_buffered() {
+            if let Err(error) = self.message(notice).await
+                && client::is_reconnectable_error(&error)
+            {
+                return Err(error);
+            }
+        }
+        self.context_stale = true;
+        self.publish();
+        self.send(Update::Reconnected {
+            same_instance,
+            interrupted: !same_instance
+                && (was_interrupted
+                    || caught.turn_interrupted
+                    || (was_running && !caught.turn_completed)),
+        });
+        Ok(())
+    }
+
+    async fn restore_shell_after_reconnect(&mut self, same_instance: bool) -> crate::Result<()> {
+        if self.shell.is_none() {
+            return Ok(());
+        }
+        if !same_instance {
+            if let Some(shell) = self.shell.take() {
+                self.send(Update::ShellDone {
+                    run_id: shell.run_id().to_owned(),
+                    result: Err("App Server connection closed".into()),
+                });
+            }
+            return Ok(());
+        }
+        if let Some(sequence) = self.shell.as_mut().and_then(ShellState::take_recorded) {
+            let shell = self.shell.take().expect("shell");
+            self.send(Update::ShellDone {
+                run_id: shell.run_id().to_owned(),
+                result: Ok(recorded_shell_result(sequence)),
+            });
+            return Ok(());
+        }
+        let still_running = if self.methods.contains("shell.list") {
+            let run_id = self.shell.as_ref().expect("shell").run_id().to_owned();
+            match self
+                .client
+                .typed::<ShellList>("shell.list", json!({"sessionId": self.session_id}))
+                .await
+            {
+                Ok(list) => list.runs.iter().any(|run| run.run_id == run_id),
+                Err(error) if client::is_reconnectable_error(&error) => return Err(error),
+                Err(_) => false,
+            }
+        } else {
+            false
+        };
+        if still_running {
+            let shell = self
+                .shell
+                .take()
+                .expect("shell")
+                .into_detached(Instant::now() + SHELL_LIST_INTERVAL);
+            let run_id = shell.run_id().to_owned();
+            let retry_stop = shell.stop_requested();
+            self.shell = Some(shell);
+            if retry_stop {
+                let params = json!({"sessionId": self.session_id, "runId": run_id});
+                match self.client.send("shell.stop", params).await {
+                    Ok(id) => self.shell_stops.push(id),
+                    Err(error) => {
+                        if client::is_reconnectable_error(&error) {
+                            return Err(error);
+                        }
+                        self.send(Update::Notice(error.to_string()));
+                    }
+                }
+            }
+            return Ok(());
+        }
+        while let Some(notice) = self.client.next_buffered() {
+            if let Err(error) = self.message(notice).await
+                && client::is_reconnectable_error(&error)
+            {
+                return Err(error);
+            }
+        }
+        if let Some(sequence) = self.shell.as_mut().and_then(ShellState::take_recorded) {
+            let shell = self.shell.take().expect("shell");
+            self.send(Update::ShellDone {
+                run_id: shell.run_id().to_owned(),
+                result: Ok(recorded_shell_result(sequence)),
+            });
+        } else if let Some(shell) = self.shell.take() {
+            self.send(Update::ShellDone {
+                run_id: shell.run_id().to_owned(),
+                result: Err("App Server connection closed".into()),
+            });
+        }
+        Ok(())
+    }
+
+    async fn reattach_after_reconnect(&mut self, same_instance: bool) -> crate::Result<CatchUp> {
+        if self.cursors.is_empty() {
+            self.resync_session().await?;
+            return Ok(CatchUp::default());
+        }
+        let session_id = self.session_id.clone();
+        let mut params = json!({"sessionId": session_id});
+        if self
+            .client
+            .supports(&["session.history.display", "session.history.detail"])
+        {
+            params["display"] = json!(true);
+        }
+        let attached: Attached = self.client.typed("session.attach", params).await?;
+        self.projection.clear_approvals();
+        for line in self.lines.values_mut() {
+            line.projection.clear_approvals();
+        }
+        let configuration = attached.configuration();
+        self.session_title = stored_title(attached.title.as_deref()).map(str::to_owned);
+        self.title_revision = attached.title_revision;
+        self.session_cwd = attached.cwd;
+        self.model_session = Some(session_id.clone());
+        self.default_branch = attached
+            .default_branch
+            .as_ref()
+            .map(|cursor| cursor.branch_id.clone())
+            .unwrap_or_else(|| ROOT_BRANCH_ID.into());
+        if let Some(configuration) = configuration {
+            self.line_configurations.insert(
+                ROOT_BRANCH_ID.into(),
+                LineConfiguration {
+                    sequence: 0,
+                    configuration: configuration.clone(),
+                },
+            );
+            self.model = Some(configuration);
+        }
+        let offered = self.suggestion_offered().await;
+        self.suggestion_methods = Some(offered);
+        self.send(Update::SuggestionMethods(offered));
+        if self.client.supports(&["session.branches"]) {
+            let directory: dim_client::wire::BranchDirectory = self
+                .client
+                .typed("session.branches", json!({"sessionId": session_id}))
+                .await?;
+            if attached.default_branch.is_none() {
+                self.default_branch = directory
+                    .default_branch_id
+                    .unwrap_or_else(|| ROOT_BRANCH_ID.into());
+            }
+            for entry in directory.branches {
+                self.projection.directory(&entry);
+                if entry.state == "ended" {
+                    let history = self.task_history.entry(entry.branch_id).or_default();
+                    history.ended = true;
+                    history.done = true;
+                } else {
+                    self.discover_branch(&entry.branch_id);
+                }
+            }
+        }
+        let mut branches: Vec<String> = self.cursors.keys().cloned().collect();
+        for branch in [
+            Some(&self.focus),
+            Some(&self.default_branch),
+            self.side.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !branches.iter().any(|existing| existing == branch) {
+                branches.push(branch.clone());
+            }
+        }
+        let mut summary = CatchUp::default();
+        for branch in branches {
+            let last_seq = self.cursors.get(&branch).copied().unwrap_or(0);
+            if last_seq == 0 {
+                self.discover_branch(&branch);
+                continue;
+            }
+            let caught = match self.catch_up_branch(&session_id, &branch, last_seq).await {
+                Ok(caught) => caught,
+                Err(error) if client::is_reconnectable_error(&error) => return Err(error),
+                Err(_) => {
+                    self.resync_session().await?;
+                    return Ok(CatchUp::default());
+                }
+            };
+            summary.turn_completed |= caught.turn_completed;
+            summary.turn_interrupted |= caught.turn_interrupted;
+            self.refresh_branch_inventory(&session_id, &branch, caught.through, same_instance)
+                .await?;
+            if !same_instance && branch == self.default_branch && attached.turn_id.is_none() {
+                if let Some(history) = self.task_history.get_mut(&branch) {
+                    history.running = Some(false);
+                }
+                if let Some(transcript) =
+                    transcript_mut(&mut self.projection, &mut self.lines, &branch)
+                {
+                    transcript.set_running(false);
+                }
+            }
+        }
+        if self.client.supports(&permission::PRESET_METHODS)
+            && let Ok(id) = self
+                .client
+                .send(
+                    "session.permission.get",
+                    json!({"sessionId": session_id, "branchId": self.default_branch}),
+                )
+                .await
+        {
+            self.opening_reads.push((
+                id,
+                OpeningRead::Permissions {
+                    line: self.default_branch.clone(),
+                    generation: self.moves,
+                },
+            ));
+        }
+        self.reset_loops();
+        self.changed();
+        Ok(summary)
+    }
+
+    async fn catch_up_branch(
+        &mut self,
+        session_id: &str,
+        branch: &str,
+        start_after: u64,
+    ) -> crate::Result<CatchUp> {
+        let display = self
+            .client
+            .supports(&["session.history.display", "session.history.detail"]);
+        let mut after = start_after;
+        let mut fixed_through = None;
+        let mut turn_completed = false;
+        let mut turn_interrupted = false;
+        loop {
+            let mut params = json!({
+                "sessionId": session_id,
+                "branchId": branch,
+                "after": after,
+                "limit": 200,
+            });
+            if let Some(through) = fixed_through {
+                params["through"] = json!(through);
+            }
+            let page: dim_client::wire::History = if display {
+                self.client
+                    .typed::<dim_client::wire::DisplayPage>("session.history.display", params)
+                    .await?
+                    .into()
+            } else {
+                self.client.typed("session.history", params).await?
+            };
+            let next = page.next(after, fixed_through)?;
+            fixed_through = Some(page.through);
+            for value in page.events {
+                let event: Event = serde_json::from_value(value)?;
+                if let EventContent::TurnEnd(data) = &event.content {
+                    match data.outcome {
+                        dim_agent_types::TurnOutcome::Completed { .. } => turn_completed = true,
+                        dim_agent_types::TurnOutcome::Cancelled { .. }
+                        | dim_agent_types::TurnOutcome::Failed { .. } => turn_interrupted = true,
+                    }
+                }
+                self.replay(branch, event);
+            }
+            match next {
+                Some(cursor) => after = cursor,
+                None => {
+                    return Ok(CatchUp {
+                        through: page.through,
+                        turn_completed,
+                        turn_interrupted,
+                    });
+                }
+            }
+        }
+    }
+
+    async fn refresh_branch_inventory(
+        &mut self,
+        session_id: &str,
+        branch: &str,
+        through: u64,
+        same_instance: bool,
+    ) -> crate::Result<()> {
+        self.projection.clear_inventory(branch);
+        if let Some(line) = self.lines.get_mut(branch) {
+            line.projection.clear_inventory(branch);
+        }
+        for &method in &inventory::METHODS {
+            if !same_instance && method == "session.question.pending" {
+                continue;
+            }
+            if !self.methods.contains(method) {
+                continue;
+            }
+            if matches!(
+                method,
+                "session.exec.finished" | "session.collaboration.finished"
+            ) {
+                continue;
+            }
+            let mut cursor: Option<Value> = None;
+            loop {
+                let mut params = json!({"sessionId": session_id, "branchId": branch});
+                if method == "session.input.pending" {
+                    if !self
+                        .client
+                        .supports(&["session.input.pending.blockPresence"])
+                    {
+                        break;
+                    }
+                    params["includeBlockPresence"] = json!(true);
+                }
+                if method != "session.goal.get" {
+                    params["through"] = json!(through);
+                }
+                if let Some(after) = &cursor {
+                    params["after"] = after.clone();
+                }
+                let value = match self.client.rpc(method, params).await {
+                    Ok(value) => value,
+                    Err(error) if client::is_reconnectable_error(&error) => return Err(error),
+                    Err(_) => break,
+                };
+                match self.apply_inventory(branch, through, method, value) {
+                    Ok(Some(next)) => cursor = Some(next),
+                    Ok(None) | Err(_) => break,
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn resync_session(&mut self) -> crate::Result<()> {
+        if self.session_id.is_empty() {
+            return Ok(());
+        }
+        let focus = self.focus.clone();
+        let side = self.side.clone();
+        let session_id = self.session_id.clone();
+        let mut params = json!({"sessionId": session_id});
+        if self
+            .client
+            .supports(&["session.history.display", "session.history.detail"])
+        {
+            params["display"] = json!(true);
+        }
+        let attached: Attached = self.client.typed("session.attach", params).await?;
+        self.discard_stale_session_notices(&session_id);
+        let configuration = attached.configuration();
+        self.session_title = stored_title(attached.title.as_deref()).map(str::to_owned);
+        self.title_revision = attached.title_revision;
+        self.session_cwd = attached.cwd;
+        self.model_session = Some(session_id.clone());
+        self.default_branch = attached
+            .default_branch
+            .as_ref()
+            .map(|cursor| cursor.branch_id.clone())
+            .unwrap_or_else(|| ROOT_BRANCH_ID.into());
+        self.projection = Projection::default();
+        self.lines.clear();
+        self.task_history.clear();
+        self.task_history_queue.clear();
+        self.task_history_request = None;
+        self.cursors.clear();
+        self.tool_origins.clear();
+        self.line_configurations.clear();
+        self.watch_task_output(None);
+        self.unreadable_line = None;
+        if let Some(configuration) = configuration {
+            self.line_configurations.insert(
+                ROOT_BRANCH_ID.into(),
+                LineConfiguration {
+                    sequence: 0,
+                    configuration: configuration.clone(),
+                },
+            );
+            self.model = Some(configuration);
+        }
+        if self.methods.is_empty() {
+            let offered = self.suggestion_offered().await;
+            self.suggestion_methods = Some(offered);
+            self.send(Update::SuggestionMethods(offered));
+        }
+        if self.client.supports(&["session.branches"]) {
+            let directory: dim_client::wire::BranchDirectory = self
+                .client
+                .typed("session.branches", json!({"sessionId": session_id}))
+                .await?;
+            if attached.default_branch.is_none() {
+                self.default_branch = directory
+                    .default_branch_id
+                    .unwrap_or_else(|| ROOT_BRANCH_ID.into());
+            }
+            for entry in directory.branches {
+                self.projection.directory(&entry);
+                if entry.state == "ended" {
+                    let history = self.task_history.entry(entry.branch_id).or_default();
+                    history.ended = true;
+                    history.done = true;
+                } else {
+                    self.discover_branch(&entry.branch_id);
+                }
+            }
+        }
+        let default_branch = self.default_branch.clone();
+        self.discover_branch(&default_branch);
+        self.focus = if focus == self.default_branch
+            || focus == ROOT_BRANCH_ID
+            || self.task_history.contains_key(&focus)
+        {
+            focus
+        } else {
+            self.default_branch.clone()
+        };
+        self.side = side
+            .filter(|side| side == &self.default_branch || self.task_history.contains_key(side));
+        if let Some(cursor) = dim_client::wire::resume_cursor(
+            attached.default_branch.as_ref(),
+            attached.sequence,
+            &self.focus,
+        ) && let Some(history) = self.task_history.get_mut(&self.focus)
+        {
+            history.window.through = Some(cursor);
+        }
+        self.task_history_queue
+            .retain(|branch| branch != &self.focus);
+        self.task_history_queue.push_front(self.focus.clone());
+        self.reset_loops();
+        self.poll_task_history().await?;
+        self.changed();
+        Ok(())
+    }
+
+    async fn save_or_reset_isolation(
+        &mut self,
+        expected_revision: String,
+        sandbox: bool,
+        network: bool,
+    ) {
+        if self.isolation_env.is_none() {
+            match self
+                .client
+                .typed::<serde_json::Value>(
+                    "settings.read",
+                    json!({"source": "execution", "scope": "user"}),
+                )
+                .await
+            {
+                Ok(value) => self.isolation_env = Some(execution_env(&value)),
+                Err(error) => {
+                    self.send(Update::Isolation(Err(error.to_string())));
+                    return;
+                }
+            }
+        }
+        let document = isolation_update_document(sandbox, network, self.isolation_env.as_deref());
+        let response = self
+            .client
+            .typed::<serde_json::Value>(
+                "settings.update",
+                json!({
+                    "source": "execution",
+                    "scope": "user",
+                    "expectedRevision": expected_revision,
+                    "document": document,
+                }),
+            )
+            .await
+            .map_err(|error| error.to_string());
+        if let Ok(value) = &response {
+            self.isolation_env = Some(execution_env(value));
+        }
+        self.send(Update::Isolation(response.and_then(execution_snapshot)));
     }
 
     async fn suggestion_offered(&mut self) -> bool {
@@ -1860,7 +2850,18 @@ impl Worker {
                 parent,
                 at,
                 prompt,
+                title,
             } => {
+                #[derive(Serialize)]
+                #[serde(rename_all = "camelCase")]
+                struct BranchCreateParams<'a> {
+                    session_id: &'a str,
+                    parent_branch_id: &'a str,
+                    at: u64,
+                    prompt: &'a str,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    title: Option<&'a str>,
+                }
                 #[derive(Deserialize)]
                 struct Opened {
                     branch: OpenedBranch,
@@ -1871,6 +2872,12 @@ impl Worker {
                 #[serde(rename_all = "camelCase")]
                 struct OpenedBranch {
                     branch_id: String,
+                    #[serde(default)]
+                    parent_branch_id: Option<String>,
+                    #[serde(default)]
+                    branch_point: Option<u64>,
+                    #[serde(default)]
+                    title: Option<String>,
                 }
                 if !self.attached(&session_id, projection_id) {
                     self.send(Update::Notice(
@@ -1878,18 +2885,46 @@ impl Worker {
                     ));
                     return Ok(());
                 }
+                let title = title.as_deref().filter(|_| {
+                    self.client
+                        .offers(crate::model::session::BRANCH_CREATE_TITLE_FEATURE)
+                });
+                let params = serde_json::to_value(BranchCreateParams {
+                    session_id: &self.session_id,
+                    parent_branch_id: &parent,
+                    at,
+                    prompt: &prompt,
+                    title,
+                })?;
                 let opened = self
                     .client
-                    .typed::<Opened>(
-                        "session.branch_create",
-                        json!({
-                            "sessionId": self.session_id, "parentBranchId": parent,
-                            "at": at, "prompt": prompt,
-                        }),
-                    )
+                    .typed::<Opened>("session.branch_create", params)
                     .await;
                 if let Ok(opened) = &opened {
                     self.report_warnings(&opened.warnings);
+                    let purpose = prompt.lines().next().unwrap_or_default().trim().to_owned();
+                    let reply_title = opened
+                        .branch
+                        .title
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .map(str::to_owned);
+                    self.projection.directory(&dim_client::wire::BranchEntry {
+                        title: reply_title.or_else(|| title.map(str::to_owned)),
+                        purpose: (!purpose.is_empty()).then_some(purpose),
+                        cut_messages: None,
+                        end: None,
+                        branch_id: opened.branch.branch_id.clone(),
+                        parent_branch_id: opened
+                            .branch
+                            .parent_branch_id
+                            .clone()
+                            .or_else(|| Some(parent.clone())),
+                        branch_point: opened.branch.branch_point.or(Some(at)),
+                        state: "open".into(),
+                        head: 0,
+                    });
                     self.discover_branch(&opened.branch.branch_id);
                     self.line_projection(&opened.branch.branch_id);
                     self.side = Some(opened.branch.branch_id.clone());
@@ -2231,8 +3266,9 @@ impl Worker {
             }
             Command::CheckUpdate => {
                 let updates = self.updates.clone();
-                let managed =
-                    self.options.server.is_none() && self.client.offers("daemon.shutdown.ifIdle");
+                let managed = self.options.server.is_none()
+                    && (self.client.offers("daemon.shutdown.drain")
+                        || self.client.offers("daemon.shutdown.ifIdle"));
                 tokio::spawn(async move {
                     let mut checked = update::check(env!("CARGO_PKG_VERSION")).await;
                     if let Ok(Some(offer)) = &mut checked {
@@ -2266,7 +3302,7 @@ impl Worker {
                         });
                     }
                     Err(error) => {
-                        let executable = std::env::current_exe().unwrap_or_default();
+                        let executable = crate::update::launch_exe().unwrap_or_default();
                         self.send(Update::Notice(
                             match client::web_hint(&error, &executable, &self.options.home) {
                                 Some((problem, fix)) => format!("{problem}. {fix}."),
@@ -2326,16 +3362,18 @@ impl Worker {
                         "This daemon does not support execution settings".into(),
                     )));
                 } else {
-                    let result = self
+                    let response = self
                         .client
-                        .typed(
+                        .typed::<serde_json::Value>(
                             "settings.read",
                             json!({"source": "execution", "scope": "user"}),
                         )
                         .await
-                        .map_err(|error| error.to_string())
-                        .and_then(execution_snapshot);
-                    self.send(Update::Isolation(result));
+                        .map_err(|error| error.to_string());
+                    if let Ok(value) = &response {
+                        self.isolation_env = Some(execution_env(value));
+                    }
+                    self.send(Update::Isolation(response.and_then(execution_snapshot)));
                     if self.client.supports(&["host.execution.backend"]) {
                         let backend = self
                             .client
@@ -2351,38 +3389,12 @@ impl Worker {
                 sandbox,
                 network,
             } => {
-                let result = self
-                    .client
-                    .typed(
-                        "settings.update",
-                        json!({
-                            "source": "execution",
-                            "scope": "user",
-                            "expectedRevision": expected_revision,
-                            "document": {"sandbox": sandbox, "network": network},
-                        }),
-                    )
-                    .await
-                    .map_err(|error| error.to_string())
-                    .and_then(execution_snapshot);
-                self.send(Update::Isolation(result));
+                self.save_or_reset_isolation(expected_revision, sandbox, network)
+                    .await;
             }
             Command::ResetIsolation(expected_revision) => {
-                let result = self
-                    .client
-                    .typed(
-                        "settings.update",
-                        json!({
-                            "source": "execution",
-                            "scope": "user",
-                            "expectedRevision": expected_revision,
-                            "document": {"sandbox": false, "network": false},
-                        }),
-                    )
-                    .await
-                    .map_err(|error| error.to_string())
-                    .and_then(execution_snapshot);
-                self.send(Update::Isolation(result));
+                self.save_or_reset_isolation(expected_revision, false, false)
+                    .await;
             }
             Command::Suggest { turn_id } => {
                 let offered = match self.suggestion_methods {
@@ -2451,6 +3463,7 @@ impl Worker {
                 expected_revision,
                 enabled,
                 max_chars,
+                max_unused,
             } => {
                 let result = self
                     .client
@@ -2460,7 +3473,7 @@ impl Worker {
                             "source": "prompt-suggestion",
                             "scope": "user",
                             "expectedRevision": expected_revision,
-                            "document": {"enabled": enabled, "maxChars": max_chars},
+                            "document": {"enabled": enabled, "maxChars": max_chars, "maxUnused": max_unused},
                         }),
                     )
                     .await
@@ -2758,15 +3771,28 @@ impl Worker {
                     });
                     return Ok(());
                 }
+                let branch_id = self.focus.clone();
+                let after_seq = self.cursors.get(&branch_id).copied().unwrap_or(0);
                 let params = json!({
                     "sessionId": self.session_id,
-                    "branchId": self.focus,
+                    "branchId": branch_id,
                     "runId": run_id,
                     "command": command,
                     "mode": if private { "private" } else { "record" },
                 });
                 match self.client.send("shell.run", params).await {
-                    Ok(id) => self.shell = Some((id, run_id)),
+                    Ok(id) => {
+                        self.shell = Some(ShellState::Request {
+                            id,
+                            run_id,
+                            branch_id,
+                            command,
+                            private,
+                            after_seq,
+                            stop_requested: false,
+                            recorded_seq: None,
+                        });
+                    }
                     Err(error) => self.send(Update::ShellDone {
                         run_id,
                         result: Err(error.to_string()),
@@ -2774,6 +3800,11 @@ impl Worker {
                 }
             }
             Command::ShellStop { run_id } => {
+                if let Some(shell) = &mut self.shell
+                    && shell.run_id() == run_id
+                {
+                    shell.set_stop_requested(true);
+                }
                 let params = json!({"sessionId": self.session_id, "runId": run_id});
                 match self.client.send("shell.stop", params).await {
                     Ok(id) => self.shell_stops.push(id),
@@ -3164,6 +4195,7 @@ impl Worker {
             ..Default::default()
         })));
         self.send(Update::Context(None));
+        self.startup_pending = true;
         self.send(Update::Switched {
             session_id: String::new(),
             kind: SwitchKind::New,
@@ -3362,6 +4394,10 @@ impl Worker {
             ui_id: String,
         }
         if self.ui_identity.is_none() && self.client.offers("ui.leaf.2") {
+            if let Some(node) = self.leaf_node.take() {
+                let _ = node.dispose().await;
+            }
+            self.leaf_closed = None;
             let leaf = crate::leaf::Leaf::bind(&self.options)?;
             #[derive(serde::Serialize)]
             #[serde(rename_all = "camelCase")]
@@ -3381,14 +4417,15 @@ impl Worker {
                 )
                 .await?,
             })?;
-            let end = self
-                .leaf_end
-                .take()
-                .ok_or("UI leaf has already been started")?;
+            let (end, closed) = tokio::sync::oneshot::channel();
             let node = self.ctx.plugin(leaf.node(end));
             (&node).await.map_err(crate::plugin_error)?;
             match self.client.typed("ui.open", params).await {
-                Ok(opened) => self.ui_identity = Some(opened),
+                Ok(opened) => {
+                    self.ui_identity = Some(opened);
+                    self.leaf_node = Some(node);
+                    self.leaf_closed = Some(closed);
+                }
                 Err(error) => {
                     node.dispose().await?;
                     return Err(error);
@@ -3448,12 +4485,12 @@ impl Worker {
         match method.as_str() {
             "management.progress"
                 if params["method"] == "shell.run"
-                    && self
-                        .shell
-                        .as_ref()
-                        .is_some_and(|(request, _)| params["id"].as_u64() == Some(*request)) =>
+                    && matches!(
+                        &self.shell,
+                        Some(ShellState::Request { id, .. }) if params["id"].as_u64() == Some(*id)
+                    ) =>
             {
-                let run_id = self.shell.as_ref().expect("shell run").1.clone();
+                let run_id = self.shell.as_ref().expect("shell run").run_id().to_owned();
                 let data = &params["data"];
                 if let Some(text) = data["text"].as_str() {
                     self.send(Update::ShellProgress {
@@ -3474,6 +4511,23 @@ impl Worker {
                         && matches!(notice.event.content, EventContent::ModelEnd(_))
                     {
                         self.context_stale = true;
+                    }
+                    match &notice.event.content {
+                        EventContent::TurnStart(_) => {
+                            self.shutdown_interrupted = false;
+                        }
+                        EventContent::TurnEnd(data) => match &data.outcome {
+                            dim_agent_types::TurnOutcome::Cancelled { reason }
+                                if reason == "timeline closed" =>
+                            {
+                                self.shutdown_interrupted = true;
+                            }
+                            dim_agent_types::TurnOutcome::Completed { .. } => {
+                                self.shutdown_interrupted = false;
+                            }
+                            _ => {}
+                        },
+                        _ => {}
                     }
                     let completed = match &notice.event.content {
                         EventContent::TurnEnd(data)
@@ -3662,6 +4716,19 @@ impl Worker {
                         )));
                     }
                     self.mcp_required = required;
+                }
+            }
+            "session.lagged" => {
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct Lagged {
+                    session_id: String,
+                }
+                let notice: Lagged = serde_json::from_value(params)?;
+                if notice.session_id == self.session_id {
+                    self.resync_session().await?;
+                } else if self.observes_member(&notice.session_id) {
+                    self.resync_member(&notice.session_id);
                 }
             }
             "session.closed" => {
@@ -5590,15 +6657,80 @@ impl Worker {
             self.shell_stops.remove(index);
             if let Err(error) = result {
                 self.send(Update::Notice(format!("Shell stop: {error}")));
+            } else if let Some(ShellState::Detached { poll_at, .. }) = &mut self.shell {
+                *poll_at = Instant::now();
             }
             return Ok(());
         }
-        if self
-            .shell
-            .as_ref()
-            .is_some_and(|(request, _)| *request == id)
-        {
-            let (_, run_id) = self.shell.take().expect("shell run");
+        if self.shell_list_request == Some(id) {
+            self.shell_list_request = None;
+            if let Some(ShellState::Detached { .. }) = &self.shell {
+                match result {
+                    Ok(value) => match serde_json::from_value::<ShellList>(value) {
+                        Ok(list)
+                            if self.shell.as_ref().is_some_and(|shell| {
+                                list.runs.iter().any(|run| run.run_id == shell.run_id())
+                            }) =>
+                        {
+                            if let Some(ShellState::Detached { poll_at, .. }) = &mut self.shell {
+                                *poll_at = Instant::now() + SHELL_LIST_INTERVAL;
+                            }
+                        }
+                        Ok(_) => {
+                            if let Some(ShellState::Detached {
+                                branch_id,
+                                private: false,
+                                after_seq,
+                                ..
+                            }) = &self.shell
+                            {
+                                let branch_id = branch_id.clone();
+                                let after =
+                                    self.cursors.get(&branch_id).copied().unwrap_or(*after_seq);
+                                match self
+                                    .catch_up_branch(&self.session_id.clone(), &branch_id, after)
+                                    .await
+                                {
+                                    Ok(_) => {}
+                                    Err(error) if client::is_reconnectable_error(&error) => {
+                                        return Err(error);
+                                    }
+                                    Err(_) => {}
+                                }
+                            }
+                            if let Some(shell) = self.shell.take() {
+                                self.send(Update::ShellDone {
+                                    run_id: shell.run_id().to_owned(),
+                                    result: Err("App Server connection closed".into()),
+                                });
+                            }
+                        }
+                        Err(_) => {
+                            if let Some(shell) = self.shell.take() {
+                                self.send(Update::ShellDone {
+                                    run_id: shell.run_id().to_owned(),
+                                    result: Err("App Server connection closed".into()),
+                                });
+                            }
+                        }
+                    },
+                    Err(error) => {
+                        if client::is_shutdown_rpc_error(&error) {
+                            return Err(error.into());
+                        }
+                        if let Some(shell) = self.shell.take() {
+                            self.send(Update::ShellDone {
+                                run_id: shell.run_id().to_owned(),
+                                result: Err("App Server connection closed".into()),
+                            });
+                        }
+                    }
+                }
+            }
+            return Ok(());
+        }
+        if matches!(&self.shell, Some(ShellState::Request { id: request, .. }) if *request == id) {
+            let run_id = self.shell.take().expect("shell run").run_id().to_owned();
             let result = result
                 .map_err(|error| match app_error(&error) {
                     Some("operation_interrupted") => {
@@ -5710,6 +6842,49 @@ impl Worker {
         {
             self.reportable(error, false);
         }
+        if let EventContent::Input(data) = &event.content
+            && data.user.is_none()
+            && let Some(parsed) = data.blocks.iter().find_map(|block| {
+                let dim_agent_types::InputBlock::Raw { text, .. } = block;
+                crate::model::shell::ShellRun::parse(text)
+            })
+        {
+            match &mut self.shell {
+                Some(ShellState::Request {
+                    branch_id: sb,
+                    command,
+                    private: false,
+                    after_seq,
+                    recorded_seq,
+                    ..
+                }) if sb == branch_id
+                    && command == &parsed.command
+                    && event.sequence > *after_seq =>
+                {
+                    *recorded_seq = Some(event.sequence);
+                }
+                Some(ShellState::Detached {
+                    branch_id: sb,
+                    command,
+                    private: false,
+                    after_seq,
+                    ..
+                }) if sb == branch_id
+                    && command == &parsed.command
+                    && event.sequence > *after_seq =>
+                {
+                    let run_id = self.shell.take().expect("shell").run_id().to_owned();
+                    self.shell_list_request = None;
+                    self.send(Update::ShellDone {
+                        run_id,
+                        result: Ok(recorded_shell_result(event.sequence)),
+                    });
+                    self.publish();
+                    return;
+                }
+                _ => {}
+            }
+        }
         if let EventContent::ExecEnded(data) = &event.content
             && self.output.as_ref().is_some_and(|output| {
                 output.target.branch_id == branch_id && output.target.task_id == data.task_id
@@ -5720,6 +6895,31 @@ impl Worker {
             return;
         }
         self.changed();
+    }
+
+    fn shell_poll_at(&self) -> Option<Instant> {
+        if self.shell_list_request.is_some() {
+            return None;
+        }
+        match &self.shell {
+            Some(ShellState::Detached { poll_at, .. }) => Some(*poll_at),
+            _ => None,
+        }
+    }
+
+    async fn poll_detached_shell(&mut self) -> crate::Result<()> {
+        if self.session_id.is_empty() || !matches!(self.shell, Some(ShellState::Detached { .. })) {
+            return Ok(());
+        }
+        let id = self
+            .client
+            .send("shell.list", json!({"sessionId": self.session_id}))
+            .await?;
+        self.shell_list_request = Some(id);
+        if let Some(ShellState::Detached { poll_at, .. }) = &mut self.shell {
+            *poll_at = Instant::now() + SHELL_LIST_INTERVAL;
+        }
+        Ok(())
     }
 
     fn watch_task_output(&mut self, target: Option<TaskTarget>) {
@@ -5757,6 +6957,7 @@ impl Worker {
         let mut lines = vec![LineView {
             id: ROOT_BRANCH_ID.into(),
             parent: None,
+            title: None,
             purpose: String::new(),
             state: LineState::Main,
             running: running(ROOT_BRANCH_ID),
@@ -6041,6 +7242,7 @@ impl Worker {
             let line = snapshot.lines.iter().find(|line| &line.id == id)?;
             Some(SideLine {
                 id: id.clone(),
+                title: line.title.clone(),
                 purpose: line.purpose.clone(),
                 state: line.state.clone(),
                 rows: self
@@ -6080,12 +7282,25 @@ impl Worker {
             .workflow
             .inventory(self.client.supports(&["workflow.status"]));
         snapshot.workflow_control = self.client.supports(&["workflow.control"]);
+        snapshot.branch_create_title = self
+            .client
+            .offers(crate::model::session::BRANCH_CREATE_TITLE_FEATURE);
         self.send(Update::Snapshot(Box::new(snapshot)));
         self.publish_member();
     }
 
     fn send(&self, update: Update) {
         let _ = self.updates.send(update);
+    }
+    fn fail(&self, error: crate::Error) {
+        if self.startup_pending {
+            self.send(Update::StartupFailed {
+                message: client::startup_failure_text(&error),
+                resumable: client::resume_can_succeed(&error),
+            });
+        } else {
+            self.send(Update::Failed(error.to_string()));
+        }
     }
 }
 
@@ -6398,6 +7613,32 @@ struct SessionSummary {
     closed: bool,
 }
 
+fn execution_env(value: &serde_json::Value) -> Vec<String> {
+    value
+        .get("document")
+        .and_then(|document| document.get("env"))
+        .and_then(|env| env.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn isolation_update_document(
+    sandbox: bool,
+    network: bool,
+    env: Option<&[String]>,
+) -> serde_json::Value {
+    let mut document = json!({"sandbox": sandbox, "network": network});
+    if let Some(env) = env.filter(|env| !env.is_empty()) {
+        document["env"] = json!(env);
+    }
+    document
+}
+
 fn execution_snapshot(value: serde_json::Value) -> Result<ExecutionSnapshot, String> {
     let revision = value
         .get("revision")
@@ -6540,6 +7781,18 @@ async fn test_worker_answering(
                         return;
                     }
                 }
+                if request["method"] == "settings.read" {
+                    let reply = json!({"jsonrpc":"2.0","id":request["id"],"error":{
+                        "code":-32603,"message":"the test daemon refuses settings.read"
+                    }});
+                    if writer
+                        .write_all(format!("{reply}\n").as_bytes())
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
                 if request["method"] == "session.detach" {
                     let reply = json!({"jsonrpc":"2.0","id":request["id"],"result":{}});
                     if writer
@@ -6600,13 +7853,7 @@ async fn test_worker_answering(
     .await
     .unwrap();
     let (updates, receiver) = mpsc::channel();
-    let worker = Worker::new(
-        options,
-        client,
-        updates,
-        rutis::Ctx::root().unwrap(),
-        tokio::sync::oneshot::channel().0,
-    );
+    let worker = Worker::new(options, client, updates, rutis::Ctx::root().unwrap());
     (worker, receiver, sent)
 }
 
@@ -6736,13 +7983,7 @@ async fn test_worker_compaction(
     .await
     .unwrap();
     let (updates, receiver) = mpsc::channel();
-    let worker = Worker::new(
-        options,
-        client,
-        updates,
-        rutis::Ctx::root().unwrap(),
-        tokio::sync::oneshot::channel().0,
-    );
+    let worker = Worker::new(options, client, updates, rutis::Ctx::root().unwrap());
     (worker, receiver, sent)
 }
 
@@ -6808,6 +8049,12 @@ mod tests {
         assert_eq!(setting.revision, "r1");
         assert!(setting.document.enabled);
         assert_eq!(setting.document.max_chars, 120);
+        assert_eq!(setting.document.max_unused, 20);
+        let with_limit = suggestion_setting(
+            json!({"revision":"r2","document":{"enabled":true,"maxChars":120,"maxUnused":30}}),
+        )
+        .unwrap();
+        assert_eq!(with_limit.document.max_unused, 30);
     }
 
     #[test]
@@ -7546,13 +8793,7 @@ mod tests {
             Options::parse(["--home".into(), home.path().to_str().unwrap().to_owned()].into_iter())
                 .unwrap();
         let (updates, receiver) = mpsc::channel();
-        let mut worker = Worker::new(
-            options,
-            client,
-            updates,
-            rutis::Ctx::root().unwrap(),
-            tokio::sync::oneshot::channel().0,
-        );
+        let mut worker = Worker::new(options, client, updates, rutis::Ctx::root().unwrap());
         let snapshot = || {
             receiver
                 .try_iter()
@@ -7654,13 +8895,7 @@ mod tests {
             Options::parse(["--home".into(), home.path().to_str().unwrap().to_owned()].into_iter())
                 .unwrap();
         let (updates, receiver) = mpsc::channel();
-        let mut worker = Worker::new(
-            options,
-            client,
-            updates,
-            rutis::Ctx::root().unwrap(),
-            tokio::sync::oneshot::channel().0,
-        );
+        let mut worker = Worker::new(options, client, updates, rutis::Ctx::root().unwrap());
         let reply = json!({
             "event": {"id": "in-1", "sequence": 1, "create_at": 1000, "type": "input",
                 "name": "message", "data": {}},
@@ -7878,5 +9113,390 @@ mod tests {
             sent.lock().unwrap().is_empty(),
             "no session.tool_mode.update reaches the attached Session"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_lagged_main_session_reattaches_in_place_without_switching() {
+        let (mut worker, updates, sent) = test_worker(&TEST_FEATURES).await;
+        worker.session_id = "s1".into();
+        worker.focus = "main".into();
+        worker.default_branch = "main".into();
+        worker.discover_branch("main");
+        worker.task_history.get_mut("main").unwrap().done = true;
+        sent.lock().unwrap().clear();
+        worker.resync_session().await.expect("the session resyncs");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if sent.lock().unwrap().iter().any(|request| {
+                    request["method"] == "session.history" && request["params"]["sessionId"] == "s1"
+                }) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the resync refetches the transcript window");
+        let requests = sent.lock().unwrap().clone();
+        assert!(
+            requests
+                .iter()
+                .any(|request| request["method"] == "session.attach"
+                    && request["params"]["sessionId"] == "s1"),
+            "the resync re-attaches the same Session: {requests:?}"
+        );
+        assert_eq!(worker.session_id, "s1");
+        assert_eq!(worker.focus, "main");
+        assert_eq!(worker.default_branch, "main");
+        let updates: Vec<_> = updates.try_iter().collect();
+        assert!(
+            updates
+                .iter()
+                .all(|update| !matches!(update, Update::Switched { .. })),
+            "an in-place resync never switches the Session or clears the draft"
+        );
+        worker
+            .message(Message::Notice {
+                method: "approval.request".into(),
+                params: json!({
+                    "sessionId":"s1","branchId":"main","requestId":"r1",
+                    "call":{"name":"confirm","input":{}},"reason":"needs approval"
+                }),
+            })
+            .await
+            .expect("a replayed approval is applied");
+        assert_eq!(worker.projection.approvals().len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn open_line_negotiates_title_feature_and_projects_reply_title() {
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        for offers_title in [true, false] {
+            let home = tempfile::tempdir().unwrap();
+            let endpoint = home.path().join("daemon.sock");
+            let listener = tokio::net::UnixListener::bind(&endpoint).unwrap();
+            std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let options = Options::parse(
+                ["--home".into(), home.path().to_str().unwrap().to_owned()].into_iter(),
+            )
+            .unwrap();
+            let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let recorded = std::sync::Arc::clone(&sent);
+            let server = tokio::spawn(async move {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let (reader, mut writer) = stream.into_split();
+                let mut lines = BufReader::new(reader).lines();
+                let mut next_id = 1u64;
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let Ok(request) = serde_json::from_str::<serde_json::Value>(&line) else {
+                        return;
+                    };
+                    let method = request["method"].as_str().unwrap_or("");
+                    let reply = match method {
+                        "hello" => {
+                            let mut features = TEST_FEATURES.to_vec();
+                            features.extend([
+                                "session.attach",
+                                "session.branches",
+                                "session.branch_create",
+                            ]);
+                            if offers_title {
+                                features.push(crate::model::session::BRANCH_CREATE_TITLE_FEATURE);
+                            }
+                            json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                                "instanceId":"title-test","serverVersion":"test","protocolVersion":4,
+                                "features":features,"daemonProfile":{"kind":"product"}
+                            }})
+                        }
+                        "session.attach" => json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                            "sequence":5,"model":{"providerId":"test","modelId":"test"}
+                        }}),
+                        "session.branches" => json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                            "defaultBranchId":"main",
+                            "branches":[{"branchId":"main","state":"open","head":5}]
+                        }}),
+                        "session.history" => json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                            "events":[],"through":5,"nextAfter":5,"done":true
+                        }}),
+                        "session.branch_create" => {
+                            recorded.lock().unwrap().push(request["params"].clone());
+                            let seq = next_id;
+                            let branch_id = format!("b-{seq}");
+                            next_id += 1;
+                            let branch = if offers_title {
+                                match seq {
+                                    1 => json!({
+                                        "branchId": branch_id,
+                                        "parentBranchId": request["params"]["parentBranchId"],
+                                        "branchPoint": request["params"]["at"],
+                                        "title": "Server canonical title",
+                                    }),
+                                    2 => json!({
+                                        "branchId": branch_id,
+                                        "parentBranchId": request["params"]["parentBranchId"],
+                                        "branchPoint": request["params"]["at"],
+                                        "title": "Server generated title",
+                                    }),
+                                    3 => json!({
+                                        "branchId": branch_id,
+                                    }),
+                                    _ => json!({
+                                        "branchId": branch_id,
+                                        "title": "   ",
+                                    }),
+                                }
+                            } else {
+                                json!({
+                                    "branchId": branch_id,
+                                })
+                            };
+                            json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                                "branch": branch,
+                                "warnings": []
+                            }})
+                        }
+                        _ => continue,
+                    };
+                    if writer
+                        .write_all(format!("{reply}\n").as_bytes())
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            });
+            let client = Client::connect(&dim_client::ConnectionConfig {
+                endpoint,
+                server: dim_client::Server {
+                    program: std::env::current_exe().unwrap(),
+                    embedded: false,
+                },
+                profile: None,
+                client_kind: "cli",
+                client_name: "dim-cli-test",
+                protocol_version: 4,
+            })
+            .await
+            .unwrap();
+            let (updates, receiver) = mpsc::channel();
+            let mut worker = Worker::new(options, client, updates, rutis::Ctx::root().unwrap());
+            worker
+                .attach("s1".into(), SwitchKind::Resumed, true)
+                .await
+                .unwrap();
+            let drain_snapshots = || {
+                receiver
+                    .try_iter()
+                    .filter_map(|update| match update {
+                        Update::Snapshot(view) => Some(*view),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let initial = drain_snapshots().pop().expect("attach publishes snapshot");
+            assert_eq!(initial.branch_create_title, offers_title);
+
+            worker
+                .command(Command::OpenLine {
+                    session_id: "s1".into(),
+                    projection_id: worker.projection_id,
+                    parent: "main".into(),
+                    at: 5,
+                    prompt: "Compare two parser versions.\nReport the first differing token."
+                        .into(),
+                    title: Some("Requested title".into()),
+                })
+                .await
+                .unwrap();
+            let first = drain_snapshots()
+                .into_iter()
+                .next()
+                .expect("first open publishes a snapshot immediately");
+            let first_side = first.side.as_ref().expect("first side panel");
+            assert_eq!(first_side.id, "b-1");
+            assert_eq!(first_side.purpose, "Compare two parser versions.");
+            let first_line = first
+                .lines
+                .iter()
+                .find(|line| line.id == "b-1")
+                .expect("first line in directory snapshot");
+            assert_eq!(first_line.parent.as_deref(), Some("main"));
+            assert_eq!(first_line.branch_point, Some(5));
+            if offers_title {
+                assert_eq!(first_side.title.as_deref(), Some("Server canonical title"));
+                assert_eq!(first_line.title.as_deref(), Some("Server canonical title"));
+            } else {
+                assert_eq!(first_side.title, None);
+                assert_eq!(first_side.label(), Some("Compare two parser versions."));
+                assert_eq!(first_line.title, None);
+                assert_eq!(first_line.label(), Some("Compare two parser versions."));
+            }
+
+            worker
+                .command(Command::OpenLine {
+                    session_id: "s1".into(),
+                    projection_id: worker.projection_id,
+                    parent: "main".into(),
+                    at: 5,
+                    prompt: "Verify fixtures\nsecond line".into(),
+                    title: None,
+                })
+                .await
+                .unwrap();
+            let second = drain_snapshots()
+                .into_iter()
+                .next()
+                .expect("second open publishes a snapshot immediately");
+            let second_side = second.side.as_ref().expect("second side panel");
+            assert_eq!(second_side.id, "b-2");
+            assert_eq!(second_side.purpose, "Verify fixtures");
+            let second_line = second
+                .lines
+                .iter()
+                .find(|line| line.id == "b-2")
+                .expect("second line in directory snapshot");
+            assert_eq!(second_line.parent.as_deref(), Some("main"));
+            assert_eq!(second_line.branch_point, Some(5));
+            if offers_title {
+                assert_eq!(second_side.title.as_deref(), Some("Server generated title"));
+                assert_eq!(second_line.title.as_deref(), Some("Server generated title"));
+            } else {
+                assert_eq!(second_side.title, None);
+                assert_eq!(second_side.label(), Some("Verify fixtures"));
+                assert_eq!(second_line.title, None);
+                assert_eq!(second_line.label(), Some("Verify fixtures"));
+            }
+
+            if offers_title {
+                worker
+                    .command(Command::OpenLine {
+                        session_id: "s1".into(),
+                        projection_id: worker.projection_id,
+                        parent: "main".into(),
+                        at: 5,
+                        prompt: "Missing reply fields".into(),
+                        title: Some("Client fallback title".into()),
+                    })
+                    .await
+                    .unwrap();
+                let third = drain_snapshots()
+                    .into_iter()
+                    .next()
+                    .expect("third open publishes a snapshot immediately");
+                let third_side = third.side.as_ref().expect("third side panel");
+                let third_line = third
+                    .lines
+                    .iter()
+                    .find(|line| line.id == "b-3")
+                    .expect("third line in directory snapshot");
+                assert_eq!(third_side.title.as_deref(), Some("Client fallback title"));
+                assert_eq!(third_line.title.as_deref(), Some("Client fallback title"));
+                assert_eq!(third_line.parent.as_deref(), Some("main"));
+                assert_eq!(third_line.branch_point, Some(5));
+
+                worker
+                    .command(Command::OpenLine {
+                        session_id: "s1".into(),
+                        projection_id: worker.projection_id,
+                        parent: "main".into(),
+                        at: 5,
+                        prompt: "Whitespace reply title".into(),
+                        title: Some("Blank reply fallback".into()),
+                    })
+                    .await
+                    .unwrap();
+                let fourth = drain_snapshots()
+                    .into_iter()
+                    .next()
+                    .expect("fourth open publishes a snapshot immediately");
+                let fourth_side = fourth.side.as_ref().expect("fourth side panel");
+                assert_eq!(fourth_side.title.as_deref(), Some("Blank reply fallback"));
+            }
+
+            let requests = sent.lock().unwrap().clone();
+            assert_eq!(requests.len(), if offers_title { 4 } else { 2 });
+            assert_eq!(
+                requests[0]["prompt"],
+                json!("Compare two parser versions.\nReport the first differing token.")
+            );
+            if offers_title {
+                assert_eq!(requests[0]["title"], json!("Requested title"));
+            } else {
+                assert!(
+                    requests[0].get("title").is_none(),
+                    "title must be omitted when server does not advertise the feature: {}",
+                    requests[0]
+                );
+            }
+            assert!(
+                requests[1].get("title").is_none(),
+                "None title must be omitted on the wire: {}",
+                requests[1]
+            );
+
+            drop(worker);
+            server.await.unwrap();
+            drop(home);
+        }
+    }
+
+    #[test]
+    fn isolation_update_document_preserves_configured_env_across_save_and_reset() {
+        let read = json!({
+            "revision": "r1",
+            "document": {"sandbox": false, "network": false, "env": ["DIM_OPTIN_VAR"]}
+        });
+        let env = execution_env(&read);
+        assert_eq!(env, vec!["DIM_OPTIN_VAR".to_string()]);
+        assert_eq!(
+            isolation_update_document(true, false, Some(&env)),
+            json!({"sandbox": true, "network": false, "env": ["DIM_OPTIN_VAR"]})
+        );
+        assert_eq!(
+            isolation_update_document(false, false, Some(&env)),
+            json!({"sandbox": false, "network": false, "env": ["DIM_OPTIN_VAR"]})
+        );
+        assert_eq!(
+            isolation_update_document(true, false, Some(&[])),
+            json!({"sandbox": true, "network": false})
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cold_isolation_save_aborts_when_fallback_read_fails() {
+        let (mut worker, updates, sent) = test_worker(&TEST_FEATURES).await;
+        sent.lock().unwrap().clear();
+
+        worker
+            .command(Command::SaveIsolation {
+                expected_revision: "r1".into(),
+                sandbox: true,
+                network: false,
+            })
+            .await
+            .expect("the command is handled");
+
+        let requests = sent.lock().unwrap().clone();
+        assert!(
+            requests.iter().any(|r| r["method"] == "settings.read"),
+            "fallback read is attempted: {requests:?}"
+        );
+        assert!(
+            !requests.iter().any(|r| r["method"] == "settings.update"),
+            "settings.update must not run when fallback read fails: {requests:?}"
+        );
+        let update = updates
+            .try_iter()
+            .find(|u| matches!(u, Update::Isolation(_)))
+            .expect("isolation error update is sent");
+        assert!(matches!(update, Update::Isolation(Err(_))));
     }
 }

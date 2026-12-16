@@ -25,7 +25,7 @@ use std::num::NonZeroU64;
 use std::panic::AssertUnwindSafe;
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
@@ -60,14 +60,50 @@ struct Turn {
     opened_at: Option<u64>,
     request: Option<Request>,
     ending: bool,
+    branch_ended: bool,
     interrupted: Option<String>,
     failed: Option<String>,
     continued: bool,
     deferred: Option<FailureChain>,
-    unoffered_calls: u32,
     web_search: bool,
 }
-const MAX_UNOFFERED_CALLS_PER_TURN: u32 = 3;
+
+impl Turn {
+    fn opening(id: String) -> Self {
+        Self {
+            id,
+            opened_at: None,
+            request: None,
+            ending: false,
+            branch_ended: false,
+            interrupted: None,
+            failed: None,
+            continued: false,
+            deferred: None,
+            web_search: false,
+        }
+    }
+}
+
+impl Request {
+    fn preparing(
+        id: String,
+        source: Option<ContextPrepareData>,
+        chain: Option<FailureChain>,
+    ) -> Self {
+        Self {
+            id,
+            stage: Stage::Preparing,
+            calls: Vec::new(),
+            call_event_id: None,
+            source,
+            preparation: None,
+            started: Vec::new(),
+            replaced: false,
+            chain,
+        }
+    }
+}
 
 fn reload_settlement(outcome: &ModelOutputOutcome) -> bool {
     match outcome {
@@ -121,6 +157,7 @@ pub struct AgentLoop {
     observable: Arc<StateCell<LoopSnapshot>>,
     timeline: Arc<Timeline>,
     interrupted_at: AtomicU64,
+    ending: AtomicBool,
     pending: Mutex<Vec<Applied>>,
     claimed: Mutex<HashSet<String>>,
     prepare: Arc<PrepareModelHost>,
@@ -157,6 +194,133 @@ impl From<AgentError> for LoopOperationError {
             _ => Self::Commit { message },
         }
     }
+}
+
+pub async fn submit_prepared(
+    line: &dim_agent_runtime::Line,
+    through: u64,
+    input: InputMessageData,
+    model: ModelId,
+    connection: crate::host::ResolvedModelConnection,
+) -> Result<Option<dim_agent_runtime::InputWrite>> {
+    let Some(submission) = input.submission_id.clone() else {
+        return Err(AgentError::InvalidInput(
+            "A prepared turn requires a submission ID".into(),
+        ));
+    };
+    if input.handover.is_some()
+        || input.effective_mode() != InputMode::Queue
+        || input.user.is_none()
+    {
+        return Err(AgentError::InvalidInput(
+            "A prepared turn requires a new user message".into(),
+        ));
+    }
+    input
+        .validate()
+        .map_err(|e| AgentError::InvalidInput(e.into()))?;
+    let context = line.context();
+    let receipt = async || -> Result<_> {
+        Ok(context
+            .lookup(submission.clone())
+            .await?
+            .map(|event| dim_agent_runtime::InputWrite {
+                event,
+                written: false,
+            }))
+    };
+    let current = line.sequence();
+    let previous = receipt().await?;
+    if previous.is_some()
+        || through != current
+        || dim_agent_runtime::core::current_parent_call_id().is_some()
+    {
+        return Ok(previous);
+    }
+    match start_prepared(line, through, input, model, connection)? {
+        Some(write) => Ok(Some(write)),
+        None => receipt().await,
+    }
+}
+
+fn start_prepared(
+    line: &dim_agent_runtime::Line,
+    through: u64,
+    mut input: InputMessageData,
+    model: ModelId,
+    connection: crate::host::ResolvedModelConnection,
+) -> Result<Option<dim_agent_runtime::InputWrite>> {
+    let dispatch_or_lookup_error = |error| line.dispatch().failure.map_or(error, AgentError::from);
+    let owner = line
+        .service::<AgentLoop>()
+        .map_err(dispatch_or_lookup_error)?;
+    let provider = line
+        .service::<crate::model_provider::ModelProvider>()
+        .map_err(dispatch_or_lookup_error)?;
+    let mut slot = owner.turn.lock().unwrap();
+    let progress = line.dispatch();
+    if let Some(failure) = progress.failure {
+        return Err(failure.into());
+    }
+    if line.ended()
+        || line.is_closing()
+        || owner.ensure_open().is_err()
+        || owner.ending.load(Ordering::Acquire)
+        || progress.sequence != through
+        || slot.is_some()
+        || owner.compaction.lock().unwrap().command.is_some()
+    {
+        return Ok(None);
+    }
+    let turn_id = uuid::Uuid::new_v4().to_string();
+    let request_id = uuid::Uuid::new_v4().to_string();
+    let input_id = uuid::Uuid::new_v4().to_string();
+    input.handover = Some(InputHandover {
+        turn_id: turn_id.clone(),
+        request_id: request_id.clone(),
+    });
+    let mut events = vec![
+        EventKind::TurnStart(TurnStartData {
+            turn_id: turn_id.clone(),
+        })
+        .into(),
+        EventDraft::from(EventKind::InputMessage(input)).with_id(input_id.clone()),
+    ];
+    for pending in owner.pending.lock().unwrap().iter() {
+        if pending.mode != InputMode::Append {
+            return Ok(None);
+        }
+        events.push(
+            EventKind::InputConsumed(InputConsumedData {
+                input_id: pending.id.clone(),
+            })
+            .into(),
+        );
+    }
+    events.extend([
+        EventKind::InputConsumed(InputConsumedData { input_id }).into(),
+        EventKind::ModelStart(ModelStartData {
+            turn_id: turn_id.clone(),
+            request_id: request_id.clone(),
+        })
+        .into(),
+    ]);
+    let Some(reservation) = crate::model_provider::TurnReservation::acquire(&provider) else {
+        return Ok(None);
+    };
+    let Some(events) =
+        dim_agent_runtime::core::append_at_dispatch(&owner.dispatcher, through, events)?
+    else {
+        return Ok(None);
+    };
+    reservation.bind(turn_id.clone(), model, connection);
+    let mut turn = Turn::opening(turn_id);
+    turn.request = Some(Request::preparing(request_id, None, None));
+    *slot = Some(turn);
+    Ok(Some(dim_agent_runtime::InputWrite {
+        event: events[1].clone(),
+        written: true,
+    }))
 }
 
 #[rutis::service]
@@ -197,6 +361,29 @@ impl AgentLoop {
     }
 }
 
+#[cfg(feature = "testing")]
+pub trait AgentLoopTestExt {
+    fn fail_dispatch_for_test(&self, error: AgentError);
+    fn rebuild_for_test(&self) -> BoxFuture<'_, Result<(bool, u64)>>;
+}
+
+#[cfg(feature = "testing")]
+impl AgentLoopTestExt for AgentLoop {
+    fn fail_dispatch_for_test(&self, error: AgentError) {
+        self.dispatcher.fail(error.into());
+    }
+
+    fn rebuild_for_test(&self) -> BoxFuture<'_, Result<(bool, u64)>> {
+        Box::pin(async move {
+            self.rebuild().await?;
+            Ok((
+                self.ending.load(Ordering::Acquire),
+                self.interrupted_at.load(Ordering::Acquire),
+            ))
+        })
+    }
+}
+
 impl AgentLoop {
     fn ensure_open(&self) -> std::result::Result<(), LoopOperationError> {
         if self.branch_lifecycle.phase() >= BranchPhase::Closing {
@@ -230,6 +417,9 @@ impl AgentLoop {
         }
     }
     fn driven(&self) -> bool {
+        if self.ending.load(Ordering::Acquire) {
+            return false;
+        }
         let interrupted_at = self.interrupted_at.load(Ordering::Acquire);
         let claimed = self.claimed.lock().unwrap();
         self.pending.lock().unwrap().iter().any(|input| {
@@ -240,6 +430,9 @@ impl AgentLoop {
     }
     fn compact_inner(&self) -> Result<u64> {
         let mut compaction = self.compaction.lock().unwrap();
+        if self.ending.load(Ordering::Acquire) {
+            return Err(AgentError::BranchEnded(self.branch.clone()));
+        }
         if let Some(command) = &compaction.command {
             return Ok(command.sequence);
         }
@@ -279,18 +472,7 @@ impl AgentLoop {
             return Ok(());
         }
         let id = uuid::Uuid::new_v4().to_string();
-        *slot = Some(Turn {
-            id: id.clone(),
-            opened_at: None,
-            request: None,
-            ending: false,
-            interrupted: None,
-            failed: None,
-            continued: false,
-            deferred: None,
-            unoffered_calls: 0,
-            web_search: false,
-        });
+        *slot = Some(Turn::opening(id.clone()));
         self.timeline
             .append(EventKind::TurnStart(TurnStartData { turn_id: id }).into())?;
         Ok(())
@@ -379,6 +561,14 @@ impl AgentLoop {
                 },
             );
         }
+        if turn.branch_ended {
+            return self.end(
+                turn,
+                TurnOutcome::Completed {
+                    reason: "branch_end".into(),
+                },
+            );
+        }
         if source.is_none() {
             let mut compaction = self.compaction.lock().unwrap();
             if compaction.running() {
@@ -394,6 +584,28 @@ impl AgentLoop {
             }
         }
         self.start_request(turn, source, chain)
+    }
+    fn cancel_compaction(
+        &self,
+        compaction: &mut CompactionSlot,
+        turn_id: Option<String>,
+        command: u64,
+        through: u64,
+        reason: String,
+    ) -> Result<()> {
+        self.timeline.append(
+            EventKind::ContextCompaction(ContextCompactionData {
+                turn_id,
+                request_id: None,
+                command: Some(command),
+                start: None,
+                through,
+                outcome: ContextCompactionResult::Cancelled { reason },
+            })
+            .into(),
+        )?;
+        compaction.command = None;
+        Ok(())
     }
     fn start_step(
         self: &Arc<Self>,
@@ -562,17 +774,7 @@ impl AgentLoop {
         for event in events {
             self.timeline.append(event)?;
         }
-        turn.request = Some(Request {
-            id,
-            stage: Stage::Preparing,
-            calls: Vec::new(),
-            call_event_id: None,
-            source,
-            preparation: None,
-            started: Vec::new(),
-            replaced: false,
-            chain,
-        });
+        turn.request = Some(Request::preparing(id, source, chain));
         Ok(())
     }
     fn steer(&self, turn: &mut Turn) {
@@ -753,8 +955,17 @@ impl AgentLoop {
             .as_mut()
             .expect("control queries are paged")
             .after = None;
+        let branch_scope = serde_json::to_value(InterruptScope::Branch)
+            .map_err(|error| AgentError::fault("Loop", error.to_string()))?;
         query.query.pick = Some(QueryPick::Last);
-        query.query.filter = Some(equal("kind", "stop/interrupt".into()));
+        query.query.filter = Some(QueryFilter::And {
+            conditions: vec![
+                equal("kind", "stop/interrupt".into()),
+                QueryFilter::Not {
+                    condition: Box::new(equal("data.scope", branch_scope)),
+                },
+            ],
+        });
         query.query.select = QuerySelect::Fields {
             fields: vec!["position.sequence".into()],
         };
@@ -777,7 +988,20 @@ impl AgentLoop {
                     .expect("interrupt sequences are unsigned integers"),
                 Ordering::Release,
             );
+        } else {
+            self.interrupted_at.store(0, Ordering::Release);
         }
+        let mut ending = query.clone();
+        ending.query.pick = Some(QueryPick::Last);
+        ending.query.filter = Some(equal("kind", "branch/end".into()));
+        ending.query.select = QuerySelect::Fields {
+            fields: vec!["position.sequence".into()],
+        };
+        let reply = self.timeline.query(ending).await?;
+        let QueryOutput::Rows { rows } = reply.result else {
+            unreachable!("Loop selects the branch end position")
+        };
+        let ending = !rows.is_empty();
         query.query.pick = None;
         query.query.select = QuerySelect::Fields {
             fields: [
@@ -982,11 +1206,11 @@ impl AgentLoop {
                     ),
                     request: None,
                     ending: false,
+                    branch_ended: false,
                     interrupted: None,
                     failed: Some(CAPABILITY_RELOADING.into()),
                     continued: false,
                     deferred: None,
-                    unoffered_calls: 0,
                     web_search: false,
                 });
                 query.from = Some(TimelinePosition {
@@ -1192,6 +1416,7 @@ impl AgentLoop {
         let mut slot = self.turn.lock().unwrap();
         self.clear_projection();
         *slot = restored;
+        self.ending.store(ending, Ordering::Release);
         self.publish(&slot);
         match slot.as_mut() {
             None => self.try_start(&mut slot)?,
@@ -1469,16 +1694,40 @@ impl AgentLoop {
                 }
                 return Ok(());
             }
-            EventKind::InputConsumed(data) => {
+            EventKind::InputConsumed(InputConsumedData { input_id })
+            | EventKind::InputDeleted(InputDeletedData { input_id }) => {
                 self.pending
                     .lock()
                     .unwrap()
-                    .retain(|input| input.id != data.input_id);
-                self.claimed.lock().unwrap().remove(&data.input_id);
+                    .retain(|input| &input.id != input_id);
+                self.claimed.lock().unwrap().remove(input_id);
+                return Ok(());
+            }
+            EventKind::BranchEnd(data) => {
+                self.ending.store(true, Ordering::Release);
+                match &data.source {
+                    BranchSource::Tool { turn_id, .. } if data.ancestor.is_none() => {
+                        if let Some(turn) = slot.as_mut().filter(|turn| &turn.id == turn_id) {
+                            turn.branch_ended = true;
+                        }
+                    }
+                    _ => {
+                        if let Some(turn) = slot.as_mut().filter(|turn| turn.opened_at.is_none()) {
+                            turn.interrupted = Some("timeline closed".into());
+                        }
+                    }
+                }
                 return Ok(());
             }
             EventKind::StopInterrupt(data) => {
-                self.interrupted_at.store(event.sequence, Ordering::Release);
+                match data.scope {
+                    InterruptScope::Branch => {
+                        self.ending.store(true, Ordering::Release);
+                    }
+                    InterruptScope::Turn => {
+                        self.interrupted_at.store(event.sequence, Ordering::Release);
+                    }
+                }
                 self.clear_projection();
                 {
                     let mut compaction = self.compaction.lock().unwrap();
@@ -1495,20 +1744,14 @@ impl AgentLoop {
                             consumed: true,
                             ..
                         }) => {
-                            self.timeline.append(
-                                EventKind::ContextCompaction(ContextCompactionData {
-                                    turn_id: slot.as_ref().map(|turn| turn.id.clone()),
-                                    request_id: None,
-                                    command: Some(*sequence),
-                                    start: None,
-                                    through: event.sequence,
-                                    outcome: ContextCompactionResult::Cancelled {
-                                        reason: data.reason.clone(),
-                                    },
-                                })
-                                .into(),
+                            let sequence = *sequence;
+                            self.cancel_compaction(
+                                &mut compaction,
+                                slot.as_ref().map(|turn| turn.id.clone()),
+                                sequence,
+                                event.sequence,
+                                data.reason.clone(),
                             )?;
-                            compaction.command = None;
                         }
                         _ => {}
                     }
@@ -1530,11 +1773,15 @@ impl AgentLoop {
                 let turn = slot
                     .as_mut()
                     .filter(|turn| {
-                        turn.id == data.turn_id && turn.request.is_none() && !turn.ending
+                        turn.id == data.turn_id && turn.opened_at.is_none() && !turn.ending
                     })
                     .ok_or_else(|| AgentError::fault("Loop", "invalid turn/start"))?;
                 turn.opened_at = Some(event.sequence);
-                let result = self.next_model(turn, None, None, event.sequence);
+                let result = if turn.request.is_some() {
+                    Ok(())
+                } else {
+                    self.next_model(turn, None, None, event.sequence)
+                };
                 self.publish(&slot);
                 return result;
             }
@@ -1551,6 +1798,20 @@ impl AgentLoop {
                 self.publish(&slot);
                 let mut compaction = self.compaction.lock().unwrap();
                 if compaction.waiting() {
+                    if self.ending.load(Ordering::Acquire) {
+                        let sequence = compaction
+                            .command
+                            .as_ref()
+                            .expect("a waiting compaction command")
+                            .sequence;
+                        return self.cancel_compaction(
+                            &mut compaction,
+                            None,
+                            sequence,
+                            event.sequence,
+                            "timeline closed".into(),
+                        );
+                    }
                     self.start_step(&mut compaction, None, event.sequence);
                     return Ok(());
                 }
@@ -1604,6 +1865,15 @@ impl AgentLoop {
                             running: None,
                         })
                     }
+                }
+                if self.ending.load(Ordering::Acquire) {
+                    return self.cancel_compaction(
+                        &mut compaction,
+                        slot.as_ref().map(|turn| turn.id.clone()),
+                        event.sequence,
+                        event.sequence,
+                        "timeline closed".into(),
+                    );
                 }
                 if slot
                     .as_ref()
@@ -1800,49 +2070,25 @@ impl AgentLoop {
                         } else if let Some(reason) = turn.interrupted.clone() {
                             self.end(turn, TurnOutcome::Cancelled { reason })?;
                         } else if !request.calls.is_empty() {
-                            let unoffered = match self.binding.definitions(&request.id) {
-                                Ok(definitions) => {
-                                    let offered: std::collections::HashSet<String> =
-                                        definitions.iter().map(|tool| tool.name.clone()).collect();
-                                    request
-                                        .calls
-                                        .iter()
-                                        .filter(|call| !offered.contains(&call.name))
-                                        .count() as u32
-                                }
-                                Err(_) => 0,
-                            };
-                            if turn.unoffered_calls + unoffered > MAX_UNOFFERED_CALLS_PER_TURN {
-                                self.end(
-                                    turn,
-                                    TurnOutcome::Failed {
-                                        error: format!(
-                                            "Too many calls to tools that were not offered in this turn (over {MAX_UNOFFERED_CALLS_PER_TURN})"
-                                        ),
-                                    },
-                                )?;
-                            } else {
-                                turn.unoffered_calls += unoffered;
-                                let publication = self.binding.claim(
-                                    &request.id,
-                                    &request.calls,
-                                    &ToolExecutionContext {
-                                        turn_id: turn.id.clone(),
-                                        request_id: request.id.clone(),
-                                        branch_id: self.branch.clone(),
-                                    },
-                                );
-                                let event = self.timeline.append(
-                                    EventKind::ToolCall(ToolCallData {
-                                        turn_id: turn.id.clone(),
-                                        request_id: request.id.clone(),
-                                        calls: request.calls.clone(),
-                                    })
-                                    .into(),
-                                )?;
-                                publication.assign(&self.timeline, event.sequence);
-                                request.call_event_id = Some(event.id.clone());
-                            }
+                            let publication = self.binding.claim(
+                                &request.id,
+                                &request.calls,
+                                &ToolExecutionContext {
+                                    turn_id: turn.id.clone(),
+                                    request_id: request.id.clone(),
+                                    branch_id: self.branch.clone(),
+                                },
+                            );
+                            let event = self.timeline.append(
+                                EventKind::ToolCall(ToolCallData {
+                                    turn_id: turn.id.clone(),
+                                    request_id: request.id.clone(),
+                                    calls: request.calls.clone(),
+                                })
+                                .into(),
+                            )?;
+                            publication.assign(&self.timeline, event.sequence);
+                            request.call_event_id = Some(event.id.clone());
                         } else if self.driven() {
                             self.binding.release(&request.id);
                             self.next_model(turn, None, None, event.sequence)?;
@@ -1966,6 +2212,7 @@ impl DynPlugin for LoopPlugin {
                 observable: Arc::new(StateCell::new(LoopSnapshot::default())),
                 timeline,
                 interrupted_at: AtomicU64::new(0),
+                ending: AtomicBool::new(false),
                 pending: Mutex::new(Vec::new()),
                 claimed: Mutex::new(HashSet::new()),
                 prepare,
@@ -1984,6 +2231,7 @@ impl DynPlugin for LoopPlugin {
             let owner = service.clone();
             ctx.effect(move || async move {
                 owner.lifecycle.cancel();
+                drop(owner.turn.lock().unwrap());
                 owner.tasks.close();
                 owner.tasks.wait().await;
                 owner.clear_projection();
@@ -1998,6 +2246,8 @@ impl DynPlugin for LoopPlugin {
                     [
                         "input/applied",
                         "input/consumed",
+                        "input/deleted",
+                        "branch/end",
                         "stop/interrupt",
                         "turn/start",
                         "turn/end",

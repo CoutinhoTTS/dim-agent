@@ -23,8 +23,14 @@ mod text;
 mod timeline;
 
 pub use backup::{backup_store, restore_store};
+#[cfg(not(feature = "testing"))]
+pub(crate) use catalog::ThreadReferenceTarget;
 pub use catalog::initialize_session_catalog;
-pub(crate) use catalog::{ACTIVITY_KINDS, activity_time, truncate_preview};
+pub(crate) use catalog::{
+    ACTIVITY_KINDS, activity_time, thread_reference_targets, truncate_preview,
+};
+#[cfg(feature = "testing")]
+pub use catalog::{ThreadLookupReadTrace, ThreadReferenceTarget};
 #[cfg(feature = "testing")]
 pub use codec::NodeLoads;
 pub use dim_agent_capabilities::file_access::WorktreeDirectory;
@@ -37,6 +43,8 @@ pub use metadata::{MetadataError, SessionMetadata, Title, TitleFields, TitleSour
 #[cfg(feature = "testing")]
 pub use migrate::migrate_store_prepare_with_fault;
 pub use migrate::{MigratedStore, OfflineMigration, migrate_store};
+#[cfg(feature = "testing")]
+pub use postgres::THREAD_TARGET_DEFAULT_SQL;
 pub use prompt_migration::{Migrated, migrate_prompt_references};
 #[cfg(feature = "testing")]
 pub use query::{QueryStatementStats, sqlite_memory};
@@ -45,8 +53,8 @@ pub(crate) use sqlite::AssemblyProgress;
 #[cfg(feature = "testing")]
 pub use sqlite::assembly_report_interval;
 pub use sqlite::{
-    FORMAT as STORE_FORMAT, FORMAT_BEFORE_CONTENT_COMPRESSION, SqliteStorage, SqliteStoragePlugin,
-    StorageReport, Vacuumed, vacuum_store,
+    DatabaseLease, FORMAT as STORE_FORMAT, FORMAT_BEFORE_CONTENT_COMPRESSION, SqliteStorage,
+    SqliteStoragePlugin, StorageReport, Vacuumed, vacuum_store,
 };
 pub(crate) use sqlite::{
     ImportUser, LaunchKeyInput, LaunchKeyRecord, ReplaceUser, UserDecision, UserDocument,
@@ -57,7 +65,7 @@ pub use text::initialize_session_text_index;
 pub use timeline::testing as timeline_testing;
 #[cfg(feature = "testing")]
 pub fn rebuild_text_index(connection: &rusqlite::Connection) -> dim_agent_runtime::Result<()> {
-    text::backfill(connection)
+    text::backfill(connection, None)
 }
 pub(crate) use timeline::RemovalError;
 pub use timeline::{

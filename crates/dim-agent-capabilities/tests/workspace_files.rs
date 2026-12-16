@@ -1202,6 +1202,31 @@ fn definitions_match_the_ts_tool_contracts() {
         definitions[0].description,
         "Read a file from the filesystem. Text comes back with line numbers; use offset and limit for large files. A PNG, JPEG, WebP or GIF image comes back with one line giving its path and pixel size, and as an image itself when the model accepts images in that format; otherwise it comes back as an img: reference or an omission placeholder."
     );
+    let edit = definitions
+        .iter()
+        .find(|definition| definition.name == "edit")
+        .unwrap();
+    assert!(
+        edit.description.contains("10000 UTF-16 code units"),
+        "{}",
+        edit.description
+    );
+    assert!(
+        edit.description.contains("multiple edit calls"),
+        "{}",
+        edit.description
+    );
+    assert!(edit.description.contains("write"), "{}", edit.description);
+    let edits_schema =
+        serde_json::to_value(&edit.input_schema.properties.as_ref().unwrap()["edits"]).unwrap();
+    let edits_description = edits_schema["description"].as_str().unwrap();
+    assert!(
+        edits_description.contains("10000 UTF-16 code units"),
+        "{edits_description}"
+    );
+    let item_properties = edits_schema["items"]["properties"].as_object().unwrap();
+    assert!(item_properties["oldText"].get("maxLength").is_none());
+    assert!(item_properties["newText"].get("maxLength").is_none());
 }
 
 #[tokio::test]
@@ -1890,22 +1915,50 @@ async fn edit_reads_a_recorded_single_pair_and_refuses_two_shapes_at_once() {
 async fn the_replacement_list_is_bounded_by_one_total() {
     let workspace = Workspace::new();
     let reads = branch();
-    workspace.put("long.txt", b"value\n");
-    ok(&workspace.read(&reads, "long.txt").await);
+    workspace.put("exact.txt", b"a\nb\n");
+    ok(&workspace.read(&reads, "exact.txt").await);
 
-    let half = "x".repeat(6_000);
+    let emoji_fit = "😀".repeat(2_499);
+    let ascii_fit = "x".repeat(5_000);
+    ok(&workspace
+        .edits(
+            &reads,
+            "exact.txt",
+            json!([
+                { "oldText": "a", "newText": emoji_fit },
+                { "oldText": "b", "newText": ascii_fit },
+            ]),
+        )
+        .await);
+    assert_eq!(
+        workspace.bytes("exact.txt"),
+        format!("{emoji_fit}\n{ascii_fit}\n").into_bytes()
+    );
+
+    workspace.put("over.txt", b"a\nb\n");
+    ok(&workspace.read(&reads, "over.txt").await);
+
+    let emoji_over = "😀".repeat(2_500);
+    let ascii_over = "x".repeat(4_999);
     let too_large = workspace
         .edits(
             &reads,
-            "long.txt",
+            "over.txt",
             json!([
-                { "oldText": "never", "newText": half },
-                { "oldText": "value", "newText": half },
+                { "oldText": "a", "newText": emoji_over },
+                { "oldText": "b", "newText": ascii_over },
             ]),
         )
         .await;
     assert_eq!(code(&too_large), "input_too_large");
-    assert_eq!(workspace.bytes("long.txt"), b"value\n");
+    assert_eq!(structured(&too_large)["chars"], 10_001);
+    assert_eq!(structured(&too_large)["limit"], 10_000);
+    let message = text(&too_large);
+    assert!(message.contains("10001 UTF-16 code units"), "{message}");
+    assert!(message.contains("10000 UTF-16 code units"), "{message}");
+    assert!(message.contains("multiple edit calls"), "{message}");
+    assert!(message.contains("write"), "{message}");
+    assert_eq!(workspace.bytes("over.txt"), b"a\nb\n");
 }
 
 #[tokio::test]
@@ -2204,19 +2257,19 @@ async fn grep_matches_the_ripgrep_runner() {
     files.dedup();
     files.sort();
     assert_eq!(files, [".hidden.ts", "visible.ts"]);
-    assert_eq!(structured(&found)["truncated"], true);
+    assert_eq!(structured(&found)["truncated"], false);
     assert_eq!(
         matches
             .iter()
             .filter(|row| row["file"] == "visible.ts")
             .count(),
-        5
+        7
     );
     assert_eq!(
         ok(&found),
-        "Matched at least 6 records in 2 shown files. More matches may remain; narrow path or include and retry.\n\n\
+        "Matched 8 records in 2 shown files. Not truncated.\n\n\
          .hidden.ts\n  1| needle hidden\n\
-         visible.ts\n  1| needle visible 0\n  2| needle visible 1\n  3| needle visible 2\n  4| needle visible 3\n  5| needle visible 4"
+         visible.ts\n  1| needle visible 0\n  2| needle visible 1\n  3| needle visible 2\n  4| needle visible 3\n  5| needle visible 4\n  6| needle visible 5\n  7| needle visible 6"
     );
 
     let large = workspace
@@ -2335,6 +2388,66 @@ async fn grep_matches_the_ripgrep_runner() {
         assert_eq!(code(&rejected), "invalid_input");
         assert_eq!(text(&rejected), message);
     }
+}
+
+#[tokio::test]
+async fn grep_per_file_cap_defaults_to_ten_and_accepts_an_override() {
+    let workspace = Workspace::new();
+    let reads = branch();
+    let body: String = (0..12).map(|i| format!("needle {i}\n")).collect();
+    workspace.put("needles.txt", body.as_bytes());
+
+    let default_cap = workspace
+        .call(
+            &reads,
+            "grep",
+            json!({ "pattern": "needle", "path": "needles.txt" }),
+        )
+        .await;
+    assert_eq!(
+        structured(&default_cap)["matches"]
+            .as_array()
+            .unwrap()
+            .len(),
+        10
+    );
+    assert_eq!(structured(&default_cap)["truncated"], true);
+
+    let raised = workspace
+        .call(
+            &reads,
+            "grep",
+            json!({ "pattern": "needle", "path": "needles.txt", "matchesPerFile": 20 }),
+        )
+        .await;
+    assert_eq!(structured(&raised)["matches"].as_array().unwrap().len(), 12);
+    assert_eq!(structured(&raised)["truncated"], false);
+
+    let clamped = workspace
+        .call(
+            &reads,
+            "grep",
+            json!({ "pattern": "needle", "path": "needles.txt", "matchesPerFile": 0 }),
+        )
+        .await;
+    assert_eq!(structured(&clamped)["matches"].as_array().unwrap().len(), 1);
+    assert!(
+        ok(&clamped).starts_with(
+            "Requested matchesPerFile 0 is outside 1 to 100; using 1.\n\nMatched at least 1 records in 1 shown files. More matches may remain; narrow path or include and retry.\n\n"
+        ),
+        "{}",
+        ok(&clamped)
+    );
+
+    let rejected = workspace
+        .call(
+            &reads,
+            "grep",
+            json!({ "pattern": "needle", "path": "needles.txt", "matchesPerFile": 1.5 }),
+        )
+        .await;
+    assert_eq!(code(&rejected), "invalid_input");
+    assert_eq!(text(&rejected), "matchesPerFile must be an integer");
 }
 
 #[tokio::test]
@@ -3957,6 +4070,38 @@ async fn read_names_the_maximum_limit() {
             "\n\nThe maximum limit of 10000 lines was reached. Showing lines 1-10000 of 10001. Continue with read({ path: \"max.txt\", offset: 10001 })."
         ),
         "{tail}"
+    );
+}
+
+#[tokio::test]
+async fn read_clamps_a_limit_above_the_maximum() {
+    let workspace = Workspace::new();
+    let reads = branch();
+    let body: String = (1..=10_002).map(|i| format!("line {i}\n")).collect();
+    workspace.put("over.txt", body.as_bytes());
+    let result = workspace
+        .call(
+            &reads,
+            "read",
+            json!({ "path": "over.txt", "limit": 12_345 }),
+        )
+        .await;
+    assert!(
+        !ok(&result).contains("read limit must not exceed"),
+        "{}",
+        ok(&result)
+    );
+    assert_eq!(structured(&result)["offloaded"], true);
+    let full = fs::read_to_string(structured(&result)["outputPath"].as_str().unwrap()).unwrap();
+    assert!(
+        full.starts_with("Requested limit 12345 is above the 10000-line maximum; using 10000.\n\n"),
+        "{}",
+        &full[..200.min(full.len())]
+    );
+    assert!(
+        full.ends_with(
+            "\n\nThe maximum limit of 10000 lines was reached. Showing lines 1-10000 of 10002. Continue with read({ path: \"over.txt\", offset: 10001 })."
+        )
     );
 }
 

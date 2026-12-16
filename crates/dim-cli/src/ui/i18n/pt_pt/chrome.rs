@@ -219,6 +219,16 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Fork the session before “{message}”?" => "Fazer fork da sessão antes de “{message}”?",
         "Fork the session after the last turn?" => "Fazer fork da sessão após o último turno?",
         "⑂ new line from {id} · Esc cancel" => "⑂ nova linha a partir de {id} · Esc cancelar",
+        "⑂ new line from {id}" => "⑂ nova linha a partir de {id}",
+        "Title (optional)" => "Título (opcional)",
+        "Task" => "Tarefa",
+        "Tab switch field · Enter open · Esc cancel" => {
+            "Tab mudar campo · Enter abrir · Esc cancelar"
+        }
+        "Line title must be a single line" => "O título da linha deve ter apenas uma linha",
+        "Line title must be at most {limit} characters" => {
+            "O título da linha deve ter no máximo {limit} caracteres"
+        }
         "A fork copies main; b opens a line here" => "Um fork copia main; b abre uma linha aqui",
         "A line opens from text; images and files were not included" => {
             "Uma linha abre com texto; imagens e ficheiros não foram incluídos"
@@ -377,9 +387,29 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "active session" => "sessão ativa",
         "new-session draft" => "rascunho de nova sessão",
         "Tool approvals: {title} ({target})" => "Aprovações de ferramentas: {title} ({target})",
+        "Reconnecting to App Server…" => "A voltar a ligar ao App Server…",
+        "Reconnecting to App Server… draft kept" => {
+            "A voltar a ligar ao App Server… rascunho mantido"
+        }
+        "Reconnected to App Server." => "Ligação restabelecida ao App Server.",
+        "Reconnected to App Server; previous turn interrupted. Continue below." => {
+            "Ligação restabelecida ao App Server; o turno anterior foi interrompido. Continue abaixo."
+        }
         "Disconnected · draft kept" => "Desligado · rascunho mantido",
         "The App Server closed this interface: {reason}" => {
             "O App Server fechou esta interface: {reason}"
+        }
+        "Could not open this Session; draft kept. Exit and run: {command}" => {
+            "Não é possível abrir esta sessão; rascunho mantido. Saia e execute: {command}"
+        }
+        "Could not open this Session; draft kept. Exit and resume this Session." => {
+            "Não é possível abrir esta sessão; rascunho mantido. Saia e retome esta sessão."
+        }
+        "Could not open this Session; draft kept. Exit and start again." => {
+            "Não é possível abrir esta sessão; rascunho mantido. Saia e recomece."
+        }
+        "Could not open this Session · draft kept" => {
+            "Não é possível abrir esta sessão · rascunho mantido"
         }
         "Disconnected; draft kept. Exit and resume this Session." => {
             "Desligado; rascunho mantido. Saia e retome esta sessão."
@@ -472,7 +502,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "No active session" => "Sem sessão ativa",
         "answer required" => "resposta necessária",
         "permission required" => "permissão necessária",
-        "esc interrupt" => "esc interromper",
         "shift+← edit last · ctrl+s steer now" => "shift+← editar a última · ctrl+s orientar já",
         "+{count} more · shift+← edit last · ctrl+s steer now" => {
             "+{count} mais · shift+← editar a última · ctrl+s orientar já"
@@ -781,7 +810,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Shift+Tab newer target while picked · Esc return to composer" => {
             "Com seleção, Shift+Tab para o alvo mais recente · Esc voltar à entrada"
         }
-        "(shift+tab to cycle)" => "(Shift+Tab para alternar)",
         "Permission unavailable" => "Permissão indisponível",
         "Fullscreen" => "Ecrã inteiro",
         "PageUp/PageDown scroll · Home/End top or bottom (empty draft) · Tab pick a message, e edit it, q quote it" => {

@@ -1,4 +1,5 @@
 use super::*;
+use crate::outbound::Sender;
 use crate::session_tree::ended_head;
 use crate::session_tree::lines;
 use crate::tree_protocol as wire;
@@ -28,6 +29,7 @@ pub(super) struct Attachment {
     pub availability: Option<Disposer>,
     pub tasks: TaskTracker,
     pub delivery: Arc<Delivery>,
+    pub lagged: Arc<AtomicBool>,
 }
 impl Attachment {
     pub(super) async fn retire(mut self) {
@@ -75,6 +77,80 @@ struct FollowedProgress {
 struct SentProgress {
     snapshot: ModelProgress,
     thinking_chars: u64,
+}
+
+enum ProgressDelta {
+    Unchanged,
+    Snapshot,
+    Thinking { base: u64, suffix: String },
+}
+
+fn thinking_continuation(prev: &SentProgress, progress: &ModelProgress) -> bool {
+    prev.snapshot.turn_id == progress.turn_id
+        && prev.snapshot.request_id == progress.request_id
+        && prev.snapshot.thinking_part_id == progress.thinking_part_id
+        && prev.snapshot.thinking_offset == progress.thinking_offset
+        && !prev.snapshot.thinking.is_empty()
+        && progress.thinking.len() >= prev.snapshot.thinking.len()
+        && progress.thinking.starts_with(&prev.snapshot.thinking)
+}
+fn advance_thinking(prev: &mut SentProgress, progress: &ModelProgress, suffix: &str) {
+    prev.thinking_chars += suffix.chars().count() as u64;
+    prev.snapshot.thinking.push_str(suffix);
+    prev.snapshot.thinking_started_at = progress.thinking_started_at;
+    prev.snapshot
+        .text_part_id
+        .clone_from(&progress.text_part_id);
+    prev.snapshot.text.clone_from(&progress.text);
+    prev.snapshot.text_offset = progress.text_offset;
+    prev.snapshot.tools.clone_from(&progress.tools);
+    prev.snapshot.retry.clone_from(&progress.retry);
+}
+
+fn progress_delta(
+    sent: &HashMap<String, SentProgress>,
+    branch: &str,
+    progress: &ModelProgress,
+) -> ProgressDelta {
+    match sent.get(branch) {
+        Some(prev) if prev.snapshot == *progress => ProgressDelta::Unchanged,
+        Some(prev) if thinking_continuation(prev, progress) => {
+            let suffix = progress.thinking[prev.snapshot.thinking.len()..].to_owned();
+            let base = prev.snapshot.thinking_offset + prev.thinking_chars;
+            ProgressDelta::Thinking { base, suffix }
+        }
+        _ => ProgressDelta::Snapshot,
+    }
+}
+
+fn record_progress(
+    sent: &mut HashMap<String, SentProgress>,
+    branch: &str,
+    progress: &ModelProgress,
+    delta: &ProgressDelta,
+    delivery: ProgressDelivery,
+) {
+    if delivery != ProgressDelivery::Enqueued {
+        return;
+    }
+    match sent.get_mut(branch) {
+        Some(prev) => match delta {
+            ProgressDelta::Thinking { suffix, .. } => advance_thinking(prev, progress, suffix),
+            ProgressDelta::Unchanged | ProgressDelta::Snapshot => {
+                prev.thinking_chars = progress.thinking.chars().count() as u64;
+                prev.snapshot.clone_from(progress);
+            }
+        },
+        None => {
+            sent.insert(
+                branch.to_owned(),
+                SentProgress {
+                    thinking_chars: progress.thinking.chars().count() as u64,
+                    snapshot: progress.clone(),
+                },
+            );
+        }
+    }
 }
 
 #[derive(Default)]
@@ -178,73 +254,32 @@ impl Progress {
         branch: String,
         progress: &ModelProgress,
     ) -> bool {
-        let mut thinking_delta = None;
-        match self.sent.get_mut(&branch) {
-            Some(prev) if prev.snapshot == *progress => return true,
-            Some(prev) => {
-                let is_thinking_continuation = prev.snapshot.turn_id == progress.turn_id
-                    && prev.snapshot.request_id == progress.request_id
-                    && prev.snapshot.thinking_part_id == progress.thinking_part_id
-                    && prev.snapshot.thinking_offset == progress.thinking_offset
-                    && !prev.snapshot.thinking.is_empty()
-                    && progress.thinking.len() >= prev.snapshot.thinking.len()
-                    && progress.thinking.starts_with(&prev.snapshot.thinking);
-                if is_thinking_continuation {
-                    let ModelProgress {
-                        turn_id: _,
-                        request_id: _,
-                        text_part_id,
-                        thinking_part_id: _,
-                        thinking_started_at,
-                        text,
-                        text_offset,
-                        thinking,
-                        thinking_offset: _,
-                        tools,
-                        retry,
-                    } = progress;
-                    let suffix = &thinking[prev.snapshot.thinking.len()..];
-                    let base_len = prev.snapshot.thinking_offset + prev.thinking_chars;
-                    prev.thinking_chars += suffix.chars().count() as u64;
-                    prev.snapshot.thinking.push_str(suffix);
-                    prev.snapshot.thinking_started_at = *thinking_started_at;
-                    prev.snapshot.text_part_id.clone_from(text_part_id);
-                    prev.snapshot.text.clone_from(text);
-                    prev.snapshot.text_offset = *text_offset;
-                    prev.snapshot.tools.clone_from(tools);
-                    prev.snapshot.retry.clone_from(retry);
-                    thinking_delta = Some((base_len, suffix.to_owned()));
-                } else {
-                    prev.thinking_chars = progress.thinking.chars().count() as u64;
-                    prev.snapshot.clone_from(progress);
-                }
-            }
-            None => {
-                self.sent.insert(
-                    branch.clone(),
-                    SentProgress {
-                        thinking_chars: progress.thinking.chars().count() as u64,
-                        snapshot: progress.clone(),
-                    },
-                );
-            }
+        let delta = progress_delta(&self.sent, &branch, progress);
+        if matches!(&delta, ProgressDelta::Unchanged) {
+            return true;
         }
+        let thinking_delta = match &delta {
+            ProgressDelta::Thinking { base, suffix } => Some((*base, suffix.clone())),
+            ProgressDelta::Unchanged | ProgressDelta::Snapshot => None,
+        };
         let identities = (!progress.tools.is_empty()
             && connection.protocol_version() >= 3
             && connection.mcp_identity())
         .then(|| mcp_identity::live(session, &branch))
         .flatten();
-        connection.notify(
+        let delivery = connection.notify_progress(
             session.id(),
             generation,
             Notification::ModelProgress(wire::ModelProgressNotice::from_ref(
                 session.id().to_owned(),
-                branch,
+                branch.clone(),
                 progress,
                 identities.as_ref(),
                 thinking_delta,
             )),
-        )
+        );
+        record_progress(&mut self.sent, &branch, progress, &delta, delivery);
+        delivery.keeps_following()
     }
 }
 
@@ -319,24 +354,25 @@ struct Forward {
     session_id: String,
     generation: u64,
     display: bool,
+    mobile: bool,
     ended: AtomicBool,
     watched: Arc<Mutex<HashSet<String>>>,
     signals: mpsc::UnboundedSender<Signal>,
     delivery: Arc<Delivery>,
-    state: Mutex<ForwardState>,
+    state: tokio::sync::Mutex<ForwardState>,
 }
 impl Forward {
     async fn on_event(&self, event: Arc<SessionBroadcast>) -> Result<Option<()>, Error> {
-        let mut state = self.state.lock().expect("forward state");
+        let mut state = self.state.lock().await;
         match &mut *state {
             ForwardState::Buffering(buffered) => buffered.push(event),
-            ForwardState::Live => self.deliver(&event.record),
+            ForwardState::Live => self.deliver(&event.record).await,
         }
         Ok(None)
     }
 
-    fn release(&self, pending: Vec<Notification>, pending_ids: &HashSet<String>) {
-        let mut state = self.state.lock().expect("forward state");
+    async fn release(&self, pending: Vec<Notification>, pending_ids: &HashSet<String>) {
+        let mut state = self.state.lock().await;
         if let Some(connection) = self.connection.upgrade() {
             for notice in pending {
                 connection.notify(&self.session_id, self.generation, notice);
@@ -352,12 +388,12 @@ impl Forward {
                 {
                     continue;
                 }
-                self.deliver(&event.record);
+                self.deliver(&event.record).await;
             }
         }
     }
 
-    fn deliver(&self, record: &SessionBroadcastEvent) {
+    async fn deliver(&self, record: &SessionBroadcastEvent) {
         match record {
             SessionBroadcastEvent::Closed => {
                 self.ended.store(true, Ordering::Relaxed);
@@ -390,11 +426,63 @@ impl Forward {
                     if version >= 2 && !self.watched.lock().expect("watched").contains(branch_id) {
                         let _ = self.signals.send(Signal::Branch(branch_id.clone()));
                     }
-                    let identities =
-                        (version >= 3 && connection.mcp_identity() && names_identity(&event.kind))
-                            .then(|| mcp_identity::live(&self.session, branch_id))
-                            .flatten();
-                    let approval_tool = (version >= 3 && connection.offers(APPROVAL_TOOL_FEATURE))
+                    if self.mobile
+                        && let Some(question) = crate::mobile_projection::MobileQuestionNotice::new(
+                            &self.session_id,
+                            branch_id,
+                            event,
+                        )
+                    {
+                        connection.notify(
+                            &self.session_id,
+                            self.generation,
+                            Notification::MobileQuestion(question),
+                        );
+                        return;
+                    }
+                    let mobile_history = self.mobile
+                        && !matches!(
+                            &event.kind,
+                            EventKind::ApprovalRequest(_)
+                                | EventKind::ApprovalCancelled(_)
+                                | EventKind::ApprovalRespond(_)
+                        );
+                    let notice = if mobile_history {
+                        crate::mobile_projection::MobileEvent::project(event, |query| async {
+                            let line = connection
+                                .hub
+                                .with_rpc(|rpc| rpc.index.line(&self.session_id, branch_id))?
+                                .map_err(RpcError::from)?;
+                            line.query(query).await.map_err(RpcError::from)
+                        })
+                        .await
+                        .unwrap_or_else(|_| {
+                            Some(crate::mobile_projection::MobileEvent::incomplete(event))
+                        })
+                        .map(|event| {
+                            let steer = matches!(
+                                &event.fact,
+                                crate::mobile_projection::MobileFact::SteerInserted { .. }
+                            );
+                            let notice = crate::mobile_projection::MobileNotice {
+                                session_id: self.session_id.clone(),
+                                branch_id: branch_id.clone(),
+                                event,
+                            };
+                            if steer {
+                                Notification::MobileSteer(notice)
+                            } else {
+                                Notification::MobileEvent(notice)
+                            }
+                        })
+                    } else {
+                        let identities = (version >= 3
+                            && connection.mcp_identity()
+                            && names_identity(&event.kind))
+                        .then(|| mcp_identity::live(&self.session, branch_id))
+                        .flatten();
+                        let approval_tool = (version >= 3
+                            && connection.offers(APPROVAL_TOOL_FEATURE))
                         .then(|| match &event.kind {
                             EventKind::ApprovalRequest(data) => self
                                 .session
@@ -409,19 +497,22 @@ impl Forward {
                             _ => None,
                         })
                         .flatten();
-                    if let Some(notice) = project(
-                        version,
-                        self.display,
-                        &self.session_id,
-                        branch_id,
-                        event.clone(),
-                        Projection {
-                            identities,
-                            mcp_identity: connection.mcp_identity(),
-                            web_search: connection.web_search_input(),
-                            approval_tool,
-                        },
-                    ) {
+                        project(
+                            version,
+                            self.display,
+                            &self.session_id,
+                            branch_id,
+                            event.clone(),
+                            Projection {
+                                identities,
+                                mcp_identity: connection.mcp_identity(),
+                                web_search: connection.web_search_input(),
+                                thread_ref: connection.thread_ref_input(),
+                                approval_tool,
+                            },
+                        )
+                    };
+                    if let Some(notice) = notice {
                         connection.notify(&self.session_id, self.generation, notice);
                     }
                 }
@@ -456,6 +547,7 @@ struct Projection {
     identities: Option<Arc<ToolIdentities>>,
     mcp_identity: bool,
     web_search: bool,
+    thread_ref: bool,
     approval_tool: Option<ApprovalToolMeta>,
 }
 fn project(
@@ -470,6 +562,7 @@ fn project(
         identities,
         mcp_identity,
         web_search,
+        thread_ref,
         approval_tool,
     } = projection;
     if display && let Some(item) = wire::CompactionItem::new(&event) {
@@ -527,6 +620,7 @@ fn project(
             mcp_identity,
             web_search,
         )
+        .map(|event| event.with_thread_ref(thread_ref))
         .map(|event| {
             Notification::TreeEvent(wire::EventNotice {
                 session_id: session_id.to_owned(),
@@ -679,13 +773,16 @@ impl Connection {
             .await?;
         }
         let mut scoped_admission = None;
+        let mut catalog_model = None;
         if let Some(provider) = rpc.ctx.get::<crate::provider::ProviderService>() {
-            let current = session
+            let root = session
                 .line(ROOT_BRANCH_ID)
-                .map(|owner| owner.get::<PromptSnapshot>())
-                .map_err(RpcError::from_session_read)?
+                .map_err(RpcError::from_session_read)?;
+            let current = root
+                .get::<PromptSnapshot>()
                 .and_then(|snapshot| snapshot.configuration);
-            let model = current.map_or_else(
+            let has_adopted_model = current.is_some();
+            let pre_adoption = current.map_or_else(
                 || session.config().model.clone(),
                 |model| dim_agent_types::ModelSelection {
                     provider_id: model.provider_id,
@@ -695,6 +792,41 @@ impl Connection {
                     metadata: model.metadata,
                 },
             );
+            if session.is_restored()
+                && pre_adoption
+                    .metadata
+                    .as_ref()
+                    .and_then(|metadata| metadata.startup.as_ref())
+                    .is_none_or(|startup| startup.connection.is_none())
+                && !provider
+                    .has_provider(pre_adoption.provider_id.clone(), &self.closed)
+                    .await
+                    .map_err(provider_error)?
+            {
+                // Offline imports without a selected model retain the runtime default.
+                // A file profile can explicitly select the same pair, so check provenance.
+                let unbound_import = !has_adopted_model
+                    && pre_adoption == dim_agent_runtime::SessionConfig::default().model
+                    && rpc
+                        .index
+                        .history_page(&session_id, ROOT_BRANCH_ID, 0, 1, root.sequence())
+                        .await
+                        .map_err(RpcError::from_session_read)?
+                        .first()
+                        .is_some_and(|event| {
+                            matches!(event.kind.key(), "import/imported" | "migration/imported")
+                        });
+                if !unbound_import {
+                    return Err(dim_agent_aimux::session_profile_mismatch(
+                        &pre_adoption.provider_id,
+                    )
+                    .into());
+                }
+            }
+            let model = provider
+                .adopt_capabilities(pre_adoption.clone(), &self.closed)
+                .await;
+            catalog_model = Some(model.clone());
             provider.scoped_connection_owner(&self.id, model.metadata.as_ref(), false)?;
             if !self.is_attached(&session_id)
                 && let Some(route) = provider.scoped_model(&self.id, &model)?
@@ -741,7 +873,7 @@ impl Connection {
                         session.id(),
                         ROOT_BRANCH_ID,
                         dim_agent_capabilities::prompt::PromptConfigure {
-                            model: Some(model),
+                            model: Some(pre_adoption),
                             ..Default::default()
                         },
                     )
@@ -780,11 +912,12 @@ impl Connection {
             session_id: session_id.clone(),
             generation,
             display: params.display,
+            mobile: params.mobile,
             ended: AtomicBool::new(false),
             watched: watched.clone(),
             signals,
             delivery: delivery.clone(),
-            state: Mutex::new(ForwardState::Buffering(Vec::new())),
+            state: tokio::sync::Mutex::new(ForwardState::Buffering(Vec::new())),
         });
         #[cfg(feature = "testing")]
         if self.hub.take_attach_failure_before_registration() {
@@ -850,6 +983,11 @@ impl Connection {
                 approval_tool,
             ));
         }
+        #[cfg(feature = "testing")]
+        if let Some(hold) = self.hub.take_attach_publish_hold() {
+            hold.entered.notify_one();
+            hold.release.notified().await;
+        }
         let admitted = match self.hub.admit() {
             Ok(admitted) => admitted,
             Err(error) => {
@@ -876,6 +1014,7 @@ impl Connection {
                     availability,
                     tasks: tasks.clone(),
                     delivery,
+                    lagged: Arc::new(AtomicBool::new(false)),
                 },
             );
             let adopted = session
@@ -898,42 +1037,57 @@ impl Connection {
                     startup.auto_compact_window_explicit,
                 )
             });
-            let (model, model_preferences, capability_snapshot, catalog_provider_id) = match adopted
+            let (model, mut model_preferences, mut capability_snapshot, catalog_provider_id) =
+                match adopted {
+                    Some(configuration) => (
+                        dim_agent_types::ModelId {
+                            provider_id: configuration.provider_id.clone(),
+                            model_id: configuration.model_id.clone(),
+                        },
+                        crate::provider::adopted_selection_preferences(
+                            configuration.config.as_ref(),
+                            configuration.metadata.as_ref(),
+                        ),
+                        configuration.capability_snapshot,
+                        crate::provider::scoped_routes::logical_provider(
+                            configuration.metadata.as_ref(),
+                        )
+                        .map(str::to_owned),
+                    ),
+                    None => (
+                        record_info.model.clone(),
+                        crate::provider::adopted_selection_preferences(
+                            session.config().model.config.as_ref(),
+                            session.config().model.metadata.as_ref(),
+                        ),
+                        session.config().model.capability_snapshot.clone(),
+                        crate::provider::scoped_routes::logical_provider(
+                            session.config().model.metadata.as_ref(),
+                        )
+                        .map(str::to_owned),
+                    ),
+                };
+            if capability_snapshot.is_none()
+                && let Some(selection) = catalog_model.as_ref().filter(|selection| {
+                    selection.provider_id == model.provider_id
+                        && selection.model_id == model.model_id
+                })
             {
-                Some(configuration) => (
-                    dim_agent_types::ModelId {
-                        provider_id: configuration.provider_id.clone(),
-                        model_id: configuration.model_id.clone(),
-                    },
-                    crate::provider::adopted_selection_preferences(
-                        configuration.config.as_ref(),
-                        configuration.metadata.as_ref(),
-                    ),
-                    configuration.capability_snapshot,
-                    crate::provider::scoped_routes::logical_provider(
-                        configuration.metadata.as_ref(),
-                    )
-                    .map(str::to_owned),
-                ),
-                None => (
-                    record_info.model.clone(),
-                    crate::provider::adopted_selection_preferences(
-                        session.config().model.config.as_ref(),
-                        session.config().model.metadata.as_ref(),
-                    ),
-                    session.config().model.capability_snapshot.clone(),
-                    crate::provider::scoped_routes::logical_provider(
-                        session.config().model.metadata.as_ref(),
-                    )
-                    .map(str::to_owned),
-                ),
-            };
+                capability_snapshot = selection.capability_snapshot.clone();
+                if model_preferences.is_none() {
+                    model_preferences = crate::provider::adopted_selection_preferences(
+                        selection.config.as_ref(),
+                        selection.metadata.as_ref(),
+                    );
+                }
+            }
             let record = SessionInfo {
                 attached_clients,
                 model,
                 ..record_info
             };
             let reply = AttachResult {
+                mobile_approval_replay: params.mobile,
                 session: record,
                 default_branch: record_default,
                 turn_id,
@@ -961,7 +1115,16 @@ impl Connection {
         };
         drop(admitted);
         drop(scoped_admission);
-        forward.release(pending_notices, &pending_ids);
+        forward.release(pending_notices, &pending_ids).await;
+        if params.mobile {
+            self.notify(
+                &session_id,
+                generation,
+                Notification::MobileApprovalsReady {
+                    session_id: session_id.clone(),
+                },
+            );
+        }
         if let Some(previous) = previous {
             previous.retire().await;
         }
@@ -1210,6 +1373,17 @@ impl Connection {
             _ = cancel.cancelled() => return,
             result = session.closed() => result,
         };
+        if crate::control::is_shutdown_requested(&self.hub.control)
+            && self
+                .hub
+                .ctx
+                .get::<crate::agents::AgentIndex>()
+                .is_some_and(|index| index.is_stopping())
+            && cleanup.is_ok()
+            && session.failure().is_none()
+        {
+            return;
+        }
         let branches: Vec<_> = if version == 1 {
             vec![ROOT_BRANCH_ID.to_owned()]
         } else {
@@ -1250,12 +1424,187 @@ impl Connection {
 
     pub(super) fn notify(&self, id: &str, generation: u64, notice: Notification) -> bool {
         let attachments = self.attachments.lock().expect("attachments");
+        let Some(attachment) = attachments.get(id) else {
+            return false;
+        };
+        if attachment.generation != generation {
+            return false;
+        }
+        if !self.offers(dim_agent_types::SESSION_LAGGED_FEATURE)
+            || matches!(notice, Notification::Closed(_))
+        {
+            return self.sender.send(Outbound::notice(notice), false).is_ok();
+        }
+        if attachment.lagged.load(Ordering::Acquire) {
+            return true;
+        }
+        match self.sender.offer_subscription(Outbound::notice(notice)) {
+            Ok(()) => true,
+            Err(Admission::Closed) => false,
+            Err(_) => {
+                attachment.lagged.store(true, Ordering::Release);
+                let lagged = attachment.lagged.clone();
+                self.sender.push_marker(
+                    Outbound::notice(Notification::Lagged(crate::protocol::LaggedNotice {
+                        session_id: id.to_owned(),
+                    })),
+                    move || lagged.store(false, Ordering::Release),
+                )
+            }
+        }
+    }
+    fn notify_progress(&self, id: &str, generation: u64, notice: Notification) -> ProgressDelivery {
+        let attachments = self.attachments.lock().expect("attachments");
         if !attachments
             .get(id)
             .is_some_and(|a| a.generation == generation)
         {
-            return false;
+            return ProgressDelivery::Closed;
         }
-        self.sender.send(Outbound::notice(notice), false).is_ok()
+        progress_delivery(
+            self.offers(dim_agent_types::SESSION_LAGGED_FEATURE),
+            &self.sender,
+            notice,
+        )
+    }
+}
+
+fn progress_delivery(lagged: bool, sender: &Sender, notice: Notification) -> ProgressDelivery {
+    if lagged {
+        if sender.offer(Outbound::notice(notice)) {
+            ProgressDelivery::Enqueued
+        } else {
+            ProgressDelivery::Dropped
+        }
+    } else if sender.send(Outbound::notice(notice), false).is_ok() {
+        ProgressDelivery::Enqueued
+    } else {
+        ProgressDelivery::Closed
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProgressDelivery {
+    Enqueued,
+    Dropped,
+    Closed,
+}
+impl ProgressDelivery {
+    fn keeps_following(self) -> bool {
+        self != Self::Closed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn progress(thinking: &str) -> ModelProgress {
+        ModelProgress {
+            turn_id: Some("turn".into()),
+            request_id: Some("request".into()),
+            thinking_part_id: Some("part".into()),
+            thinking: thinking.into(),
+            ..ModelProgress::default()
+        }
+    }
+
+    fn record_initial(sent: &mut HashMap<String, SentProgress>, thinking: &str) {
+        let progress = progress(thinking);
+        let delta = progress_delta(sent, "main", &progress);
+        assert!(matches!(&delta, ProgressDelta::Snapshot));
+        record_progress(sent, "main", &progress, &delta, ProgressDelivery::Enqueued);
+    }
+
+    #[test]
+    fn a_dropped_progress_frame_is_carried_by_the_next_delta() {
+        let mut sent = HashMap::new();
+        record_initial(&mut sent, "aaaa");
+
+        let dropped_at = progress("aaaabbbb");
+        let dropped = progress_delta(&sent, "main", &dropped_at);
+        assert!(matches!(
+            &dropped,
+            ProgressDelta::Thinking { base: 4, suffix } if suffix.as_str() == "bbbb"
+        ));
+        record_progress(
+            &mut sent,
+            "main",
+            &dropped_at,
+            &dropped,
+            ProgressDelivery::Dropped,
+        );
+        assert_eq!(
+            sent.get("main").expect("sent progress").snapshot.thinking,
+            "aaaa"
+        );
+
+        let next = progress("aaaabbbbcccc");
+        let delivered = progress_delta(&sent, "main", &next);
+        assert!(matches!(
+            &delivered,
+            ProgressDelta::Thinking { base: 4, suffix } if suffix.as_str() == "bbbbcccc"
+        ));
+        record_progress(
+            &mut sent,
+            "main",
+            &next,
+            &delivered,
+            ProgressDelivery::Enqueued,
+        );
+        let prev = sent.get("main").expect("sent progress");
+        assert_eq!(prev.snapshot.thinking, "aaaabbbbcccc");
+        assert_eq!(prev.thinking_chars, 12);
+
+        let final_delta = progress_delta(&sent, "main", &progress("aaaabbbbccccdddd"));
+        assert!(matches!(
+            final_delta,
+            ProgressDelta::Thinking { base: 12, suffix } if suffix.as_str() == "dddd"
+        ));
+    }
+
+    #[test]
+    fn a_changed_part_is_sent_as_a_snapshot() {
+        let mut sent = HashMap::new();
+        record_initial(&mut sent, "aaaa");
+        let mut changed = progress("aaaabbbb");
+        changed.thinking_part_id = Some("other".into());
+        assert!(matches!(
+            progress_delta(&sent, "main", &changed),
+            ProgressDelta::Snapshot
+        ));
+    }
+
+    #[test]
+    fn an_identical_progress_report_is_not_resent() {
+        let mut sent = HashMap::new();
+        record_initial(&mut sent, "aaaa");
+        assert!(matches!(
+            progress_delta(&sent, "main", &progress("aaaa")),
+            ProgressDelta::Unchanged
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_full_progress_allowance_maps_to_dropped_and_recovers_after_a_read() {
+        let (sender, mut queue) = Sender::new(
+            tokio_util::sync::CancellationToken::new(),
+            crate::close::CloseRecorder::default(),
+        );
+        let notice = || {
+            Notification::Lagged(crate::protocol::LaggedNotice {
+                session_id: "session".into(),
+            })
+        };
+        while sender.offer(Outbound::notice(notice())) {}
+        assert_eq!(
+            progress_delivery(true, &sender, notice()),
+            ProgressDelivery::Dropped
+        );
+        assert!(queue.recv().await.is_some(), "a queued progress frame");
+        assert_eq!(
+            progress_delivery(true, &sender, notice()),
+            ProgressDelivery::Enqueued
+        );
     }
 }

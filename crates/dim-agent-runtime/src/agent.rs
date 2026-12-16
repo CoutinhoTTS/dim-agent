@@ -475,6 +475,9 @@ impl Session {
     pub fn config(&self) -> &SessionConfig {
         &self.0.owner.config
     }
+    pub fn is_restored(&self) -> bool {
+        self.0.owner.restored
+    }
     pub fn created_at(&self) -> u64 {
         self.0.created_at
     }
@@ -529,6 +532,9 @@ impl Session {
     pub fn in_use(&self) -> Option<InUse> {
         if self.0.owner.lifecycle.held() {
             return Some(InUse::Held);
+        }
+        if self.is_closing() || self.failure().is_some() {
+            return None;
         }
         self.0
             .tree

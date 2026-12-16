@@ -4,6 +4,7 @@ mod mcp_host;
 #[cfg(unix)]
 mod attachments_flow;
 mod compaction_settings_flow;
+mod e2b_environment_flow;
 mod hooks_settings_flow;
 mod legacy_port_faces;
 mod managed_oauth_flow;
@@ -24,6 +25,7 @@ mod prompt_settings_flow;
 mod provider_flow;
 #[cfg(unix)]
 mod read_image_flow;
+mod remote_environment_flow;
 mod session_files_flow;
 #[cfg(unix)]
 mod session_language_flow;
@@ -35,6 +37,7 @@ mod storage_flow;
 mod storage_session_flow;
 #[cfg(unix)]
 mod transport_limits;
+mod websocket_link_flow;
 #[cfg(windows)]
 mod windows_output_isolation_flow;
 #[cfg(not(unix))]

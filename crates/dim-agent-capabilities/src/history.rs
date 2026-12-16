@@ -36,14 +36,13 @@ pub(crate) fn chain_by_id(id: &str, through: u64, select: QuerySelect) -> Timeli
 }
 
 fn context_read(
-    scope: TimelineQueryScope,
     from: Option<TimelinePosition>,
     through: u64,
     include_publishing: bool,
     page: QueryPage,
 ) -> TimelineQuery {
     TimelineQuery {
-        scope,
+        scope: TimelineQueryScope::Chain,
         from,
         through: Some(through),
         include_publishing,
@@ -194,7 +193,6 @@ impl<'a> FoldRead<'a> {
         let reply = self
             .reads
             .query(context_read(
-                TimelineQueryScope::Chain,
                 self.from.clone(),
                 self.through,
                 self.tail,
@@ -1533,7 +1531,6 @@ impl ContextReads<'_> {
             return Ok(None);
         };
         let mut next = context_read(
-            TimelineQueryScope::Chain,
             Some(row.position.clone()),
             through,
             include_publishing,
@@ -1574,11 +1571,6 @@ impl ContextReads<'_> {
         Ok(Some((index, row)))
     }
 
-    async fn batch_end(&self, through: u64) -> dim_agent_runtime::Result<()> {
-        match self {
-            Self::Timeline(timeline) => timeline.batch_end(through).await,
-        }
-    }
     async fn query(&self, request: TimelineQuery) -> dim_agent_runtime::Result<TimelineQueryReply> {
         match self {
             Self::Timeline(timeline) => timeline.query(request).await,
@@ -1686,99 +1678,40 @@ impl ContextReads<'_> {
                 .expect("position sequence is an unsigned integer")
         }))
     }
-    fn head(&self) -> dim_agent_runtime::Result<u64> {
-        match self {
-            Self::Timeline(timeline) => Ok(timeline.sequence()),
-        }
-    }
-    async fn page(
-        &self,
-        from: u64,
-        through: u64,
-    ) -> dim_agent_runtime::Result<Option<ContextPage>> {
-        if from > through {
-            return Ok(None);
-        }
-        let reply = self
-            .query(context_read(
-                TimelineQueryScope::Branch,
-                Some(TimelinePosition {
-                    branch_id: self.branch(),
-                    sequence: from,
-                }),
-                through,
-                false,
-                QueryPage {
-                    limit: FOLD_PAGE_EVENTS,
-                    after: None,
-                },
-            ))
-            .await?;
-        let QueryOutput::Events { events } = reply.result else {
-            unreachable!("event selection returns events")
-        };
-        let (events, positions): (Vec<_>, Vec<_>) = events
-            .into_iter()
-            .map(|row| (row.event, row.position))
-            .unzip();
-        Ok((!events.is_empty()).then_some(ContextPage { events, positions }))
-    }
-
-    fn branch(&self) -> String {
-        match self {
-            Self::Timeline(timeline) => timeline.branch_id(),
-        }
-    }
 }
 
 async fn folded(
-    reads: &ContextReads<'_>,
-    start: u64,
-    through: u64,
+    mut read: FoldRead<'_>,
 ) -> dim_agent_runtime::Result<Result<ProjectionCheckpointState, String>> {
     let mut state = None;
-    let mut from = start.max(1);
-    loop {
-        let Some(page) = reads.page(from, through).await? else {
-            break;
-        };
+    while let Some(page) = read.next(FOLD_PAGE_EVENTS.get()).await? {
         match project_page(&page.events, &page.positions, state.as_ref()) {
             Ok((_, folded)) => state = Some(folded),
             Err(error) => return Ok(Err(error)),
         }
-        if (page.events.len() as u64) < FOLD_PAGE_EVENTS.get() {
-            break;
-        }
-        from = page.positions.last().map_or(from, |last| last.sequence + 1);
     }
     Ok(Ok(state.unwrap_or_default()))
-}
-
-async fn boundary_at(
-    reads: ContextReads<'_>,
-    through: u64,
-) -> dim_agent_runtime::Result<Result<(), String>> {
-    if through > reads.head()? {
-        return Err(AgentError::InvalidInput(format!(
-            "future timeline sequence {through}"
-        )));
-    }
-    reads.batch_end(through).await?;
-    let projection = match reads.cut(through).await? {
-        Some(cut) => match folded(&reads, cut, through).await? {
-            Ok(state) => Ok(state),
-            Err(_) => folded(&reads, 1, through).await?,
-        },
-        None => folded(&reads, 1, through).await?,
-    };
-    Ok(projection.and_then(|state| boundary(&state)))
 }
 
 pub async fn validate_context_boundary_at(
     timeline: &Timeline,
     through: u64,
 ) -> dim_agent_runtime::Result<Result<(), String>> {
-    boundary_at(ContextReads::Timeline(timeline), through).await
+    if through > timeline.sequence() {
+        return Err(AgentError::InvalidInput(format!(
+            "future timeline sequence {through}"
+        )));
+    }
+    timeline.batch_end(through).await?;
+    let cut = ContextReads::Timeline(timeline).cut(through).await?;
+    let local = FoldRead::from_sequence(timeline, cut.unwrap_or(1), through);
+    let projection = match folded(local).await? {
+        Err(_) if cut.is_some() || !timeline.ancestors().is_empty() => {
+            folded(FoldRead::timeline(timeline, None, through)).await?
+        }
+        result => result,
+    };
+    Ok(projection.and_then(|state| boundary(&state)))
 }
 
 pub(crate) fn settled_output_message(

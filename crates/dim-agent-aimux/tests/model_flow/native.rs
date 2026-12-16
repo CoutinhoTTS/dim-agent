@@ -1943,6 +1943,43 @@ async fn a_malformed_stream_body_is_a_malformed_response() {
     root.shutdown().await.unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_malformed_chunk_records_the_type_validation_reason_in_the_event() {
+    let responses = NativeServer::start("openai-responses").await;
+    let agent = model_agent(responses.models(), None).await;
+    let session = agent
+        .create_session(responses.session_config(), Default::default())
+        .await
+        .unwrap();
+    session
+        .submit(
+            "facts-type-validation-missing".into(),
+            InputMode::Queue,
+            "main",
+        )
+        .await
+        .unwrap();
+    session.idle("main").await.unwrap();
+    let events = chain_events(&session, "main", ..).await.unwrap();
+    let failures = failed_model_outputs(&events);
+    assert_eq!(failures.len(), 1, "{events:?}");
+    let (line, failure) = &failures[0];
+    assert_eq!(failure.kind, ModelFailureKind::MalformedResponse);
+    assert_eq!(failure.status, None);
+    let reason = failure.reason.as_deref().expect("a type validation reason");
+    assert!(reason.contains("delta"), "{reason}");
+    assert!(reason.contains("string"), "{reason}");
+    assert!(line.contains(reason), "{line}");
+    assert_eq!(failure.attempts, 2, "one retry, then the turn fails");
+    assert_eq!(
+        responses.endpoint.requests.lock().unwrap().len(),
+        2,
+        "a malformed response is retried once"
+    );
+    agent.close().await.unwrap();
+    responses.close().await;
+}
+
 #[tokio::test]
 async fn a_reset_after_headers_is_a_network_failure() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -2801,6 +2838,27 @@ async fn respond_native(
                 })
                 .to_string(),
             ))
+            .unwrap();
+    }
+    if request_text.contains("facts-type-validation") {
+        let chunk = if request_text.contains("facts-type-validation-missing") {
+            json!({
+                "type": "response.output_text.delta",
+                "item_id": "msg-1",
+                "output_index": 0
+            })
+        } else {
+            json!({
+                "type": "response.output_text.delta",
+                "item_id": "msg-1",
+                "output_index": "zero",
+                "delta": "text"
+            })
+        };
+        return Response::builder()
+            .status(200)
+            .header("content-type", "text/event-stream")
+            .body(Body::from(format!("data: {chunk}\n\n")))
             .unwrap();
     }
     if request_text.contains("facts-malformed-sse") {
@@ -6152,6 +6210,12 @@ async fn an_override_replaces_the_user_agent_and_keeps_the_library_parts() {
 
 #[tokio::test]
 async fn chatgpt_plan_replays_namespaced_tool_calls_without_stored_responses() {
+    for mode in [None, Some("max"), Some("ultra")] {
+        chatgpt_tool_turn(mode).await;
+    }
+}
+
+async fn chatgpt_tool_turn(mode: Option<&str>) {
     let server = NativeServer::start("openai-responses").await;
     let root = rutis::Ctx::root().unwrap();
     root.plugin(AimuxPlugin::default()).await.unwrap();
@@ -6169,19 +6233,54 @@ async fn chatgpt_plan_replays_namespaced_tool_calls_without_stored_responses() {
     };
     let mut request = ModelRequest::new(
         "openai-chatgpt",
-        "gpt-5-mini",
+        if mode.is_some() {
+            "gpt-6.3-astra"
+        } else {
+            "gpt-5-mini"
+        },
         vec![Message::text(Role::User, "use the local tool")],
     );
     request.system = Some(Arc::new(SystemPrompt::Text(
         "Instructions stay in context".into(),
     )));
-    request.tools = Some(MockTools.definitions().into());
-    request.config = Some(ModelConfig {
+    let mut tools = MockTools.definitions();
+    let mut config = ModelConfig {
         max_tokens: Some(2000.0),
         temperature: Some(0.25),
         top_p: Some(0.8),
         ..Default::default()
-    });
+    };
+    if let Some(mode) = mode {
+        let mut agent = tools[0].clone();
+        agent.name = "agent".into();
+        agent.input_schema = serde_json::from_value(json!({
+            "type":"object","properties":{"action":{"type":"string","enum":["request","list"]}}
+        }))
+        .unwrap();
+        tools.push(agent);
+        let mut capabilities = ModelCapabilities::with_limits(272000, 128000);
+        capabilities.reasoning = true;
+        capabilities.provider_state =
+            Some(serde_json::from_value(json!({"multiAgentReasoningEffort":"xhigh"})).unwrap());
+        let snapshot = ModelCapabilitySnapshot {
+            target: ModelId {
+                provider_id: request.provider_id.clone(),
+                model_id: request.model_id.clone(),
+            },
+            capabilities,
+            reasoning: Some(ModelReasoning {
+                supported: true,
+                effort_options: Some(vec!["xhigh".into(), "max".into(), "ultra".into()]),
+                ..Default::default()
+            }),
+            service_tier: None,
+        };
+        config =
+            reasoning_config(&config, &snapshot, ModelProtocol::OpenaiResponses, mode).unwrap();
+        request.capability_snapshot = Some(snapshot);
+    }
+    request.tools = Some(tools.into());
+    request.config = Some(config);
     let mut result = host
         .0
         .invoke(
@@ -6252,6 +6351,22 @@ async fn chatgpt_plan_replays_namespaced_tool_calls_without_stored_responses() {
         assert_eq!(body["input"][0]["role"], "developer");
         assert_eq!(body["tools"][0]["type"], "namespace");
         assert_eq!(body["tools"][0]["name"], "dim");
+        assert!(body.get("multi_agent").is_none());
+        if let Some(mode) = mode {
+            let functions = body["tools"][0]["tools"].as_array().unwrap();
+            let agent = functions.iter().find(|t| t["name"] == "agent").unwrap();
+            assert_eq!(
+                agent["description"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Proactively delegate"),
+                mode == "ultra"
+            );
+            let expected = if mode == "ultra" { "xhigh" } else { mode };
+            assert_eq!(body["reasoning"]["effort"], expected);
+            assert!(body["reasoning"].get("experimental").is_none());
+            assert_eq!(body["tools"].as_array().unwrap().len(), 1);
+        }
         for field in [
             "temperature",
             "top_p",

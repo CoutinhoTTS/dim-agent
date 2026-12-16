@@ -2,12 +2,12 @@ use crate::{Error, ObjectResult, Progress, Result, TaskReport, TaskState, TaskSt
 use dim_agent_capabilities::file_storage::{
     Bytes, FileStorage, PathRequest, Permissions, ReadRequest, RootRef, WriteRequest,
 };
-use rutis::{Ctx, host::CtxHost};
 use serde::de::DeserializeOwned;
 use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
 
 #[derive(Clone)]
 pub(crate) struct Ledger {
@@ -76,19 +76,19 @@ impl Ledger {
 
     async fn write(&self, relative: impl AsRef<Path>, bytes: Vec<u8>) -> Result<()> {
         let bytes = Arc::new(std::sync::Mutex::new(Some(bytes)));
-        self.files
-            .write(
-                &Ctx::root().unwrap(),
-                WriteRequest {
-                    path: self.at(relative),
-                    permissions: Permissions::Preserve,
-                },
-                move || {
-                    let bytes = bytes.clone();
-                    Box::pin(async move { Ok(bytes.lock().unwrap().take().map(Bytes::new)) })
-                },
-            )
-            .await?;
+        FileStorage::write_with_cancel(
+            &self.files,
+            &CancellationToken::new(),
+            WriteRequest {
+                path: self.at(relative),
+                permissions: Permissions::Preserve,
+            },
+            move || {
+                let bytes = bytes.clone();
+                Box::pin(async move { Ok(bytes.lock().unwrap().take().map(Bytes::new)) })
+            },
+        )
+        .await?;
         Ok(())
     }
 

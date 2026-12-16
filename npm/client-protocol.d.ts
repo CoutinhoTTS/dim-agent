@@ -22,6 +22,7 @@ export type HelloResult = {
   serverVersion: string
   /** The daemon's artifact stamp; absent when its build left none. */
   buildId?: string
+  daemonProfile?: { kind: "product" | "mock" } | { kind: "configured"; modelConfigSha256: string }
   protocolVersion: number
   /** Methods and capabilities this connection may use (v3 always sends the list). */
   features: string[]
@@ -429,7 +430,7 @@ export type TimelinePage = Omit<HistoryPage, "events"> & { events: AgentEvent[] 
 export type SubmitWarning = { check: string; message: string }
 /** `warnings` is absent when no check raised one, and on protocol v1 and v2. */
 export type SubmitResult = { event: AgentEvent; warnings?: SubmitWarning[] }
-export type InterruptResult = { sequence: number }
+export type StopResult = { sequence: number }
 
 export type Notification =
   | ({ method: "session.attention.changed" } & SessionAttentionChanged)

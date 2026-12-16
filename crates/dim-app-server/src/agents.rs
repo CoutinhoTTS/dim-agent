@@ -43,6 +43,8 @@ mod attention;
 mod configuration;
 pub(crate) use configuration::check_configuration;
 mod fork;
+mod launch;
+pub(crate) use launch::{LaunchClaim, LaunchStart, validate_launch_id};
 pub(crate) const SESSION_NAMESPACE: &str = "session.agent";
 
 mod sessions;
@@ -51,7 +53,7 @@ pub use sessions::SessionsTestBackend;
 pub use sessions::{
     CallRequest, DefaultBranchReply, ExistsReply, HistoryPage, HistoryRequest, LaunchModelRequest,
     LaunchOrigin, LaunchReply, LaunchRequest, SessionPermissions, SessionRef, SessionRequest,
-    Sessions, SessionsError, SessionsErrorKind, SessionsFailure, SessionsReply,
+    Sessions, SessionsError, SessionsErrorKind,
 };
 
 struct SessionCleanup {
@@ -83,7 +85,7 @@ impl Drop for SessionCleanup {
         let session_id = self.session_id.clone();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
-                let _ = index.delete(&session_id).await;
+                let _ = index.rollback(&session_id).await;
             });
         }
     }
@@ -146,11 +148,11 @@ impl SessionCleanup {
         let index = self.index.clone();
         let session_id = self.session_id.clone();
         Box::pin(async move {
-            if let Err(error) = index.delete(&session_id).await {
+            if let Err(error) = index.rollback(&session_id).await {
                 tracing::warn!(
                     %session_id,
                     %error,
-                    "an abandoned worktree creation could not delete its Session"
+                    "an abandoned creation could not roll back its Session"
                 );
             }
         })
@@ -260,6 +262,7 @@ pub enum AgentOpError {
 #[derive(Default)]
 struct SessionSlot {
     gate: Arc<tokio::sync::Mutex<()>>,
+    model_updates: Arc<tokio::sync::Mutex<()>>,
     uses: AtomicUsize,
     acquired: AtomicU64,
     closing: AtomicBool,
@@ -301,6 +304,52 @@ impl Clone for SessionUse {
 impl Drop for SessionUse {
     fn drop(&mut self) {
         self.slot.uses.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+pub(crate) enum ThreadTargetLifecycle {
+    Live(Session),
+    Unloaded,
+    Closed,
+    Deleted,
+}
+
+pub(crate) struct ThreadTargetGuard {
+    index: Arc<AgentIndex>,
+    id: String,
+    slot: Option<Arc<SessionSlot>>,
+}
+
+impl ThreadTargetGuard {
+    pub(crate) fn lifecycle(&self) -> ThreadTargetLifecycle {
+        let slot = self.slot.as_ref().expect("thread target guard active");
+        if slot.deleted.load(Ordering::Acquire) {
+            return ThreadTargetLifecycle::Deleted;
+        }
+        if slot.closed.load(Ordering::Acquire) || slot.closing.load(Ordering::Acquire) {
+            return ThreadTargetLifecycle::Closed;
+        }
+        let inner = self.index.directory.inner.lock().expect("agent index");
+        for entry in inner.agents.values() {
+            if let Some(session) = entry.host.agent.get_session(&self.id)
+                && !session.is_unloading()
+            {
+                return ThreadTargetLifecycle::Live(session);
+            }
+        }
+        ThreadTargetLifecycle::Unloaded
+    }
+}
+
+impl Drop for ThreadTargetGuard {
+    fn drop(&mut self) {
+        drop(self.slot.take());
+        self.index
+            .directory
+            .inner
+            .lock()
+            .expect("agent index")
+            .sweep();
     }
 }
 
@@ -413,6 +462,7 @@ pub(crate) struct AgentDirectory {
     inner: Mutex<Inner>,
     settings: Mutex<Weak<Settings>>,
     finished: AtomicBool,
+    draining: AtomicBool,
     pub(crate) paused: Mutex<Vec<dim_agent_runtime::SessionPause>>,
     ctx: Ctx,
     default_agent_id: OnceLock<String>,
@@ -532,6 +582,7 @@ impl Plugin for AgentDirectoryPlugin {
             inner: Mutex::new(Inner::default()),
             settings: Mutex::new(Weak::new()),
             finished: AtomicBool::new(false),
+            draining: AtomicBool::new(false),
             paused: Mutex::new(Vec::new()),
             ctx: ctx.clone(),
             default_agent_id: OnceLock::new(),
@@ -559,6 +610,8 @@ pub struct AgentIndex {
     #[cfg(feature = "testing")]
     #[cfg(feature = "testing")]
     close_hold: Arc<Mutex<Option<Arc<crate::CloseHold>>>>,
+    #[cfg(feature = "testing")]
+    catalog_hold: Arc<Mutex<Option<Arc<crate::ThreadTestHold>>>>,
 }
 pub(crate) fn changes_nothing(request: &crate::agents::sessions::CallRequest) -> bool {
     matches!(
@@ -757,6 +810,9 @@ impl AgentIndex {
     pub(crate) fn selects_models(&self) -> bool {
         self.selects_models
     }
+    pub(crate) fn is_stopping(&self) -> bool {
+        self.stopping.is_cancelled()
+    }
     pub(crate) fn provider_service(&self) -> Option<Arc<ProviderService>> {
         self.selects_models
             .then(|| self.ctx.get()?.get::<ProviderService>())
@@ -785,6 +841,37 @@ impl AgentIndex {
     #[cfg(feature = "testing")]
     pub(crate) fn uses(&self, id: &str) -> usize {
         self.directory.inner.lock().expect("agent index").uses(id)
+    }
+    #[cfg(feature = "testing")]
+    pub(crate) fn hold_next_catalog_read(&self) -> Arc<crate::ThreadTestHold> {
+        let hold = Arc::new(crate::ThreadTestHold::new());
+        *self.catalog_hold.lock().expect("catalog hold") = Some(hold.clone());
+        hold
+    }
+    #[cfg(feature = "testing")]
+    pub(crate) fn session_slot_counts(&self) -> (usize, usize) {
+        let inner = self.directory.inner.lock().expect("agent index");
+        let closed = inner
+            .sessions
+            .values()
+            .filter(|slot| slot.closed.load(Ordering::Acquire))
+            .count();
+        (inner.sessions.len(), closed)
+    }
+    #[cfg(feature = "testing")]
+    pub(crate) fn has_session_slot(&self, id: &str) -> bool {
+        self.directory
+            .inner
+            .lock()
+            .expect("agent index")
+            .sessions
+            .contains_key(id)
+    }
+    #[cfg(feature = "testing")]
+    pub(crate) async fn unload_idle_now(&self) {
+        let mut marks = HashMap::new();
+        self.unload_idle(&mut marks).await;
+        self.unload_idle(&mut marks).await;
     }
     pub fn default_host(&self) -> Option<Arc<AgentHost>> {
         self.host(Some(self.default_agent_id()))
@@ -978,6 +1065,18 @@ impl AgentIndex {
             .count()
     }
 
+    pub(crate) fn begin_drain(&self) {
+        self.directory.draining.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn abort_drain(&self) {
+        self.directory.draining.store(false, Ordering::Release);
+    }
+
+    pub(crate) fn is_draining(&self) -> bool {
+        self.directory.draining.load(Ordering::Acquire)
+    }
+
     pub(crate) fn quiesce(&self) {
         let paused: Vec<_> = self
             .hosts()
@@ -1121,6 +1220,15 @@ impl AgentIndex {
     pub(crate) fn closed(&self, id: &str) -> bool {
         self.directory.inner.lock().expect("agent index").closed(id)
     }
+    pub(crate) fn closing(&self, id: &str) -> bool {
+        self.directory
+            .inner
+            .lock()
+            .expect("agent index")
+            .sessions
+            .get(id)
+            .is_some_and(|slot| slot.closing.load(Ordering::Acquire))
+    }
     pub(crate) fn session_available(&self, id: &str) -> bool {
         self.host_by_session(id).is_some() && !self.closed(id)
     }
@@ -1174,6 +1282,9 @@ impl AgentIndex {
             None => Ok(false),
         }
     }
+    pub(crate) fn session_store(&self) -> Option<&SessionStore> {
+        self.session_store.as_deref()
+    }
     pub(crate) async fn catalog_updated_at(
         &self,
         session: &str,
@@ -1183,6 +1294,10 @@ impl AgentIndex {
             None => Ok(None),
         }
     }
+    pub(crate) async fn model_update(&self, id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        self.slot(id).model_updates.clone().lock_owned().await
+    }
+
     fn slot(&self, id: &str) -> Arc<SessionSlot> {
         self.directory
             .inner
@@ -1439,6 +1554,18 @@ impl AgentIndex {
                 }),
             )
             .await?;
+        #[cfg(feature = "testing")]
+        {
+            let catalog_hold = self.catalog_hold.lock().expect("catalog hold").take();
+            if let Some(hold) = catalog_hold {
+                hold.mark_entered();
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(AgentError::Cancelled("storage read".into())),
+                    _ = hold.wait_released() => {}
+                }
+            }
+        }
         for summary in &mut page.sessions {
             summary.closed = closed.contains(&summary.session.session_id);
             let Some((_, session)) = self.session(&summary.session.session_id) else {
@@ -1488,6 +1615,22 @@ impl AgentIndex {
             }
         }
         Ok(page)
+    }
+
+    pub(crate) fn visible_host_ids(&self) -> Vec<String> {
+        self.hosts()
+            .into_iter()
+            .map(|host| host.agent_id.clone())
+            .collect()
+    }
+
+    pub(crate) fn observe_thread_target(self: &Arc<Self>, id: &str) -> ThreadTargetGuard {
+        let slot = self.slot(id);
+        ThreadTargetGuard {
+            index: self.clone(),
+            id: id.to_owned(),
+            slot: Some(slot),
+        }
     }
 
     pub(crate) async fn session_workspace_summaries(
@@ -1981,9 +2124,9 @@ impl AgentIndex {
             .map_err(CreateSessionError::Agent)?;
         let mut cleanup = SessionCleanup::armed(self, session.id());
         if let Err(error) = finish(session.clone()).await {
-            if let Err(delete) = self.delete(session.id()).await {
+            if let Err(rollback) = self.rollback(session.id()).await {
                 cleanup.disarm();
-                return Err(CreateSessionError::Agent(delete));
+                return Err(CreateSessionError::Agent(rollback));
             }
             cleanup.disarm();
             return Err(error);
@@ -2112,6 +2255,9 @@ impl AgentIndex {
         worktree: Option<PreparedWorktree>,
         launch: Option<LaunchKeyInput>,
     ) -> dim_agent_runtime::Result<Session> {
+        if self.is_draining() {
+            return Err(AgentError::Reloading("daemon draining".into()));
+        }
         ProcessActivity::keep_typed(&self.activity, self.admission_ctx(), || async {
             let mut config = config;
             config.exclude_codemode_below(version);
@@ -2250,6 +2396,49 @@ impl AgentIndex {
             self.announce(removed).await;
         }
         Ok(outcome)
+    }
+
+    pub(crate) async fn rollback(&self, id: &str) -> dim_agent_runtime::Result<()> {
+        ProcessActivity::keep_typed(&self.activity, self.admission_ctx(), || async {
+            dim_agent_runtime::check_session_id(id)?;
+            let slot = self.slot(id);
+            let gate = slot.gate.lock().await;
+            let loaded = self
+                .host_by_session(id)
+                .and_then(|host| host.agent.get_session(id));
+            if let Some(session) = &loaded {
+                slot.closed.store(true, Ordering::Release);
+                if let Err(error) = session.close().await {
+                    tracing::error!(
+                        %error,
+                        session_id = id,
+                        "Session cleanup failed before its rollback"
+                    );
+                }
+            }
+            self.directory.settle(id, None);
+            if let Some(store) = &self.session_store {
+                use dim_agent_runtime::TimelineStore;
+                store.timeline_store().rollback_session(id).await?;
+            }
+            let owner = {
+                let mut inner = self.directory.inner.lock().expect("agent index");
+                let owner = inner.versions.remove(id);
+                inner.unavailable_sessions.remove(id);
+                slot.deleted.store(true, Ordering::Release);
+                owner
+            };
+            if let Some((agent_id, _)) = &owner {
+                let agent_id = agent_id.clone();
+                self.release_owned(&agent_id).await;
+            }
+            drop(gate);
+            drop(slot);
+            self.directory.inner.lock().expect("agent index").sweep();
+            Ok(())
+        })
+        .await
+        .map_err(|_| AgentError::Reloading("process admission".into()))?
     }
 
     async fn remove_locked(
@@ -2450,6 +2639,30 @@ impl AgentIndex {
             }
         }
     }
+    pub(crate) async fn resolve_fork_point(
+        &self,
+        source: &str,
+        anchor: Option<&crate::protocol::ForkAnchor>,
+    ) -> Result<u64, RpcError> {
+        let usage = self.acquire(source).await?;
+        if usage.session.config().collaboration_role == CollaborationRole::Member {
+            return Err(
+                AgentError::InvalidInput("a member conversation cannot be forked".into()).into(),
+            );
+        }
+        let root = self.line(source, ROOT_BRANCH_ID)?;
+        let through = root.sequence();
+        let at = match anchor {
+            Some(anchor) => fork::message_cut(&root, through, anchor).await?,
+            None => through,
+        };
+        fork::validate_cut(&root, at).await?;
+        if usage.session.is_closing() {
+            return Err(AgentError::Closed(source.into()).into());
+        }
+        Ok(at)
+    }
+
     pub(crate) async fn fork(
         &self,
         source: &str,
@@ -2457,6 +2670,13 @@ impl AgentIndex {
         expected: Option<&dim_agent_types::SessionConfigExpectation>,
         scope: Option<(&crate::provider::ProviderService, &str)>,
     ) -> Result<Session, RpcError> {
+        if self.is_draining() {
+            return Err(RpcError::app(
+                -32000,
+                "daemon_draining",
+                "Server is draining for shutdown",
+            ));
+        }
         let store = self
             .session_store
             .clone()
@@ -2468,16 +2688,8 @@ impl AgentIndex {
                 AgentError::InvalidInput("a member conversation cannot be forked".into()).into(),
             );
         }
-        let checked = async {
-            dim_agent_capabilities::history::validate_context_boundary_at(
-                self.line(source, ROOT_BRANCH_ID)?.timeline(),
-                at,
-            )
-            .await?
-            .map_err(AgentError::InvalidInput)?;
-            fork::validate_rest_point(&self.line(source, ROOT_BRANCH_ID)?, at).await
-        }
-        .await;
+        let checked =
+            async { fork::validate_cut(&self.line(source, ROOT_BRANCH_ID)?, at).await }.await;
         if session.is_closing() {
             return Err(AgentError::Closed(source.into()).into());
         }
@@ -2926,6 +3138,8 @@ impl DynPlugin for AgentsPlugin {
                 #[cfg(feature = "testing")]
                 #[cfg(feature = "testing")]
                 close_hold: Arc::new(Mutex::new(None)),
+                #[cfg(feature = "testing")]
+                catalog_hold: Arc::new(Mutex::new(None)),
             };
             let index = Arc::new(index);
             let cleanup = index.clone();

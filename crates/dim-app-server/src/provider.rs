@@ -1122,6 +1122,14 @@ fn static_entries_with_overrides(
         .collect()
 }
 
+fn managed_override_base(model: &ManagedModel) -> ModelEntry {
+    let mut entry = model.entry.clone();
+    if let Some(metadata) = &mut entry.metadata {
+        metadata.capability_override_fields.clear();
+    }
+    entry
+}
+
 fn normalize_overrides(
     before: &[ModelEntry],
     after: &[ModelEntry],
@@ -2325,10 +2333,72 @@ impl ProviderService {
                         if record.version != expected_version {
                             return Err(ProviderError::Conflict("Provider version changed".into()));
                         }
-                        if record.kind == StaticRecordKind::Builtin {
+                        if record.kind == StaticRecordKind::Builtin
+                            && record.credential_authority == CredentialAuthority::Static
+                        {
+                            let Some(mut restored) = bundled_seed_for(&bundled, &provider_id)?
+                            else {
+                                tx.execute(
+                                    "DELETE FROM provider_selections WHERE provider_id=?1",
+                                    [&provider_id],
+                                )?;
+                                tx.execute(
+                                    "DELETE FROM provider_bundle WHERE provider_id=?1",
+                                    [&provider_id],
+                                )?;
+                                tx.execute(
+                                    "DELETE FROM providers WHERE provider_id=?1",
+                                    [&provider_id],
+                                )?;
+                                tx.commit()?;
+                                return Ok(());
+                            };
+                            if !record.remote_models
+                                && record.definition_fingerprint.as_deref()
+                                    == bundled.fingerprint(&provider_id)
+                                && let Some(current) = persistence::static_read(
+                                    &tx,
+                                    &provider_id,
+                                    persistence::Models::All,
+                                )?
+                            {
+                                restored.models = current.models;
+                            }
+                            restored.version = record
+                                .version
+                                .checked_add(1)
+                                .ok_or(ProviderError::Failed)?;
+                            let restored_models = serde_json::to_string(
+                                &restored
+                                    .models
+                                    .iter()
+                                    .map(|model| model.model_id.as_str())
+                                    .collect::<Vec<_>>(),
+                            )?;
+                            tx.execute(
+                                "DELETE FROM provider_selections WHERE provider_id=?1 AND model_id NOT IN (SELECT value FROM json_each(?2))",
+                                params![provider_id, restored_models],
+                            )?;
+                            tx.execute(
+                                "DELETE FROM provider_bases WHERE provider_id=?1",
+                                [&provider_id],
+                            )?;
+                            tx.execute(
+                                "DELETE FROM provider_bundle WHERE provider_id=?1",
+                                [&provider_id],
+                            )?;
+                            persistence::write(
+                                &tx,
+                                &provider_id,
+                                restored.version,
+                                &serde_json::to_string(&restored)?,
+                            )?;
+                        } else if record.kind == StaticRecordKind::Builtin {
                             record.enabled = false;
-                            record.version =
-                                record.version.checked_add(1).ok_or(ProviderError::Failed)?;
+                            record.version = record
+                                .version
+                                .checked_add(1)
+                                .ok_or(ProviderError::Failed)?;
                             let first_configuration = persistence::write_header(
                                 &tx,
                                 &provider_id,
@@ -2557,11 +2627,8 @@ impl ProviderService {
                                     )
                                 },
                             );
-                            let new_rows: Vec<ModelEntry> = catalog
-                                .models
-                                .iter()
-                                .map(|model| model.entry.clone())
-                                .collect();
+                            let new_rows: Vec<ModelEntry> =
+                                catalog.models.iter().map(managed_override_base).collect();
                             let model_config_overrides =
                                 normalize_overrides(&old_rows, &new_rows, model_config_overrides);
                             let record = ProviderRecord {
@@ -2679,6 +2746,62 @@ impl ProviderService {
         )
         .await
         .map(|(selection, _)| selection)
+    }
+
+    pub(crate) async fn has_provider(
+        self: &Arc<Self>,
+        id: String,
+        cancel: &CancellationToken,
+    ) -> Result<bool, HostError> {
+        let db = self.db.clone();
+        self.owned(cancel, move |_| {
+            Box::pin(async move {
+                db.run_read(move |connection| Ok(persistence::header(connection, &id)?.is_some()))
+                    .await
+                    .map_err(failure)
+            })
+        })
+        .await
+    }
+
+    pub(crate) async fn adopt_capabilities(
+        self: &Arc<Self>,
+        mut selection: ModelSelection,
+        cancel: &CancellationToken,
+    ) -> ModelSelection {
+        if selection.capability_snapshot.is_some() {
+            return selection;
+        }
+        let target = ModelId {
+            provider_id: selection.provider_id.clone(),
+            model_id: selection.model_id.clone(),
+        };
+        let adopted = match self
+            .configuration_at_defaults(Some(target), None, None, cancel)
+            .await
+        {
+            Ok(adopted) => adopted,
+            Err(error) => {
+                tracing::debug!(%error, "model capabilities were not adopted from the catalog");
+                return selection;
+            }
+        };
+        let config = match selection.config.as_ref() {
+            Some(config) => dim_agent_capabilities::context_model::adopted_config(
+                adopted.capability_snapshot.as_ref(),
+                Some(config),
+            ),
+            None => adopted.config.clone(),
+        };
+        if let Some(adopted_metadata) = adopted.metadata {
+            let metadata = selection.metadata.get_or_insert_default();
+            for (key, value) in adopted_metadata.extensions {
+                metadata.extensions.insert(key, value);
+            }
+        }
+        selection.capability_snapshot = adopted.capability_snapshot;
+        selection.config = config;
+        selection
     }
 
     pub(super) async fn configuration_at_defaults(
@@ -3120,6 +3243,7 @@ impl ProviderService {
 }
 #[derive(Clone, Copy)]
 enum ConnectionUse<'a> {
+    Store(&'a crate::managed_provider::StoreExecutionIdentity),
     Chat(&'a ModelRequest),
     Modality { operation: &'a str },
 }
@@ -3131,7 +3255,7 @@ impl ConnectionUse<'_> {
         model_id: &str,
     ) -> Result<&'a ProviderModel, HostError> {
         match self {
-            Self::Chat(_) => catalog.selectable(model_id).ok_or_else(|| {
+            Self::Chat(_) | Self::Store(_) => catalog.selectable(model_id).ok_or_else(|| {
                 let message = catalog
                     .models
                     .iter()
@@ -3231,6 +3355,30 @@ impl ProviderService {
         .flatten()
     }
 
+    pub(crate) async fn prepare_store(
+        self: &Arc<Self>,
+        target: &dim_agent_types::ModelId,
+        identity: &crate::managed_provider::StoreExecutionIdentity,
+        cancel: &CancellationToken,
+    ) -> Result<ResolvedModelConnection, HostError> {
+        if target.provider_id != "dimcode-api-oauth" {
+            return Err(HostError::classified(
+                HostErrorKind::InvalidRequest,
+                "Store input requires the official managed provider",
+            ));
+        }
+        self.check(cancel)?;
+        let resolved = self
+            .resolve_connection(
+                &target.provider_id,
+                &target.model_id,
+                ConnectionUse::Store(identity),
+                cancel,
+            )
+            .await?;
+        Ok(resolved.connection)
+    }
+
     async fn resolve_connection(
         self: &Arc<Self>,
         provider_id: &str,
@@ -3244,6 +3392,9 @@ impl ProviderService {
             .await
             .map_err(failure)?
         {
+            if matches!(use_, ConnectionUse::Store(_)) {
+                return Err(failure("Managed provider unavailable"));
+            }
             let lookup = provider_id.to_owned();
             let target = model_id.to_owned();
             let db = self.db.clone();
@@ -3464,13 +3615,31 @@ impl ProviderService {
         {
             return Err(failure("Managed account or model route changed"));
         }
+        let store = if let ConnectionUse::Store(identity) = use_ {
+            let target = dim_agent_types::ModelId {
+                provider_id: provider_id.into(),
+                model_id: model_id.into(),
+            };
+            self.oauth
+                .authorize_store_execution(&lease, &target, identity, cancel)
+                .await
+                .map_err(store_error)?;
+            self.check(cancel)?;
+            Some(Arc::new(StorePermit {
+                identity: identity.clone(),
+                first: true.into(),
+            }))
+        } else {
+            None
+        };
         let failure_policy = (provider_id == "dimcode-api-oauth"
-            && matches!(use_, ConnectionUse::Chat(_)))
+            && matches!(use_, ConnectionUse::Chat(_) | ConnectionUse::Store(_)))
         .then(|| Arc::new(DimRelayPlanRecovery) as Arc<dyn ModelFailurePolicy>);
         let protocol = lease.protocol;
         let recovered = plugin_connection(
             self.clone(),
             lease,
+            store,
             match provider_id {
                 crate::managed_provider::chatgpt::ID => Some(crate::managed_provider::chatgpt::ID),
                 crate::managed_oauth::google::ID => Some(crate::managed_oauth::google::ID),
@@ -3570,11 +3739,20 @@ impl std::fmt::Debug for ProviderRouteCell {
 pub struct RouteContextModel {
     inner: Arc<dyn ResolveContextModel>,
     routes: ProviderRouteCell,
+    adoption: CatalogAdoption,
 }
 
 impl RouteContextModel {
-    pub fn new(inner: Arc<dyn ResolveContextModel>, routes: ProviderRouteCell) -> Self {
-        Self { inner, routes }
+    pub fn new(
+        inner: Arc<dyn ResolveContextModel>,
+        routes: ProviderRouteCell,
+        adoption: CatalogAdoption,
+    ) -> Self {
+        Self {
+            inner,
+            routes,
+            adoption,
+        }
     }
 }
 
@@ -3585,6 +3763,11 @@ impl ResolveContextModel for RouteContextModel {
         cancel: CancellationToken,
     ) -> HostFuture<'_, Arc<dyn ContextModel>> {
         Box::pin(async move {
+            let request = self
+                .adoption
+                .repair_request(request.clone(), &cancel)
+                .await
+                .unwrap_or(request);
             if request.model_id == dim_agent_types::DEEPSEEK_RESPONSES_MODEL
                 && request
                     .metadata
@@ -3609,6 +3792,88 @@ impl ResolveContextModel for RouteContextModel {
                 );
             }
             self.inner.resolve(request, cancel).await
+        })
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct CatalogAdoption {
+    service: Arc<Mutex<Option<Arc<ProviderService>>>>,
+}
+
+impl CatalogAdoption {
+    pub(super) fn set(&self, service: Arc<ProviderService>) {
+        *self.service.lock().unwrap() = Some(service);
+    }
+
+    pub(super) fn clear(&self) {
+        *self.service.lock().unwrap() = None;
+    }
+
+    pub(crate) async fn adopt(
+        &self,
+        selection: ModelSelection,
+        cancel: &CancellationToken,
+    ) -> ModelSelection {
+        let Some(service) = self.service.lock().unwrap().clone() else {
+            return selection;
+        };
+        service.adopt_capabilities(selection, cancel).await
+    }
+
+    pub(crate) async fn repair_request(
+        &self,
+        request: Arc<ModelRequest>,
+        cancel: &CancellationToken,
+    ) -> Option<Arc<ModelRequest>> {
+        if request.capability_snapshot.is_some() {
+            return None;
+        }
+        let selection = ModelSelection {
+            provider_id: request.provider_id.clone(),
+            model_id: request.model_id.clone(),
+            capability_snapshot: None,
+            config: request.config.clone(),
+            metadata: request.metadata.clone(),
+        };
+        let adopted = self.adopt(selection, cancel).await;
+        let snapshot = adopted.capability_snapshot?;
+        let mut repaired = (*request).clone();
+        repaired.capability_snapshot = Some(snapshot);
+        repaired.config = adopted.config;
+        repaired.metadata = adopted.metadata;
+        Some(Arc::new(repaired))
+    }
+}
+
+impl std::fmt::Debug for CatalogAdoption {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CatalogAdoption")
+    }
+}
+
+pub struct CatalogContext {
+    adoption: CatalogAdoption,
+}
+
+impl CatalogContext {
+    pub fn new(adoption: CatalogAdoption) -> Self {
+        Self { adoption }
+    }
+}
+
+impl PrepareContext for CatalogContext {
+    fn prepare(
+        &self,
+        request: Arc<ModelRequest>,
+        _: ContextSource,
+        cancel: CancellationToken,
+    ) -> HostFuture<'_, Arc<ModelRequest>> {
+        Box::pin(async move {
+            match self.adoption.repair_request(request.clone(), &cancel).await {
+                Some(repaired) => Ok(repaired),
+                None => Ok(request),
+            }
         })
     }
 }
@@ -3782,7 +4047,26 @@ impl RecoverModelConnection for ManagedRecovery {
     }
 }
 
+fn store_error(error: crate::managed_provider::ManagedProviderError) -> HostError {
+    match error.code {
+        "execution_authorization_denied"
+        | "account_changed"
+        | "account_required"
+        | "account_identity_rejected" => {
+            HostError::classified(HostErrorKind::InvalidRequest, error.message)
+        }
+        "account_cancelled" => HostError::Cancelled(error.message.into()),
+        _ => failure(error),
+    }
+}
+
+struct StorePermit {
+    identity: crate::managed_provider::StoreExecutionIdentity,
+    first: std::sync::atomic::AtomicBool,
+}
+
 struct PluginRecovery {
+    store: Option<Arc<StorePermit>>,
     owner: Arc<ProviderService>,
     lease: CredentialLease,
     preset: Option<&'static str>,
@@ -3790,6 +4074,7 @@ struct PluginRecovery {
 fn plugin_connection(
     owner: Arc<ProviderService>,
     lease: CredentialLease,
+    store: Option<Arc<StorePermit>>,
     preset: Option<&'static str>,
 ) -> RecoveredModelConnection {
     RecoveredModelConnection {
@@ -3803,6 +4088,7 @@ fn plugin_connection(
             preset: preset.map(str::to_owned),
         }),
         recovery: Arc::new(PluginRecovery {
+            store,
             owner,
             lease,
             preset,
@@ -3810,6 +4096,31 @@ fn plugin_connection(
     }
 }
 impl RecoverModelConnection for PluginRecovery {
+    fn authorize_attempt<'a>(
+        &'a self,
+        request: &'a ModelRequest,
+        cancel: CancellationToken,
+    ) -> Option<HostFuture<'a, ()>> {
+        let permit = self.store.as_ref()?;
+        if permit
+            .first
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            return None;
+        }
+        let identity = &permit.identity;
+        Some(Box::pin(async move {
+            let target = dim_agent_types::ModelId {
+                provider_id: request.provider_id.clone(),
+                model_id: request.model_id.clone(),
+            };
+            self.owner
+                .oauth
+                .authorize_store_execution(&self.lease, &target, identity, &cancel)
+                .await
+                .map_err(store_error)
+        }))
+    }
     fn rejection(&self, error: &HostError, phase: CredentialRecoveryPhase) -> CredentialRejection {
         if self.preset == Some(crate::managed_provider::chatgpt::ID)
             && matches!(phase, CredentialRecoveryPhase::Recovered)
@@ -3829,7 +4140,12 @@ impl RecoverModelConnection for PluginRecovery {
                 .await
                 .map_err(failure)?;
             self.owner.check(&cancel)?;
-            Ok(plugin_connection(self.owner.clone(), lease, self.preset))
+            Ok(plugin_connection(
+                self.owner.clone(),
+                lease,
+                self.store.clone(),
+                self.preset,
+            ))
         })
     }
     fn finish_rejected(&self, cancel: CancellationToken) -> HostFuture<'_, ()> {
@@ -3874,6 +4190,7 @@ pub struct ProviderPlugin {
     host: Key<ModelHost>,
     methods: Key<crate::methods::ManagementMethods>,
     routes: ProviderRouteCell,
+    adoption: CatalogAdoption,
 }
 impl ProviderPlugin {
     pub fn new(names: &Names<'_>) -> rutis::Result<Self> {
@@ -3885,9 +4202,11 @@ impl ProviderPlugin {
     pub(crate) fn with_session_lifecycle(
         names: &Names<'_>,
         routes: ProviderRouteCell,
+        adoption: CatalogAdoption,
     ) -> rutis::Result<Self> {
         let mut plugin = Self::keyed(names, false, true)?;
         plugin.routes = routes;
+        plugin.adoption = adoption;
         Ok(plugin)
     }
     fn keyed(names: &Names<'_>, secret_host: bool, lifecycle: bool) -> rutis::Result<Self> {
@@ -3902,6 +4221,7 @@ impl ProviderPlugin {
             host: names.key()?,
             methods: names.key()?,
             routes: ProviderRouteCell::default(),
+            adoption: CatalogAdoption::default(),
         })
     }
 }
@@ -3969,7 +4289,9 @@ impl DynPlugin for ProviderPlugin {
                     #[cfg(feature = "testing")]
                     after_retain_hold: Mutex::new(None),
                 });
+            self.adoption.set(service.clone());
             let owner = service.clone();
+            let adoption = self.adoption.clone();
             ctx.effect(move || async move {
                 {
                     let _guard = owner.admission.lock().unwrap();
@@ -3978,6 +4300,7 @@ impl DynPlugin for ProviderPlugin {
                 }
                 owner.tasks.wait().await;
                 *owner.startup.lock().unwrap() = startup::StartupBindings::default();
+                adoption.clear();
                 Ok(())
             })?;
             if let Some(index) = index {

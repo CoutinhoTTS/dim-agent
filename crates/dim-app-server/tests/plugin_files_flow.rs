@@ -341,3 +341,78 @@ async fn close_joins_an_admitted_transaction() {
         br#"{"version":1,"text":"done"}"#
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn token_transactions_cancel_cleanly_and_do_not_leak_tasks() {
+    let directory = Directory::new();
+    let root = Ctx::root().unwrap();
+    (&root.plugin(FileStoragePlugin::new(vec![directory.0.clone()])))
+        .await
+        .unwrap();
+    let catalog = dim_app_server::catalog();
+    let build = rutis_loader::resolve::Build::default();
+    let names = Names::copy(&catalog, &build);
+    (&root.plugin(PluginFilesPlugin::new(&names, 0).unwrap()))
+        .await
+        .unwrap();
+    let files = root.get::<PluginFiles>().unwrap();
+    files
+        .create_directory(NameRequest { name: "kit".into() })
+        .await
+        .unwrap();
+
+    let cancelled = tokio_util::sync::CancellationToken::new();
+    cancelled.cancel();
+    let refused = PluginFiles::with_lock_with_cancel(
+        &files,
+        &cancelled,
+        WithLock {
+            name: "kit/cancelled.json".into(),
+        },
+        move |_| Box::pin(async move { Ok(Some(change(Some("never"), Value::Null))) }),
+    )
+    .await;
+    assert_eq!(refused, Err(PluginFileError::Cancelled));
+    assert!(!directory.0.join("kit/cancelled.json").exists());
+
+    let live = tokio_util::sync::CancellationToken::new();
+    let metrics = tokio::runtime::Handle::current().metrics();
+    PluginFiles::with_lock_with_cancel(
+        &files,
+        &live,
+        WithLock {
+            name: "kit/counter.json".into(),
+        },
+        move |_| Box::pin(async move { Ok(Some(change(Some("0"), json!(0)))) }),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let baseline = metrics.num_alive_tasks();
+
+    for round in 1..=50u32 {
+        let value = PluginFiles::with_lock_with_cancel(
+            &files,
+            &live,
+            WithLock {
+                name: "kit/counter.json".into(),
+            },
+            move |current| {
+                Box::pin(async move {
+                    assert!(current.is_some());
+                    Ok(Some(change(None, json!(round))))
+                })
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(value, json!(round));
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let after = metrics.num_alive_tasks();
+    assert!(
+        after <= baseline + 2,
+        "token-based PluginFiles transactions leaked tasks: baseline={baseline}, after={after}"
+    );
+    root.shutdown().await.unwrap();
+}

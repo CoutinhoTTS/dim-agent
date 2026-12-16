@@ -13,6 +13,7 @@ mod export;
 mod goal;
 mod goal_command;
 mod images;
+mod import_command;
 mod input;
 mod leaf;
 mod locale;
@@ -105,11 +106,13 @@ async fn daemon_link(
     options: &Options,
     start: bool,
     locale: locale::Locale,
+    features: &[&'static str],
 ) -> Result<(rutis::host::FiberView, Arc<plugins::Connection>)> {
     let link = root.plugin(plugins::DaemonLink {
         options: options.clone(),
         start,
         locale,
+        features: features.to_vec(),
     });
     (&link).await.map_err(plugin_error)?;
     let connection = root
@@ -124,7 +127,15 @@ async fn open_tui(
     initial: Option<ui::Initial>,
     locale: locale::Locale,
 ) -> Result<i32> {
-    let (link, _connection) = match daemon_link(root, options, true, locale).await {
+    let (link, _connection) = match daemon_link(
+        root,
+        options,
+        true,
+        locale,
+        &[dim_agent_types::SESSION_LAGGED_FEATURE],
+    )
+    .await
+    {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         Err(error) => match error.downcast_ref::<client::NewerStore>() {
             Some(store) => {
@@ -143,6 +154,9 @@ async fn open_tui(
             .unwrap_or_else(|| ui::config::saved_fullscreen(&options.home)),
         initial,
         resume: options.resume.clone(),
+        program: client::invocation_word(&crate::update::entry_command()),
+        invocation: client::invocation(options),
+        draft: take_update_draft(&options.home),
     };
     let (leave, mut left) = tokio::sync::oneshot::channel();
     let (update, mut updated) = tokio::sync::oneshot::channel();
@@ -153,21 +167,43 @@ async fn open_tui(
         update: std::sync::Mutex::new(Some(update)),
     });
     (&tui).await.map_err(plugin_error)?;
-    let ended: std::result::Result<i32, ui::tui::UpdateRequest> = tokio::select! {
+    let ended: std::result::Result<i32, Box<ui::tui::UpdateRequest>> = tokio::select! {
         biased;
-        Ok(request) = &mut updated => Err(request),
+        Ok(request) = &mut updated => Err(Box::new(request)),
         code = &mut left => Ok(code.map_err(|_| "the terminal interface ended without a result")?),
     }
-    .and_then(|code| updated.try_recv().map_or(Ok(code), Err));
+    .and_then(|code| {
+        updated
+            .try_recv()
+            .map_or(Ok(code), |req| Err(Box::new(req)))
+    });
     tui.dispose().await?;
     link.dispose().await?;
     match ended {
         Ok(code) => Ok(code),
         Err(request) => {
-            let code = update_after_tui(options, locale, request).await;
+            let code = update_after_tui(options, locale, *request).await;
             flush_history_for_update();
             code
         }
+    }
+}
+
+async fn ensure_replacement_daemon(
+    options: &Options,
+    command: &str,
+    stopped: bool,
+    launcher: Option<&std::path::Path>,
+) {
+    if !stopped {
+        return;
+    }
+    let started = match launcher {
+        Some(launcher) => client::start_replacement_daemon(options, launcher).await,
+        None => Err("the update produced no launcher to start the replacement server".to_owned()),
+    };
+    if let Err(error) = started {
+        eprintln!("Could not start the App Server: {error}. Start it with: {command} daemon start");
     }
 }
 
@@ -187,28 +223,83 @@ async fn update_after_tui(
         Ok(code)
     };
     let mut signals = plugins::Signals::listen()?;
-    let launcher = update::restart_launcher();
-    let stopped = tokio::select! {
-        stopped = client::stop_idle_for_update(options, locale) => stopped,
-        () = signals.received() => {
-            eprintln!("Update cancelled. To update later, run: {command} update");
-            return resume(130);
+    let run = update::run_orchestrated(
+        options,
+        locale,
+        update::DEFAULT_DRAIN_TIMEOUT,
+        &command,
+        &mut signals,
+    )
+    .await;
+    match run.outcome {
+        update::OrchestratedOutcome::Updated => {
+            if let Some(launcher) = run.restart_launcher {
+                match restart(
+                    &launcher,
+                    &options.home,
+                    request.fullscreen,
+                    request.session_id.as_deref(),
+                    request.draft.as_ref(),
+                ) {
+                    Ok(code) => Ok(code),
+                    Err(error) => {
+                        ensure_replacement_daemon(
+                            options,
+                            &command,
+                            run.stopped_daemon,
+                            Some(&launcher),
+                        )
+                        .await;
+                        Err(error)
+                    }
+                }
+            } else {
+                ensure_replacement_daemon(
+                    options,
+                    &command,
+                    run.stopped_daemon,
+                    run.launcher.as_deref(),
+                )
+                .await;
+                eprintln!("Start {command} again to use the new version.");
+                resume(0)
+            }
         }
-    };
-    if let Err(error) = stopped {
-        eprintln!("Could not update: {error}");
-        return resume(1);
+        update::OrchestratedOutcome::Cancelled(_) => {
+            ensure_replacement_daemon(
+                options,
+                &command,
+                run.stopped_daemon,
+                run.launcher.as_deref(),
+            )
+            .await;
+            eprintln!("Update cancelled. To update later, run: {command} update");
+            resume(130)
+        }
+        update::OrchestratedOutcome::FailedStop(error) => {
+            ensure_replacement_daemon(
+                options,
+                &command,
+                run.stopped_daemon,
+                run.launcher.as_deref(),
+            )
+            .await;
+            eprintln!("Could not update: {error}");
+            resume(1)
+        }
+        update::OrchestratedOutcome::FailedInstall(error) => {
+            ensure_replacement_daemon(
+                options,
+                &command,
+                run.stopped_daemon,
+                run.launcher.as_deref(),
+            )
+            .await;
+            eprintln!("Error: {error}");
+            eprintln!("To try again, run: {command} update");
+            resume(1)
+        }
     }
-    if let Err(error) = update::run(&command, &mut signals).await {
-        eprintln!("Error: {error}");
-        eprintln!("To try again, run: {command} update");
-        return resume(1);
-    }
-    let Some(launcher) = launcher else {
-        eprintln!("Start {command} again to use the new version.");
-        return resume(0);
-    };
-    restart(&launcher, request.fullscreen, request.session_id.as_deref())
 }
 
 fn flush_history_for_update() {
@@ -217,22 +308,115 @@ fn flush_history_for_update() {
     }
 }
 
+const UPDATE_DRAFT_ENV: &str = "DIMCODE_UPDATE_DRAFT";
+
+fn unlink_candidate_inside_home(canonical_home: &std::path::Path, path: &std::path::Path) {
+    let Some(name) = path.file_name() else {
+        return;
+    };
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    let parent = if parent.as_os_str().is_empty() {
+        std::path::Path::new(".")
+    } else {
+        parent
+    };
+    let Ok(canonical_parent) = std::fs::canonicalize(parent) else {
+        return;
+    };
+    if canonical_parent.starts_with(canonical_home) {
+        let _ = std::fs::remove_file(canonical_parent.join(name));
+    }
+}
+
+fn take_update_draft_path(
+    home: &std::path::Path,
+    raw: &std::ffi::OsStr,
+) -> Option<ui::update_drafts::UpdateDrafts> {
+    let path = std::path::PathBuf::from(raw);
+    let home = std::fs::canonicalize(home).ok()?;
+    let Ok(canonical) = std::fs::canonicalize(&path) else {
+        unlink_candidate_inside_home(&home, &path);
+        return None;
+    };
+    if canonical == home || !canonical.starts_with(&home) {
+        unlink_candidate_inside_home(&home, &path);
+        return None;
+    }
+    let content = std::fs::read_to_string(&canonical).ok();
+    let _ = std::fs::remove_file(&canonical);
+    content.and_then(|text| ui::update_drafts::UpdateDrafts::decode(&text))
+}
+
+fn take_update_draft(home: &std::path::Path) -> Option<ui::update_drafts::UpdateDrafts> {
+    let raw = std::env::var_os(UPDATE_DRAFT_ENV)?;
+    take_update_draft_path(home, &raw)
+}
+
 #[cfg(unix)]
-fn restart(launcher: &std::path::Path, fullscreen: bool, session: Option<&str>) -> Result<i32> {
+fn write_update_draft(
+    home: &std::path::Path,
+    draft: &ui::update_drafts::UpdateDrafts,
+) -> Option<std::path::PathBuf> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    if draft.is_empty() {
+        return None;
+    }
+    let encoded = draft.encode().ok()?;
+    let _ = std::fs::create_dir_all(home);
+    let path = home.join(format!("update-draft-{}.json", uuid::Uuid::new_v4()));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .ok()?;
+    if file.write_all(encoded.as_bytes()).is_err() {
+        let _ = std::fs::remove_file(&path);
+        return None;
+    }
+    Some(path)
+}
+
+#[cfg(unix)]
+fn restart(
+    launcher: &std::path::Path,
+    home: &std::path::Path,
+    fullscreen: bool,
+    session: Option<&str>,
+    draft: Option<&ui::update_drafts::UpdateDrafts>,
+) -> Result<i32> {
     use std::os::unix::process::CommandExt;
     flush_history_for_update();
-    let error = std::process::Command::new(launcher)
-        .args(restart_args(
-            std::env::args_os().skip(1),
-            fullscreen,
-            session,
-        ))
-        .exec();
+    let mut command = std::process::Command::new(launcher);
+    command.args(restart_args(
+        std::env::args_os().skip(1),
+        fullscreen,
+        session,
+    ));
+    let draft_file = draft.and_then(|drafts| write_update_draft(home, drafts));
+    if let Some(path) = &draft_file {
+        command.env(UPDATE_DRAFT_ENV, path);
+    } else {
+        command.env_remove(UPDATE_DRAFT_ENV);
+    }
+    let error = command.exec();
+    if let Some(path) = draft_file {
+        let _ = std::fs::remove_file(path);
+    }
     Err(format!("Cannot start {}: {error}", launcher.display()).into())
 }
 
 #[cfg(not(unix))]
-fn restart(_: &std::path::Path, _: bool, _: Option<&str>) -> Result<i32> {
+fn restart(
+    _: &std::path::Path,
+    _: &std::path::Path,
+    _: bool,
+    _: Option<&str>,
+    _: Option<&ui::update_drafts::UpdateDrafts>,
+) -> Result<i32> {
     unreachable!("only a staged unix installation names a restart launcher")
 }
 
@@ -277,7 +461,7 @@ async fn hold_web(
     open_browser: bool,
     locale: locale::Locale,
 ) -> Result<i32> {
-    let (_, connection) = daemon_link(root, options, true, locale).await?;
+    let (_, connection) = daemon_link(root, options, true, locale, &[]).await?;
     if let Some(notice) = connection.take_notice() {
         eprintln!("{}", daemon_notice(locale, &notice));
     }
@@ -294,7 +478,7 @@ async fn hold_web(
 }
 
 async fn disable_web(root: &rutis::Ctx, options: &Options, locale: locale::Locale) -> Result<i32> {
-    let (link, connection) = daemon_link(root, options, false, locale).await?;
+    let (link, connection) = daemon_link(root, options, false, locale, &[]).await?;
     let Some(mut client) = connection.take() else {
         println!("Daemon is not running.");
         let _ = link.dispose().await;
@@ -632,7 +816,8 @@ fn prepare() -> Result<Option<Options>> {
             Action::DaemonMigrate { .. } => Some("daemon migrate"),
             Action::Timeline { .. } => Some("export (offline Timeline)"),
             Action::Migration(_) => Some("migration"),
-            Action::Update => Some("update"),
+            Action::Import(_) => Some("import"),
+            Action::Update { .. } => Some("update"),
             Action::WebInstall => Some("web install"),
             Action::Web { off: false, .. } => Some("web"),
             Action::Share(_) => Some("share"),
@@ -762,11 +947,35 @@ async fn run_acp(
 }
 
 async fn act(root: &rutis::Ctx, mut options: Options) -> Result<i32> {
-    if matches!(options.action, Action::Update) {
+    if let Action::Update {
+        drain_timeout,
+        no_wait,
+    } = options.action
+    {
+        let locale = crate::ui::i18n::interface_locale(&options.home);
         let mut signals = plugins::Signals::listen()?;
-        return update::run(&client::invocation(&options), &mut signals).await;
+        let command = client::invocation(&options);
+        let timeout = if no_wait {
+            std::time::Duration::ZERO
+        } else {
+            drain_timeout.unwrap_or(update::DEFAULT_DRAIN_TIMEOUT)
+        };
+        let run = update::run_orchestrated(&options, locale, timeout, &command, &mut signals).await;
+        ensure_replacement_daemon(
+            &options,
+            &command,
+            run.stopped_daemon,
+            run.launcher.as_deref(),
+        )
+        .await;
+        return match run.outcome {
+            update::OrchestratedOutcome::Updated => Ok(0),
+            update::OrchestratedOutcome::Cancelled(error)
+            | update::OrchestratedOutcome::FailedStop(error)
+            | update::OrchestratedOutcome::FailedInstall(error) => Err(error),
+        };
     }
-    update::hold_installation()?;
+    update::hold_client_installation()?;
     let locale = crate::ui::i18n::interface_locale(&options.home);
     crate::ui::i18n::set(locale);
     if let Action::Share(arguments) = &options.action {
@@ -790,6 +999,9 @@ async fn act(root: &rutis::Ctx, mut options: Options) -> Result<i32> {
     }
     if let Action::Migration(command) = &options.action {
         return migration_command::run(root, &options, command, locale).await;
+    }
+    if let Action::Import(command) = &options.action {
+        return import_command::run(root, &options, command).await;
     }
     if let Action::Acp {
         auth_setup: Some(method),
@@ -833,7 +1045,7 @@ async fn act(root: &rutis::Ctx, mut options: Options) -> Result<i32> {
         if !dim_agent_capabilities::build::release() {
             return Err("A build from source has no published Web workspace; set DIMCODE_WEB_ASSETS to a frontend built from this source, or build the App Server with the embedded-web feature".into());
         }
-        let executable = std::env::current_exe().unwrap_or_default();
+        let executable = crate::update::launch_exe().unwrap_or_default();
         let assets = client::web_assets(&executable, &options.home);
         return web_install::install(
             &options.home,
@@ -875,9 +1087,14 @@ async fn act(root: &rutis::Ctx, mut options: Options) -> Result<i32> {
     }
     let images = images::load(&options.images)?;
     let stop = matches!(options.action, Action::DaemonStop);
-    let (_, connection) = daemon_link(root, &options, !stop, locale).await?;
+    let start = matches!(options.action, Action::DaemonStart);
+    let (_, connection) = daemon_link(root, &options, !stop, locale, &[]).await?;
     if stop {
         return client::stop(connection.take()).await;
+    }
+    if start {
+        println!("Daemon is running.");
+        return Ok(0);
     }
     if let Some(notice) = connection.take_notice() {
         eprintln!("{}", daemon_notice(locale, &notice));
@@ -1159,9 +1376,11 @@ async fn act(root: &rutis::Ctx, mut options: Options) -> Result<i32> {
         Action::Acp { .. }
         | Action::Share(_)
         | Action::Migration(_)
+        | Action::Import(_)
         | Action::Help
         | Action::Version
-        | Action::Update
+        | Action::Update { .. }
+        | Action::DaemonStart
         | Action::DaemonStop
         | Action::DaemonVacuum { .. }
         | Action::DaemonMigrate { .. }
@@ -1240,5 +1459,99 @@ mod upgrade_line_tests {
             let line = store_upgrade_progress_line(Locale::En, stage, Default::default());
             assert!(!line.contains('{'), "{line}");
         }
+    }
+}
+
+#[cfg(test)]
+mod update_draft_tests {
+    use super::take_update_draft_path;
+    #[cfg(unix)]
+    use super::write_update_draft;
+    use crate::ui::update_drafts::{DraftSnapshot, UpdateDrafts};
+
+    #[test]
+    fn consumes_valid_draft_inside_home_and_unlinks_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let draft = home.join("update-draft.txt");
+        std::fs::write(&draft, "hello draft").unwrap();
+        assert_eq!(
+            take_update_draft_path(&home, draft.as_os_str()),
+            Some(UpdateDrafts::from_plain_text("hello draft".into()))
+        );
+        assert!(!draft.exists());
+    }
+
+    #[test]
+    fn round_trips_structured_update_drafts_and_falls_back_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+
+        #[cfg(unix)]
+        {
+            let mut drafts = UpdateDrafts::from_plain_text("active composer".into());
+            drafts.palette_stash = Some(DraftSnapshot::plain_text("stashed".into()));
+            drafts.unsent_send_now = vec![DraftSnapshot::plain_text("queued send-now".into())];
+            let path = write_update_draft(&home, &drafts).expect("draft file written");
+            assert_eq!(
+                take_update_draft_path(&home, path.as_os_str()),
+                Some(drafts)
+            );
+            assert!(!path.exists());
+            assert_eq!(write_update_draft(&home, &UpdateDrafts::default()), None);
+        }
+
+        let unknown_version = home.join("future-version.json");
+        std::fs::write(
+            &unknown_version,
+            r#"{"kind":"dimcode.updateDrafts","version":99,"drafts":{}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            take_update_draft_path(&home, unknown_version.as_os_str()),
+            None
+        );
+        assert!(!unknown_version.exists());
+
+        let non_envelope_json = home.join("plain-json.txt");
+        std::fs::write(&non_envelope_json, r#"{"kind":"other","text":"keep"}"#).unwrap();
+        assert_eq!(
+            take_update_draft_path(&home, non_envelope_json.as_os_str()),
+            Some(UpdateDrafts::from_plain_text(
+                r#"{"kind":"other","text":"keep"}"#.into()
+            ))
+        );
+        assert!(!non_envelope_json.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unlinks_escaped_or_dangling_symlinks_in_home_without_deleting_outside_files() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let outside_dir = dir.path().join("outside");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let outside = outside_dir.join("secret.txt");
+        std::fs::write(&outside, "keep me").unwrap();
+
+        let escaped = home.join("escaped-draft.txt");
+        symlink(&outside, &escaped).unwrap();
+        assert_eq!(take_update_draft_path(&home, escaped.as_os_str()), None);
+        assert!(escaped.symlink_metadata().is_err());
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep me");
+
+        let dangling = home.join("dangling-draft.txt");
+        symlink(outside_dir.join("missing.txt"), &dangling).unwrap();
+        assert_eq!(take_update_draft_path(&home, dangling.as_os_str()), None);
+        assert!(dangling.symlink_metadata().is_err());
+
+        assert_eq!(take_update_draft_path(&home, outside.as_os_str()), None);
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep me");
     }
 }

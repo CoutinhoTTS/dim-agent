@@ -170,7 +170,15 @@ function readRetryProgress(value: unknown, at: string): ModelRetryProgress | und
 
 export function readHello(value: unknown): HelloResult {
   const source = obj(value, "hello")
+  let daemonProfile: HelloResult["daemonProfile"]
+  if (source.daemonProfile !== undefined) {
+    const profile = obj(source.daemonProfile, "hello.daemonProfile")
+    const kind = str(profile, "kind", "hello.daemonProfile")
+    if (kind === "configured") daemonProfile = { kind, modelConfigSha256: str(profile, "modelConfigSha256", "hello.daemonProfile") }
+    else if (kind === "product" || kind === "mock") daemonProfile = { kind }
+  }
   return {
+    ...(daemonProfile && { daemonProfile }),
     instanceId: str(source, "instanceId", "hello"),
     serverVersion: str(source, "serverVersion", "hello"),
     protocolVersion: num(source, "protocolVersion", "hello"),
@@ -579,7 +587,7 @@ function loadedSkill(text: string): string | undefined {
  * vocabulary, and this is the one client that cannot link it. A name matches a
  * whole element, so a longer name that starts with one does not match.
  */
-const RUNTIME_MARKERS = ["dim-hooks", "dim-skill"] as const
+const RUNTIME_MARKERS = ["dim-hooks", "dim-skill", "dim-thread"] as const
 
 /** The element `text` opens, when it opens one of those after the first block. */
 function runtimeElement(index: number, text: string): (typeof RUNTIME_MARKERS)[number] | undefined {
@@ -587,7 +595,7 @@ function runtimeElement(index: number, text: string): (typeof RUNTIME_MARKERS)[n
   return RUNTIME_MARKERS.find((name) => {
     if (!text.startsWith(`<${name}`)) return false
     const rest = text.slice(name.length + 1)
-    return rest.startsWith(">") || /^\s/.test(rest)
+    return rest.startsWith(">") || /^\p{White_Space}/u.test(rest)
   })
 }
 
@@ -629,6 +637,9 @@ function operatorContent(user: UserInput, at: string) {
     }
     if (element === "dim-hooks") {
       hooks += 1
+      return
+    }
+    if (element === "dim-thread") {
       return
     }
     content.push({ type: "text", text: block.text })
@@ -1134,7 +1145,7 @@ export function readTimelinePage(value: unknown): import("./protocol").TimelineP
 export function readSubmit(value: unknown): import("./protocol").SubmitResult {
   return { event: readAgentEvent(obj(value, "session.submit").event) }
 }
-export function readInterrupt(value: unknown): import("./protocol").InterruptResult {
+export function readStop(value: unknown): import("./protocol").StopResult {
   return { sequence: num(obj(value, "session.stop"), "sequence", "session.stop") }
 }
 

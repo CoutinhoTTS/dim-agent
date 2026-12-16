@@ -1,5 +1,5 @@
 import { FieldSelect } from "./field-select"
-import { Button } from "@heroui/react"
+import { Button, Input, Label } from "@heroui/react"
 import { useRef, useState } from "react"
 import { RpcError } from "../rpc/client"
 import {
@@ -134,7 +134,7 @@ export function McpImport({ cwd, text, disabled, permitted, operate, refresh, on
       {sources.length === 0 && <p role="status">{text("No known stores found.", "未找到已知存储。")}</p>}
       <Button size="sm" variant="secondary" isDisabled={disabled} onPress={() => setSources(undefined)}>{text("Close discovery", "关闭发现")}</Button>
     </section>}
-    {preview && <section className="rw-settings-card rw-settings-fields">
+    {preview && <section className="rw-settings-card">
       <h2>{text("Import preview", "导入预览")}</h2>
       {preview.report.store && <p>{preview.report.store.client} · {preview.report.store.path}</p>}
       {cwd && <p>{text("The project file receives public fields. Arguments, credentials and other withheld values stay in user configuration.",
@@ -177,10 +177,10 @@ export function McpImport({ cwd, text, disabled, permitted, operate, refresh, on
                   { value: "rename", label: text("Import under a new ID", "以新 ID 导入") },
                 ]} />
             </div>
-            {action === "rename" && <label>{text("New ID", "新 ID")}
-              <input value={newId ?? ""} disabled={!allowed("mcp.import.apply") || needsPreview}
+            {action === "rename" && <Label className="grid w-full gap-1">{text("New ID", "新 ID")}
+              <Input fullWidth value={newId ?? ""} disabled={!allowed("mcp.import.apply") || needsPreview}
                 onChange={(event) => setResolution(entry.id, { newId: event.target.value })} />
-            </label>}
+            </Label>}
           </>}
         </div>
       })}

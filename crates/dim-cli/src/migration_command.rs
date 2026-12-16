@@ -233,6 +233,26 @@ async fn run_home(
         command.source = Some(source);
         command.source_stopped = true;
     }
+    with_migration(root, options, async |service| {
+        let task = match &command.operation {
+            Operation::Show(id) | Operation::Retry(id) | Operation::Cancel(id) => Some(id),
+            _ => None,
+        };
+        if let Some(id) = task
+            && !service.list().await?.iter().any(|task| &task.id == id)
+        {
+            return Ok((0, None));
+        }
+        execute(root, service, options, &command, terminal, locale).await
+    })
+    .await
+}
+
+pub(crate) async fn with_migration<T>(
+    root: &rutis::Ctx,
+    options: &Options,
+    run: impl AsyncFnOnce(&std::sync::Arc<Migration>) -> Result<T>,
+) -> Result<T> {
     std::fs::create_dir_all(&options.home)?;
     let themes = std::iter::once("system")
         .chain(
@@ -251,19 +271,7 @@ async fn run_home(
     let service = root
         .get::<Migration>()
         .ok_or("Migration plugin provided no service")?;
-    let result = async {
-        let task = match &command.operation {
-            Operation::Show(id) | Operation::Retry(id) | Operation::Cancel(id) => Some(id),
-            _ => None,
-        };
-        if let Some(id) = task
-            && !service.list().await?.iter().any(|task| &task.id == id)
-        {
-            return Ok((0, None));
-        }
-        execute(root, &service, options, &command, terminal, locale).await
-    }
-    .await;
+    let result = run(&service).await;
     plugin.dispose().await?;
     result
 }
@@ -323,7 +331,7 @@ async fn execute(
             {
                 return Ok((130, None));
             }
-            let (link, connection) = crate::daemon_link(root, options, false, locale).await?;
+            let (link, connection) = crate::daemon_link(root, options, false, locale, &[]).await?;
             if let Some(client) = connection.take() {
                 crate::client::shutdown(client).await?;
             }

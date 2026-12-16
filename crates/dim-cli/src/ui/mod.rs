@@ -12,7 +12,10 @@ pub struct Env {
     pub workspace: String,
     pub fullscreen: bool,
     pub resume: Option<String>,
+    pub program: String,
+    pub invocation: String,
     pub initial: Option<Initial>,
+    pub draft: Option<update_drafts::UpdateDrafts>,
 }
 
 pub(crate) fn tilde(path: &str) -> String {
@@ -78,4 +81,5 @@ pub mod timeline_panel;
 pub mod title;
 pub mod transcript;
 pub mod tui;
+pub mod update_drafts;
 pub mod upgrade_dialog;

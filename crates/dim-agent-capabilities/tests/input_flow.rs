@@ -443,7 +443,7 @@ async fn a_partial_replay_fails_and_writes_nothing() {
 type DeletedGate = (oneshot::Sender<()>, oneshot::Receiver<Result<()>>);
 
 #[derive(Default)]
-struct GatedStore {
+pub(super) struct GatedStore {
     memory: MemoryTimelineStore,
     armed: AtomicBool,
     inputs: AtomicUsize,
@@ -455,6 +455,13 @@ struct GatedStore {
 }
 
 impl GatedStore {
+    pub(super) fn hold_submission_query(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (entered, waiting) = oneshot::channel();
+        let (release, held) = oneshot::channel();
+        *self.query_gate.lock().unwrap() = Some((entered, held));
+        (waiting, release)
+    }
+
     fn hold_second_input(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
         let (entered, waiting) = oneshot::channel();
         let (release, held) = oneshot::channel();
@@ -601,9 +608,7 @@ async fn concurrent_batches_recheck_submissions_before_the_atomic_commit() {
     for partial in [false, true] {
         let store = Arc::new(GatedStore::default());
         let Fixture { host, session } = start(store.clone()).await;
-        let (entered, waiting) = oneshot::channel();
-        let (release, held) = oneshot::channel();
-        *store.query_gate.lock().unwrap() = Some((entered, held));
+        let (waiting, release) = store.hold_submission_query();
         let reader = session.clone();
         let delayed = tokio::spawn(async move {
             reader
@@ -1243,6 +1248,7 @@ async fn held_input_update_preserves_order_recovers_after_restart_and_honors_sub
                     text: "mutate hidden".into(),
                 }],
             },
+            references: Vec::new(),
         })
         .await
         .unwrap_err();
@@ -1257,6 +1263,7 @@ async fn held_input_update_preserves_order_recovers_after_restart_and_honors_sub
                     text: "blocked edit".into(),
                 }],
             },
+            references: Vec::new(),
         })
         .await
         .unwrap_err();
@@ -1274,6 +1281,7 @@ async fn held_input_update_preserves_order_recovers_after_restart_and_honors_sub
                     text: "edited target".into(),
                 }],
             },
+            references: Vec::new(),
         })
         .await
         .unwrap();
@@ -1370,6 +1378,7 @@ async fn held_input_update_preserves_order_recovers_after_restart_and_honors_sub
                     text: "already active".into(),
                 }],
             },
+            references: Vec::new(),
         })
         .await
         .unwrap();
@@ -1427,6 +1436,7 @@ async fn held_input_update_preserves_order_recovers_after_restart_and_honors_sub
                             text: "storage fail".into(),
                         }],
                     },
+                    references: Vec::new(),
                 })
                 .await
         }

@@ -217,6 +217,16 @@ pub fn lookup(english: &str) -> Option<&'static str> {
             "最後のターンの後でセッションをフォークしますか？"
         }
         "⑂ new line from {id} · Esc cancel" => "⑂ {id} から新しいライン · Esc キャンセル",
+        "⑂ new line from {id}" => "⑂ {id} から新しいライン",
+        "Title (optional)" => "タイトル（任意）",
+        "Task" => "タスク",
+        "Tab switch field · Enter open · Esc cancel" => {
+            "Tab 項目切替 · Enter 作成 · Esc キャンセル"
+        }
+        "Line title must be a single line" => "ラインのタイトルは1行にしてください",
+        "Line title must be at most {limit} characters" => {
+            "ラインのタイトルは最大 {limit} 文字です"
+        }
         "A fork copies main; b opens a line here" => {
             "フォークは main のみ複製します。b でここにラインを開けます"
         }
@@ -367,10 +377,26 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "active session" => "アクティブセッション",
         "new-session draft" => "新規セッション下書き",
         "Tool approvals: {title} ({target})" => "ツール承認：{title}（{target}）",
+        "Reconnecting to App Server…" => "App Server に再接続中…",
+        "Reconnecting to App Server… draft kept" => "App Server に再接続中… 下書きを保持しました",
+        "Reconnected to App Server." => "App Server に再接続しました。",
+        "Reconnected to App Server; previous turn interrupted. Continue below." => {
+            "App Server に再接続しました。前のターンは中断されました。以下から続けてください。"
+        }
         "Disconnected · draft kept" => "切断 · 下書き保持",
         "The App Server closed this interface: {reason}" => {
             "App Server が画面を閉じました：{reason}"
         }
+        "Could not open this Session; draft kept. Exit and run: {command}" => {
+            "このセッションは開けません。下書きは保持。終了して実行：{command}"
+        }
+        "Could not open this Session; draft kept. Exit and resume this Session." => {
+            "このセッションは開けません。下書きは保持。終了してセッションを再開。"
+        }
+        "Could not open this Session; draft kept. Exit and start again." => {
+            "このセッションは開けません。下書きは保持。終了してもう一度始めてください。"
+        }
+        "Could not open this Session · draft kept" => "このセッションは開けません · 下書きは保持",
         "Disconnected; draft kept. Exit and resume this Session." => {
             "切断。下書きは保持。終了してセッションを再開"
         }
@@ -448,7 +474,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "No active session" => "アクティブセッションなし",
         "answer required" => "要回答",
         "permission required" => "要許可",
-        "esc interrupt" => "esc 中断",
         "shift+← edit last · ctrl+s steer now" => "shift+← 最後をedit · ctrl+s 今すぐ steer",
         "+{count} more · shift+← edit last · ctrl+s steer now" => {
             "+{count} 件 · shift+← 最後をedit · ctrl+s 今すぐ steer"
@@ -741,7 +766,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Shift+Tab newer target while picked · Esc return to composer" => {
             "選択中は Shift+Tab で新しい項目へ · Esc 入力欄に戻る"
         }
-        "(shift+tab to cycle)" => "(Shift+Tab で切替)",
         "Permission unavailable" => "権限を利用できません",
         "Fullscreen" => "全画面",
         "PageUp/PageDown scroll · Home/End top or bottom (empty draft) · Tab pick a message, e edit it, q quote it" => {

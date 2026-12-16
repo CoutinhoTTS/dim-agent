@@ -1,12 +1,13 @@
 import { Button, Modal, Popover } from "@heroui/react"
 import { ArrowLeft, Bot, CalendarClock, ChevronDown, ChevronRight, Terminal } from "lucide-react"
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react"
+import { lineDisplayName } from "../lines"
 import { ROOT_BRANCH_ID, type Delegation } from "../rpc/protocol"
 import { readBranches, readFinishedBackgroundTasks, readFinishedDelegations, readPendingBackgroundTasks, readPendingDelegations, type BackgroundTask } from "../rpc/read"
 import { readScheduledJobs, type ScheduledJob } from "../rpc/scheduler"
 import type { SessionView } from "../stores/chat"
 import { useToastStore } from "../stores/toast"
-import { connection, errorMessage, readLocale, readReminders, sessions, useMediaQuery, useStoreValue } from "./stores"
+import { chat, connection, errorMessage, readLocale, readReminders, sessions, useMediaQuery, useStoreValue } from "./stores"
 
 const readSummaries = () => sessions.summaries
 const labels = {
@@ -35,10 +36,18 @@ async function readBranchInventory<T>(sessionId: string, directory: Promise<Retu
   pending: (value: unknown) => { through: number; next: unknown; tasks: T[] }, finished: (value: unknown) => T[]): Promise<Inventory<T>> {
   const { branches } = await directory
   const inventory: Inventory<T> = { tasks: [], errors: [] }
-  for (const { branchId, purpose } of branches) {
+  for (const branch of branches) {
     if (cancelled()) break
+    const { branchId } = branch
     const params = { sessionId, branchId }
-    const line = branchId === ROOT_BRANCH_ID ? undefined : purpose || branchId
+    const knownLine = branchId === ROOT_BRANCH_ID ? undefined : chat.views[sessionId]?.lines.find(({ id }) => id === branchId)
+    const line = branchId === ROOT_BRANCH_ID
+      ? undefined
+      : branch.title !== undefined
+        ? lineDisplayName(branch) || branchId
+        : knownLine !== undefined
+          ? lineDisplayName(knownLine) || (knownLine.rawPurpose ? branchId : lineDisplayName(branch) || branchId)
+          : lineDisplayName(branch) || branchId
     try {
       const first = await connection.client.call(`${method}.pending`, params, pending)
       if (cancelled()) break
@@ -208,21 +217,31 @@ export function useDelegations({ sessionId, session, active, connected, openMemb
   const activeArea = panel?.overview ? undefined : current ? taskArea(current) : panel?.area
   const liveAgents = subagents ? (agents ?? []).filter(isLive).sort((a, b) => a.at - b.at) : []
   const liveCommands = background ? (commands ?? []).filter(isLive).sort((a, b) => a.at - b.at) : []
+  function taskLine(task: Task): string | undefined {
+    if (task.branchId === ROOT_BRANCH_ID) return undefined
+    const entry = session?.lines.find(({ id }) => id === task.branchId)
+    return entry !== undefined
+      ? lineDisplayName(entry) || (entry.rawPurpose ? task.branchId : task.line)
+      : task.line
+  }
+
   function taskList(group: Task[], area: Area, overview?: boolean) {
     return <ul>{group.map((task) => {
       const Icon = "prompt" in task ? Bot : Terminal
+      const line = taskLine(task)
       return <li key={`${"prompt" in task}:${task.branchId}:${task.id}`}>
-        <button className="rw-delegation-row" type="button" onClick={() => setPanel({ area, task, overview })}>
-          <Icon size={15} aria-hidden="true" /><span>{task.title || text.task}{task.line && <small>{task.line}</small>}</span>
+        <Button className="rw-delegation-row h-auto whitespace-normal" variant="ghost" onPress={() => setPanel({ area, task, overview })}>
+          <Icon size={15} aria-hidden="true" /><span>{task.title || text.task}{line && <small>{line}</small>}</span>
           <small data-live={isLive(task) || undefined}>{text[task.state]}</small><ChevronRight size={14} aria-hidden="true" />
-        </button>
+        </Button>
       </li>
     })}</ul>
   }
 
   function taskDetails(current: Task) {
+    const line = taskLine(current)
     return <>
-      <p className="rw-muted">{[current.line, "agentId" in current ? current.agentId : undefined, text[current.state]].filter(Boolean).join(" · ")}</p>
+      <p className="rw-muted">{[line, "agentId" in current ? current.agentId : undefined, text[current.state]].filter(Boolean).join(" · ")}</p>
       {"prompt" in current && current.prompt && <p className="rw-delegation-text">{current.prompt}</p>}
       {"reason" in current && current.reason && <p className="rw-error">{current.reason}</p>}
       {"description" in current && current.description !== current.title && <p className="rw-delegation-text">{current.description}</p>}
@@ -261,11 +280,11 @@ export function useDelegations({ sessionId, session, active, connected, openMemb
   const dialogTitle = dialogTask ? dialogTask.title || text.task : overview && text[overview.area]
   return {
     overview: active && overviewGroups.length > 0 ? overviewGroups.map(({ area, tasks }) =>
-      <button key={area} type="button" className="rw-overview-task" aria-haspopup="dialog"
-        onClick={() => setPanel({ area, overview: true })}>
+      <Button key={area} variant="ghost" className="rw-overview-task h-auto justify-start rounded-none whitespace-normal" aria-haspopup="dialog"
+        onPress={() => setPanel({ area, overview: true })}>
         {text[area]} {tasks && <span className="rw-queue-count">{tasks.length}</span>}
         <ChevronRight size={14} aria-hidden="true" />
-      </button>) : undefined,
+      </Button>) : undefined,
     dialog: active && dialogTitle && <Modal isOpen onOpenChange={(open) => { if (!open) setPanel(undefined) }}>
       <Modal.Backdrop>
         <Modal.Container placement="center" scroll="inside" size="lg">
@@ -288,14 +307,15 @@ export function useDelegations({ sessionId, session, active, connected, openMemb
       {liveCommands.length > 0 && render("background", taskList(liveCommands, "background"), liveCommands.length)}
       {reminders && jobs.length > 0 && render("reminders", <ul>{jobs.map((job) => {
         const branchId = job.target.kind === "session" ? job.target.branch_id : undefined
-        const line = branchId && branchId !== ROOT_BRANCH_ID ? session?.lines.find(({ id }) => id === branchId)?.purpose || branchId : undefined
-        return <li key={job.id}><button className="rw-delegation-row" type="button" onClick={() => {
+        const targetLine = branchId && branchId !== ROOT_BRANCH_ID ? session?.lines.find(({ id }) => id === branchId) : undefined
+        const line = branchId && branchId !== ROOT_BRANCH_ID ? (targetLine && lineDisplayName(targetLine)) || branchId : undefined
+        return <li key={job.id}><Button className="rw-delegation-row h-auto whitespace-normal" variant="ghost" onPress={() => {
           setPanel(undefined); openSettings(`/settings/scheduled/${encodeURIComponent(job.id)}`)
         }}>
           <CalendarClock size={15} aria-hidden="true" /><span>{job.name}{line && <small>{line}</small>}
             {job.next_window && <small><time dateTime={job.next_window}>{new Date(job.next_window).toLocaleString(locale)}</time></small>}</span>
           <small>{job.schedule_error ? text.invalid : text.enabled}</small><ChevronRight size={14} aria-hidden="true" />
-        </button></li>
+        </Button></li>
       })}</ul>, jobs.length)}
     </> : undefined,
     reference: active && (references.size > 0 || members.size > 0) ? reference : undefined,

@@ -1,3 +1,4 @@
+import { Button, Link, Modal, buttonVariants } from "@heroui/react"
 import { ChevronLeft, ChevronRight, Download, Image as ImageIcon, Maximize2, Minus, Plus, RotateCcw, X } from "lucide-react"
 import { useRef, useState } from "react"
 import { translate } from "./i18n"
@@ -14,8 +15,6 @@ export function ImagePreview({ src, label, openLabel = label, className, lazy = 
   src: string; label: string; openLabel?: string; className?: string; lazy?: boolean;
   gallery?: readonly PreviewImage[]; start?: number; summary?: boolean
 }) {
-  const dialog = useRef<HTMLDialogElement>(null)
-  const opener = useRef<HTMLButtonElement>(null)
   const viewport = useRef<HTMLDivElement>(null)
   const drag = useRef<{ x: number; y: number; left: number; top: number } | null>(null)
   const [zoom, setZoom] = useState(1)
@@ -34,43 +33,41 @@ export function ImagePreview({ src, label, openLabel = label, className, lazy = 
     if (!gallery || !canStep) return
     select((index + offset + gallery.length) % gallery.length)
   }
-  function show(next: number, button: HTMLButtonElement) {
-    opener.current = button
+  function show(next: number) {
     select(next)
     setOpen(true)
-    dialog.current?.showModal()
   }
   return <>
     {summary && gallery ? <div className="rw-gallery-strip rw-gallery-inline" role="group" aria-label={openLabel}>
-      {gallery.map((item, position) => <button key={`${item.src}:${position}`} type="button" aria-label={item.label} title={item.label}
-        onClick={(event) => show(position, event.currentTarget)}><Thumbnail src={item.src} /></button>)}
-    </div> : <button type="button" className={`rw-image-opener ${className ?? ""}`} aria-label={openLabel}
-      onClick={(event) => show(start, event.currentTarget)}>
+      {gallery.map((item, position) => <Button key={`${item.src}:${position}`} variant="ghost" className="p-0" aria-label={item.label}
+        render={props => <button {...props} title={item.label} />}
+        onPress={() => show(position)}><Thumbnail src={item.src} /></Button>)}
+    </div> : <Button variant="ghost" className={`rw-image-opener h-auto p-0 ${className ?? ""}`} aria-label={openLabel}
+      onPress={() => show(start)}>
         <img src={src} alt={label} loading={lazy ? "lazy" : undefined} />
         <Maximize2 size={14} aria-hidden="true" />
-    </button>}
-    <dialog ref={dialog} className="rw-image-dialog" data-gallery={summary || undefined} aria-label={summary ? openLabel : image.label} onKeyDown={(event) => {
-      if (!canStep || zoom !== 1 || (event.key !== "ArrowLeft" && event.key !== "ArrowRight")) return
-      event.preventDefault()
-      step(event.key === "ArrowLeft" ? -1 : 1)
-    }} onClose={() => {
-      setOpen(false)
-      opener.current?.focus({ preventScroll: true })
-    }}>
-      {open && <>
+    </Button>}
+    <Modal.Backdrop isOpen={open} onOpenChange={setOpen} isDismissable={false}>
+      <Modal.Container placement="center" size="cover"><Modal.Dialog className="rw-image-dialog min-h-0" aria-label={summary ? openLabel : image.label}
+        render={props => <section {...props} onKeyDown={(event) => {
+          if (!canStep || zoom !== 1 || (event.key !== "ArrowLeft" && event.key !== "ArrowRight")) return
+          event.preventDefault()
+          step(event.key === "ArrowLeft" ? -1 : 1)
+        }} />}>
         <div className="rw-image-toolbar">
           <span aria-live="polite">{image.label}</span>
           {canStep && <>
-            <button type="button" aria-label={translate("chat.previousImage")} onClick={() => step(-1)}><ChevronLeft size={18} /></button>
-            <button type="button" aria-label={translate("chat.nextImage")} onClick={() => step(1)}><ChevronRight size={18} /></button>
+            <Button size="sm" variant="ghost" isIconOnly aria-label={translate("chat.previousImage")} onPress={() => step(-1)}><ChevronLeft size={18} /></Button>
+            <Button size="sm" variant="ghost" isIconOnly aria-label={translate("chat.nextImage")} onPress={() => step(1)}><ChevronRight size={18} /></Button>
           </>}
-          {gallery && !failed && <a href={image.src} download={image.filename ?? true} aria-label={translate("chat.downloadImage")}><Download size={17} /></a>}
-          <button type="button" aria-label={translate("chat.mermaidZoomOut")} disabled={zoom === 1} onClick={() => setZoom(Math.max(1, zoom / 1.5))}><Minus size={18} /></button>
-          <button type="button" aria-label={translate("chat.mermaidZoomIn")} disabled={failed || zoom >= 6} onClick={() => setZoom(Math.min(6, zoom * 1.5))}><Plus size={18} /></button>
-          <button type="button" aria-label={translate("chat.mermaidReset")} onClick={() => { setZoom(1); viewport.current?.scrollTo(0, 0) }}><RotateCcw size={17} /></button>
-          <button type="button" aria-label={translate("chat.previewClose")} onClick={() => dialog.current?.close()} autoFocus><X size={18} /></button>
+          {gallery && !failed && <Link className={buttonVariants({ size: "sm", variant: "ghost", isIconOnly: true })}
+            href={image.src} download={image.filename ?? true} aria-label={translate("chat.downloadImage")}><Download size={17} /></Link>}
+          <Button size="sm" variant="ghost" isIconOnly aria-label={translate("chat.mermaidZoomOut")} isDisabled={zoom === 1} onPress={() => setZoom(Math.max(1, zoom / 1.5))}><Minus size={18} /></Button>
+          <Button size="sm" variant="ghost" isIconOnly aria-label={translate("chat.mermaidZoomIn")} isDisabled={failed || zoom >= 6} onPress={() => setZoom(Math.min(6, zoom * 1.5))}><Plus size={18} /></Button>
+          <Button size="sm" variant="ghost" isIconOnly aria-label={translate("chat.mermaidReset")} onPress={() => { setZoom(1); viewport.current?.scrollTo(0, 0) }}><RotateCcw size={17} /></Button>
+          <Button size="sm" variant="ghost" isIconOnly aria-label={translate("chat.previewClose")} slot="close" autoFocus><X size={18} /></Button>
         </div>
-        <div ref={viewport} className="rw-image-viewport" data-zoomed={zoom > 1 || undefined} tabIndex={0}
+        <div ref={viewport} className="rw-image-viewport min-h-0 flex-1" data-zoomed={zoom > 1 || undefined} tabIndex={0}
           onPointerDown={(event) => {
             if (zoom === 1 || event.pointerType === "touch" || event.button !== 0) return
             const element = event.currentTarget
@@ -87,13 +84,13 @@ export function ImagePreview({ src, label, openLabel = label, className, lazy = 
             style={zoom === 1 ? undefined : { width: `${zoom * 100}%`, height: `${zoom * 100}%` }} />}
         </div>
         {summary && canStep && <div className="rw-gallery-strip">
-          {gallery?.map((item, position) => <button key={`${item.src}:${position}`} type="button" aria-label={item.label}
-            aria-pressed={position === index} title={item.label} onClick={() => select(position)}>
+          {gallery?.map((item, position) => <Button key={`${item.src}:${position}`} variant="ghost" className="min-w-0 p-0" aria-label={item.label}
+            render={props => <button {...props} title={item.label} aria-pressed={position === index} />} onPress={() => select(position)}>
             <Thumbnail src={item.src} />
             <small>{position + 1}</small>
-          </button>)}
+          </Button>)}
         </div>}
-      </>}
-    </dialog>
+      </Modal.Dialog></Modal.Container>
+    </Modal.Backdrop>
   </>
 }

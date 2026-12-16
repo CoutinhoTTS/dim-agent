@@ -33,6 +33,7 @@ Code and documentation form an orthogonal partition with zero redundancy ([Decis
 - **Isolated home:** development and tests always use an isolated `--home` or `DIMCODE_HOME`; never touch `~/.dimcode`. When a check needs a clean user `HOME`, build first in the real environment (`cargo build --locked -p dimcode`), run `target/debug/dimcode` under the temporary `HOME`, and delete it afterwards. Never run `cargo` under a temporary `HOME`.
 - **Public repository boundary:** build-time secrets (OAuth client IDs, remote credentials) stay out of the repository. See [build and verification rules](docs/rules/build-and-verification.md).
 - **Issues and PRs:** every PR links a primary issue (`Fixes #N` or `Refs #N`; routine fixes also need a lightweight issue for `issue-gate`). Search existing issues/PRs before starting, assign the issue to yourself before opening a PR, keep incomplete work as a draft PR, and never expand scope mid-review. When fixing review findings or recurring defects, classify the root layer first (design, structure, or local bug) and escalate instead of stacking flags, locks, or workaround branches. See [issue maintenance rules](docs/rules/issue-maintenance.md) and [REVIEW.md](REVIEW.md).
+- For third-party patch handoffs, follow the [maintainer integration steps](CONTRIBUTING.md#integrate-a-third-party-patch).
 - Review correctness, security, compatibility, and unnecessary abstraction before committing. Never commit secrets or scratch files.
 
 ## Data and interface contracts
@@ -71,10 +72,13 @@ Run at the workspace root:
 | `./dev check` | Daily: formatting and Clippy for CLI and App Server |
 | `cargo clippy --workspace --all-targets --locked -- -D warnings` | Before merging |
 | `cargo test --workspace --locked` | Before merging |
-| `cargo run --locked -p xtask-check` | Pure static checks (crate/module boundaries, `npm/branch-services.d.ts`, plugin locks, skill versions, i18n keys, `literal_main`) |
-| `cargo run --locked -p xtask -- check` | After changing capabilities, assembly, or dependencies (`xtask-check` plus live service-face and retired-name checks) |
+| `cargo run --locked -p xtask-check` | Pure static checks (crate/module boundaries, `npm/branch-services.d.ts`, plugin locks, skill versions, i18n keys, Rust branch ID literals, retired names) |
+| `npm run lint:branch-id --prefix web` | Check branch ID literals in Web application code |
+| `cargo run --locked -p xtask -- check` | After changing capabilities, assembly, or dependencies (`xtask-check` plus live service-face checks) |
 | `node --test scripts/*.test.mjs` | After changing development or release scripts |
 | `cargo build --locked -p dimcode -p dim-app-server && node scripts/tui-tmux/run.mjs` | Before and after changing terminal UI behavior (local only) |
+
+When retiring a name without a compatibility alias, add its old spelling and replacement to [the retired-name list](xtask/retired-names.json).
 
 The full CI pipeline is defined in `.github/workflows/ci.yml`. Release preparation and publication follow [docs/rules/release.md](docs/rules/release.md) and [.agents/skills/dim-release/SKILL.md](.agents/skills/dim-release/SKILL.md).
 

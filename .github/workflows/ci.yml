@@ -2,8 +2,8 @@ name: PR check
 on:
   workflow_dispatch:
   schedule:
-    # Daily full cross-platform sweep (ADR 026 D5).
-    - cron: '0 19 * * *'
+    # Daily full cross-platform sweep (ADR 026 D5); offset from :00 UTC to avoid top-of-hour cron contention.
+    - cron: '17 19 * * *'
   push:
     branches: [main]
   pull_request:
@@ -15,6 +15,9 @@ concurrency:
 env:
   # CI only needs pass/fail; skipping debug info shortens compiling and linking.
   CARGO_PROFILE_DEV_DEBUG: "0"
+  # Self-hosted runner egress to GitHub drops for minutes at a time; the
+  # pre-checkout wait rides out an outage window instead of failing the job.
+  DIM_GITHUB_WAIT_SECONDS: "600"
 # Self-hosted runners reuse their workspace. A cancelled checkout can leave
 # .git/config.lock from its temporary credential config and fail the next
 # checkout, so each self-hosted job clears that lock in its own checkout before
@@ -28,7 +31,7 @@ jobs:
     # Self-hosted runners keep state between jobs, so they run only code from branches of this
     # repository; fork pull requests skip every job and fail ci-ok. See docs/rules/build-and-verification.md.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: [self-hosted, linux, x64]
+    runs-on: [self-hosted, linux, x64, ci-lightweight]
     timeout-minutes: 5
     outputs:
       rust: ${{ steps.groups.outputs.rust }}
@@ -63,7 +66,7 @@ jobs:
         with:
           node-version-file: .node-version
           package-manager-cache: false
-      - name: Select check groups
+      - name: Select check groups for ${{ github.event.pull_request.number || github.ref_name }} at ${{ github.event.pull_request.base.sha || github.sha }}
         id: groups
         env:
           DIM_CI_PUSH_BEFORE: ${{ github.event.before }}
@@ -72,11 +75,57 @@ jobs:
     needs: changes
     if: needs.changes.outputs.dependencies == 'true'
     runs-on: [self-hosted, windows, x64]
-    timeout-minutes: 15
+    timeout-minutes: 25
     env:
       CARGO_INCREMENTAL: "0"
       RUSTC_WRAPPER: ""
     steps:
+      - &wait-for-github
+        name: Wait for GitHub to accept connections
+        shell: powershell
+        run: |
+          $budget = [int]$env:DIM_GITHUB_WAIT_SECONDS
+          $deadline = (Get-Date).AddSeconds($budget)
+          $proxyEnv = @("HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy") | Where-Object { [Environment]::GetEnvironmentVariable($_) }
+          git config --get http.proxy | Out-Null
+          $gitProxy = $LASTEXITCODE -eq 0
+          $global:LASTEXITCODE = 0
+          $shown = "proxy env: " + $(if ($proxyEnv) { $proxyEnv -join "," } else { "none" }) + "; git http.proxy: " + $(if ($gitProxy) { "set" } else { "unset" })
+          function GitProbe([int]$timeoutMs) {
+            $info = New-Object System.Diagnostics.ProcessStartInfo
+            $info.FileName = "git"
+            $info.Arguments = "ls-remote https://github.com/arcships/dim.git HEAD"
+            $info.UseShellExecute = $false
+            $info.RedirectStandardError = $true
+            $info.RedirectStandardOutput = $true
+            $info.CreateNoWindow = $true
+            $watch = [System.Diagnostics.Stopwatch]::StartNew()
+            $process = [System.Diagnostics.Process]::Start($info)
+            if (-not $process.WaitForExit($timeoutMs)) { try { $process.Kill() } catch {}; return "git ls-remote timed out after ${timeoutMs}ms" }
+            $detail = ($process.StandardError.ReadToEnd() -split "`n" | Where-Object { $_ -match "Failed to connect|Could not resolve|unable to access|fatal" } | Select-Object -First 1)
+            if ($process.ExitCode -eq 0) { return "git ls-remote ok in $($watch.ElapsedMilliseconds)ms" }
+            return "git ls-remote exit $($process.ExitCode) in $($watch.ElapsedMilliseconds)ms: $detail"
+          }
+          function RawProbe([int]$timeoutSec) {
+            $watch = [System.Diagnostics.Stopwatch]::StartNew()
+            try {
+              $response = Invoke-WebRequest -UseBasicParsing -Method Head -TimeoutSec $timeoutSec -Uri "https://raw.githubusercontent.com/arcships/dim/main/README.md"
+              return "raw ok ($($response.StatusCode)) in $($watch.ElapsedMilliseconds)ms"
+            } catch {
+              return "raw failed in $($watch.ElapsedMilliseconds)ms: $($_.Exception.GetBaseException().Message)"
+            }
+          }
+          $attempt = 0
+          while ($true) {
+            $attempt++
+            if (($deadline - (Get-Date)).TotalMilliseconds -le 0) { Write-Error "GitHub stayed unreachable for ${budget}s across $attempt attempts; this runner cannot reach GitHub"; exit 1 }
+            $git = GitProbe ([int][Math]::Min(20000, ($deadline - (Get-Date)).TotalMilliseconds))
+            $raw = RawProbe ([int][Math]::Max(1, [Math]::Min(15, ($deadline - (Get-Date)).TotalSeconds)))
+            Write-Host "attempt $attempt at $(Get-Date -Format o): $git; $raw; $shown"
+            if ($git -match "^git ls-remote ok" -and $raw -match "^raw ok") { exit 0 }
+            if (($deadline - (Get-Date)).TotalSeconds -le 15) { Write-Error "GitHub stayed unreachable for ${budget}s across $attempt attempts; this runner cannot reach GitHub"; exit 1 }
+            Start-Sleep -Seconds 15
+          }
       - &clear-windows-git-lock
         name: Clear stale git config lock
         shell: powershell
@@ -98,7 +147,7 @@ jobs:
   static-checks:
     needs: changes
     if: needs.changes.outputs.static == 'true'
-    runs-on: [self-hosted, linux, x64]
+    runs-on: [self-hosted, linux, x64, ci-lightweight]
     timeout-minutes: 10
     env:
       CARGO_INCREMENTAL: "0"
@@ -123,12 +172,13 @@ jobs:
     needs: changes
     if: needs.changes.outputs.windows == 'true' || needs.changes.outputs.windows_native == 'true' || needs.changes.outputs.sharing == 'true'
     runs-on: [self-hosted, windows, x64]
-    timeout-minutes: ${{ needs.changes.outputs.sharing == 'true' && 30 || 15 }}
+    timeout-minutes: ${{ needs.changes.outputs.sharing == 'true' && 40 || 25 }}
     env:
       CARGO_INCREMENTAL: "0"
       CARGO_TARGET_DIR: ${{ github.workspace }}/../.dim-windows-cli-target
       RUSTC_WRAPPER: ""
     steps:
+      - *wait-for-github
       - *clear-windows-git-lock
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -155,7 +205,8 @@ jobs:
       - name: Provision portable CMake and NASM
         # aws-lc-sys builds C sources on Windows x64 and needs NASM and CMake.
         # The self-hosted runner has no installer rights, so unpack pinned
-        # portable archives under RUNNER_TEMP and expose them to this job only.
+        # portable archives verified against their hashes and expose them to
+        # this job only.
         if: needs.changes.outputs.windows_native == 'true' || needs.changes.outputs.sharing == 'true'
         shell: powershell
         env:
@@ -169,15 +220,20 @@ jobs:
         if: needs.changes.outputs.windows_native == 'true'
         shell: powershell
         run: node scripts/test-windows-native.mjs
-      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+      - &setup-sharing-go
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         if: needs.changes.outputs.sharing == 'true'
         with:
           go-version-file: runtime/native-sharing/go.mod
           cache: false
-      - name: Verify concurrent pairing code redemption on Windows
+      - &sharing-modules
+        name: Populate and verify the local Go module cache
+        if: needs.changes.outputs.sharing == 'true'
+        run: node scripts/ci-sharing-modules.mjs
+      - name: Verify concurrent pairing code redemption and file replacement on Windows
         if: needs.changes.outputs.sharing == 'true'
         working-directory: runtime/native-sharing
-        run: go test -mod=readonly -run '^TestPairingCodesExpireAndCanBeRedeemedOnceAcrossConnections$' .
+        run: go test -mod=readonly -run '^(TestPairingCodesExpireAndCanBeRedeemedOnceAcrossConnections|TestConcurrentLoadAndReplaceSucceeds)$' .
       - name: Verify shared daemon shutdown from the Windows CLI
         if: needs.changes.outputs.sharing == 'true'
         shell: powershell
@@ -198,8 +254,9 @@ jobs:
     needs: changes
     if: needs.changes.outputs.web == 'true'
     runs-on: [self-hosted, windows, x64]
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
+      - *wait-for-github
       - *clear-windows-git-lock
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -210,6 +267,8 @@ jobs:
           package-manager-cache: false
       - name: Build and test the Web workspace
         run: '& "$env:GITHUB_WORKSPACE\scripts\ci-web-check.ps1"'
+      - name: Check Web branch-ID literals
+        run: npm.cmd run lint:branch-id --prefix web
       - name: Test the Web workspace
         run: npm.cmd test --prefix web
       - name: Test the chat-ui package
@@ -225,7 +284,7 @@ jobs:
   scripts:
     needs: changes
     if: needs.changes.outputs.scripts == 'true'
-    runs-on: [self-hosted, linux, x64]
+    runs-on: [self-hosted, linux, x64, ci-lightweight]
     timeout-minutes: 15
     env:
       CARGO_INCREMENTAL: "0"
@@ -331,6 +390,22 @@ jobs:
           echo "Workspace tests: DIM_TEST_JOBS=${{ steps.concurrency.outputs.jobs }} --test-threads=${{ steps.concurrency.outputs.threads }}"
           DIM_TEST_JOBS='${{ steps.concurrency.outputs.jobs }}' node scripts/run-rust-test.mjs target/test-artifacts.jsonl --workspace "--test-threads=${{ steps.concurrency.outputs.threads }}"
           cargo test --workspace --doc --locked ${{ needs.changes.outputs.eval == 'true' && '--features xtask/eval-tests' || '' }}
+      - name: Collect macOS process and memory diagnostics after a failure
+        if: failure() && runner.os == 'macOS'
+        shell: bash
+        run: |
+          set +e
+          echo "::group::Processes naming test homes or Dim binaries"
+          ps -axo pid,ppid,pgid,stat,rss,etime,command | grep -i -E 'dim-cli-test|dimcode|dim-test|target/debug' | grep -v grep
+          echo "::endgroup::"
+          echo "::group::Memory"
+          vm_stat
+          sysctl vm.swapusage
+          memory_pressure -Q
+          echo "::endgroup::"
+          echo "::group::Kernel kills in the last two hours"
+          log show --last 2h --style compact --predicate 'process == "kernel" AND (eventMessage CONTAINS[c] "memorystatus" OR eventMessage CONTAINS[c] "jetsam" OR eventMessage CONTAINS[c] "amfi" OR eventMessage CONTAINS[c] "killed")' | tail -n 200
+          echo "::endgroup::"
       - name: Verify debug-only CLI tests
         if: needs.changes.outputs.debug == 'true'
         shell: bash
@@ -425,11 +500,8 @@ jobs:
       - name: Verify downloaded Node runtime
         if: needs.changes.outputs.node == 'true' && github.event_name != 'pull_request'
         run: node scripts/run-rust-test.mjs target/test-artifacts.jsonl transport_flow runtime_manager::runtime_switches_from_system_to_downloaded_node --ignored --exact
-      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
-        if: needs.changes.outputs.sharing == 'true'
-        with:
-          go-version-file: runtime/native-sharing/go.mod
-          cache: false
+      - *setup-sharing-go
+      - *sharing-modules
       - name: Verify native sharing and App Server protocol parity
         if: needs.changes.outputs.sharing == 'true'
         shell: bash
@@ -638,7 +710,7 @@ jobs:
     # The one check to require: it passes when every selected job passed and skipped jobs were not needed.
     needs: [changes, dependencies, static-checks, windows-cli, web, scripts, verify, macos-native, acp-registry]
     if: always()
-    runs-on: [self-hosted, linux, x64]
+    runs-on: [self-hosted, linux, x64, ci-lightweight]
     timeout-minutes: 5
     steps:
       # A skipped changes job means a fork pull request, which this workflow does not verify.

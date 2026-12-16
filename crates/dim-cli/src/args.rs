@@ -9,7 +9,8 @@ pub const HELP: &str = r#"dimcode [OPTIONS]
 Pure Rust scrollback client. With redirected stdin, run one prompt and exit.
 
 Commands:
-  update                          Install the latest version on this channel
+  update [--drain-timeout SECONDS] [--no-wait]
+                                  Install the latest version on this channel
   tui [-p TEXT] [--image PATH ...]
                                   Open the interactive scrollback client;
                                   -p sends TEXT as its first message
@@ -203,6 +204,7 @@ Commands:
   runtime config NAME             Set a runtime's --source or --auto
                                   and apply it
 
+  daemon start                    Start the App Server if it is not running
   daemon stop                     Gracefully stop an existing daemon
   daemon vacuum [--database PATH] Remove content nothing references, then
                                   rewrite an offline database to reclaim
@@ -213,6 +215,12 @@ Commands:
                                   current storage format via a verified copy
                                   with backup; --database defaults to the
                                   home's rust/dimcode.sqlite
+  import openwebui EXPORT WORKSPACE
+                                  Stop the daemon first. Use an absolute
+                                  path to an existing workspace directory.
+                                  A parse error skips the entire export.
+                                  Each chat commits separately, so a later
+                                  write failure leaves earlier chats intact.
   migration [run|inspect] [--source OLD_HOME]
                                   Import or inspect Global and CN separately;
                                   Global stays in ~/.dim, CN in ~/.dimcode;
@@ -389,9 +397,13 @@ pub enum Action {
     Chat,
     Tui,
     Exec,
-    Update,
+    Update {
+        drain_timeout: Option<std::time::Duration>,
+        no_wait: bool,
+    },
     Share(Vec<String>),
     Migration(crate::migration_command::Command),
+    Import(crate::import_command::Command),
     Acp {
         agent_id: Option<String>,
         auth_setup: Option<String>,
@@ -482,6 +494,7 @@ pub enum Action {
         source: Option<String>,
         auto: Option<bool>,
     },
+    DaemonStart,
     DaemonStop,
     Web {
         port: Option<u16>,
@@ -717,12 +730,42 @@ impl Options {
                     }
                     options.modality.out = Some(PathBuf::from(value(&mut args)?));
                 }
-                "--no-wait" => {
-                    let Action::Modality(crate::modality::Command::Ocr { .. }) = &options.action
+                "--no-wait" => match &mut options.action {
+                    Action::Modality(crate::modality::Command::Ocr { .. }) => {
+                        options.modality.no_wait = true;
+                    }
+                    Action::Update {
+                        drain_timeout,
+                        no_wait,
+                    } => {
+                        if drain_timeout.is_some() {
+                            return Err("Cannot combine --no-wait and --drain-timeout".into());
+                        }
+                        *no_wait = true;
+                    }
+                    _ => return Err("--no-wait requires a submission, ocr or update".into()),
+                },
+                "--drain-timeout" => {
+                    let Action::Update {
+                        drain_timeout,
+                        no_wait,
+                    } = &mut options.action
                     else {
-                        return Err("--no-wait requires a submission or ocr".into());
+                        return Err("--drain-timeout requires update".into());
                     };
-                    options.modality.no_wait = true;
+                    if *no_wait {
+                        return Err("Cannot combine --no-wait and --drain-timeout".into());
+                    }
+                    let raw = value(&mut args)?;
+                    let seconds: u64 = raw.parse().map_err(|_| {
+                        format!("--drain-timeout expects a non-negative integer number of seconds, not {raw}")
+                    })?;
+                    if drain_timeout
+                        .replace(std::time::Duration::from_secs(seconds))
+                        .is_some()
+                    {
+                        return Err("Supply --drain-timeout only once".into());
+                    }
                 }
                 "--output-mode" => {
                     let Action::Modality(crate::modality::Command::Ocr { .. }) = &options.action
@@ -995,7 +1038,10 @@ impl Options {
                 "tui" if matches!(options.action, Action::Chat) => options.action = Action::Tui,
                 "exec" if matches!(options.action, Action::Chat) => options.action = Action::Exec,
                 "update" if matches!(options.action, Action::Chat) => {
-                    options.action = Action::Update
+                    options.action = Action::Update {
+                        drain_timeout: None,
+                        no_wait: false,
+                    }
                 }
                 "resume" if matches!(options.action, Action::Exec) => {
                     if options.resume.replace(value(&mut args)?).is_some() {
@@ -1136,6 +1182,12 @@ impl Options {
                 }
                 "migration" if matches!(options.action, Action::Chat) => {
                     options.action = crate::migration_command::parse(&mut args)?;
+                    if matches!(options.action, Action::Help) {
+                        return Ok(options);
+                    }
+                }
+                "import" if matches!(options.action, Action::Chat) => {
+                    options.action = crate::import_command::parse(&mut args)?;
                     if matches!(options.action, Action::Help) {
                         return Ok(options);
                     }
@@ -1567,12 +1619,13 @@ impl Options {
                 }
                 "daemon" if matches!(options.action, Action::Chat) => {
                     options.action = match value(&mut args)?.as_str() {
+                        "start" => Action::DaemonStart,
                         "stop" => Action::DaemonStop,
                         "vacuum" => Action::DaemonVacuum { database: None },
                         "migrate" => Action::DaemonMigrate { database: None },
                         _ => {
                             return Err(
-                                "Use daemon stop, daemon vacuum [--database PATH] or daemon migrate [--database PATH]"
+                                "Use daemon start, daemon stop, daemon vacuum [--database PATH] or daemon migrate [--database PATH]"
                                     .into(),
                             );
                         }
@@ -2179,6 +2232,7 @@ impl Options {
             | Action::WorkflowControl { .. }
             | Action::Realtime { .. }
             | Action::Migration(_)
+            | Action::Import(_)
             | Action::Acp { .. }
             | Action::Export { .. }
             | Action::SessionRename { .. }
@@ -2197,7 +2251,8 @@ impl Options {
             | Action::RuntimeList
             | Action::RuntimeInstall(_)
             | Action::RuntimeConfig { .. }
-            | Action::Update
+            | Action::Update { .. }
+            | Action::DaemonStart
             | Action::DaemonStop
             | Action::Web { .. }
             | Action::Share(_)

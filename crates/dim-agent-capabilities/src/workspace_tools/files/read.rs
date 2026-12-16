@@ -42,7 +42,7 @@ pub(super) fn definition() -> Value {
             "properties": {
                 "path": { "type": "string", "description": "File path to read." },
                 "offset": { "type": "number", "description": "Starting line number (1-indexed). Default: 1." },
-                "limit": { "type": "number", "description": format!("Maximum number of lines to return. Default: {DEFAULT_READ_LINES}.") },
+                "limit": { "type": "number", "description": format!("Maximum number of lines to return. Default: {DEFAULT_READ_LINES}; values above {READ_MAX_LINES} are clamped to it.") },
                 "encoding": { "type": "string" },
             },
             "required": ["path"],
@@ -56,16 +56,14 @@ struct Input {
     path: String,
     requested_offset: Option<u64>,
     requested_limit: Option<u64>,
+    limit: u64,
+    clamped_from: Option<u64>,
     encoding: Option<String>,
 }
 
 impl Input {
     fn offset(&self) -> u64 {
         self.requested_offset.unwrap_or(1)
-    }
-
-    fn limit(&self) -> u64 {
-        self.requested_limit.unwrap_or(DEFAULT_READ_LINES)
     }
 
     fn window_given(&self) -> bool {
@@ -92,11 +90,10 @@ fn parse(input: &JsonObject) -> Result<Input, ToolResult> {
                 .ok_or_else(|| invalid_input("read limit must be a positive integer (>= 1)."))?,
         ),
     };
-    if requested_limit.is_some_and(|limit| limit > READ_MAX_LINES) {
-        return Err(invalid_input(format!(
-            "read limit must not exceed {READ_MAX_LINES}."
-        )));
-    }
+    let limit = requested_limit
+        .unwrap_or(DEFAULT_READ_LINES)
+        .min(READ_MAX_LINES);
+    let clamped_from = requested_limit.filter(|limit| *limit > READ_MAX_LINES);
     let encoding = match field(input, "encoding") {
         None => None,
         Some(Value::String(name)) if !name.trim().is_empty() => Some(name.clone()),
@@ -110,6 +107,8 @@ fn parse(input: &JsonObject) -> Result<Input, ToolResult> {
         path: path.clone(),
         requested_offset,
         requested_limit,
+        limit,
+        clamped_from,
         encoding,
     })
 }
@@ -358,7 +357,7 @@ fn stream_text(
     cancel: &CancellationToken,
 ) -> Result<Result<StreamedText, ToolResult>, Cancelled> {
     let first = input.offset();
-    let last_line = input.offset().saturating_add(input.limit() - 1);
+    let last_line = input.offset().saturating_add(input.limit - 1);
     let read_error = |error: std::io::Error| {
         failed(
             format!("Failed to read file: {error}"),
@@ -494,7 +493,7 @@ fn invalid_bytes(encoding: &TextEncoding) -> CodecError {
 
 fn render_window(window: &[String], input: &Input, total_lines: u64) -> String {
     let start = input.offset();
-    let end = start.saturating_add(input.limit() - 1).min(total_lines);
+    let end = start.saturating_add(input.limit - 1).min(total_lines);
     let records: Vec<String> = window
         .iter()
         .enumerate()
@@ -516,7 +515,13 @@ fn render_window(window: &[String], input: &Input, total_lines: u64) -> String {
         }
     }
     let budget_cut = (shown as u64) < end - start + 1;
-    let mut content = records[..shown].join("\n");
+    let mut content = String::new();
+    if let Some(requested) = input.clamped_from {
+        content.push_str(&format!(
+            "Requested limit {requested} is above the {READ_MAX_LINES}-line maximum; using {READ_MAX_LINES}.\n\n"
+        ));
+    }
+    content.push_str(&records[..shown].join("\n"));
     if end < total_lines || budget_cut {
         let actual_end = if budget_cut {
             start + shown as u64 - 1
@@ -525,14 +530,13 @@ fn render_window(window: &[String], input: &Input, total_lines: u64) -> String {
         };
         let cause = if budget_cut {
             "File is larger than the safe read budget for one response.".to_owned()
+        } else if input.clamped_from.is_some() || input.requested_limit == Some(READ_MAX_LINES) {
+            format!("The maximum limit of {READ_MAX_LINES} lines was reached.")
         } else {
             match input.requested_limit {
                 None => format!(
                     "The {DEFAULT_READ_LINES}-line default window was reached; a larger limit returns more."
                 ),
-                Some(READ_MAX_LINES) => {
-                    format!("The maximum limit of {READ_MAX_LINES} lines was reached.")
-                }
                 Some(_) => {
                     "The requested limit was reached; a larger limit returns more.".to_owned()
                 }

@@ -1,4 +1,4 @@
-import { Button, Drawer } from "@heroui/react"
+import { Button, Disclosure, Drawer } from "@heroui/react"
 import { ChevronRight, File, Folder, RefreshCw, X } from "lucide-react"
 import { useEffect, useMemo, useState } from "react"
 import { readWorkspaceChanges, type ChangedFile, type WorkspaceChanges } from "../rpc/read"
@@ -28,9 +28,12 @@ function changeTree(files: ChangedFile[]): ChangeTree {
 function ChangedPaths({ tree, labels }: { tree: ChangeTree; labels: Record<ChangedFile["status"], string> }) {
   return <ul className="rw-changed-paths">
     {[...tree.directories].map(([name, child]) => <li key={`dir:${name}`}>
-      <details open><summary><ChevronRight size={13} aria-hidden="true" /><Folder size={15} aria-hidden="true" /><span title={name}>{name}</span></summary>
-        <ChangedPaths tree={child} labels={labels} />
-      </details>
+      <Disclosure defaultExpanded>
+        <Disclosure.Trigger className="flex min-h-[1.8rem] w-full items-center gap-[.45rem] text-start aria-expanded:*:first:rotate-90">
+          <ChevronRight size={13} aria-hidden="true" /><Folder size={15} aria-hidden="true" /><span title={name}>{name}</span>
+        </Disclosure.Trigger>
+        <Disclosure.Content><ChangedPaths tree={child} labels={labels} /></Disclosure.Content>
+      </Disclosure>
     </li>)}
     {tree.files.map(({ path, status }) => <li key={`file:${path}`} className="rw-changed-file">
       <File size={15} aria-hidden="true" /><span title={path}>{path}</span>

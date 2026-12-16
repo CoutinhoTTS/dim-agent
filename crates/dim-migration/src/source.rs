@@ -6,7 +6,6 @@ use dim_agent_capabilities::file_storage::{
 use dim_agent_types::{Message, MessageContent, MessagePart, ModelId, Role};
 use dim_app_server::protocol::SessionOrigin;
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
-use rutis::{Ctx, host::CtxHost};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -252,17 +251,17 @@ impl Source {
             .await?
             .entries
         {
-            files
-                .remove(
-                    &Ctx::root().unwrap(),
-                    dim_agent_capabilities::file_storage::RemoveTarget::Path {
-                        path: snapshots
-                            .join(entry.name.as_os())
-                            .to_string_lossy()
-                            .into_owned(),
-                    },
-                )
-                .await?;
+            FileStorage::remove_with_cancel(
+                &files,
+                cancel,
+                dim_agent_capabilities::file_storage::RemoveTarget::Path {
+                    path: snapshots
+                        .join(entry.name.as_os())
+                        .to_string_lossy()
+                        .into_owned(),
+                },
+            )
+            .await?;
         }
         let _root = roots
             .add_root(AddRoot {
@@ -436,14 +435,14 @@ impl Source {
         }
         .await;
         if result.is_err() {
-            files
-                .remove(
-                    &Ctx::root().unwrap(),
-                    dim_agent_capabilities::file_storage::RemoveTarget::Path {
-                        path: directory.to_string_lossy().into_owned(),
-                    },
-                )
-                .await?;
+            FileStorage::remove_with_cancel(
+                &files,
+                &CancellationToken::new(),
+                dim_agent_capabilities::file_storage::RemoveTarget::Path {
+                    path: directory.to_string_lossy().into_owned(),
+                },
+            )
+            .await?;
         }
         result
     }
@@ -1194,15 +1193,14 @@ impl Source {
     pub async fn close(self, cancel: &CancellationToken) -> Result<()> {
         drop(self.db.lock().unwrap().take());
         drop(self.terminal.lock().unwrap().take());
-        let _ = cancel;
-        self.files
-            .remove(
-                &Ctx::root().unwrap(),
-                dim_agent_capabilities::file_storage::RemoveTarget::Path {
-                    path: self.directory.to_string_lossy().into_owned(),
-                },
-            )
-            .await?;
+        FileStorage::remove_with_cancel(
+            &self.files,
+            cancel,
+            dim_agent_capabilities::file_storage::RemoveTarget::Path {
+                path: self.directory.to_string_lossy().into_owned(),
+            },
+        )
+        .await?;
         Ok(())
     }
 }
@@ -1314,7 +1312,7 @@ async fn copy_snapshot(
     files: &Arc<FileStorage>,
     source: String,
     destination: String,
-    _cancel: &CancellationToken,
+    cancel: &CancellationToken,
 ) -> Result<bool> {
     let stat = files
         .stat(PathRequest {
@@ -1335,47 +1333,47 @@ async fn copy_snapshot(
     let page_offset = offset.clone();
     let storage = files.clone();
     let storage_for_pull = storage.clone();
-    storage
-        .write(
-            &Ctx::root().unwrap(),
-            WriteRequest {
-                path: destination,
-                permissions: Permissions::Preserve,
-            },
-            move || {
-                let files = storage_for_pull.clone();
-                let offset = page_offset.clone();
-                let source = source.clone();
-                Box::pin(async move {
-                    let at = *offset.lock().unwrap();
-                    if at >= size {
-                        return Ok(None);
-                    }
-                    let reply = files
-                        .read(ReadRequest {
-                            path: source.clone(),
-                            offset: Some(at),
-                            length: Some(
-                                dim_agent_capabilities::file_storage::PAGE_LIMIT.min(size - at),
-                            ),
-                        })
-                        .await
-                        .map_err(|error| FileError::rejected("migration", error.to_string()))?;
-                    let Some(data) = reply.data else {
-                        return Ok(None);
-                    };
-                    let bytes = data
-                        .decode()
-                        .map_err(|error| FileError::rejected("migration", error.to_string()))?;
-                    if bytes.is_empty() {
-                        return Ok(None);
-                    }
-                    *offset.lock().unwrap() = at + bytes.len() as u64;
-                    Ok(Some(Bytes::new(bytes)))
-                })
-            },
-        )
-        .await?;
+    FileStorage::write_with_cancel(
+        &storage,
+        cancel,
+        WriteRequest {
+            path: destination,
+            permissions: Permissions::Preserve,
+        },
+        move || {
+            let files = storage_for_pull.clone();
+            let offset = page_offset.clone();
+            let source = source.clone();
+            Box::pin(async move {
+                let at = *offset.lock().unwrap();
+                if at >= size {
+                    return Ok(None);
+                }
+                let reply = files
+                    .read(ReadRequest {
+                        path: source.clone(),
+                        offset: Some(at),
+                        length: Some(
+                            dim_agent_capabilities::file_storage::PAGE_LIMIT.min(size - at),
+                        ),
+                    })
+                    .await
+                    .map_err(|error| FileError::rejected("migration", error.to_string()))?;
+                let Some(data) = reply.data else {
+                    return Ok(None);
+                };
+                let bytes = data
+                    .decode()
+                    .map_err(|error| FileError::rejected("migration", error.to_string()))?;
+                if bytes.is_empty() {
+                    return Ok(None);
+                }
+                *offset.lock().unwrap() = at + bytes.len() as u64;
+                Ok(Some(Bytes::new(bytes)))
+            })
+        },
+    )
+    .await?;
     Ok(true)
 }
 

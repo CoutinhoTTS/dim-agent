@@ -1,10 +1,11 @@
 import { FieldSelect } from "./field-select"
-import { Button } from "@heroui/react"
+import { useConfirmation } from "./confirmation"
+import { Button, Input, Label } from "@heroui/react"
 import { Plus, Trash2 } from "lucide-react"
 import { useEffect, useState, type FormEvent } from "react"
 import { RpcError } from "../rpc/client"
 import {
-  readExecutionSettings, readRevision, readRules, readSandboxBackend,
+  buildIsolationDocument, readExecutionSettings, readRevision, readRules, readSandboxBackend,
   type CommandRule, type ExecutionSettings, type RulesView, type SandboxBackend,
 } from "../rpc/general-settings"
 import { connection, errorMessage, readPhase, useDirtyGuard, useStoreValue } from "./stores"
@@ -41,10 +42,11 @@ export function PermissionsSettings({ text, onDirty }: {
   const dirty = rulesDirty || isolationDirty
 
   useDirtyGuard(dirty, onDirty)
+  const [confirm, dialog] = useConfirmation()
 
   async function load() {
     if (disabled) return
-    if (dirty && !window.confirm(text("Discard unsaved permission settings?", "放弃未保存的权限设置？"))) return
+    if (dirty && !await confirm(text("Discard unsaved permission settings?", "放弃未保存的权限设置？"))) return
     setBusy(true)
     setError("")
     setIsolationError("")
@@ -98,7 +100,7 @@ export function PermissionsSettings({ text, onDirty }: {
     const key = (rule: CommandRule) => `${rule.match}:${rule.command}`
     const allowed = new Set(rulesView.commandRules.filter(({ decision }) => decision === "allow").map(key))
     const addsAllow = rules.some((rule) => rule.decision === "allow" && !allowed.has(key(rule)))
-    if ((removesDeny || addsAllow) && !window.confirm(text(
+    if ((removesDeny || addsAllow) && !await confirm(text(
       "Save command rules that may allow additional commands? Denied permission presets still take precedence.",
       "保存可能放行更多命令的规则？权限预设中的拒绝仍然优先。",
     ))) return
@@ -119,9 +121,9 @@ export function PermissionsSettings({ text, onDirty }: {
 
   async function saveIsolation(reset = false) {
     if (!execution || disabled || isolationConflict || !canSetIsolation || (!reset && !isolationDirty)) return
-    const document = reset ? { sandbox: false, network: false } : { sandbox: isolation.sandbox, network: isolation.network }
+    const document = buildIsolationDocument(execution, isolation, reset)
     const widens = execution.sandbox && (!document.sandbox || (!execution.network && document.network))
-    if ((reset || widens) && !window.confirm(reset
+    if ((reset || widens) && !await confirm(reset
       ? text("Reset process isolation to Off? New commands will run without sandbox isolation.", "将进程隔离恢复为关闭？新命令将不使用沙盒隔离。")
       : text("Run new commands with less isolation? Running processes keep their current boundary.", "降低新命令的隔离级别？正在运行的进程保留当前边界。"))) return
     setBusy(true)
@@ -151,6 +153,7 @@ export function PermissionsSettings({ text, onDirty }: {
 
   const mode = !isolation.sandbox ? "off" : isolation.network ? "network" : "isolated"
   return <article className="rw-settings">
+    {dialog}
     <h1>{text("Permissions", "权限")}</h1>
     <Button className="rw-settings-reload" size="sm" variant="secondary" isPending={busy} isDisabled={!connected}
       onPress={() => void load()}>{text("Reload permissions", "重新加载权限")}</Button>
@@ -196,10 +199,10 @@ export function PermissionsSettings({ text, onDirty }: {
       )}</p>
       <div className="rw-permission-rules">
         {rules.map((rule, index) => <div className="rw-field-row rw-permission-rule" key={index}>
-          <label className="rw-setting-language">
+          <Label className="grid w-full gap-1">
             {text("Command", "命令")}
-            <input required value={rule.command} disabled={disabled || !canSetRules} onChange={(event) => editRule(index, { command: event.target.value })} />
-          </label>
+            <Input fullWidth required value={rule.command} disabled={disabled || !canSetRules} onChange={(event) => editRule(index, { command: event.target.value })} />
+          </Label>
           <div className="rw-select-field">
             {text("Match", "匹配方式")}
             <FieldSelect label={text("Match", "匹配方式")} value={rule.match} disabled={disabled || !canSetRules}

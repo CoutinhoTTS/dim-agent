@@ -15,10 +15,84 @@ enum Outcome {
     Stranded(String),
 }
 
-pub(super) async fn update(
+pub(super) struct Prepared {
+    kept: PathBuf,
+    root: PathBuf,
+    staging: PathBuf,
+    staged: PathBuf,
+    version: String,
+    commands: Vec<Command>,
+}
+
+impl Prepared {
+    pub(super) fn version(&self) -> &str {
+        &self.version
+    }
+
+    pub(super) fn abort(self) {
+        finished(&self.root, &self.kept);
+    }
+}
+
+pub(super) fn is_installed_at_least(install: &Install, target: &str) -> bool {
+    let live = package_at(&install.directory, &install.package);
+    let Ok(version) = manifest_version(&live) else {
+        return false;
+    };
+    version == target || super::newer(target, &version)
+}
+
+pub(super) async fn prepare(
     install: &Install,
+    home: Option<&Path>,
+    cancel: &CancellationToken,
+) -> Result<Prepared, String> {
+    check_recovery_live(install)?;
+    let kept = install.directory.join(STAGING);
+    let root = kept.join(&install.package);
+    clear(install, &root)?;
+    let staging = root.join(format!("staging-{}", std::process::id()));
+    std::fs::create_dir_all(&staging)
+        .map_err(|error| format!("Cannot create {}: {error}", staging.display()))?;
+    match stage_and_verify(install, &staging, home, cancel).await {
+        Ok((staged, version, commands)) => Ok(Prepared {
+            kept,
+            root,
+            staging,
+            staged,
+            version,
+            commands,
+        }),
+        Err(error) => {
+            finished(&root, &kept);
+            Err(error)
+        }
+    }
+}
+
+pub(super) async fn commit(
+    install: &Install,
+    prepared: Prepared,
     cancel: &CancellationToken,
 ) -> Result<Vec<String>, String> {
+    if let Err(error) = check_recovery_live(install) {
+        prepared.abort();
+        return Err(error);
+    }
+    match replace_prepared(install, &prepared, cancel).await {
+        Outcome::Switched(warnings) => {
+            finished(&prepared.root, &prepared.kept);
+            Ok(warnings)
+        }
+        Outcome::Failed(error) => {
+            finished(&prepared.root, &prepared.kept);
+            Err(error)
+        }
+        Outcome::Stranded(error) => Err(error),
+    }
+}
+
+fn check_recovery_live(install: &Install) -> Result<(), String> {
     if install.recovery.is_some() {
         let live = manifest_version(&package_at(&install.directory, &install.package))?;
         if live != dim_agent_capabilities::build::VERSION {
@@ -27,23 +101,7 @@ pub(super) async fn update(
             );
         }
     }
-    let kept = install.directory.join(STAGING);
-    let root = kept.join(&install.package);
-    clear(install, &root)?;
-    let staging = root.join(format!("staging-{}", std::process::id()));
-    std::fs::create_dir_all(&staging)
-        .map_err(|error| format!("Cannot create {}: {error}", staging.display()))?;
-    match replace(install, &staging, cancel).await {
-        Outcome::Switched(warnings) => {
-            finished(&root, &kept);
-            Ok(warnings)
-        }
-        Outcome::Failed(error) => {
-            finished(&root, &kept);
-            Err(error)
-        }
-        Outcome::Stranded(error) => Err(error),
-    }
+    Ok(())
 }
 
 fn finished(root: &Path, kept: &Path) {
@@ -84,27 +142,46 @@ fn package_at(prefix: &Path, package: &str) -> PathBuf {
     prefix.join("lib").join("node_modules").join(package)
 }
 
-async fn replace(install: &Install, staging: &Path, cancel: &CancellationToken) -> Outcome {
-    if let Err(error) = run_manager(install, install.staging_command(staging), cancel.clone()).await
-    {
+async fn stage_and_verify(
+    install: &Install,
+    staging: &Path,
+    home: Option<&Path>,
+    cancel: &CancellationToken,
+) -> Result<(PathBuf, String, Vec<Command>), String> {
+    run_manager(install, install.staging_command(staging), cancel.clone()).await?;
+    let staged = package_at(staging, &install.package);
+    let version = staged_version(install, &staged)?;
+    let new = staged_commands(staging, &staged)?;
+    if let Some(home) = home {
+        let database = home.join("rust/dimcode.sqlite");
+        let format = tokio::task::spawn_blocking(move || {
+            dim_app_server::storage::SqliteStorage::stored_format(&database)
+        })
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| format!("Cannot check native store compatibility: {error}"))?;
+        if let Some(format) = format {
+            verify_store_format(&staged, &version, format)?;
+        }
+    } else {
+        verify_recovery(install, &staged, &version, &new)?;
+    }
+    check_ownership(install, &new)?;
+    Ok((staged, version, new))
+}
+
+async fn replace_prepared(
+    install: &Install,
+    prepared: &Prepared,
+    cancel: &CancellationToken,
+) -> Outcome {
+    if cancel.is_cancelled() {
+        return Outcome::Failed(super::INTERRUPTED.to_owned());
+    }
+    if let Err(error) = check_ownership(install, &prepared.commands) {
         return Outcome::Failed(error);
     }
     let live = package_at(&install.directory, &install.package);
-    let staged = package_at(staging, &install.package);
-    let version = match staged_version(install, &staged) {
-        Ok(version) => version,
-        Err(error) => return Outcome::Failed(error),
-    };
-    let new = match staged_commands(staging, &staged) {
-        Ok(new) => new,
-        Err(error) => return Outcome::Failed(error),
-    };
-    if let Err(error) = verify_recovery(install, &staged, &version, &new) {
-        return Outcome::Failed(error);
-    }
-    if let Err(error) = check_ownership(install, &new) {
-        return Outcome::Failed(error);
-    }
     let (retire, warnings) = match declared_commands(&live) {
         Ok(previous) => (
             live_commands(&install.directory, &install.package)
@@ -115,7 +192,7 @@ async fn replace(install: &Install, staging: &Path, cancel: &CancellationToken) 
         ),
         Err(error) => (Vec::new(), vec![format!("{error}; no command was retired")]),
     };
-    let switch = match switch_in(&live, &staged, staging.join("retired")) {
+    let switch = match switch_in(&live, &prepared.staged, prepared.staging.join("retired")) {
         Ok(switch) => switch,
         Err(outcome) => return outcome,
     };
@@ -124,15 +201,23 @@ async fn replace(install: &Install, staging: &Path, cancel: &CancellationToken) 
         &install.directory,
         &install.package,
         &retire,
-        &new,
-        staging,
+        &prepared.commands,
+        &prepared.staging,
         &mut changes,
     ) {
-        Ok(()) => verify_entries(&install.directory, &new, &version, cancel).await,
+        Ok(()) => {
+            verify_entries(
+                &install.directory,
+                &prepared.commands,
+                &prepared.version,
+                cancel,
+            )
+            .await
+        }
         Err(error) => Err(error),
     };
     if let Err(error) = checked {
-        let undone = undo(&changes, staging);
+        let undone = undo(&changes, &prepared.staging);
         return match switch.revert() {
             Ok(settled) => Outcome::Failed(format!("{error}{}; {settled}", notes(undone))),
             Err(revert) => Outcome::Stranded(format!("{error}{}; {revert}", notes(undone))),

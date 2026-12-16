@@ -11,6 +11,14 @@ name = "transport_flow"
 path = "tests/transport_flow.rs"
 
 [[test]]
+name = "close_reasons_flow"
+path = "tests/close_reasons_flow.rs"
+
+[[test]]
+name = "lagging_client_flow"
+path = "tests/lagging_client_flow.rs"
+
+[[test]]
 name = "provider_memory_flow"
 path = "tests/provider_memory_flow.rs"
 
@@ -39,9 +47,11 @@ dim-agent-aimux.workspace = true
 dim-provider-fun.workspace = true
 dim-agent-attachments.workspace = true
 dim-agent-questions.workspace = true
+dim-endpoint.workspace = true
 rutis.workspace = true
 rutis-loader.workspace = true
-rutis-bridge.workspace = true
+rutis-bridge = { workspace = true, features = ["websocket"] }
+rutis-link-e2b.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["preserve_order"] }
 tokio = { workspace = true, features = ["io-std"] }
@@ -92,7 +102,7 @@ tokio-rustls = "0.26"
 webpki-roots = "1"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_SystemServices", "Win32_System_Threading"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_SystemServices", "Win32_System_Threading"] }
 dim-client.workspace = true
 
 [target.'cfg(unix)'.dependencies]
@@ -100,7 +110,7 @@ libc = "0.2.189"
 
 [features]
 # Hooks that race flow tests use to hold an operation open.
-testing = []
+testing = ["dim-agent-runtime/testing"]
 embedded-web = []
 
 [dev-dependencies]

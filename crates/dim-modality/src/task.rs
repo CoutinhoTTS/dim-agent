@@ -4,12 +4,12 @@ use dim_agent_types::ModelId;
 use dim_app_server::plugin_files::{
     NameRequest, PluginFileError, PluginFiles, WithLock, WithLockChange,
 };
-use rutis::Ctx;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 use std::io::{self, Read};
 use std::sync::{Arc, Mutex};
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 pub const FORMAT_VERSION: u32 = 1;
@@ -187,36 +187,36 @@ fn parse(text: &str) -> Result<TaskRecord, String> {
 
 pub async fn load(
     files: &PluginFiles,
-    caller: &Ctx,
+    cancel: &CancellationToken,
     task_id: &str,
 ) -> Result<Option<TaskRecord>, StoreError> {
-    let value = files
-        .with_lock(
-            caller,
-            WithLock {
-                name: record_name(task_id),
-            },
-            |text| {
-                Box::pin(async move {
-                    let record = match text.as_deref().map(parse).transpose() {
-                        Ok(record) => record,
-                        Err(error) => {
-                            return Err(PluginFileError::Rejected {
-                                reason: "modality".into(),
-                                message: error,
-                            });
-                        }
-                    };
-                    Ok(Some(WithLockChange {
-                        text: None,
-                        value: record
-                            .map(|record| serde_json::to_value(record).unwrap_or_default())
-                            .unwrap_or_default(),
-                    }))
-                })
-            },
-        )
-        .await?;
+    let value = PluginFiles::with_lock_with_cancel(
+        files,
+        cancel,
+        WithLock {
+            name: record_name(task_id),
+        },
+        |text| {
+            Box::pin(async move {
+                let record = match text.as_deref().map(parse).transpose() {
+                    Ok(record) => record,
+                    Err(error) => {
+                        return Err(PluginFileError::Rejected {
+                            reason: "modality".into(),
+                            message: error,
+                        });
+                    }
+                };
+                Ok(Some(WithLockChange {
+                    text: None,
+                    value: record
+                        .map(|record| serde_json::to_value(record).unwrap_or_default())
+                        .unwrap_or_default(),
+                }))
+            })
+        },
+    )
+    .await?;
     match value {
         Value::Null => Ok(None),
         value => serde_json::from_value(value)
@@ -227,10 +227,10 @@ pub async fn load(
 
 pub async fn create(
     files: &PluginFiles,
-    caller: &Ctx,
+    cancel: &CancellationToken,
     record: TaskRecord,
 ) -> Result<TaskRecord, StoreError> {
-    match write(files, caller, record, Expect::Revision(0)).await? {
+    match write(files, cancel, record, Expect::Revision(0)).await? {
         Write::Written(record) => Ok(record),
         Write::Discarded(_) => Err(StoreError::Invalid("task id already exists".into())),
     }
@@ -238,16 +238,16 @@ pub async fn create(
 
 pub async fn write(
     files: &PluginFiles,
-    caller: &Ctx,
+    cancel: &CancellationToken,
     record: TaskRecord,
     expect: Expect,
 ) -> Result<Write, StoreError> {
     let name = record_name(&record.task_id);
     let record = Arc::new(Mutex::new(Some(record)));
-    let value = files
-        .with_lock(
-            caller,
-            WithLock { name },
+    let value = PluginFiles::with_lock_with_cancel(
+        files,
+        cancel,
+        WithLock { name },
             move |text| {
                 let mut record = record
                     .lock()
@@ -351,7 +351,7 @@ fn source_error(error: io::Error, failed: &Mutex<Option<SourceFailure>>) -> Plug
 
 pub async fn write_input(
     files: &PluginFiles,
-    caller: &Ctx,
+    cancel: &CancellationToken,
     task_id: &str,
     name: &str,
     admitted: u64,
@@ -362,52 +362,52 @@ pub async fn write_input(
     let counted = digest.clone();
     let failed = Arc::new(Mutex::new(None::<SourceFailure>));
     let source_failed = failed.clone();
-    let result = files
-        .write(
-            caller,
-            NameRequest {
-                name: input_name(task_id, name),
-            },
-            move || {
-                let source = source.clone();
-                let digest = counted.clone();
-                let failed = source_failed.clone();
-                Box::pin(async move {
-                    let mut buffer = vec![0; 64 * 1024];
-                    let remaining = admitted.saturating_sub(digest.bytes());
-                    if remaining == 0 {
-                        let mut probe = [0u8; 1];
-                        let count = source
-                            .lock()
-                            .unwrap()
-                            .read(&mut probe)
-                            .map_err(|error| source_error(error, &failed))?;
-                        if count == 0 {
-                            return Ok(None);
-                        }
-                        *failed.lock().unwrap() = Some(SourceFailure::Length);
-                        return Err(PluginFileError::Io(
-                            "the input is longer than its admitted length".into(),
-                        ));
-                    }
-                    let wanted = buffer.len().min(remaining as usize);
+    let result = PluginFiles::write_with_cancel(
+        files,
+        cancel,
+        NameRequest {
+            name: input_name(task_id, name),
+        },
+        move || {
+            let source = source.clone();
+            let digest = counted.clone();
+            let failed = source_failed.clone();
+            Box::pin(async move {
+                let mut buffer = vec![0; 64 * 1024];
+                let remaining = admitted.saturating_sub(digest.bytes());
+                if remaining == 0 {
+                    let mut probe = [0u8; 1];
                     let count = source
                         .lock()
                         .unwrap()
-                        .read(&mut buffer[..wanted])
+                        .read(&mut probe)
                         .map_err(|error| source_error(error, &failed))?;
                     if count == 0 {
-                        *failed.lock().unwrap() = Some(SourceFailure::Length);
-                        return Err(PluginFileError::Io(
-                            "the input is shorter than its admitted length".into(),
-                        ));
+                        return Ok(None);
                     }
-                    digest.update(&buffer[..count]);
-                    Ok(Some(Bytes::new(&buffer[..count])))
-                })
-            },
-        )
-        .await;
+                    *failed.lock().unwrap() = Some(SourceFailure::Length);
+                    return Err(PluginFileError::Io(
+                        "the input is longer than its admitted length".into(),
+                    ));
+                }
+                let wanted = buffer.len().min(remaining as usize);
+                let count = source
+                    .lock()
+                    .unwrap()
+                    .read(&mut buffer[..wanted])
+                    .map_err(|error| source_error(error, &failed))?;
+                if count == 0 {
+                    *failed.lock().unwrap() = Some(SourceFailure::Length);
+                    return Err(PluginFileError::Io(
+                        "the input is shorter than its admitted length".into(),
+                    ));
+                }
+                digest.update(&buffer[..count]);
+                Ok(Some(Bytes::new(&buffer[..count])))
+            })
+        },
+    )
+    .await;
     match result {
         Ok(()) => Ok((digest.bytes(), digest.sha256())),
         Err(error) => match *failed.lock().unwrap() {
@@ -473,7 +473,7 @@ pub fn sha256(bytes: &[u8]) -> String {
 
 pub async fn write_result(
     files: &PluginFiles,
-    caller: &Ctx,
+    cancel: &CancellationToken,
     task_id: &str,
     name: &str,
     source: impl Read + Send + 'static,
@@ -481,31 +481,31 @@ pub async fn write_result(
     let digest = Digest::default();
     let source = Arc::new(Mutex::new(source));
     let counted = digest.clone();
-    files
-        .write(
-            caller,
-            NameRequest {
-                name: result_name(task_id, name),
-            },
-            move || {
-                let source = source.clone();
-                let digest = counted.clone();
-                Box::pin(async move {
-                    let mut buffer = vec![0; 64 * 1024];
-                    let count = source
-                        .lock()
-                        .unwrap()
-                        .read(&mut buffer)
-                        .map_err(|error| PluginFileError::Io(error.to_string()))?;
-                    if count == 0 {
-                        return Ok(None);
-                    }
-                    digest.update(&buffer[..count]);
-                    Ok(Some(Bytes::new(&buffer[..count])))
-                })
-            },
-        )
-        .await?;
+    PluginFiles::write_with_cancel(
+        files,
+        cancel,
+        NameRequest {
+            name: result_name(task_id, name),
+        },
+        move || {
+            let source = source.clone();
+            let digest = counted.clone();
+            Box::pin(async move {
+                let mut buffer = vec![0; 64 * 1024];
+                let count = source
+                    .lock()
+                    .unwrap()
+                    .read(&mut buffer)
+                    .map_err(|error| PluginFileError::Io(error.to_string()))?;
+                if count == 0 {
+                    return Ok(None);
+                }
+                digest.update(&buffer[..count]);
+                Ok(Some(Bytes::new(&buffer[..count])))
+            })
+        },
+    )
+    .await?;
     Ok((digest.bytes(), digest.sha256()))
 }
 
@@ -517,7 +517,7 @@ pub struct StagedResult {
 
 pub async fn stage_result_from(
     files: &Arc<PluginFiles>,
-    caller: &Ctx,
+    cancel: &CancellationToken,
     task_id: &str,
     source_name: &str,
     max_bytes: Option<u64>,
@@ -531,65 +531,65 @@ pub async fn stage_result_from(
     let expected = Arc::new(Mutex::new(None::<u64>));
     let page = offset.clone();
     let wanted = expected.clone();
-    files
-        .write(
-            caller,
-            NameRequest {
-                name: staging.clone(),
-            },
-            move || {
-                let source_name = source_name.clone();
-                let page = page.clone();
-                let wanted = wanted.clone();
-                let digest = counted.clone();
-                let files_ref = files_ref.clone();
-                Box::pin(async move {
-                    let at = *page.lock().unwrap();
-                    let reply = files_ref
-                        .read(dim_app_server::plugin_files::Read {
-                            name: source_name.clone(),
-                            offset: at,
-                            length: dim_app_server::plugin_files::PAGE_BYTES,
-                        })
-                        .await?;
-                    let mut wanted = wanted.lock().unwrap();
-                    let size = *wanted.get_or_insert(reply.size);
-                    if reply.size != size {
+    PluginFiles::write_with_cancel(
+        files,
+        cancel,
+        NameRequest {
+            name: staging.clone(),
+        },
+        move || {
+            let source_name = source_name.clone();
+            let page = page.clone();
+            let wanted = wanted.clone();
+            let digest = counted.clone();
+            let files_ref = files_ref.clone();
+            Box::pin(async move {
+                let at = *page.lock().unwrap();
+                let reply = files_ref
+                    .read(dim_app_server::plugin_files::Read {
+                        name: source_name.clone(),
+                        offset: at,
+                        length: dim_app_server::plugin_files::PAGE_BYTES,
+                    })
+                    .await?;
+                let mut wanted = wanted.lock().unwrap();
+                let size = *wanted.get_or_insert(reply.size);
+                if reply.size != size {
+                    return Err(PluginFileError::Io(
+                        "the result source changed size while it was read".into(),
+                    ));
+                }
+                let Some(data) = reply.data else {
+                    if at < size {
                         return Err(PluginFileError::Io(
-                            "the result source changed size while it was read".into(),
+                            "the result source shrank while it was read".into(),
                         ));
                     }
-                    let Some(data) = reply.data else {
-                        if at < size {
-                            return Err(PluginFileError::Io(
-                                "the result source shrank while it was read".into(),
-                            ));
-                        }
-                        return Ok(None);
-                    };
-                    let bytes = data
-                        .decode()
-                        .map_err(|error| PluginFileError::Io(error.to_string()))?;
-                    if bytes.is_empty() {
-                        if at < size {
-                            return Err(PluginFileError::Io(
-                                "the result source shrank while it was read".into(),
-                            ));
-                        }
-                        return Ok(None);
-                    }
-                    *page.lock().unwrap() = at + bytes.len() as u64;
-                    digest.update(&bytes);
-                    if max_bytes.is_some_and(|max| at.saturating_add(bytes.len() as u64) > max) {
+                    return Ok(None);
+                };
+                let bytes = data
+                    .decode()
+                    .map_err(|error| PluginFileError::Io(error.to_string()))?;
+                if bytes.is_empty() {
+                    if at < size {
                         return Err(PluginFileError::Io(
-                            "the result exceeds the remaining artifact budget".into(),
+                            "the result source shrank while it was read".into(),
                         ));
                     }
-                    Ok(Some(Bytes::new(&bytes)))
-                })
-            },
-        )
-        .await?;
+                    return Ok(None);
+                }
+                *page.lock().unwrap() = at + bytes.len() as u64;
+                digest.update(&bytes);
+                if max_bytes.is_some_and(|max| at.saturating_add(bytes.len() as u64) > max) {
+                    return Err(PluginFileError::Io(
+                        "the result exceeds the remaining artifact budget".into(),
+                    ));
+                }
+                Ok(Some(Bytes::new(&bytes)))
+            })
+        },
+    )
+    .await?;
     Ok(StagedResult {
         staging,
         bytes: digest.bytes(),
@@ -599,7 +599,7 @@ pub async fn stage_result_from(
 
 pub async fn commit_staged_result(
     files: &Arc<PluginFiles>,
-    caller: &Ctx,
+    cancel: &CancellationToken,
     task_id: &str,
     name: &str,
     staged: &StagedResult,
@@ -611,54 +611,55 @@ pub async fn commit_staged_result(
     let staging = staged.staging.clone();
     let offset = Arc::new(Mutex::new(0u64));
     let page = offset.clone();
-    files
-        .write(
-            caller,
-            NameRequest {
-                name: final_name.clone(),
-            },
-            move || {
-                let staging = staging.clone();
-                let page = page.clone();
-                let digest = counted.clone();
-                let files_ref = files_ref.clone();
-                Box::pin(async move {
-                    let at = *page.lock().unwrap();
-                    let reply = files_ref
-                        .read(dim_app_server::plugin_files::Read {
-                            name: staging,
-                            offset: at,
-                            length: dim_app_server::plugin_files::PAGE_BYTES,
-                        })
-                        .await?;
-                    let Some(data) = reply.data else {
-                        return Ok(None);
-                    };
-                    let bytes = data
-                        .decode()
-                        .map_err(|error| PluginFileError::Io(error.to_string()))?;
-                    if bytes.is_empty() {
-                        return Ok(None);
-                    }
-                    *page.lock().unwrap() = at + bytes.len() as u64;
-                    digest.update(&bytes);
-                    Ok(Some(Bytes::new(&bytes)))
-                })
-            },
-        )
-        .await?;
+    PluginFiles::write_with_cancel(
+        files,
+        cancel,
+        NameRequest {
+            name: final_name.clone(),
+        },
+        move || {
+            let staging = staging.clone();
+            let page = page.clone();
+            let digest = counted.clone();
+            let files_ref = files_ref.clone();
+            Box::pin(async move {
+                let at = *page.lock().unwrap();
+                let reply = files_ref
+                    .read(dim_app_server::plugin_files::Read {
+                        name: staging,
+                        offset: at,
+                        length: dim_app_server::plugin_files::PAGE_BYTES,
+                    })
+                    .await?;
+                let Some(data) = reply.data else {
+                    return Ok(None);
+                };
+                let bytes = data
+                    .decode()
+                    .map_err(|error| PluginFileError::Io(error.to_string()))?;
+                if bytes.is_empty() {
+                    return Ok(None);
+                }
+                *page.lock().unwrap() = at + bytes.len() as u64;
+                digest.update(&bytes);
+                Ok(Some(Bytes::new(&bytes)))
+            })
+        },
+    )
+    .await?;
     let bytes = digest.bytes();
     let sha256 = digest.sha256();
-    let _ = files
-        .remove(
-            caller,
-            NameRequest {
-                name: staged.staging.clone(),
-            },
-        )
-        .await;
+    let _ = PluginFiles::remove_with_cancel(
+        files,
+        cancel,
+        NameRequest {
+            name: staged.staging.clone(),
+        },
+    )
+    .await;
     if bytes != staged.bytes || sha256 != staged.sha256 {
-        let _ = files.remove(caller, NameRequest { name: final_name }).await;
+        let _ =
+            PluginFiles::remove_with_cancel(files, cancel, NameRequest { name: final_name }).await;
         return Err(StoreError::Invalid(
             "the staged result changed while it was committed".into(),
         ));
@@ -666,63 +667,67 @@ pub async fn commit_staged_result(
     Ok(())
 }
 
-pub async fn discard_staged_result(files: &PluginFiles, caller: &Ctx, staged: &StagedResult) {
-    let _ = files
-        .remove(
-            caller,
-            NameRequest {
-                name: staged.staging.clone(),
-            },
-        )
-        .await;
+pub async fn discard_staged_result(
+    files: &PluginFiles,
+    cancel: &CancellationToken,
+    staged: &StagedResult,
+) {
+    let _ = PluginFiles::remove_with_cancel(
+        files,
+        cancel,
+        NameRequest {
+            name: staged.staging.clone(),
+        },
+    )
+    .await;
 }
 
 pub async fn remove_result(
     files: &PluginFiles,
-    caller: &Ctx,
+    cancel: &CancellationToken,
     task_id: &str,
     name: &str,
 ) -> Result<(), StoreError> {
-    files
-        .remove(
-            caller,
-            NameRequest {
-                name: result_name(task_id, name),
-            },
-        )
-        .await?;
+    PluginFiles::remove_with_cancel(
+        files,
+        cancel,
+        NameRequest {
+            name: result_name(task_id, name),
+        },
+    )
+    .await?;
     Ok(())
 }
 
 pub async fn remove_work(
     files: &PluginFiles,
-    caller: &Ctx,
+    cancel: &CancellationToken,
     task_id: &str,
 ) -> Result<(), StoreError> {
-    files
-        .remove(
-            caller,
-            NameRequest {
-                name: work_name(task_id),
-            },
-        )
-        .await?;
+    PluginFiles::remove_with_cancel(
+        files,
+        cancel,
+        NameRequest {
+            name: work_name(task_id),
+        },
+    )
+    .await?;
     Ok(())
 }
 
 pub async fn remove_task(
     files: &PluginFiles,
-    caller: &Ctx,
+    cancel: &CancellationToken,
     task_id: &str,
 ) -> Result<(), StoreError> {
-    files
-        .remove(
-            caller,
-            NameRequest {
-                name: task_dir(task_id),
-            },
-        )
-        .await?;
+    PluginFiles::remove_with_cancel(
+        files,
+        cancel,
+        NameRequest {
+            name: task_dir(task_id),
+        },
+    )
+    .await?;
     Ok(())
 }
 

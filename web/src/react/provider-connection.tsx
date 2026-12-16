@@ -1,5 +1,6 @@
 import { FieldSelect } from "./field-select"
-import { Button } from "@heroui/react"
+import { useConfirmation } from "./confirmation"
+import { Button, Checkbox, Disclosure, Input, Label } from "@heroui/react"
 import { useState, type FormEvent } from "react"
 import { RpcError } from "../rpc/client"
 import { readManagementProvider, readManagementUpdateSummary, readProbe, type ManagementInfo, type ManagementPage, type ModelEntry } from "../rpc/management"
@@ -100,6 +101,7 @@ export function ProviderConnection({ provider, drivers, online, text, onDirty, o
     && (provider ? provider.actions.includes("update") && dirty : !!draft.auth && !!draft.driver)
   const usesStoredKeyAtNewUrl = provider?.connection?.credentialConfigured && draft.baseUrl !== initial.baseUrl && !credential(draft)
   useDirtyGuard(dirty, onDirty)
+  const [confirm, dialog] = useConfirmation(provider)
 
   function edit(changes: Partial<Draft>) {
     setDraft((current) => ({ ...current, ...changes }))
@@ -110,7 +112,7 @@ export function ProviderConnection({ provider, drivers, online, text, onDirty, o
   }
 
   function confirmEndpoint() {
-    return !usesStoredKeyAtNewUrl || window.confirm(text("Use the stored credential at the new API URL?", "在新的 API URL 使用已存储的凭据？"))
+    return !usesStoredKeyAtNewUrl || confirm(text("Use the stored credential at the new API URL?", "在新的 API URL 使用已存储的凭据？"))
   }
 
   async function save(event: FormEvent<HTMLFormElement>) {
@@ -126,7 +128,7 @@ export function ProviderConnection({ provider, drivers, online, text, onDirty, o
       setError(text("AWS credentials require both an access key ID and a secret access key.", "AWS 凭据必须同时填写访问密钥 ID 和密钥。"))
       return
     }
-    if (!confirmEndpoint()) return
+    if (!await confirmEndpoint()) return
     setBusy(true)
     setError("")
     try {
@@ -151,7 +153,7 @@ export function ProviderConnection({ provider, drivers, online, text, onDirty, o
   }
 
   async function probe() {
-    if (!online || busy || !draft.baseUrl || !connection.supports("provider.probe") || !confirmEndpoint()) return
+    if (!online || busy || !draft.baseUrl || !connection.supports("provider.probe") || !await confirmEndpoint()) return
     setBusy(true)
     setError("")
     setProbed(undefined)
@@ -166,15 +168,17 @@ export function ProviderConnection({ provider, drivers, online, text, onDirty, o
     }
   }
 
-  return <form className="rw-settings-card rw-settings-fields" autoComplete="off" onSubmit={save}>
+  const disabled = busy || !online || (provider !== undefined && !provider.actions.includes("update"))
+  return <form className="rw-settings-card" autoComplete="off" onSubmit={save}>
+    {dialog}
     <h2>{provider ? text("Connection", "连接") : text("Custom provider", "自定义供应商")}</h2>
-    <fieldset className="rw-mcp-fields" disabled={busy || !online || (provider !== undefined && !provider.actions.includes("update"))}>
-      {(!provider || provider.source === "custom") && <label>{text("Provider name", "供应商名称")}
-        <input required value={draft.name} onChange={(event) => edit({ name: event.target.value })} />
-      </label>}
-      {!managed && <label>{text("API URL", "API URL")}
-        <input type="url" required value={draft.baseUrl} onChange={(event) => edit({ baseUrl: event.target.value })} />
-      </label>}
+    <fieldset className="rw-mcp-fields" disabled={disabled}>
+      {(!provider || provider.source === "custom") && <Label className="grid w-full gap-1">{text("Provider name", "供应商名称")}
+        <Input fullWidth required value={draft.name} onChange={(event) => edit({ name: event.target.value })} />
+      </Label>}
+      {!managed && <Label className="grid w-full gap-1">{text("API URL", "API URL")}
+        <Input fullWidth type="url" required value={draft.baseUrl} onChange={(event) => edit({ baseUrl: event.target.value })} />
+      </Label>}
       {!provider && <>
         <div className="rw-select-field">{text("API protocol", "API 协议")}
           <FieldSelect label={text("API protocol", "API 协议")} value={draft.driver}
@@ -185,66 +189,70 @@ export function ProviderConnection({ provider, drivers, online, text, onDirty, o
                 key: "", accessKey: "", sessionToken: "" })
             }} options={drivers.map(({ driverKind }) => ({ value: driverKind, label: driverKind }))} />
         </div>
+        <p>{text("The API protocol cannot be changed after the provider is created.", "供应商创建后无法更改 API 协议。")}</p>
         <div className="rw-select-field">{text("Authentication", "身份验证")}
           <FieldSelect label={text("Authentication", "身份验证")} value={draft.auth}
             onChange={(auth) => edit({ auth, key: "", accessKey: "", sessionToken: "" })}
             options={driver?.authTypes.map((kind) => ({ value: kind, label: kind })) ?? []} />
         </div>
-        {["api_key", "custom_header"].includes(draft.auth) && <label>{text("Authentication header name", "身份验证请求头名称")}
-          <input required value={draft.headerName} onChange={(event) => edit({ headerName: event.target.value })} />
-        </label>}
-        {draft.auth === "api_key" && <label>{text("Header value prefix", "请求头值前缀")}
-          <input value={draft.prefix} onChange={(event) => edit({ prefix: event.target.value })} />
-        </label>}
+        {["api_key", "custom_header"].includes(draft.auth) && <Label className="grid w-full gap-1">{text("Authentication header name", "身份验证请求头名称")}
+          <Input fullWidth required value={draft.headerName} onChange={(event) => edit({ headerName: event.target.value })} />
+        </Label>}
+        {draft.auth === "api_key" && <Label className="grid w-full gap-1">{text("Header value prefix", "请求头值前缀")}
+          <Input fullWidth value={draft.prefix} onChange={(event) => edit({ prefix: event.target.value })} />
+        </Label>}
       </>}
       {!managed && <>
-        {draft.auth === "aws_bedrock" && <label>AWS Access Key ID
-          <input type="password" autoComplete="new-password" disabled={draft.clearKey} value={draft.accessKey} onChange={(event) => edit({ accessKey: event.target.value })} />
-        </label>}
-        {draft.auth !== "anonymous" && <label>{draft.auth === "aws_bedrock" ? "AWS Secret Access Key" : text("API credential", "API 凭据")}
-          <input type="password" autoComplete="new-password" disabled={draft.clearKey} value={draft.key} onChange={(event) => edit({ key: event.target.value })}
+        {draft.auth === "aws_bedrock" && <Label className="grid w-full gap-1">AWS Access Key ID
+          <Input fullWidth type="password" autoComplete="new-password" disabled={draft.clearKey} value={draft.accessKey} onChange={(event) => edit({ accessKey: event.target.value })} />
+        </Label>}
+        {draft.auth !== "anonymous" && <Label className="grid w-full gap-1">{draft.auth === "aws_bedrock" ? "AWS Secret Access Key" : text("API credential", "API 凭据")}
+          <Input fullWidth type="password" autoComplete="new-password" disabled={draft.clearKey} value={draft.key} onChange={(event) => edit({ key: event.target.value })}
             placeholder={provider?.connection?.credentialConfigured ? text("Blank keeps the stored credential", "留空保留已存凭据") : undefined} />
-        </label>}
-        {draft.auth === "aws_bedrock" && <label>AWS Session Token
-          <input type="password" autoComplete="new-password" disabled={draft.clearKey} value={draft.sessionToken} onChange={(event) => edit({ sessionToken: event.target.value })} />
-        </label>}
-        {provider?.connection?.credentialConfigured && <label className="rw-recording-toggle">
-          <input type="checkbox" checked={draft.clearKey} onChange={(event) => edit({ clearKey: event.target.checked, key: "", accessKey: "", sessionToken: "" })} />
-          {text("Clear stored credential", "清除已存凭据")}
-        </label>}
-        <details className="rw-provider-options">
-          <summary>{text("Headers", "请求头")}</summary>
-          {draft.headers.map((header, index) => <div className="rw-field-row rw-credential-row" key={index}>
-            <label>{text("Header name", "请求头名称")}
-              <input value={header.name} readOnly={header.stored} disabled={header.remove} onChange={(event) => editHeader(index, { name: event.target.value })} />
-            </label>
-            <label>{text("Header value (write-only)", "请求头值（只写）")}
-              <input type="password" autoComplete="new-password" value={header.value} disabled={header.remove}
-                onChange={(event) => editHeader(index, { value: event.target.value })} />
-            </label>
-            <Button size="sm" type="button" variant="tertiary" onPress={() => {
-              if (header.stored) editHeader(index, { remove: !header.remove, value: "" })
-              else edit({ headers: draft.headers.filter((_, position) => position !== index) })
-            }}>{header.remove ? text("Keep header", "保留请求头") : text("Remove header", "移除请求头")}</Button>
-          </div>)}
-          <Button size="sm" type="button" variant="secondary" onPress={() => edit({
-            headers: [...draft.headers, { name: "", value: "", stored: false, remove: false }],
-          })}>{text("Add header", "添加请求头")}</Button>
-        </details>
+        </Label>}
+        {draft.auth === "aws_bedrock" && <Label className="grid w-full gap-1">AWS Session Token
+          <Input fullWidth type="password" autoComplete="new-password" disabled={draft.clearKey} value={draft.sessionToken} onChange={(event) => edit({ sessionToken: event.target.value })} />
+        </Label>}
+        {provider?.connection?.credentialConfigured && <Checkbox isDisabled={disabled} isSelected={draft.clearKey} onChange={(selected) => edit({ clearKey: selected, key: "", accessKey: "", sessionToken: "" })}>
+          <Checkbox.Content><Checkbox.Control><Checkbox.Indicator /></Checkbox.Control><Label>{text("Clear stored credential", "清除已存凭据")}</Label></Checkbox.Content>
+        </Checkbox>}
+        <Disclosure className="w-full">
+          <Disclosure.Heading><Disclosure.Trigger className="inline-flex items-center gap-1">{text("Headers", "请求头")}<Disclosure.Indicator /></Disclosure.Trigger></Disclosure.Heading>
+          <Disclosure.Content><Disclosure.Body className="grid justify-items-start gap-2">
+            {draft.headers.map((header, index) => <div className="rw-field-row rw-credential-row" key={index}>
+              <Label className="grid w-full gap-1">{text("Header name", "请求头名称")}
+                <Input fullWidth value={header.name} readOnly={header.stored} disabled={header.remove} onChange={(event) => editHeader(index, { name: event.target.value })} />
+              </Label>
+              <Label className="grid w-full gap-1">{text("Header value (write-only)", "请求头值（只写）")}
+                <Input fullWidth type="password" autoComplete="new-password" value={header.value} disabled={header.remove}
+                  onChange={(event) => editHeader(index, { value: event.target.value })} />
+              </Label>
+              <Button size="sm" type="button" variant="tertiary" onPress={() => {
+                if (header.stored) editHeader(index, { remove: !header.remove, value: "" })
+                else edit({ headers: draft.headers.filter((_, position) => position !== index) })
+              }}>{header.remove ? text("Keep header", "保留请求头") : text("Remove header", "移除请求头")}</Button>
+            </div>)}
+            <Button size="sm" type="button" variant="secondary" onPress={() => edit({
+              headers: [...draft.headers, { name: "", value: "", stored: false, remove: false }],
+            })}>{text("Add header", "添加请求头")}</Button>
+          </Disclosure.Body></Disclosure.Content>
+        </Disclosure>
       </>}
-      <details className="rw-provider-options">
-        <summary>{text("Advanced", "高级")}</summary>
-        <label>{text("Proxy URL", "代理 URL")}<input type="url" value={draft.proxy} onChange={(event) => edit({ proxy: event.target.value })} /></label>
-        <label>{text("Timeout (milliseconds)", "超时（毫秒）")}
-          <input type="number" min="1" step="1" value={draft.timeout} onChange={(event) => edit({ timeout: event.target.value })} />
-        </label>
-        <label>{text("Model ID prefix", "模型 ID 前缀")}
-          <input value={draft.modelPrefix} onChange={(event) => edit({ modelPrefix: event.target.value })} />
-        </label>
-      </details>
-      <label className="rw-recording-toggle">
-        <input type="checkbox" checked={draft.enabled} onChange={(event) => edit({ enabled: event.target.checked })} />{text("Enable provider", "启用供应商")}
-      </label>
+      <Disclosure className="w-full">
+        <Disclosure.Heading><Disclosure.Trigger className="inline-flex items-center gap-1">{text("Advanced", "高级")}<Disclosure.Indicator /></Disclosure.Trigger></Disclosure.Heading>
+        <Disclosure.Content><Disclosure.Body className="grid gap-2">
+          <Label className="grid w-full gap-1">{text("Proxy URL", "代理 URL")}<Input fullWidth type="url" value={draft.proxy} onChange={(event) => edit({ proxy: event.target.value })} /></Label>
+          <Label className="grid w-full gap-1">{text("Timeout (milliseconds)", "超时（毫秒）")}
+            <Input fullWidth type="number" min="1" step="1" value={draft.timeout} onChange={(event) => edit({ timeout: event.target.value })} />
+          </Label>
+          <Label className="grid w-full gap-1">{text("Model ID prefix", "模型 ID 前缀")}
+            <Input fullWidth value={draft.modelPrefix} onChange={(event) => edit({ modelPrefix: event.target.value })} />
+          </Label>
+        </Disclosure.Body></Disclosure.Content>
+      </Disclosure>
+      <Checkbox isDisabled={disabled} isSelected={draft.enabled} onChange={(selected) => edit({ enabled: selected })}>
+        <Checkbox.Content><Checkbox.Control><Checkbox.Indicator /></Checkbox.Control><Label>{text("Enable provider", "启用供应商")}</Label></Checkbox.Content>
+      </Checkbox>
     </fieldset>
     {error && <p role="alert" className="rw-error">{error}</p>}
     {conflict && <Button size="sm" type="button" variant="secondary" isDisabled={!online || busy} onPress={onReload}>{text("Reload provider", "重新加载供应商")}</Button>}

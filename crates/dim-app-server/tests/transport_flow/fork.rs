@@ -15,8 +15,6 @@ const WORK: [&str; 6] = [
     "collaboration/request",
 ];
 
-const FORK_ANSWER: Duration = Duration::from_secs(120);
-
 async fn branch(client: &mut Client, session: &str, at: u64, prompt: &str) -> String {
     let created = client
         .rpc(
@@ -34,7 +32,7 @@ async fn fork(client: &mut Client, session: &str, at: u64) -> Value {
     let request = client
         .send("session.fork", json!({"sessionId":session,"at":at}))
         .await;
-    client.response_with_timeout(request, FORK_ANSWER).await
+    client.response_with_timeout(request, FLOW_GUARD).await
 }
 fn forked(reply: &Value) -> String {
     assert_ok(reply);
@@ -132,7 +130,7 @@ async fn a_fork_copies_main_through_a_rest_point_and_starts_nothing() {
             .rpc("session.idle", json!({"sessionId":sid,"branchId":steered}))
             .await,
     );
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         while !keys(&history(&source, &running).await).contains(&"step/tool-call") {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -480,7 +478,7 @@ async fn a_fork_ends_the_child_branches_that_were_open_at_its_cut() {
             )
             .await,
     );
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         while !history(&source, "main").await.iter().any(
             |event| matches!(&event.kind, EventKind::BranchEnded(data) if data.branch == ended),
         ) {
@@ -834,7 +832,7 @@ async fn a_fork_is_refused_unless_the_cut_is_a_rest_point() {
             )
             .await,
     );
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         while calls(&history(&source, "main").await) == before {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -855,7 +853,7 @@ async fn a_fork_is_refused_unless_the_cut_is_a_rest_point() {
             _ => false,
         })
     };
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         while !input(&history(&source, "main").await, true) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -1384,21 +1382,13 @@ pub(super) async fn launch_configured(
     );
     dim_app_server::permission_rules::install(&mut builder);
     defaults::mock_model_hosts(&mut builder);
+    let socket_dir = private_temp_dir("ds5c-");
     let server = serve(
         builder,
         ServerConfig {
             target_home: Some(store.0.clone()),
             model_catalog: Some(models.clone()),
-            unix_path: Some({
-                use std::os::unix::fs::DirBuilderExt;
-                let directory = std::path::PathBuf::from("/tmp")
-                    .join(format!("ds5c-{}", &uuid::Uuid::new_v4().to_string()[..8]));
-                std::fs::DirBuilder::new()
-                    .mode(0o700)
-                    .create(&directory)
-                    .unwrap();
-                directory.join("server.sock")
-            }),
+            unix_path: Some(socket_dir.path().join("server.sock")),
             file_roots: vec![work.to_path_buf()],
             session_defaults: dim_agent_runtime::SessionConfig {
                 cwd: work.to_str().unwrap().into(),
@@ -1417,6 +1407,7 @@ pub(super) async fn launch_configured(
     )
     .await
     .unwrap();
+    hold_temp_dir(socket_dir);
     let agent = server.agent().unwrap();
     (server, agent)
 }
@@ -1503,7 +1494,7 @@ async fn a_fork_waits_for_background_work_and_keeps_preset_and_model() {
         "tool:exec {\"command\":\"sleep 60\",\"runInBackground\":true,\"timeoutMs\":-1}",
     )
     .await;
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         while !keys(&branch_events(&source, &child, ..).await.unwrap()).contains(&"exec/started") {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -1856,5 +1847,123 @@ async fn fork_expecting(client: &mut Client, session: &str, at: u64, expected: V
             json!({"sessionId":session,"at":at,"expectedConfig":expected}),
         )
         .await;
-    client.response_with_timeout(request, FORK_ANSWER).await
+    client.response_with_timeout(request, FLOW_GUARD).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mobile_fork_resolves_message_boundaries_without_creating_a_session() {
+    let store = Store::new();
+    let (server, agent) = launch_with_agent(Arc::new(MockTools), store.config()).await;
+    let mut client = Client::new_version(&server, false, 4).await;
+    let sid = session(&mut client).await;
+    let request = |anchor: Value| json!({"sessionId":sid,"branchId":"main","anchor":anchor});
+    let unattached = client
+        .rpc(
+            "session.fork.resolve",
+            request(json!({"kind":"user","id":"missing"})),
+        )
+        .await;
+    assert_eq!(error(&unattached).0, "invalid_params");
+    assert_ok(
+        &client
+            .rpc("session.attach", json!({"sessionId":sid,"mobile":true}))
+            .await,
+    );
+    assert!(
+        client
+            .features
+            .as_array()
+            .unwrap()
+            .contains(&json!("session.fork.resolve"))
+    );
+    turn(&mut client, &sid, "first phone message").await;
+    turn(&mut client, &sid, "second phone message").await;
+    turn(&mut client, &sid, "tool:wait {\"millis\":1}").await;
+    let source = agent.get_session(&sid).unwrap();
+    let events = history(&source, "main").await;
+    let second = events.iter().find(|event| {
+        matches!(&event.kind, EventKind::InputMessage(data) if data.user.as_ref().is_some_and(|user| user.content == vec![dim_agent_types::ContentBlock::Text { text: "second phone message".into() }]))
+    }).unwrap();
+    let first_answer = events
+        .iter()
+        .find_map(|event| match &event.kind {
+            EventKind::Text(data) if data.delta.contains("first phone message") => {
+                Some((event.sequence, &data.request_id))
+            }
+            _ => None,
+        })
+        .unwrap();
+    let tool_result = events
+        .iter()
+        .find(|event| matches!(&event.kind, EventKind::ToolResult(_)))
+        .unwrap();
+    let before = count(&store, "SELECT count(*) FROM session_catalog", []);
+    let head = client
+        .rpc(
+            "session.fork.resolve",
+            json!({"sessionId":sid,"branchId":"main"}),
+        )
+        .await;
+    assert_ok(&head);
+    assert_eq!(head["result"]["at"], source.sequence("main").unwrap());
+    let user = client
+        .rpc(
+            "session.fork.resolve",
+            request(json!({"kind":"user","id":second.id})),
+        )
+        .await;
+    assert_ok(&user);
+    assert_eq!(user["result"]["at"], second.sequence - 1);
+    let assistant = client
+        .rpc(
+            "session.fork.resolve",
+            request(json!({"kind":"assistant","id":first_answer.1})),
+        )
+        .await;
+    assert_ok(&assistant);
+    let cut = assistant["result"]["at"].as_u64().unwrap();
+    assert!(cut >= first_answer.0 && cut < second.sequence);
+    for (params, code) in [
+        (
+            request(json!({"kind":"result","id":tool_result.id})),
+            "session_invalid_input",
+        ),
+        (
+            request(json!({"kind":"assistant","id":"missing"})),
+            "session_invalid_input",
+        ),
+        (
+            json!({"sessionId":sid,"branchId":"child"}),
+            "invalid_params",
+        ),
+    ] {
+        let rejected = client.rpc("session.fork.resolve", params).await;
+        assert_eq!(error(&rejected).0, code, "{rejected}");
+    }
+    assert_eq!(
+        count(&store, "SELECT count(*) FROM session_catalog", []),
+        before
+    );
+    let copy = forked(&fork(&mut client, &sid, cut).await);
+    let found = client
+        .rpc("session.catalog", json!({"sessionIds":[copy],"limit":1}))
+        .await;
+    assert_ok(&found);
+    assert_eq!(found["result"]["sessions"][0]["sessionId"], copy);
+    assert_ok(
+        &client
+            .rpc("session.attach", json!({"sessionId":copy,"mobile":true}))
+            .await,
+    );
+    let read = client
+        .rpc(
+            "session.history.mobile",
+            json!({"sessionId":copy,"branchId":"main"}),
+        )
+        .await;
+    assert_ok(&read);
+    assert!(read.to_string().contains("first phone message"));
+    assert!(!read.to_string().contains("second phone message"));
+    server.shutdown();
+    server.join().await.unwrap();
 }

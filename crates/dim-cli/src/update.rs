@@ -188,7 +188,7 @@ fn installer(exe: &Path, package: &str, version: &str) -> Option<Install> {
             )
         } else if let Some((prefix, _)) = path.split_once("/pnpm/global/") {
             (
-                "pnpm".into(),
+                manager_program("pnpm"),
                 in_place(&["add", "-g"]),
                 Path::new(prefix).join("pnpm/global"),
             )
@@ -200,13 +200,13 @@ fn installer(exe: &Path, package: &str, version: &str) -> Option<Install> {
                 directory
             };
             (
-                "pnpm".into(),
+                manager_program("pnpm"),
                 in_place(&["add", "-g"]),
                 directory.to_path_buf(),
             )
         } else if let Some((prefix, _)) = path.split_once("/yarn/global/") {
             (
-                "yarn".into(),
+                manager_program("yarn"),
                 in_place(&["global", "add"]),
                 Path::new(prefix).join("yarn/global"),
             )
@@ -222,7 +222,11 @@ fn installer(exe: &Path, package: &str, version: &str) -> Option<Install> {
             } else {
                 Path::new(prefix).join("bin").join("npm")
             };
-            let npm = if npm.is_file() { npm } else { "npm".into() };
+            let npm = if npm.is_file() {
+                npm
+            } else {
+                manager_program("npm")
+            };
             #[cfg(windows)]
             let manager = in_place(&["install", "-g", "--prefer-online", "--prefix", prefix]);
             #[cfg(unix)]
@@ -240,6 +244,33 @@ fn installer(exe: &Path, package: &str, version: &str) -> Option<Install> {
     })
 }
 
+fn manager_program(command: &str) -> PathBuf {
+    #[cfg(windows)]
+    {
+        manager_program_in(
+            command,
+            std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from(command)
+    }
+}
+
+#[cfg(windows)]
+fn manager_program_in(command: &str, directories: impl Iterator<Item = PathBuf>) -> PathBuf {
+    const EXTENSIONS: [&str; 4] = [".exe", ".cmd", ".bat", ".com"];
+    for directory in directories {
+        for extension in EXTENSIONS {
+            if directory.join(format!("{command}{extension}")).is_file() {
+                return PathBuf::from(format!("{command}{extension}"));
+            }
+        }
+    }
+    PathBuf::from(command)
+}
+
 fn in_place(arguments: &[&str]) -> Manager {
     Manager::InPlace {
         arguments: arguments
@@ -253,6 +284,19 @@ fn upgrade_tag(version: &str, release: bool) -> Option<&str> {
     release.then_some(channel(version))
 }
 
+pub const DEFAULT_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
+
+static LAUNCH_EXE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+pub(crate) fn launch_exe() -> std::io::Result<PathBuf> {
+    if let Some(exe) = LAUNCH_EXE.get() {
+        return Ok(exe.clone());
+    }
+    let exe = std::env::current_exe()?;
+    let _ = LAUNCH_EXE.set(exe.clone());
+    Ok(exe)
+}
+
 pub async fn available(home: &Path, current: &str) -> Option<Offer> {
     let tag = upgrade_tag(current, dim_agent_capabilities::build::release())?;
     let package = package().ok()?;
@@ -260,7 +304,7 @@ pub async fn available(home: &Path, current: &str) -> Option<Offer> {
     if !newer(current, &version) || skipped(home).as_deref() == Some(version.as_str()) {
         return None;
     }
-    let exe = std::env::current_exe().ok()?;
+    let exe = launch_exe().ok()?;
     Some(offer(&exe, &package, current, version))
 }
 
@@ -289,7 +333,7 @@ pub async fn check(current: &str) -> Result<Option<Offer>, String> {
     if !newer(current, &version) {
         return Ok(None);
     }
-    let exe = std::env::current_exe().map_err(|error| error.to_string())?;
+    let exe = launch_exe().map_err(|error| error.to_string())?;
     Ok(Some(offer(&exe, &package, current, version)))
 }
 
@@ -332,7 +376,7 @@ pub(crate) async fn recover_startup(
     let package = package()?;
     let current = dim_agent_capabilities::build::VERSION;
     let tag = channel(current);
-    let executable = std::env::current_exe()?;
+    let executable = launch_exe()?;
     let Some(mut installation) = installer(&executable, &package, tag) else {
         return Err(Box::new(store.clone()));
     };
@@ -408,21 +452,290 @@ fn not_installable(package: &str, current: &str) -> String {
     )
 }
 
-pub async fn run(invocation: &str, signals: &mut crate::plugins::Signals) -> crate::Result<i32> {
-    let package = package()?;
-    let current = dim_agent_capabilities::build::VERSION;
-    let tag = channel(current);
-    let executable = std::env::current_exe()?;
-    let installation =
-        installer(&executable, &package, tag).ok_or_else(|| not_installable(&package, current))?;
-    run_install(installation, tag, invocation, signals).await?;
-    Ok(0)
+pub struct Orchestrated {
+    pub stopped_daemon: bool,
+    pub launcher: Option<PathBuf>,
+    pub restart_launcher: Option<PathBuf>,
+    pub outcome: OrchestratedOutcome,
 }
 
-pub fn restart_launcher() -> Option<PathBuf> {
-    let package = package().ok()?;
-    let executable = std::env::current_exe().ok()?;
-    let installation = installer(&executable, &package, "x")?;
+pub enum OrchestratedOutcome {
+    Updated,
+    Cancelled(crate::Error),
+    FailedStop(crate::Error),
+    FailedInstall(crate::Error),
+}
+
+enum DaemonStop {
+    Stopped,
+    NotStopped,
+    AlreadyCurrent,
+}
+
+async fn stop_daemon_for_update(
+    options: &crate::args::Options,
+    locale: crate::locale::Locale,
+    drain_timeout: Duration,
+    target_version: Option<&str>,
+    signals: &mut crate::plugins::Signals,
+) -> Result<DaemonStop, (bool, OrchestratedOutcome)> {
+    if options.endpoint.is_some() {
+        return Ok(DaemonStop::NotStopped);
+    }
+    match crate::client::stop_for_update(options, locale, drain_timeout, target_version, signals)
+        .await
+    {
+        crate::client::StopOutcome::NoDaemon => Ok(DaemonStop::NotStopped),
+        crate::client::StopOutcome::AlreadyCurrent => Ok(DaemonStop::AlreadyCurrent),
+        crate::client::StopOutcome::Stopped => Ok(DaemonStop::Stopped),
+        crate::client::StopOutcome::Cancelled { needs_daemon } => Err((
+            needs_daemon,
+            OrchestratedOutcome::Cancelled(INTERRUPTED.into()),
+        )),
+        crate::client::StopOutcome::Failed {
+            error,
+            needs_daemon,
+        } => Err((needs_daemon, OrchestratedOutcome::FailedStop(error))),
+    }
+}
+
+pub async fn run_orchestrated(
+    options: &crate::args::Options,
+    locale: crate::locale::Locale,
+    drain_timeout: Duration,
+    invocation: &str,
+    signals: &mut crate::plugins::Signals,
+) -> Orchestrated {
+    let package = match package() {
+        Ok(package) => package,
+        Err(error) => {
+            return Orchestrated {
+                stopped_daemon: false,
+                launcher: None,
+                restart_launcher: None,
+                outcome: OrchestratedOutcome::FailedInstall(error.into()),
+            };
+        }
+    };
+    let current = dim_agent_capabilities::build::VERSION;
+    let tag = channel(current);
+    let executable = match launch_exe() {
+        Ok(exe) => exe,
+        Err(error) => {
+            return Orchestrated {
+                stopped_daemon: false,
+                launcher: None,
+                restart_launcher: None,
+                outcome: OrchestratedOutcome::FailedInstall(error.into()),
+            };
+        }
+    };
+    let Some(installation) = installer(&executable, &package, tag) else {
+        return Orchestrated {
+            stopped_daemon: false,
+            launcher: None,
+            restart_launcher: None,
+            outcome: OrchestratedOutcome::FailedInstall(not_installable(&package, current).into()),
+        };
+    };
+    let restart_launcher = staged_launcher(&installation);
+    let launcher = restart_launcher.clone().or(Some(executable));
+    match installation.manager {
+        #[cfg(unix)]
+        Manager::Staged => {
+            let staging_lock = {
+                let invocation = invocation.to_owned();
+                let installation = installation.clone();
+                match run_with_progress(&package, tag, false, signals, |cancel| async move {
+                    lease_file(&installation, STAGING_LOCK_FILE, &invocation, &cancel).await
+                })
+                .await
+                {
+                    Ok(lock) => lock,
+                    Err(ProgressError::Cancelled(error)) => {
+                        return Orchestrated {
+                            stopped_daemon: false,
+                            launcher,
+                            restart_launcher,
+                            outcome: OrchestratedOutcome::Cancelled(error),
+                        };
+                    }
+                    Err(ProgressError::Failed(error)) => {
+                        return Orchestrated {
+                            stopped_daemon: false,
+                            launcher,
+                            restart_launcher,
+                            outcome: OrchestratedOutcome::FailedInstall(error),
+                        };
+                    }
+                }
+            };
+            let prepared = match run_with_progress(&package, tag, true, signals, |cancel| {
+                let installation = installation.clone();
+                async move { staged::prepare(&installation, Some(&options.home), &cancel).await }
+            })
+            .await
+            {
+                Ok(prepared) => prepared,
+                Err(ProgressError::Cancelled(error)) => {
+                    drop(staging_lock);
+                    return Orchestrated {
+                        stopped_daemon: false,
+                        launcher,
+                        restart_launcher,
+                        outcome: OrchestratedOutcome::Cancelled(error),
+                    };
+                }
+                Err(ProgressError::Failed(error)) => {
+                    drop(staging_lock);
+                    return Orchestrated {
+                        stopped_daemon: false,
+                        launcher,
+                        restart_launcher,
+                        outcome: OrchestratedOutcome::FailedInstall(error),
+                    };
+                }
+            };
+            let (stopped_daemon, already_current) = match stop_daemon_for_update(
+                options,
+                locale,
+                drain_timeout,
+                Some(prepared.version()),
+                signals,
+            )
+            .await
+            {
+                Ok(DaemonStop::Stopped) => (true, false),
+                Ok(DaemonStop::NotStopped) => (false, false),
+                Ok(DaemonStop::AlreadyCurrent) => (false, true),
+                Err((stopped_daemon, outcome)) => {
+                    prepared.abort();
+                    drop(staging_lock);
+                    return Orchestrated {
+                        stopped_daemon,
+                        launcher,
+                        restart_launcher,
+                        outcome,
+                    };
+                }
+            };
+            if already_current && staged::is_installed_at_least(&installation, prepared.version()) {
+                prepared.abort();
+                drop(staging_lock);
+                if let Err(error) = write_updated(&package, tag, &[]) {
+                    return Orchestrated {
+                        stopped_daemon: false,
+                        launcher,
+                        restart_launcher,
+                        outcome: OrchestratedOutcome::FailedInstall(error.into()),
+                    };
+                }
+                return Orchestrated {
+                    stopped_daemon: false,
+                    launcher,
+                    restart_launcher,
+                    outcome: OrchestratedOutcome::Updated,
+                };
+            }
+            let own = LEASE.lock().unwrap().take();
+            drop(own);
+            let commit_result = {
+                let invocation = invocation.to_owned();
+                run_with_progress(&package, tag, false, signals, |cancel| {
+                    let installation = installation.clone();
+                    async move {
+                        commit_staged(&installation, prepared, &invocation, &cancel).await
+                    }
+                })
+                .await
+            };
+            drop(staging_lock);
+            match commit_result {
+                Ok(warnings) => {
+                    if let Err(error) = write_updated(&package, tag, &warnings) {
+                        return Orchestrated {
+                            stopped_daemon,
+                            launcher,
+                            restart_launcher,
+                            outcome: OrchestratedOutcome::FailedInstall(error.into()),
+                        };
+                    }
+                    Orchestrated {
+                        stopped_daemon,
+                        launcher,
+                        restart_launcher,
+                        outcome: OrchestratedOutcome::Updated,
+                    }
+                }
+                Err(ProgressError::Cancelled(error)) => Orchestrated {
+                    stopped_daemon,
+                    launcher,
+                    restart_launcher,
+                    outcome: OrchestratedOutcome::Cancelled(error),
+                },
+                Err(ProgressError::Failed(error)) => Orchestrated {
+                    stopped_daemon,
+                    launcher,
+                    restart_launcher,
+                    outcome: OrchestratedOutcome::FailedInstall(error),
+                },
+            }
+        }
+        Manager::InPlace { .. } => {
+            let stopped_daemon =
+                match stop_daemon_for_update(options, locale, drain_timeout, None, signals).await {
+                    Ok(DaemonStop::Stopped) => true,
+                    Ok(DaemonStop::NotStopped | DaemonStop::AlreadyCurrent) => false,
+                    Err((stopped_daemon, outcome)) => {
+                        return Orchestrated {
+                            stopped_daemon,
+                            launcher,
+                            restart_launcher,
+                            outcome,
+                        };
+                    }
+                };
+            let invocation = invocation.to_owned();
+            let result = run_with_progress(&package, tag, true, signals, |cancel| {
+                let installation = installation.clone();
+                async move { install(installation, &invocation, cancel).await }
+            })
+            .await;
+            match result {
+                Ok(warnings) => {
+                    if let Err(error) = write_updated(&package, tag, &warnings) {
+                        return Orchestrated {
+                            stopped_daemon,
+                            launcher,
+                            restart_launcher,
+                            outcome: OrchestratedOutcome::FailedInstall(error.into()),
+                        };
+                    }
+                    Orchestrated {
+                        stopped_daemon,
+                        launcher,
+                        restart_launcher,
+                        outcome: OrchestratedOutcome::Updated,
+                    }
+                }
+                Err(ProgressError::Cancelled(error)) => Orchestrated {
+                    stopped_daemon,
+                    launcher,
+                    restart_launcher,
+                    outcome: OrchestratedOutcome::Cancelled(error),
+                },
+                Err(ProgressError::Failed(error)) => Orchestrated {
+                    stopped_daemon,
+                    launcher,
+                    restart_launcher,
+                    outcome: OrchestratedOutcome::FailedInstall(error),
+                },
+            }
+        }
+    }
+}
+
+fn staged_launcher(installation: &Install) -> Option<PathBuf> {
     #[cfg(unix)]
     let staged = installation.manager == Manager::Staged;
     #[cfg(not(unix))]
@@ -431,36 +744,56 @@ pub fn restart_launcher() -> Option<PathBuf> {
         installation
             .directory
             .join("bin")
-            .join(entry_point(&package))
+            .join(entry_point(&installation.package))
     })
 }
 
-pub fn entry_command() -> String {
-    std::env::current_exe().map_or_else(|_| PACKAGE.to_owned(), |exe| entry(&exe))
+pub fn restart_launcher() -> Option<PathBuf> {
+    let package = package().ok()?;
+    let executable = launch_exe().ok()?;
+    let installation = installer(&executable, &package, "x")?;
+    staged_launcher(&installation)
 }
 
-async fn run_install(
-    installation: Install,
+pub fn entry_command() -> String {
+    launch_exe().map_or_else(|_| PACKAGE.to_owned(), |exe| entry(&exe))
+}
+
+enum ProgressError {
+    Cancelled(crate::Error),
+    Failed(crate::Error),
+}
+
+async fn run_with_progress<T, Fut>(
+    package: &str,
     tag: &str,
-    invocation: &str,
+    announce: bool,
     signals: &mut crate::plugins::Signals,
-) -> crate::Result<()> {
-    let package = installation.package.clone();
+    work: impl FnOnce(CancellationToken) -> Fut,
+) -> Result<T, ProgressError>
+where
+    Fut: std::future::Future<Output = Result<T, String>>,
+{
     let mut stderr = std::io::stderr();
     let interactive = stderr.is_terminal();
-    if !interactive {
-        writeln!(stderr, "Updating {package} on the {tag} channel...")?;
+    if !interactive && announce {
+        writeln!(stderr, "Updating {package} on the {tag} channel...")
+            .map_err(|error| ProgressError::Failed(error.into()))?;
     }
     let cancel = CancellationToken::new();
-    let installation = install(installation, invocation, cancel.clone());
-    tokio::pin!(installation);
+    let operation = work(cancel.clone());
+    tokio::pin!(operation);
     let started = tokio::time::Instant::now();
     let mut progress = tokio::time::interval(Duration::from_millis(120));
     let mut output_error = None;
+    let mut user_cancelled = false;
     let result = loop {
         tokio::select! {
-            result = &mut installation => break result,
-            _ = signals.received(), if !cancel.is_cancelled() => cancel.cancel(),
+            result = &mut operation => break result,
+            _ = signals.received(), if !cancel.is_cancelled() => {
+                user_cancelled = true;
+                cancel.cancel();
+            }
             _ = progress.tick(), if interactive && output_error.is_none() => {
                 let elapsed = started.elapsed();
                 let frame = ['|', '/', '-', '\\'][(elapsed.as_millis() / 120 % 4) as usize];
@@ -485,20 +818,31 @@ async fn run_install(
         }
     };
     if let Some(error) = output_error {
-        return Err(match result {
-            Ok(_) => format!("{error}; the update itself had finished"),
-            Err(update) => format!("{error}; {update}"),
-        }
-        .into());
+        return Err(ProgressError::Failed(
+            match result {
+                Ok(_) => format!("{error}; the update itself had finished"),
+                Err(update) => format!("{error}; {update}"),
+            }
+            .into(),
+        ));
     }
     if interactive {
         crossterm::execute!(
             stderr,
             crossterm::cursor::MoveToColumn(0),
             crossterm::terminal::Clear(crossterm::terminal::ClearType::CurrentLine),
-        )?;
+        )
+        .map_err(|error| ProgressError::Failed(error.into()))?;
     }
-    let warnings = result?;
+    match result {
+        Ok(value) => Ok(value),
+        Err(error) if user_cancelled => Err(ProgressError::Cancelled(error.into())),
+        Err(error) => Err(ProgressError::Failed(error.into())),
+    }
+}
+
+fn write_updated(package: &str, tag: &str, warnings: &[String]) -> std::io::Result<()> {
+    let mut stderr = std::io::stderr();
     writeln!(stderr, "Updated {package} on the {tag} channel.")?;
     for warning in warnings {
         writeln!(stderr, "{warning}")?;
@@ -506,13 +850,35 @@ async fn run_install(
     Ok(())
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+async fn run_install(
+    installation: Install,
+    tag: &str,
+    invocation: &str,
+    signals: &mut crate::plugins::Signals,
+) -> crate::Result<()> {
+    let package = installation.package.clone();
+    let invocation = invocation.to_owned();
+    let warnings = run_with_progress(&package, tag, true, signals, |cancel| async move {
+        install(installation, &invocation, cancel).await
+    })
+    .await
+    .map_err(|error| match error {
+        ProgressError::Cancelled(error) | ProgressError::Failed(error) => error,
+    })?;
+    write_updated(&package, tag, &warnings)?;
+    Ok(())
+}
+
 const LOCK_FILE: &str = ".dimcode-update.lock";
+#[cfg(unix)]
+const STAGING_LOCK_FILE: &str = ".dimcode-staging.lock";
 const INTERRUPTED: &str = "Update interrupted";
 const LOCK_GRACE: Duration = Duration::from_secs(2);
 
 static LEASE: std::sync::Mutex<Option<std::fs::File>> = std::sync::Mutex::new(None);
 
-fn open_lock(directory: &Path, create: bool) -> std::io::Result<std::fs::File> {
+fn open_lock(directory: &Path, name: &str, create: bool) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options
         .read(true)
@@ -524,7 +890,7 @@ fn open_lock(directory: &Path, create: bool) -> std::io::Result<std::fs::File> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o644).custom_flags(libc::O_NOFOLLOW);
     }
-    let file = options.open(directory.join(LOCK_FILE))?;
+    let file = options.open(directory.join(name))?;
     if !file.metadata()?.is_file() {
         return Err(std::io::Error::other(
             "Installation lock must be a regular file",
@@ -535,7 +901,9 @@ fn open_lock(directory: &Path, create: bool) -> std::io::Result<std::fs::File> {
 
 fn shared(directory: &Path) -> Result<Option<std::fs::File>, String> {
     let path = directory.join(LOCK_FILE);
-    let file = match open_lock(directory, true).or_else(|_| open_lock(directory, false)) {
+    let file = match open_lock(directory, LOCK_FILE, true)
+        .or_else(|_| open_lock(directory, LOCK_FILE, false))
+    {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
@@ -554,19 +922,65 @@ fn shared(directory: &Path) -> Result<Option<std::fs::File>, String> {
     }
 }
 
+fn daemon_installation_directory(package: &str) -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let canonical = std::fs::canonicalize(&exe).unwrap_or_else(|_| exe.clone());
+    if let Some(install) = installer(&canonical, package, "x") {
+        return Some(install.directory);
+    }
+    let candidate = PathBuf::from(std::env::var_os(crate::client::SERVER_BINARY_ENV)?);
+    if !crate::client::same_file(&candidate, &exe) {
+        return None;
+    }
+    installer(&candidate, package, "x").map(|install| install.directory)
+}
+
 pub fn hold_installation() -> Result<(), String> {
     let Ok(package) = package() else {
         return Ok(());
     };
-    let Some(directory) = std::env::current_exe()
-        .ok()
-        .and_then(|exe| installer(&exe, &package, "x"))
-        .map(|install| install.directory)
-    else {
+    let Some(directory) = daemon_installation_directory(&package) else {
         return Ok(());
     };
     *LEASE.lock().unwrap() = shared(&directory)?;
     Ok(())
+}
+
+pub fn hold_client_installation() -> Result<(), String> {
+    let Ok(exe) = launch_exe() else {
+        return Ok(());
+    };
+    let Ok(package) = package() else {
+        return Ok(());
+    };
+    let Some(install) = installer(&exe, &package, "x") else {
+        return Ok(());
+    };
+    #[cfg(unix)]
+    if install.manager == Manager::Staged {
+        return Ok(());
+    }
+    *LEASE.lock().unwrap() = shared(&install.directory)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn commit_staged(
+    installation: &Install,
+    prepared: staged::Prepared,
+    invocation: &str,
+    cancel: &CancellationToken,
+) -> Result<Vec<String>, String> {
+    let lock = match lease(installation, invocation, cancel).await {
+        Ok(lock) => lock,
+        Err(error) => {
+            prepared.abort();
+            return Err(error);
+        }
+    };
+    let result = staged::commit(installation, prepared, cancel).await;
+    drop(lock);
+    result
 }
 
 pub async fn install(
@@ -577,7 +991,13 @@ pub async fn install(
     let own = LEASE.lock().unwrap().take();
     drop(own);
     let result = install_exclusive(&install, invocation, cancel).await;
-    *LEASE.lock().unwrap() = shared(&install.directory).ok().flatten();
+    #[cfg(unix)]
+    let keep_lease = install.manager != Manager::Staged;
+    #[cfg(not(unix))]
+    let keep_lease = true;
+    if keep_lease {
+        *LEASE.lock().unwrap() = shared(&install.directory).ok().flatten();
+    }
     result
 }
 
@@ -586,16 +1006,30 @@ async fn install_exclusive(
     invocation: &str,
     cancel: CancellationToken,
 ) -> Result<Vec<String>, String> {
-    let lock = lease(install, invocation, &cancel).await?;
-    let result = match install.manager {
+    match install.manager {
         #[cfg(unix)]
-        Manager::Staged => staged::update(install, &cancel).await,
-        Manager::InPlace { .. } => run_manager(install, install.in_place_command(), cancel)
-            .await
-            .map(|()| Vec::new()),
-    };
-    drop(lock);
-    result
+        Manager::Staged => {
+            let staging_lock = lease_file(install, STAGING_LOCK_FILE, invocation, &cancel).await?;
+            let prepared = match staged::prepare(install, None, &cancel).await {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    drop(staging_lock);
+                    return Err(error);
+                }
+            };
+            let result = commit_staged(install, prepared, invocation, &cancel).await;
+            drop(staging_lock);
+            result
+        }
+        Manager::InPlace { .. } => {
+            let lock = lease(install, invocation, &cancel).await?;
+            let result = run_manager(install, install.in_place_command(), cancel)
+                .await
+                .map(|()| Vec::new());
+            drop(lock);
+            result
+        }
+    }
 }
 
 async fn lease(
@@ -603,8 +1037,17 @@ async fn lease(
     invocation: &str,
     cancel: &CancellationToken,
 ) -> Result<std::fs::File, String> {
-    let path = install.directory.join(LOCK_FILE);
-    let lock = open_lock(&install.directory, true)
+    lease_file(install, LOCK_FILE, invocation, cancel).await
+}
+
+async fn lease_file(
+    install: &Install,
+    name: &str,
+    invocation: &str,
+    cancel: &CancellationToken,
+) -> Result<std::fs::File, String> {
+    let path = install.directory.join(name);
+    let lock = open_lock(&install.directory, name, true)
         .map_err(|error| format!("Cannot lock installation {}: {error}", path.display()))?;
     let deadline = tokio::time::Instant::now() + LOCK_GRACE;
     loop {
@@ -792,16 +1235,47 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn the_install_keeps_the_in_place_command_on_windows() {
-        let install = installer(
-            Path::new(r"C:\Users\u\AppData\Roaming\npm\node_modules\dimcode\bin\dimcode.exe"),
-            "dimcode",
-            "0.1.0-alpha.2",
-        )
-        .unwrap();
-        assert_eq!(
-            install.command_line(),
-            "npm install -g --prefer-online --prefix C:/Users/u/AppData/Roaming/npm dimcode@0.1.0-alpha.2"
-        );
+        let prefix = tempfile::tempdir().unwrap();
+        std::fs::write(prefix.path().join("npm.cmd"), "").unwrap();
+        let copied = prefix
+            .path()
+            .join("node_modules")
+            .join("dimcode")
+            .join("bin")
+            .join("dimcode.exe");
+        let install = installer(&copied, "dimcode", "0.1.0-alpha.2").unwrap();
+        assert_eq!(install.program, prefix.path().join("npm.cmd"));
+        assert!(install.command_line().ends_with("dimcode@0.1.0-alpha.2"));
+        assert!(install.command_line().contains("--prefer-online"));
         assert!(matches!(install.manager, Manager::InPlace { .. }));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_manager_resolves_to_the_program_that_exists_on_path() {
+        let executable_only = tempfile::tempdir().unwrap();
+        std::fs::write(executable_only.path().join("pnpm.exe"), "").unwrap();
+        let both = tempfile::tempdir().unwrap();
+        std::fs::write(both.path().join("npm.exe"), "").unwrap();
+        std::fs::write(both.path().join("npm.cmd"), "").unwrap();
+        let path = |directory: &tempfile::TempDir| std::iter::once(directory.path().to_path_buf());
+        assert_eq!(
+            manager_program_in("pnpm", path(&executable_only)),
+            PathBuf::from("pnpm.exe")
+        );
+        assert_eq!(
+            manager_program_in("npm", path(&both)),
+            PathBuf::from("npm.exe")
+        );
+        let shim_only = tempfile::tempdir().unwrap();
+        std::fs::write(shim_only.path().join("npm.cmd"), "").unwrap();
+        assert_eq!(
+            manager_program_in("npm", path(&shim_only)),
+            PathBuf::from("npm.cmd")
+        );
+        assert_eq!(
+            manager_program_in("yarn", path(&shim_only)),
+            PathBuf::from("yarn")
+        );
     }
 }

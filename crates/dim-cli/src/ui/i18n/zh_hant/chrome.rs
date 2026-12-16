@@ -195,6 +195,12 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Fork the session before “{message}”?" => "在「{message}」之前派生會話？",
         "Fork the session after the last turn?" => "在最近一個回合之後派生會話？",
         "⑂ new line from {id} · Esc cancel" => "⑂ 從 {id} 開新線 · Esc 取消",
+        "⑂ new line from {id}" => "⑂ 從 {id} 開新線",
+        "Title (optional)" => "標題（可選）",
+        "Task" => "任務",
+        "Tab switch field · Enter open · Esc cancel" => "Tab 切換欄位 · Enter 開啟 · Esc 取消",
+        "Line title must be a single line" => "工作線標題必須為單行",
+        "Line title must be at most {limit} characters" => "工作線標題最多 {limit} 個字元",
         "A fork copies main; b opens a line here" => "派生只複製 main；按 b 在這裡開線",
         "A line opens from text; images and files were not included" => {
             "線只用文字開場；圖片和檔案未包含在內"
@@ -335,8 +341,24 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "active session" => "目前工作階段",
         "new-session draft" => "新工作階段草稿",
         "Tool approvals: {title} ({target})" => "工具核准：{title}（{target}）",
+        "Reconnecting to App Server…" => "正在重新連線至 App Server…",
+        "Reconnecting to App Server… draft kept" => "正在重新連線至 App Server… 草稿已保留",
+        "Reconnected to App Server." => "已重新連線至 App Server。",
+        "Reconnected to App Server; previous turn interrupted. Continue below." => {
+            "已重新連線至 App Server；上一輪已中斷，可在下方繼續對話。"
+        }
         "Disconnected · draft kept" => "連線已中斷 · 草稿已保留",
         "The App Server closed this interface: {reason}" => "App Server 已關閉此介面：{reason}",
+        "Could not open this Session; draft kept. Exit and run: {command}" => {
+            "無法開啟此工作階段，草稿已保留。請離開後執行：{command}"
+        }
+        "Could not open this Session; draft kept. Exit and resume this Session." => {
+            "無法開啟此工作階段，草稿已保留。請離開後繼續此工作階段。"
+        }
+        "Could not open this Session; draft kept. Exit and start again." => {
+            "無法開啟此工作階段，草稿已保留。請離開後重新開始。"
+        }
+        "Could not open this Session · draft kept" => "無法開啟此工作階段 · 草稿已保留",
         "Disconnected; draft kept. Exit and resume this Session." => {
             "連線已中斷，草稿已保留。請離開後繼續此工作階段。"
         }
@@ -412,7 +434,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "No active session" => "無目前工作階段",
         "answer required" => "需要回答",
         "permission required" => "需要授權",
-        "esc interrupt" => "esc 中斷",
         "shift+← edit last · ctrl+s steer now" => "shift+← 編輯最後一則 · ctrl+s 立即 steer",
         "+{count} more · shift+← edit last · ctrl+s steer now" => {
             "還有 {count} 則 · shift+← 編輯最後一則 · ctrl+s 立即 steer"
@@ -693,7 +714,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Shift+Tab newer target while picked · Esc return to composer" => {
             "選取歷史項時 Shift+Tab 選擇較新項 · Esc 返回輸入框"
         }
-        "(shift+tab to cycle)" => "(Shift+Tab 切換)",
         "Permission unavailable" => "權限不可用",
         "Fullscreen" => "全螢幕",
         "PageUp/PageDown scroll · Home/End top or bottom (empty draft) · Tab pick a message, e edit it, q quote it" => {

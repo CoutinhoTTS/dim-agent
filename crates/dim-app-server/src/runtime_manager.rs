@@ -85,15 +85,34 @@ impl Kind {
 }
 
 #[derive(Clone, Debug)]
+struct DownloadTarget {
+    interpreter: PathBuf,
+    archive: (Archive, PathBuf),
+}
+
+#[derive(Clone, Debug)]
 pub struct Plan {
     pub source: Source,
     pub auto: bool,
     pub version: String,
     pub interpreter: PathBuf,
     archive: Option<(Archive, PathBuf)>,
+    fallback_download: Option<DownloadTarget>,
     sources: Vec<String>,
     pub packages: Option<PathBuf>,
     indexes: Vec<String>,
+}
+impl Plan {
+    fn fallback_to_download(&self) -> Option<Self> {
+        let fallback = self.fallback_download.as_ref()?;
+        Some(Self {
+            source: Source::Download,
+            interpreter: fallback.interpreter.clone(),
+            archive: Some(fallback.archive.clone()),
+            fallback_download: None,
+            ..self.clone()
+        })
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -253,14 +272,15 @@ impl Runtimes {
                     version: pin.version.clone(),
                     interpreter,
                     archive,
+                    fallback_download: None,
                     sources: sources(pin, mirror_variable),
                     packages,
                     indexes,
                 };
                 let configured = user.source.or(defaults.source);
-                let recorded_download = records
-                    .get(name)
-                    .is_some_and(|record| record.source == Source::Download);
+                let record = records.get(name);
+                let recorded_download =
+                    record.is_some_and(|record| record.source == Source::Download);
                 let system = match configured {
                     Some(Source::Download) => None,
                     Some(Source::System) => Some(
@@ -271,9 +291,18 @@ impl Runtimes {
                     None => which(program, search),
                 };
                 if let Some(interpreter) = system {
+                    let fallback = (configured.is_none() && record.is_none())
+                        .then(|| {
+                            plan.archive.take().map(|archive| DownloadTarget {
+                                interpreter: plan.interpreter.clone(),
+                                archive,
+                            })
+                        })
+                        .flatten();
                     plan.source = Source::System;
                     plan.interpreter = interpreter;
                     plan.archive = None;
+                    plan.fallback_download = fallback;
                 } else if plan.archive.is_none() {
                     return Err(format!("no {name} download for {platform}"));
                 }
@@ -923,28 +952,66 @@ impl RuntimeService {
     }
 
     async fn acquire(&self, kind: Kind) -> Result<String, String> {
+        let index = Self::index(kind);
         let runtimes = self.runtimes.lock().unwrap().clone();
-        let plan = self.plans.lock().unwrap()[Self::index(kind)].clone();
-        let with_recovery = |reason| match plan.source {
-            Source::Download => reason,
-            Source::System => format!(
-                "{reason}\nTo use a managed download, run `dimcode runtime config {} --source download` or select Download in your client's Runtime settings.",
-                kind.name()
-            ),
-        };
+        let mut plan = self.plans.lock().unwrap()[index].clone();
+        let mut fallback_reason = None;
         let version = match plan.source {
             Source::Download => plan.version.clone(),
-            Source::System => check_system(kind, &plan.interpreter)
-                .await
-                .map_err(with_recovery)?,
+            Source::System => match check_system(kind, &plan.interpreter).await {
+                Ok(version) => version,
+                Err(reason) => {
+                    if let Some(fallback) = plan.fallback_to_download() {
+                        tracing::info!(
+                            runtime = kind.name(),
+                            %reason,
+                            "system runtime incompatible; falling back to managed download"
+                        );
+                        {
+                            let mut plans = self.plans.lock().unwrap();
+                            plans[index] = fallback.clone();
+                            self.local.lock().unwrap()[index] =
+                                launch(kind, &plans[index], &runtimes);
+                        }
+                        self.changed(kind.name());
+                        plan = fallback;
+                        fallback_reason = Some(reason);
+                        plan.version.clone()
+                    } else {
+                        return Err(system_recovery(kind, reason));
+                    }
+                }
+            },
+        };
+        self.acquire_plan(kind, &runtimes, &plan, &version)
+            .await
+            .map_err(|reason| match &fallback_reason {
+                Some(system_reason) => {
+                    format!("{system_reason}; managed download failed: {reason}")
+                }
+                None => reason,
+            })?;
+        Ok(version)
+    }
+
+    async fn acquire_plan(
+        &self,
+        kind: Kind,
+        runtimes: &Runtimes,
+        plan: &Plan,
+        version: &str,
+    ) -> Result<(), String> {
+        let with_recovery = |reason| match plan.source {
+            Source::Download => reason,
+            Source::System => system_recovery(kind, reason),
         };
         let marker = (kind == Kind::Python)
-            .then(|| externally_managed(&plan))
+            .then(|| externally_managed(plan))
             .flatten();
         let installed = is_installed(
             kind,
-            &plan,
-            &version,
+            plan,
+            version,
             read_records(&runtimes.record_file()).get(kind.name()),
         );
         if installed {
@@ -953,7 +1020,7 @@ impl RuntimeService {
             {
                 tracing::warn!(runtime = kind.name(), %error, "externally-managed marker not written");
             }
-            return Ok(version);
+            return Ok(());
         }
         std::fs::create_dir_all(&runtimes.root).map_err(|e| e.to_string())?;
         let sha256 = match &plan.archive {
@@ -988,13 +1055,13 @@ impl RuntimeService {
             }
             None => None,
         };
-        let record = Record::of(&plan, &version, sha256);
+        let record = Record::of(plan, version, sha256);
         if let Some(packages) = &plan.packages
             && !packages.is_dir()
         {
             match kind {
-                Kind::Node => npm_ci(&plan, packages).await,
-                Kind::Python => pip_install(&plan, packages).await,
+                Kind::Node => npm_ci(plan, packages).await,
+                Kind::Python => pip_install(plan, packages).await,
                 Kind::Uv => unreachable!("a tool has no packages"),
             }
             .map_err(with_recovery)?;
@@ -1013,8 +1080,15 @@ impl RuntimeService {
         std::fs::write(&partial, bytes)
             .and_then(|()| std::fs::rename(&partial, &path))
             .map_err(|e| format!("{}: {e}", path.display()))?;
-        Ok(version)
+        Ok(())
     }
+}
+
+fn system_recovery(kind: Kind, reason: String) -> String {
+    format!(
+        "{reason}\nTo use a managed download, run `dimcode runtime config {} --source download` or select Download in your client's Runtime settings.",
+        kind.name()
+    )
 }
 
 fn launch(kind: Kind, plan: &Plan, runtimes: &Runtimes) -> Option<ForeignRuntime> {
@@ -1715,11 +1789,16 @@ impl DynPlugin for RuntimeManagerPlugin {
 #[cfg(test)]
 mod tests {
     use super::{
-        Archive, Kind, PINS, Pins, Plan, Record, Source, checksum, client,
-        create_externally_managed, download, externally_managed, hex, installed_toolchain, unpack,
+        Archive, Choices, Environment, Kind, PINS, Pins, Plan, Record, RuntimeService, Runtimes,
+        Source, State, checksum, client, create_externally_managed, download, externally_managed,
+        hex, installed_toolchain, launch, read_records, unpack,
     };
+    use rutis::host::CtxHost;
     use sha2::{Digest, Sha256};
     use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::broadcast;
+    use tokio_util::sync::CancellationToken;
 
     #[test]
     fn every_release_platform_has_an_archive_and_an_official_checksum() {
@@ -2076,6 +2155,7 @@ mod tests {
                 },
                 root.join("python-3.12.15-test"),
             )),
+            fallback_download: None,
             sources: vec![],
             packages: Some(root.join("python-packages-test")),
             indexes: vec![],
@@ -2106,6 +2186,7 @@ mod tests {
                 },
                 archive.clone(),
             )),
+            fallback_download: None,
             sources: vec![],
             packages: Some(packages),
             indexes: vec![],
@@ -2157,6 +2238,207 @@ mod tests {
                 root: archive.clone(),
             })
         );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unset_source_falls_back_to_managed_download_when_system_runtime_is_incompatible() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = scratch("fallback-download");
+        let home = root.join("home");
+        let search = root.join("bin");
+        std::fs::create_dir_all(&search).unwrap();
+
+        let old_node = search.join("node");
+        let node_checked = root.join("node-checked");
+        std::fs::write(
+            &old_node,
+            format!(
+                "#!/bin/sh\necho checked > {:?}\necho v16.18.0\n",
+                node_checked
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&old_node, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let old_uv = search.join("uv");
+        std::fs::write(&old_uv, "#!/bin/sh\necho 'uv 0.10.0'\n").unwrap();
+        std::fs::set_permissions(&old_uv, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let node_tar = root.join("node.tar.gz");
+        archive(&node_tar, |builder| {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Regular);
+            header.set_path("node-v24/bin/node").unwrap();
+            header.set_mode(0o755);
+            let script = b"#!/bin/sh\necho v24.21.0\n";
+            header.set_size(script.len() as u64);
+            header.set_cksum();
+            builder.append(&header, &script[..]).unwrap();
+        });
+        let node_bytes = std::fs::read(&node_tar).unwrap();
+        let node_sha = hex(&Sha256::digest(&node_bytes));
+
+        let uv_tar = root.join("uv.tar.gz");
+        archive(&uv_tar, |builder| {
+            for (entry_path, body) in [
+                ("uv-0.13/uv", &b"#!/bin/sh\necho 'uv 0.13.7'\n"[..]),
+                ("uv-0.13/uvx", &b"#!/bin/sh\nexit 0\n"[..]),
+            ] {
+                let mut header = tar::Header::new_gnu();
+                header.set_entry_type(tar::EntryType::Regular);
+                header.set_path(entry_path).unwrap();
+                header.set_mode(0o755);
+                header.set_size(body.len() as u64);
+                header.set_cksum();
+                builder.append(&header, body).unwrap();
+            }
+        });
+        let uv_bytes = std::fs::read(&uv_tar).unwrap();
+        let uv_sha = hex(&Sha256::digest(&uv_bytes));
+
+        let sums = format!("{node_sha}  node.tar.gz\n{uv_sha}  uv.tar.gz\n");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut request = [0u8; 1024];
+                let read = stream.read(&mut request).await.unwrap_or(0);
+                let line = String::from_utf8_lossy(&request[..read]);
+                let body: &[u8] = if line.contains("GET /SHASUMS256.txt ") {
+                    sums.as_bytes()
+                } else if line.contains("GET /node.tar.gz ") {
+                    &node_bytes
+                } else if line.contains("GET /uv.tar.gz ") {
+                    &uv_bytes
+                } else {
+                    b""
+                };
+                let _ = stream
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+                let _ = stream.write_all(body).await;
+            }
+        });
+
+        let env = Environment {
+            path: search.into_os_string(),
+            ..Default::default()
+        };
+        let runtimes = Arc::new(Runtimes::load(&home, &Choices::new(), Some(env.clone())).unwrap());
+        assert!(!node_checked.exists(), "loading plans must not run node");
+        assert_eq!(runtimes.plan(Kind::Node).source, Source::System);
+        assert!(runtimes.plan(Kind::Node).fallback_download.is_some());
+        assert_eq!(runtimes.plan(Kind::Uv).source, Source::System);
+        assert!(runtimes.plan(Kind::Uv).fallback_download.is_some());
+
+        let mut plans = Kind::ALL.map(|kind| runtimes.plan(kind).clone());
+        for (kind, file) in [(Kind::Node, "node.tar.gz"), (Kind::Uv, "uv.tar.gz")] {
+            let plan = &mut plans[kind as usize];
+            let fallback = plan
+                .fallback_download
+                .as_mut()
+                .expect("unset source keeps a download fallback");
+            fallback.archive.0 = Archive {
+                file: file.into(),
+                checksums: format!("http://{address}/SHASUMS256.txt"),
+            };
+            plan.sources = vec![format!("http://{address}/{{file}}")];
+        }
+        std::fs::create_dir_all(
+            plans[Kind::Node as usize]
+                .packages
+                .as_ref()
+                .expect("node packages"),
+        )
+        .unwrap();
+
+        let expected_node_interpreter = plans[Kind::Node as usize]
+            .fallback_download
+            .as_ref()
+            .unwrap()
+            .interpreter
+            .clone();
+        let expected_uv_interpreter = plans[Kind::Uv as usize]
+            .fallback_download
+            .as_ref()
+            .unwrap()
+            .interpreter
+            .clone();
+
+        let ctx = rutis::Ctx::root().unwrap();
+        let local = Kind::ALL.map(|kind| launch(kind, &plans[kind as usize], &runtimes));
+        let service = RuntimeService {
+            runtimes: Mutex::new(runtimes.clone()),
+            plans: Mutex::new(plans),
+            config: Mutex::new(()),
+            local: Mutex::new(local),
+            states: Mutex::new(Kind::ALL.map(|_| State::Off)),
+            versions: Mutex::new(Kind::ALL.map(|_| None)),
+            record: tokio::sync::Mutex::new(()),
+            ctx,
+            stop: CancellationToken::new(),
+            tasks: Mutex::new(Vec::new()),
+            changes: broadcast::channel(16).0,
+            watchers: Mutex::new(std::collections::HashMap::new()),
+        };
+
+        let node_version = service.acquire(Kind::Node).await.unwrap();
+        assert!(node_checked.exists(), "system node was checked first");
+        assert_eq!(node_version, runtimes.plan(Kind::Node).version);
+        {
+            let plan = &service.plans.lock().unwrap()[Kind::Node as usize];
+            assert_eq!(plan.source, Source::Download);
+            assert_eq!(plan.interpreter, expected_node_interpreter);
+            assert!(plan.interpreter.is_file());
+        }
+
+        let uv_version = service.acquire(Kind::Uv).await.unwrap();
+        assert_eq!(uv_version, runtimes.plan(Kind::Uv).version);
+        service.states.lock().unwrap()[Kind::Uv as usize] = State::Installed;
+        service.versions.lock().unwrap()[Kind::Uv as usize] = Some(uv_version);
+        let listed = service.list();
+        assert_eq!(listed[Kind::Uv as usize].source, Source::Download);
+        assert_eq!(listed[Kind::Uv as usize].status, "ready");
+        assert_eq!(
+            listed[Kind::Uv as usize].path.as_deref(),
+            expected_uv_interpreter.to_str()
+        );
+
+        assert!(
+            !home.join("runtimes/config.json").exists(),
+            "fallback must not rewrite user runtime preferences"
+        );
+        let records = read_records(&home.join("runtimes/runtimes.json"));
+        assert_eq!(records["node"].source, Source::Download);
+        assert_eq!(records["node"].sha256.as_deref(), Some(node_sha.as_str()));
+        assert_eq!(records["uv"].source, Source::Download);
+        assert_eq!(records["uv"].sha256.as_deref(), Some(uv_sha.as_str()));
+        assert_eq!(
+            service.toolchains().len(),
+            2,
+            "both fallback downloads register as managed toolchains"
+        );
+
+        let reloaded = Runtimes::load(&home, &Choices::new(), Some(env)).unwrap();
+        assert_eq!(reloaded.plan(Kind::Node).source, Source::Download);
+        assert!(reloaded.plan(Kind::Node).fallback_download.is_none());
+        assert_eq!(reloaded.plan(Kind::Uv).source, Source::Download);
+        assert!(reloaded.plan(Kind::Uv).fallback_download.is_none());
+
+        server_task.abort();
         std::fs::remove_dir_all(root).unwrap();
     }
 }

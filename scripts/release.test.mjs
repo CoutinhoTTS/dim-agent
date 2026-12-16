@@ -337,15 +337,16 @@ test('the default list stages its content and optional plugins and runs no npm c
   assert.equal(existsSync(log),false,'no default plugin needs npm ci');
   const record=JSON.parse(readFileSync(path.join(output,'.stage-plugins.json'),'utf8'));
   assert.equal(record.schemaVersion,1);
-  assert.deepEqual(Object.keys(record.plugins),['plugin-authoring','modality','light-ocr']);
+  assert.deepEqual(Object.keys(record.plugins),['plugin-authoring','modality','compat-plugins','light-ocr']);
   for (const name of ['scheduler']) {
     assert.equal(existsSync(path.join(output,'plugins',name)),false,name);
   }
   assert(existsSync(path.join(output,'plugins/plugin-authoring/dim-plugin.json')));
+  assert(existsSync(path.join(output,'plugins/compat-plugins/index.mts')));
   assert(existsSync(path.join(output,'plugins/light-ocr/index.ts')));
   assert.equal(existsSync(path.join(output,'plugins/light-ocr/node_modules')),false,'an optional plugin stages without dependencies');
   const defaults=JSON.parse(readFileSync(path.join(output,'default-plugins.json')));
-  assert.deepEqual(Object.keys(defaults.plugins),['plugin-authoring','modality']);
+  assert.deepEqual(Object.keys(defaults.plugins),['plugin-authoring','modality','compat-plugins']);
   assert.deepEqual(Object.keys(defaults.optional),['light-ocr']);
 });
 
@@ -924,10 +925,10 @@ test('the current default plugins pass the portable check', {skip:process.platfo
   const staged=run('stage-plugins.mjs',[output,'--portable'],{PATH:`${bin}:${process.env.PATH}`});
   assert.equal(staged.status,0,staged.stderr);
   const defaults=JSON.parse(readFileSync(path.join(output,'default-plugins.json')));
-  assert.deepEqual(Object.keys(defaults.plugins),['plugin-authoring','modality']);
+  assert.deepEqual(Object.keys(defaults.plugins),['plugin-authoring','modality','compat-plugins']);
   // The portable check covers default plugins only: the optional plugin
   // ships too, its platform packages are the install's business.
-  assert.deepEqual(readdirSync(path.join(output,'plugins')).sort(),['light-ocr','modality','plugin-authoring']);
+  assert.deepEqual(readdirSync(path.join(output,'plugins')).sort(),['compat-plugins','light-ocr','modality','plugin-authoring']);
 });
 
 /// The modality Skill ships as a default plugin of content: a manifest with
@@ -1057,7 +1058,7 @@ test('stages the default plugins beside bin/ in the native archive and the npm p
   writeFileSync(path.join(npmBin,'npm'),'#!/bin/bash\nmkdir -p "$PWD/node_modules/@arcships/rutis"\nexit 0\n',{mode:0o755});
   const selected=run('stage-plugins.mjs',[plugins],{PATH:`${npmBin}:${process.env.PATH}`});
   assert.equal(selected.status,0,selected.stderr);
-  assert.deepEqual(readdirSync(path.join(plugins,'plugins')).sort(),['light-ocr','modality','plugin-authoring']);
+  assert.deepEqual(readdirSync(path.join(plugins,'plugins')).sort(),['compat-plugins','light-ocr','modality','plugin-authoring']);
   assert.notEqual(run('stage-release.mjs',[bin,path.join(temporary,'empty'),version,commit,'--plugins',bin]).status,0);
   const stage=path.join(temporary,'stage');
   assert.notEqual(run('stage-release.mjs',[bin,stage,version,commit,'--plugins',plugins]).status,0);
@@ -1069,7 +1070,7 @@ test('stages the default plugins beside bin/ in the native archive and the npm p
   assert.equal(staged.status,0,staged.stderr);
   const manifest=JSON.parse(readFileSync(path.join(stage,'release-manifest.json')));
   const defaults=JSON.parse(readFileSync(path.join(stage,'default-plugins.json'))).plugins;
-  assert.deepEqual(Object.keys(defaults),['plugin-authoring','modality']);
+  assert.deepEqual(Object.keys(defaults),['plugin-authoring','modality','compat-plugins']);
   for (const file of ['default-plugins.json','plugins/plugin-authoring/dim-plugin.json','plugins/plugin-authoring/skills/plugin-authoring/SKILL.md']) assert(manifest.files[file],file);
   const packed=run('pack-release.mjs',[stage,path.join(temporary,'packed')]);
   assert.equal(packed.status,0,packed.stderr);
@@ -1247,7 +1248,7 @@ test('collects exact platform packages, installs wrapper offline and rejects inc
   assert.equal(existsSync(path.join(temporary,'inconsistent')),false);
 });
 
-test('the Alpha platform archive includes both sharing processes and their notices', { skip: process.platform === 'win32' }, (t) => {
+test('the Alpha platform archive includes the sharing processes, mobile plugin and their notices', { skip: process.platform === 'win32' }, (t) => {
   const temporary = fixture(t);
   const bin = path.join(temporary, 'bin');
   const stage = path.join(temporary, 'stage');
@@ -1255,8 +1256,15 @@ test('the Alpha platform archive includes both sharing processes and their notic
   writeFileSync(path.join(bin, 'dimcode'), `#!/bin/sh\nprintf "dimcode ${version}\\n"\n`, { mode: 0o755 });
   const sharing = path.join(temporary, 'sharing');
   mkdirSync(sharing);
-  for (const name of ['dim-terminal-transport', 'dim-sharing']) {
-    const bytes = readFileSync(process.execPath).subarray(0, 4096);
+  for (const name of ['dim-terminal-transport', 'dim-sharing', 'dim-mobile-remote']) {
+    const bytes = Buffer.alloc(64);
+    if (process.platform === 'darwin') {
+      bytes.writeUInt32LE(0xfeedfacf, 0);
+      bytes.writeUInt32LE(process.arch === 'arm64' ? 0x0100000c : 0x01000007, 4);
+    } else {
+      Buffer.from('7f454c460201', 'hex').copy(bytes);
+      bytes.writeUInt16LE(process.arch === 'arm64' ? 183 : 62, 18);
+    }
     writeFileSync(path.join(sharing, name), bytes);
   }
   writeFileSync(path.join(sharing, 'GO-THIRD-PARTY-NOTICES.txt'), 'Go license fixture');
@@ -1265,7 +1273,230 @@ test('the Alpha platform archive includes both sharing processes and their notic
   const result = run('stage-release.mjs', args);
   assert.equal(result.status, 0, result.stderr);
   const files = JSON.parse(readFileSync(path.join(stage, 'release-manifest.json'))).files;
-  for (const file of ['bin/dim-terminal-transport', 'bin/dim-sharing', 'licenses/GO-THIRD-PARTY-NOTICES.txt']) {
+  for (const file of ['bin/dim-terminal-transport', 'bin/dim-sharing', 'bin/dim-mobile-remote', 'licenses/GO-THIRD-PARTY-NOTICES.txt']) {
     assert.equal(files[file], createHash('sha256').update(readFileSync(path.join(stage, file))).digest('hex'));
   }
+});
+
+test('packs standalone Linux dim-endpoint archives alongside SHA256SUMS without altering npm packages', { skip: process.platform === 'win32' }, (t) => {
+  const temporary = fixture(t);
+  const platforms = ['darwin-arm64', 'darwin-x64', 'linux-arm64', 'linux-x64', 'windows-arm64', 'windows-x64'];
+  const plugins = stubPlugins(temporary);
+  const rustNotices = stubRustNotices(temporary);
+  for (const platform of platforms) {
+    const [osName, cpu] = platform.split('-');
+    const bin = path.join(temporary, `bin-${platform}`);
+    const stage = path.join(temporary, `stage-${platform}`);
+    const packed = path.join(temporary, `release-${platform}`);
+    mkdirSync(bin);
+    const cli = path.join(bin, osName === 'windows' ? 'dimcode.exe' : 'dimcode');
+    const header = Buffer.alloc(64);
+    if (osName === 'windows') {
+      header.writeUInt16LE(0x5a4d, 0);
+      header.writeUInt32LE(32, 0x3c);
+      header.writeUInt32LE(0x00004550, 32);
+      header.writeUInt16LE(cpu === 'arm64' ? 0xaa64 : 0x8664, 36);
+    } else if (osName === 'darwin') {
+      header.writeUInt32LE(0xfeedfacf, 0);
+      header.writeUInt32LE(cpu === 'arm64' ? 0x0100000c : 0x01000007, 4);
+    } else {
+      Buffer.from('7f454c460201', 'hex').copy(header);
+      header.writeUInt16LE(cpu === 'arm64' ? 183 : 62, 18);
+    }
+    const isHost = platform === `${process.platform}-${process.arch}`;
+    if (isHost) {
+      writeFileSync(cli, `#!/bin/sh\nprintf "dimcode ${version}\\n"\n`, { mode: 0o755 });
+    } else {
+      writeFileSync(cli, header, { mode: 0o755 });
+    }
+    const staged = run('stage-release.mjs', [bin, stage, version, commit, '--plugins', plugins, '--rust-notices', rustNotices], { DIM_BUILD_PLATFORM: platform });
+    assert.equal(staged.status, 0, staged.stderr);
+    const packArgs = [stage, packed];
+    if (osName === 'linux') {
+      const endpointBin = path.join(bin, 'dim-endpoint');
+      writeFileSync(endpointBin, header, { mode: 0o755 });
+      packArgs.push('--endpoint', endpointBin);
+    }
+    const packResult = run('pack-release.mjs', packArgs);
+    assert.equal(packResult.status, 0, packResult.stderr);
+    if (osName === 'linux') {
+      const manifest = JSON.parse(readFileSync(path.join(packed, 'release-manifest.json'), 'utf8'));
+      assert.equal(manifest.endpointArchives.length, 1);
+      const endpointArchive = path.join(packed, manifest.endpointArchives[0].file);
+      assert.deepEqual(
+        entries(endpointArchive).filter((entry) => !entry.endsWith('/')).sort(),
+        [`dim-endpoint-${platform}/LICENSE`, `dim-endpoint-${platform}/NOTICE`, `dim-endpoint-${platform}/bin/dim-endpoint`],
+      );
+      const npmEntries = entries(path.join(packed, manifest.npmPackages[0].file));
+      assert(!npmEntries.some((entry) => entry.includes('dim-endpoint')));
+    }
+  }
+  const dist = path.join(temporary, 'dist');
+  mkdirSync(dist, { recursive: true });
+  writeFileSync(path.join(dist, 'index.html'), '<!doctype html>');
+  writeFileSync(path.join(dist, 'THIRD-PARTY-NOTICES.txt'), 'Third-party license fixture');
+  assert.equal(run('stage-web.mjs', [path.join(temporary, 'release-web'), version, commit, '--dist', dist]).status, 0);
+  const complete = path.join(temporary, 'complete');
+  const collected = run('collect-release.mjs', [temporary, complete]);
+  assert.equal(collected.status, 0, collected.stderr);
+  const checked = run('check-native.mjs', [path.join(complete, 'native'), version, commit]);
+  assert.equal(checked.status, 0, checked.stderr);
+  const sums = readFileSync(path.join(complete, 'native', 'SHA256SUMS'), 'utf8');
+  assert.match(sums, new RegExp(`^[a-f0-9]{64}  dim-endpoint-linux-x64-${version.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\.tar\\.gz$`, 'm'));
+  assert.match(sums, new RegExp(`^[a-f0-9]{64}  dim-endpoint-linux-arm64-${version.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\.tar\\.gz$`, 'm'));
+});
+
+test('beta release notes preamble documents new, legacy v2, and isolated alpha user paths', async (t) => {
+  const { releaseNotesPreamble } = await import('./release-notes.mjs');
+  const betaNotes = releaseNotesPreamble('beta', '0.6.0-beta.0');
+  for (const phrase of [
+    '0.6.0-beta.0',
+    'npm install -g dimcode@beta',
+    'dimcode@latest',
+    'detects a legacy database file',
+    'dimcode migration',
+    'dimcode migration list',
+    'dimcode migration retry TASK',
+    'dimcode daemon migrate',
+    'dimcode-alpha',
+    '`dima`',
+    '`~/.dimcode-alpha`',
+    '`~/.dimcode`',
+  ]) {
+    assert(betaNotes.includes(phrase), `beta release notes must mention ${phrase}`);
+  }
+  assert.equal(releaseNotesPreamble('alpha', '0.1.0-alpha.36'), '');
+  assert.throws(() => releaseNotesPreamble('stable', '1.0.0'), /Unsupported release channel/);
+
+  const temporary = fixture(t);
+  const out = path.join(temporary, 'preamble.md');
+  const betaCli = run('release-notes.mjs', ['--channel', 'beta', '--version', '0.6.0-beta.0', '--output', out]);
+  assert.equal(betaCli.status, 0, betaCli.stderr);
+  assert.equal(readFileSync(out, 'utf8'), betaNotes);
+
+  const alphaOut = path.join(temporary, 'alpha-preamble.md');
+  const alphaCli = run('release-notes.mjs', ['--channel', 'alpha', '--version', '0.1.0-alpha.36', '--output', alphaOut]);
+  assert.equal(alphaCli.status, 0, alphaCli.stderr);
+  assert.equal(readFileSync(alphaOut, 'utf8'), '');
+});
+
+test('draft release step recovers older alpha checkouts without release-notes.mjs and enforces beta preamble', { skip: process.platform === 'win32' }, async (t) => {
+  const { releaseNotesPreamble } = await import('./release-notes.mjs');
+  const workflow = readFileSync(path.join(root, '.github/workflows/release.yml'), 'utf8');
+  const stepStart = workflow.indexOf('- name: Create draft release and upload release packages');
+  assert.notEqual(stepStart, -1, 'draft release step must exist in release.yml');
+  const runStart = workflow.indexOf('run: |\n', stepStart);
+  assert.notEqual(runStart, -1, 'draft release step must define a run block');
+  const scriptLines = [];
+  for (const line of workflow.slice(runStart + 'run: |\n'.length).split('\n')) {
+    if (line.length > 0 && !line.startsWith('          ')) break;
+    scriptLines.push(line.slice(10));
+  }
+  const draftStepScript = `${scriptLines.join('\n')}\n`;
+
+  const stubGh = [
+    '#!/usr/bin/env node',
+    "import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';",
+    "import path from 'node:path';",
+    'const args = process.argv.slice(2);',
+    'const stateFile = process.env.STUB_GH_STATE;',
+    "if (args[0] === 'api') {",
+    '  process.stdout.write(`${process.env.SOURCE_SHA}\\n`);',
+    '  process.exit(0);',
+    '}',
+    "if (args[0] === 'release' && args[1] === 'view') {",
+    '  if (!existsSync(stateFile)) process.exit(1);',
+    '  process.stdout.write(readFileSync(stateFile, "utf8"));',
+    '  process.exit(0);',
+    '}',
+    "if (args[0] === 'release' && args[1] === 'create') {",
+    '  const tagName = args[2];',
+    '  const assets = [];',
+    "  let notes = '';",
+    '  let hasGenerateNotes = false;',
+    '  let hasNotesFlag = false;',
+    '  for (let i = 3; i < args.length; i += 1) {',
+    '    const arg = args[i];',
+    "    if (arg === '--notes') { hasNotesFlag = true; notes = args[++i] ?? ''; }",
+    "    else if (arg === '--title' || arg === '--target') { i += 1; }",
+    "    else if (arg === '--generate-notes') { hasGenerateNotes = true; }",
+    "    else if (arg.startsWith('--')) { }",
+    '    else { assets.push({ name: path.basename(arg), size: statSync(arg).size }); }',
+    '  }',
+    "  const generated = '## What\\x27s Changed\\n* auto-generated notes\\n';",
+    "  const body = process.env.STUB_GH_OMIT_NOTES === '1' ? generated : (notes ? `${notes}\\n${generated}` : generated);",
+    '  writeFileSync(stateFile, JSON.stringify({ isDraft: true, tagName, assets, body, hasGenerateNotes, hasNotesFlag }));',
+    '  process.exit(0);',
+    '}',
+    'process.stderr.write(`unexpected gh invocation: ${args.join(" ")}\\n`);',
+    'process.exit(2);',
+    '',
+  ].join('\n');
+
+  const runDraftStep = (name, { channel, tag, releaseVersion, includeHelper, omitNotes = false }) => {
+    const dir = path.join(fixture(t), name);
+    const bin = path.join(dir, 'bin');
+    const checkout = path.join(dir, 'checkout');
+    mkdirSync(bin, { recursive: true });
+    mkdirSync(path.join(checkout, 'staging/complete/native'), { recursive: true });
+    mkdirSync(path.join(checkout, 'staging/complete/npm'), { recursive: true });
+    writeFileSync(path.join(bin, 'gh'), stubGh, { mode: 0o755 });
+    writeFileSync(path.join(checkout, 'staging/complete/native/dimcode-linux-x64.tar.gz'), 'native-payload');
+    writeFileSync(path.join(checkout, 'staging/complete/npm/dimcode-0.6.0.tgz'), 'npm-payload');
+    if (includeHelper) {
+      mkdirSync(path.join(checkout, 'scripts'), { recursive: true });
+      cpSync(path.join(root, 'scripts/release-notes.mjs'), path.join(checkout, 'scripts/release-notes.mjs'));
+    }
+    const stateFile = path.join(dir, 'draft-state.json');
+    const result = spawnSync('bash', ['-c', draftStepScript], {
+      cwd: checkout,
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        PATH: `${bin}:${process.env.PATH}`,
+        GITHUB_REPOSITORY: 'arcships/dim',
+        CHANNEL: channel,
+        RELEASE_TAG: tag,
+        RELEASE_VERSION: releaseVersion,
+        SOURCE_SHA: commit,
+        STUB_GH_STATE: stateFile,
+        STUB_GH_OMIT_NOTES: omitNotes ? '1' : '0',
+      },
+    });
+    return { result, checkout, stateFile };
+  };
+
+  const alpha = runDraftStep('historical-alpha', {
+    channel: 'alpha',
+    tag: 'v0.1.0-alpha.35',
+    releaseVersion: '0.1.0-alpha.35',
+    includeHelper: false,
+  });
+  assert.equal(alpha.result.status, 0, alpha.result.stderr);
+  assert.equal(existsSync(path.join(alpha.checkout, 'staging/release-notes-preamble.md')), false);
+  const alphaDraft = JSON.parse(readFileSync(alpha.stateFile, 'utf8'));
+  assert.equal(alphaDraft.hasGenerateNotes, true);
+  assert.equal(alphaDraft.hasNotesFlag, false);
+
+  const beta = runDraftStep('beta-with-preamble', {
+    channel: 'beta',
+    tag: 'v0.6.0-beta.0',
+    releaseVersion: '0.6.0-beta.0',
+    includeHelper: true,
+  });
+  assert.equal(beta.result.status, 0, beta.result.stderr);
+  const betaDraft = JSON.parse(readFileSync(beta.stateFile, 'utf8'));
+  assert.equal(betaDraft.hasGenerateNotes, true);
+  assert.equal(betaDraft.hasNotesFlag, true);
+  assert(betaDraft.body.includes(releaseNotesPreamble('beta', '0.6.0-beta.0').trim()));
+
+  const betaMissingNotes = runDraftStep('beta-missing-notes', {
+    channel: 'beta',
+    tag: 'v0.6.0-beta.0',
+    releaseVersion: '0.6.0-beta.0',
+    includeHelper: true,
+    omitNotes: true,
+  });
+  assert.notEqual(betaMissingNotes.result.status, 0);
+  assert.match(betaMissingNotes.result.stderr, /Beta draft release notes must include the install and migration preamble/);
 });

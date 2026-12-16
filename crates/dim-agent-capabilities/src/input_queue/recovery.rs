@@ -1,7 +1,8 @@
 use super::*;
 use dim_agent_runtime::{
     QueryComparison, QueryFilter, QueryOperand, QueryOutput, QueryPage, QueryPick, QuerySelect,
-    QuerySpec, QueryValue, TimelineQuery, TimelineQueryScope,
+    QuerySpec, QueryValue, StoredEvent, TimelineKey, TimelineQuery, TimelineQueryScope,
+    TimelineReadScope, TimelineReadSegment, TimelineStore,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -48,6 +49,92 @@ fn decode<T: DeserializeOwned>(value: QueryValue) -> Result<T> {
     };
     serde_json::from_value(value)
         .map_err(|error| AgentError::fault("InputQueue", error.to_string()))
+}
+
+fn pending_inputs(through: u64, handover: bool, fields: &[&str]) -> TimelineQuery {
+    let mut request = query(through, &["input/message"], fields);
+    let present = QueryFilter::Present {
+        value: QueryOperand::Field {
+            path: "data.handover".into(),
+        },
+    };
+    request.query.filter = Some(QueryFilter::And {
+        conditions: vec![
+            request.query.filter.take().unwrap(),
+            if handover {
+                present
+            } else {
+                QueryFilter::Not {
+                    condition: Box::new(present),
+                }
+            },
+            QueryFilter::Not {
+                condition: Box::new(QueryFilter::Exists {
+                    condition: Box::new(QueryFilter::And {
+                        conditions: vec![
+                            field(
+                                "kind",
+                                vec![json!("input/consumed"), json!("input/deleted")],
+                            ),
+                            QueryFilter::Compare {
+                                left: QueryOperand::Field {
+                                    path: "data.input_id".into(),
+                                },
+                                comparison: QueryComparison::Eq,
+                                right: QueryOperand::Outer { path: "id".into() },
+                            },
+                        ],
+                    }),
+                }),
+            },
+        ],
+    });
+    request
+}
+
+pub(crate) async fn inherit_operator_appends(
+    timeline: &Timeline,
+    through: u64,
+    opening: &mut Vec<EventDraft>,
+) -> Result<()> {
+    let mut request = pending_inputs(through, false, &["id"]);
+    request.query.filter = Some(QueryFilter::And {
+        conditions: vec![
+            request.query.filter.take().unwrap(),
+            field("data.mode", vec![json!("append")]),
+            QueryFilter::Present {
+                value: QueryOperand::Field {
+                    path: "data.user".into(),
+                },
+            },
+            QueryFilter::Not {
+                condition: Box::new(QueryFilter::Present {
+                    value: QueryOperand::Field {
+                        path: "data.blocks[0].type".into(),
+                    },
+                }),
+            },
+        ],
+    });
+    loop {
+        let reply = timeline.query(request.clone()).await?;
+        let QueryOutput::Rows { rows } = reply.result else {
+            unreachable!("pending operator input ids")
+        };
+        for row in rows {
+            let [id] = row.values.try_into().expect("one input id");
+            opening.push(
+                EventKind::InputConsumed(InputConsumedData {
+                    input_id: decode(id)?,
+                })
+                .into(),
+            );
+        }
+        let Some(next) = reply.next else {
+            return Ok(());
+        };
+        request.page.as_mut().unwrap().after = Some(next);
+    }
 }
 
 impl InputQueue {
@@ -202,7 +289,13 @@ impl InputQueue {
     pub(super) async fn rebuild(&self, context: &rutis::Ctx) -> Result<u64> {
         let through = self.timeline.committed();
         self.await_publication(through).await?;
-        let mut state = QueueState::default();
+        let mut state = QueueState {
+            ending: self
+                .last(query(through, &["branch/end"], &["position.sequence"]))
+                .await?
+                .is_some(),
+            ..QueueState::default()
+        };
         let mut boundary = 0;
         for kind in ["turn/start", "turn/end"] {
             if let Some(row) = self
@@ -229,9 +322,9 @@ impl InputQueue {
         let mut decisions = Vec::new();
         let mut latest_driver = 0;
         for handover in [false, true] {
-            let mut request = query(
+            let mut request = pending_inputs(
                 through,
-                &["input/message"],
+                handover,
                 &[
                     "id",
                     "position.sequence",
@@ -239,42 +332,6 @@ impl InputQueue {
                     "data.handover.turn_id",
                 ],
             );
-            let present = QueryFilter::Present {
-                value: QueryOperand::Field {
-                    path: "data.handover".into(),
-                },
-            };
-            request.query.filter = Some(QueryFilter::And {
-                conditions: vec![
-                    request.query.filter.take().unwrap(),
-                    if handover {
-                        present
-                    } else {
-                        QueryFilter::Not {
-                            condition: Box::new(present),
-                        }
-                    },
-                    QueryFilter::Not {
-                        condition: Box::new(QueryFilter::Exists {
-                            condition: Box::new(QueryFilter::And {
-                                conditions: vec![
-                                    field(
-                                        "kind",
-                                        vec![json!("input/consumed"), json!("input/deleted")],
-                                    ),
-                                    QueryFilter::Compare {
-                                        left: QueryOperand::Field {
-                                            path: "data.input_id".into(),
-                                        },
-                                        comparison: QueryComparison::Eq,
-                                        right: QueryOperand::Outer { path: "id".into() },
-                                    },
-                                ],
-                            }),
-                        }),
-                    },
-                ],
-            });
             loop {
                 let reply = self.timeline.query(request.clone()).await?;
                 dim_agent_runtime::opening_advanced(context);
@@ -523,14 +580,151 @@ impl InputQueue {
         for (_, decision) in decisions {
             (published, _) = self.write(vec![decision], published)?;
         }
-        let releases = release
-            .into_iter()
-            .flat_map(|id| state.release(&id))
-            .collect();
-        let (published, _) = self.write(releases, published)?;
+        if state.ending {
+            if !matches!(state.turn, TurnSlot::Open(_)) {
+                state.turn = TurnSlot::Idle;
+                let settlement = state.settle();
+                (published, _) = self.write(settlement, published)?;
+            }
+        } else {
+            let releases = release
+                .into_iter()
+                .flat_map(|id| state.release(&id))
+                .collect();
+            (published, _) = self.write(releases, published)?;
+        }
         self.await_publication(published).await?;
         self.publish(published, state.queued);
         *self.state.lock().unwrap() = state;
         Ok(through)
     }
+}
+
+pub(crate) async fn settle_stored_line(
+    store: &Arc<dyn TimelineStore>,
+    session_id: &str,
+    branch: &str,
+    head: u64,
+) -> Result<u64> {
+    if head == 0 {
+        return Ok(0);
+    }
+    let key = TimelineKey {
+        session_id: session_id.to_owned(),
+        branch_id: branch.to_owned(),
+    };
+    let scope = TimelineReadScope {
+        key: key.clone(),
+        through: head,
+        segments: vec![TimelineReadSegment {
+            branch_id: branch.to_owned(),
+            from: 1,
+            through: head,
+            stored_through: head,
+            tail: Vec::new(),
+        }],
+    };
+    let request = QuerySpec {
+        filter: Some(QueryFilter::And {
+            conditions: vec![
+                field("kind", vec![json!("input/message")]),
+                QueryFilter::Not {
+                    condition: Box::new(QueryFilter::Exists {
+                        condition: Box::new(QueryFilter::And {
+                            conditions: vec![
+                                field(
+                                    "kind",
+                                    vec![json!("input/consumed"), json!("input/deleted")],
+                                ),
+                                QueryFilter::Compare {
+                                    left: QueryOperand::Field {
+                                        path: "data.input_id".into(),
+                                    },
+                                    comparison: QueryComparison::Eq,
+                                    right: QueryOperand::Outer { path: "id".into() },
+                                },
+                            ],
+                        }),
+                    }),
+                },
+            ],
+        }),
+        select: QuerySelect::Fields {
+            fields: vec!["id".into(), "position.sequence".into()],
+        },
+        group_by: Vec::new(),
+        pick: None,
+        order_by: Vec::new(),
+    };
+    let mut after = None;
+    let mut unsettled = Vec::new();
+    loop {
+        let page = QueryPage {
+            limit: NonZeroU64::new(256).unwrap(),
+            after,
+        };
+        let reply = store.query(&scope, &request, Some(&page)).await?;
+        let QueryOutput::Rows { rows } = reply.result else {
+            unreachable!("field selection returns rows")
+        };
+        for row in rows {
+            let [id, sequence] = <[_; 2]>::try_from(row.values).expect("input identity fields");
+            let QueryValue::Value { value: id } = id else {
+                return Err(AgentError::fault(
+                    "InputQueue",
+                    "missing current input identity",
+                ));
+            };
+            let QueryValue::Value { value: sequence } = sequence else {
+                return Err(AgentError::fault(
+                    "InputQueue",
+                    "missing current input sequence",
+                ));
+            };
+            unsettled.push((
+                sequence
+                    .as_u64()
+                    .expect("input sequences are unsigned integers"),
+                id.as_str()
+                    .expect("an input identity is a string")
+                    .to_owned(),
+            ));
+        }
+        let Some(next) = reply.next else {
+            break;
+        };
+        after = Some(next);
+    }
+    if unsettled.is_empty() {
+        return Ok(head);
+    }
+    unsettled.sort_by_key(|(sequence, _)| *sequence);
+    let last = head + unsettled.len() as u64;
+    let create_at = dim_agent_runtime::core::unix_millis();
+    let events = unsettled
+        .into_iter()
+        .enumerate()
+        .map(|(index, (_, input_id))| StoredEvent {
+            event: Arc::new(AgentEvent {
+                id: uuid::Uuid::now_v7().to_string(),
+                sequence: head + index as u64 + 1,
+                create_at,
+                tags: None,
+                parent_call_id: None,
+                kind: EventKind::InputDeleted(InputDeletedData { input_id }),
+            }),
+            trace: None,
+            batch_end: last,
+        })
+        .collect();
+    let (published, wait) = tokio::sync::oneshot::channel();
+    store.append(
+        key,
+        events,
+        Box::new(move |result| {
+            let _ = published.send(result);
+        }),
+    )?;
+    wait.await.expect("the store publishes each append once")?;
+    Ok(last)
 }

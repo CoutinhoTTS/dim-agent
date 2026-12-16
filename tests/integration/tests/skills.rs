@@ -114,6 +114,7 @@ async fn wait_skill_body(session: &Session, body: &str) {
             }],
         }),
         mode: InputMode::Queue,
+        references: Vec::new(),
     };
     for _ in 0..200 {
         let answer = checks
@@ -148,6 +149,7 @@ async fn wait_skill(session: &Session, name: &str, body: &str) {
             }],
         }),
         mode: InputMode::Queue,
+        references: Vec::new(),
     };
     let mut last = None;
     let observed = tokio::time::timeout(FLOW_GUARD, async {

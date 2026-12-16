@@ -211,6 +211,14 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Fork the session before “{message}”?" => "Fork sesi sebelum “{message}”?",
         "Fork the session after the last turn?" => "Fork sesi setelah giliran terakhir?",
         "⑂ new line from {id} · Esc cancel" => "⑂ jalur baru dari {id} · Esc batal",
+        "⑂ new line from {id}" => "⑂ jalur baru dari {id}",
+        "Title (optional)" => "Judul (opsional)",
+        "Task" => "Tugas",
+        "Tab switch field · Enter open · Esc cancel" => {
+            "Tab pindah kolom · Enter buka · Esc batal"
+        }
+        "Line title must be a single line" => "Judul jalur harus satu baris",
+        "Line title must be at most {limit} characters" => "Judul jalur maksimal {limit} karakter",
         "A fork copies main; b opens a line here" => {
             "Fork hanya menyalin main; b membuka jalur di sini"
         }
@@ -365,9 +373,29 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "active session" => "sesi aktif",
         "new-session draft" => "draf sesi baru",
         "Tool approvals: {title} ({target})" => "Persetujuan tool: {title} ({target})",
+        "Reconnecting to App Server…" => "Menyambungkan ulang ke App Server…",
+        "Reconnecting to App Server… draft kept" => {
+            "Menyambungkan ulang ke App Server… draf disimpan"
+        }
+        "Reconnected to App Server." => "Tersambung ulang ke App Server.",
+        "Reconnected to App Server; previous turn interrupted. Continue below." => {
+            "Tersambung ulang ke App Server; giliran sebelumnya terganggu. Lanjutkan di bawah."
+        }
         "Disconnected · draft kept" => "Terputus · draf disimpan",
         "The App Server closed this interface: {reason}" => {
             "App Server menutup antarmuka ini: {reason}"
+        }
+        "Could not open this Session; draft kept. Exit and run: {command}" => {
+            "Sesi ini tidak dapat dibuka; draf disimpan. Keluar lalu jalankan: {command}"
+        }
+        "Could not open this Session; draft kept. Exit and resume this Session." => {
+            "Sesi ini tidak dapat dibuka; draf disimpan. Keluar lalu lanjutkan Sesi ini."
+        }
+        "Could not open this Session; draft kept. Exit and start again." => {
+            "Sesi ini tidak dapat dibuka; draf disimpan. Keluar lalu mulai lagi."
+        }
+        "Could not open this Session · draft kept" => {
+            "Sesi ini tidak dapat dibuka · draf disimpan"
         }
         "Disconnected; draft kept. Exit and resume this Session." => {
             "Terputus; draf disimpan. Keluar lalu lanjutkan Sesi ini."
@@ -458,7 +486,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "No active session" => "Tak ada sesi aktif",
         "answer required" => "perlu jawaban",
         "permission required" => "perlu izin",
-        "esc interrupt" => "esc interupsi",
         "shift+← edit last · ctrl+s steer now" => "shift+← edit terakhir · ctrl+s steer kini",
         "+{count} more · shift+← edit last · ctrl+s steer now" => {
             "+{count} lagi · shift+← edit terakhir · ctrl+s steer kini"
@@ -759,7 +786,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Shift+Tab newer target while picked · Esc return to composer" => {
             "Saat dipilih, Shift+Tab ke target lebih baru · Esc kembali ke masukan"
         }
-        "(shift+tab to cycle)" => "(Shift+Tab untuk beralih)",
         "Permission unavailable" => "Izin tidak tersedia",
         "Fullscreen" => "Layar penuh",
         "PageUp/PageDown scroll · Home/End top or bottom (empty draft) · Tab pick a message, e edit it, q quote it" => {

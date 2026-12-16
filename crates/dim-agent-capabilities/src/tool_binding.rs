@@ -130,6 +130,15 @@ fn unknown_tool(name: &str, candidates: &HashSet<String>) -> String {
         matches.extend(hits);
     }
     match matches.len() {
+        0 if !candidates.is_empty() => {
+            let mut available: Vec<_> = candidates.iter().map(String::as_str).collect();
+            available.sort_unstable();
+            available.truncate(MAX_SUGGESTIONS);
+            format!(
+                "Unknown tool: {name}. Available tools: {}",
+                available.join(", ")
+            )
+        }
         0 => format!("Unknown tool: {name}"),
         1 => format!("Unknown tool: {name}. Did you mean {}?", matches[0]),
         _ => format!(
@@ -1191,6 +1200,56 @@ mod tests {
         }
     }
 
+    fn test_binding() -> ToolBinding {
+        ToolBinding {
+            registry: Arc::new(ToolRegistry::empty_for_test()),
+            ctx: rutis::Ctx::root().unwrap(),
+            branch_id: ROOT_BRANCH_ID.into(),
+            origins: Arc::new(crate::mcp_names::LegacyOrigins::default()),
+            state: Mutex::default(),
+            changed: tokio::sync::Notify::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn unknown_tool_suggestions_follow_the_request_and_call_site() {
+        let binding = test_binding();
+        for name in ["codemode", "echo", "skill"] {
+            let mut tool = crate::tool_registry::definition(name, name, serde_json::json!({}));
+            tool.risk = Some("session".into());
+            binding
+                .registry
+                .register(&binding.ctx, tool, |_, _| unreachable!(), None)
+                .unwrap();
+        }
+        let mut declared = binding.registry.declarations();
+        declared.tools.retain(|tool| tool.name != "skill");
+        binding
+            .bind(
+                "request",
+                1,
+                &declared.tools,
+                &declared.sources,
+                ToolMode::Codemode,
+            )
+            .unwrap();
+        for (child, expected) in [
+            (false, "Unknown tool: wrong_echo. Available tools: codemode"),
+            (true, "Unknown tool: wrong_echo. Did you mean echo?"),
+        ] {
+            let error = binding.admit("request", "wrong_echo", child).unwrap_err();
+            assert!(
+                matches!(&error, AdmitError::Unoffered(text) if text == expected),
+                "{error:?}"
+            );
+        }
+        binding.release("request");
+        assert!(matches!(
+            binding.admit("request", "wrong_echo", false),
+            Err(AdmitError::Unbound(_))
+        ));
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_scan_reads_the_prefix_it_started_on_across_pages() {
         let store = Arc::new(PagedStore::default());
@@ -1220,14 +1279,7 @@ mod tests {
             records.push(configured(revision, None, vec![]));
         }
         timeline.append_batch(records).unwrap();
-        let binding = Arc::new(ToolBinding {
-            registry: Arc::new(ToolRegistry::empty_for_test()),
-            ctx: rutis::Ctx::root().unwrap(),
-            branch_id: ROOT_BRANCH_ID.into(),
-            origins: Arc::new(crate::mcp_names::LegacyOrigins::default()),
-            state: Mutex::default(),
-            changed: tokio::sync::Notify::new(),
-        });
+        let binding = Arc::new(test_binding());
         let (entered, release) = store.arm();
         let scan = tokio::spawn({
             let binding = binding.clone();

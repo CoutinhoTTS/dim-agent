@@ -242,6 +242,20 @@ fn an_incompatible_store_reports_the_startup_note() {
     assert!(!stderr.contains("Checking dimcode"), "{stderr}");
     assert_eq!(fs::read(&database).unwrap(), original);
     assert!(!home.0.join("rust/dimcode.sqlite.startup").exists());
+    let leftover_failures: Vec<_> = fs::read_dir(home.0.join("rust"))
+        .unwrap()
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.contains(".startup.failure."))
+        })
+        .collect();
+    assert!(
+        leftover_failures.is_empty(),
+        "the client must clean up its child's per-pid failure note: {leftover_failures:?}"
+    );
 }
 
 #[test]
@@ -280,9 +294,9 @@ fn script_server(home: &Home, name: &str, script: &str) -> Command {
     command
 }
 
-fn note_script(note: &std::path::Path, pid: &str, body: &str) -> String {
+fn failure_note_script(note: &std::path::Path, pid: &str, body: &str) -> String {
     format!(
-        "printf '%s\\n%s\\n' \"dimcode-startup-failure v1 pid={pid}\" '{body}' > '{note}'\nchmod 0600 '{note}'",
+        "target='{note}.failure.'\"$$\"\nprintf '%s\\n%s\\n' \"dimcode-startup-failure v1 pid={pid}\" '{body}' > \"$target\"\nchmod 0600 \"$target\"",
         note = note.display()
     )
 }
@@ -293,12 +307,25 @@ fn seen_note(note: &std::path::Path) -> PathBuf {
     PathBuf::from(seen)
 }
 
-fn keep_note(note: &std::path::Path) -> String {
+fn keep_failure_note(note: &std::path::Path) -> String {
     format!(
-        "cp -p '{note}' '{seen}'",
+        "cp -p '{note}.failure.'\"$$\" '{seen}'",
         note = note.display(),
         seen = seen_note(note).display()
     )
+}
+
+fn has_failure_notes(home: &Home) -> bool {
+    fs::read_dir(home.0.join("rust"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.contains(".startup.failure."))
+        })
 }
 
 fn first_line(path: &std::path::Path) -> String {
@@ -319,8 +346,8 @@ fn a_startup_note_for_another_pid_is_not_printed() {
         "wrong-pid-server",
         &format!(
             "{}\n{}",
-            note_script(&note, "1", "Cannot open native store /elsewhere."),
-            keep_note(&note)
+            failure_note_script(&note, "1", "Cannot open native store /elsewhere."),
+            keep_failure_note(&note)
         ),
     );
     let output = server.output().unwrap();
@@ -332,7 +359,10 @@ fn a_startup_note_for_another_pid_is_not_printed() {
     );
     assert!(!stderr.contains("Cannot open native store"), "{stderr}");
     assert!(stderr.contains("it exited before serving"), "{stderr}");
-    assert!(!note.exists(), "the client removes the note it rejects");
+    assert!(
+        !has_failure_notes(&home),
+        "the client removes the child failure note it rejects"
+    );
     assert_eq!(
         first_line(&seen_note(&note)),
         "dimcode-startup-failure v1 pid=1",
@@ -345,10 +375,10 @@ fn a_startup_note_other_users_can_read_is_not_printed() {
     let home = Home::new();
     let note = startup_note(&home);
     let script = format!(
-        "{}\nchmod 0644 '{}'\n{}",
-        note_script(&note, "$$", "Cannot open native store /elsewhere."),
+        "{}\nchmod 0644 '{}.failure.'\"$$\"\n{}",
+        failure_note_script(&note, "$$", "Cannot open native store /elsewhere."),
         note.display(),
-        keep_note(&note)
+        keep_failure_note(&note)
     );
     let mut server = script_server(&home, "shared-note-server", &script);
     let output = server.output().unwrap();
@@ -360,7 +390,10 @@ fn a_startup_note_other_users_can_read_is_not_printed() {
     );
     assert!(!stderr.contains("Cannot open native store"), "{stderr}");
     assert!(stderr.contains("it exited before serving"), "{stderr}");
-    assert!(!note.exists(), "the client removes the note it rejects");
+    assert!(
+        !has_failure_notes(&home),
+        "the client removes the child failure note it rejects"
+    );
     let seen = seen_note(&note);
     assert_eq!(
         fs::metadata(&seen).unwrap().permissions().mode() & 0o777,
@@ -380,7 +413,7 @@ fn a_startup_note_body_loses_control_characters() {
     let mut server = script_server(
         &home,
         "escaped-body-server",
-        &note_script(
+        &failure_note_script(
             &note,
             "$$",
             "Cannot open \u{1b}[31mnative store\u{1b}[0m.\n  Store format: v30",
@@ -398,4 +431,19 @@ fn a_startup_note_body_loses_control_characters() {
         "the surviving text is not the body: {stderr}"
     );
     assert!(!stderr.contains('\u{1b}'), "{stderr}");
+}
+
+#[test]
+fn pty_wait_captures_output_from_fast_exit_after_read_delay() {
+    let mut command = Command::new("/bin/sh");
+    command.args(["-c", "printf 'Store format: v999\\n' >&2; exit 1"]);
+    let mut terminal = Terminal::launch_tui(command);
+    thread::sleep(Duration::from_millis(750));
+    let status = terminal.wait();
+    let output = strip_ansi(&terminal.transcript);
+    assert_eq!(status.code(), Some(1), "{output}");
+    assert!(
+        output.contains("Store format: v999"),
+        "delayed reader lost output from fast-exiting child ({status:?}): {output}"
+    );
 }

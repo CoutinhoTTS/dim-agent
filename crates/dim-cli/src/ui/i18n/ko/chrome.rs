@@ -211,6 +211,14 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Fork the session before “{message}”?" => "“{message}” 앞에서 세션을 포크할까요?",
         "Fork the session after the last turn?" => "마지막 턴 뒤에서 세션을 포크할까요?",
         "⑂ new line from {id} · Esc cancel" => "⑂ {id}에서 새 라인 · Esc 취소",
+        "⑂ new line from {id}" => "⑂ {id}에서 새 라인",
+        "Title (optional)" => "제목 (선택)",
+        "Task" => "작업",
+        "Tab switch field · Enter open · Esc cancel" => "Tab 항목 전환 · Enter 열기 · Esc 취소",
+        "Line title must be a single line" => "라인 제목은 한 줄이어야 합니다",
+        "Line title must be at most {limit} characters" => {
+            "라인 제목은 최대 {limit}자까지 입력할 수 있습니다"
+        }
         "A fork copies main; b opens a line here" => {
             "포크는 main만 복사합니다. b로 여기서 라인을 여세요"
         }
@@ -349,8 +357,24 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "active session" => "활성 세션",
         "new-session draft" => "새 세션 초안",
         "Tool approvals: {title} ({target})" => "도구 승인: {title} ({target})",
+        "Reconnecting to App Server…" => "App Server에 다시 연결하는 중…",
+        "Reconnecting to App Server… draft kept" => "App Server에 다시 연결하는 중… 초안 보존됨",
+        "Reconnected to App Server." => "App Server에 다시 연결되었습니다.",
+        "Reconnected to App Server; previous turn interrupted. Continue below." => {
+            "App Server에 다시 연결되었습니다. 이전 턴이 중단되었습니다. 아래에서 계속하세요."
+        }
         "Disconnected · draft kept" => "연결 끊김 · 초안 보존됨",
         "The App Server closed this interface: {reason}" => "App Server가 화면을 닫음: {reason}",
+        "Could not open this Session; draft kept. Exit and run: {command}" => {
+            "이 세션을 열 수 없습니다, 초안 보존됨. 종료 후 실행: {command}"
+        }
+        "Could not open this Session; draft kept. Exit and resume this Session." => {
+            "이 세션을 열 수 없습니다, 초안 보존됨. 종료 후 세션 재개."
+        }
+        "Could not open this Session; draft kept. Exit and start again." => {
+            "이 세션을 열 수 없습니다, 초안 보존됨. 종료 후 다시 시작하세요."
+        }
+        "Could not open this Session · draft kept" => "이 세션을 열 수 없습니다 · 초안 보존됨",
         "Disconnected; draft kept. Exit and resume this Session." => {
             "연결 끊김, 초안 보존됨. 종료 후 세션 재개"
         }
@@ -428,7 +452,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "No active session" => "활성 세션 없음",
         "answer required" => "답변 필요",
         "permission required" => "권한 필요",
-        "esc interrupt" => "esc 중단",
         "shift+← edit last · ctrl+s steer now" => "shift+← 마지막 편집 · ctrl+s 지금 steer",
         "+{count} more · shift+← edit last · ctrl+s steer now" => {
             "+{count}개 더 · shift+← 마지막 편집 · ctrl+s 지금 steer"
@@ -721,7 +744,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Shift+Tab newer target while picked · Esc return to composer" => {
             "선택 중 Shift+Tab으로 더 최근 항목 선택 · Esc 입력창으로 돌아가기"
         }
-        "(shift+tab to cycle)" => "(Shift+Tab으로 전환)",
         "Permission unavailable" => "권한을 사용할 수 없음",
         "Fullscreen" => "전체 화면",
         "PageUp/PageDown scroll · Home/End top or bottom (empty draft) · Tab pick a message, e edit it, q quote it" => {

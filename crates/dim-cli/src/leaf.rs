@@ -18,6 +18,12 @@ pub(crate) struct Leaf {
 
 impl Leaf {
     pub fn bind(options: &Options) -> crate::Result<Self> {
+        #[cfg(debug_assertions)]
+        if let Some(code) = std::env::var_os("DIM_TEST_UI_BIND_ERROR")
+            .and_then(|value| value.to_str().and_then(|value| value.parse::<i32>().ok()))
+        {
+            return Err(std::io::Error::from_raw_os_error(code).into());
+        }
         let id = uuid::Uuid::new_v4().simple().to_string();
         let (accept, address) = Accept::bind(options)?;
         Ok(Self {

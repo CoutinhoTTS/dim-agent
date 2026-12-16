@@ -108,19 +108,28 @@ async fn migrate(store: &Arc<SqliteTimelineStore>, session: &str, branch: &str) 
             .ok_or_else(|| storage(format!("branch {branch} names a missing parent {parent}")))?;
     }
     ancestors.reverse();
-    let timeline = Arc::new(
-        Timeline::restore(
-            rutis::Ctx::root()?,
-            TimelineKey {
-                session_id: session.to_owned(),
-                branch_id: branch.to_owned(),
-            },
-            ancestors,
-            store.clone(),
-        )
-        .await?,
-    );
-    let written = dim_agent_capabilities::prompt::migrate_prompt_references(timeline.clone()).await;
-    dim_agent_runtime::core::close_timeline(&timeline).await?;
-    written
+    let root = rutis::Ctx::root()?;
+    let result = async {
+        let timeline = Arc::new(
+            Timeline::restore(
+                root.clone(),
+                TimelineKey {
+                    session_id: session.to_owned(),
+                    branch_id: branch.to_owned(),
+                },
+                ancestors,
+                store.clone(),
+            )
+            .await?,
+        );
+        let written =
+            dim_agent_capabilities::prompt::migrate_prompt_references(timeline.clone()).await;
+        dim_agent_runtime::core::close_timeline(&timeline).await?;
+        written
+    }
+    .await;
+    let shutdown = root.shutdown().await;
+    let written = result?;
+    shutdown?;
+    Ok(written)
 }
