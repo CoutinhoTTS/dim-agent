@@ -790,6 +790,21 @@ impl Connection {
                     metadata: model.metadata,
                 },
             );
+            if session.is_restored()
+                && pre_adoption
+                    .metadata
+                    .as_ref()
+                    .and_then(|metadata| metadata.startup.as_ref())
+                    .is_none_or(|startup| startup.connection.is_none())
+                && !provider
+                    .has_provider(pre_adoption.provider_id.clone(), &self.closed)
+                    .await
+                    .map_err(provider_error)?
+            {
+                return Err(
+                    dim_agent_aimux::session_profile_mismatch(&pre_adoption.provider_id).into(),
+                );
+            }
             let model = provider
                 .adopt_capabilities(pre_adoption.clone(), &self.closed)
                 .await;
