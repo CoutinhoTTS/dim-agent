@@ -2453,4 +2453,42 @@ mod startup_failure_tests {
             "Session was created by protocol version 5"
         );
     }
+
+    #[test]
+    fn startup_failure_prefers_per_pid_note_over_stale_legacy_shared_note() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = dir.path().join("dimcode.sqlite.startup");
+        let pid = std::process::id();
+        let per_pid = startup_failure_note_for(&shared, pid);
+        let stale_shared = format!(
+            "dimcode-startup-failure v1 pid={pid}\nCannot open native store /legacy-shared.\n  Store format: v999999\n"
+        );
+        let current_per_pid = format!(
+            "dimcode-startup-failure v1 pid={pid}\nCannot open native store /current.\n  Store format: v34\n"
+        );
+        std::fs::write(&shared, &stale_shared).unwrap();
+        std::fs::write(&per_pid, &current_per_pid).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o600)).unwrap();
+            std::fs::set_permissions(&per_pid, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        let (body, kind) = startup_failure(&shared, pid)
+            .expect("current per-pid startup failure note must be consumed");
+        assert!(body.contains("Store format: v34"), "{body}");
+        assert!(body.contains("/current"), "{body}");
+        assert!(!body.contains("/legacy-shared"), "{body}");
+        assert!(matches!(kind, StartupFailure::Other));
+        assert!(
+            !per_pid.exists(),
+            "consumed per-pid startup failure note must be removed"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&shared).unwrap(),
+            stale_shared,
+            "reading startup failure must leave the shared startup note untouched"
+        );
+    }
 }

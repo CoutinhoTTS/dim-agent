@@ -5836,16 +5836,28 @@ fn a_failed_open_replaces_the_previous_startup_note() {
              INSERT INTO agent_store_format VALUES (34);",
         )
         .unwrap();
+    let pid = std::process::id();
+    let per_pid = startup_failure_note(&database.0, pid);
     std::fs::write(
-        startup_note(&database.0),
-        "dimcode-startup-failure v1 pid=1\nCannot open native store /previous.\n  Store format: v999999\n",
+        &per_pid,
+        format!(
+            "dimcode-startup-failure v1 pid={pid}\nCannot open native store /previous.\n  Store format: v999999\n"
+        ),
     )
     .unwrap();
+    let stale_shared = "dimcode-startup-failure v1 pid=1\nCannot open native store /legacy-shared.\n  Store format: v888888\n";
+    std::fs::write(startup_note(&database.0), stale_shared).unwrap();
     assert!(SqliteStorage::open(database.0.clone()).is_err());
-    let note = read_startup_note(&database.0);
+    let note = read_startup_note_file(&per_pid);
     assert!(note.contains("Store format: v34"), "{note}");
     assert!(!note.contains("/previous"), "{note}");
     assert!(!note.contains("v999999"), "{note}");
+    assert!(!note.contains("/legacy-shared"), "{note}");
+    assert_eq!(
+        std::fs::read_to_string(startup_note(&database.0)).unwrap(),
+        stale_shared,
+        "a failed open must not write or clobber the shared startup progress path"
+    );
 }
 
 #[test]
