@@ -315,6 +315,7 @@ pub const WEB_MANAGEMENT_METHODS: &[&str] = &[
     "compat_marketplace.upgrade",
     "compat_marketplace.remove",
     "compat_marketplace.items",
+    "compat_marketplace.page",
     "compat_marketplace.info",
     "compat_marketplace.install",
     "schedule.list",
