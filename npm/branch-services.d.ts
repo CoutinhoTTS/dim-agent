@@ -2987,10 +2987,7 @@ export interface CallChannel {
    * @throws {CallChannelErrorThrown}
    */
   notify(request: NotifyRequest): Promise<void>
-  /**
-   * Resolves when the connection closes or its admitting RPC load unloads,
-   * or immediately if it is already closed.
-   */
+  /** @throws {CallChannelErrorThrown} */
   closed(request: ClosedRequest): Promise<void>
 }
 
