@@ -71,6 +71,9 @@ struct MockE2bState {
     pause_next_start: Arc<AtomicBool>,
     start_paused: Arc<Notify>,
     resume_start: Arc<Notify>,
+    pause_next_kill: Arc<AtomicBool>,
+    kill_paused: Arc<Notify>,
+    resume_kill: Arc<Notify>,
 }
 
 struct MockProc {
@@ -149,6 +152,9 @@ async fn start_mock_e2b(remote_dir: PathBuf) -> (String, String, MockE2bState) {
         pause_next_start: Arc::new(AtomicBool::new(false)),
         start_paused: Arc::new(Notify::new()),
         resume_start: Arc::new(Notify::new()),
+        pause_next_kill: Arc::new(AtomicBool::new(false)),
+        kill_paused: Arc::new(Notify::new()),
+        resume_kill: Arc::new(Notify::new()),
     };
 
     let app = Router::new()
@@ -212,6 +218,10 @@ async fn mock_kill(
     State(state): State<MockE2bState>,
     Path(_id): Path<String>,
 ) -> impl IntoResponse {
+    if state.pause_next_kill.swap(false, Ordering::SeqCst) {
+        state.kill_paused.notify_one();
+        state.resume_kill.notified().await;
+    }
     state.killed.fetch_add(1, Ordering::SeqCst);
     StatusCode::NO_CONTENT
 }
@@ -912,6 +922,177 @@ async fn validates_renew_and_ready_timeouts_and_runs_automatic_renewal() {
     let target = MountTarget::remote("auto-renew-box").unwrap();
     assert!(e2b.disconnect(&target).await.unwrap());
     assert_eq!(mock.killed.load(Ordering::SeqCst), 2);
+
+    server.shutdown();
+    server.join().await.unwrap();
+    let _ = std::fs::remove_dir_all(&home);
+    let _ = std::fs::remove_dir_all(&remote_dir);
+}
+
+#[tokio::test]
+async fn cancelled_rollback_and_disconnect_finish_cleaning_and_reconnect() {
+    let home = scratch_dir("clean-cancel-home");
+    let remote_dir = scratch_dir("clean-cancel-remote");
+    let (api_url, sandbox_url, mock) = start_mock_e2b(remote_dir.clone()).await;
+
+    let config = ServerConfig {
+        product_home: Some(home.clone()),
+        target_home: Some(home.join("rust")),
+        platform_home: Some(home.clone()),
+        websocket_address: Some(([127, 0, 0, 1], 0).into()),
+        startup_timeout: Duration::from_secs(30),
+        ..ServerConfig::default()
+    };
+    let builder = dim_agent_runtime::AgentBuilder::new(dim_agent_runtime::AgentConfig::default());
+    let server = serve(builder, config).await.expect("start app server");
+
+    let settings = server.service::<Settings>().unwrap();
+    let sandbox_settings = server.service::<SandboxSettings>().unwrap();
+    let envs = server.service::<ExecutionEnvironments>().unwrap();
+    let e2b = server.service::<E2bEnvironments>().unwrap();
+
+    apply_sandbox_settings(
+        &settings,
+        &sandbox_settings,
+        json!({
+            "e2b": {
+                "apiUrl": api_url,
+                "sandboxUrl": sandbox_url,
+                "apiKey": TEST_API_KEY,
+                "template": "base",
+                "timeoutSeconds": 10,
+                "renewIntervalSeconds": 1,
+                "renewTimeoutSeconds": 60,
+                "remoteRoot": remote_dir.to_string_lossy()
+            }
+        }),
+        true,
+    )
+    .await;
+
+    let target = MountTarget::remote("clean-box").unwrap();
+
+    mock.pause_next_start.store(true, Ordering::SeqCst);
+    mock.pause_next_kill.store(true, Ordering::SeqCst);
+    let e2b_for_rollback = e2b.clone();
+    let rollback_connect = tokio::spawn(async move {
+        e2b_for_rollback
+            .connect(E2bConnectRequest {
+                name: "clean-box".into(),
+                template: None,
+                timeout_seconds: None,
+                remote_root: None,
+                endpoint_binary: None,
+                remote_binary_path: None,
+                ready_timeout_seconds: Some(1),
+            })
+            .await
+    });
+
+    tokio::time::timeout(WAIT_TIMEOUT, mock.kill_paused.notified())
+        .await
+        .expect("timed-out connect rollback must enter Cleaning and reach sandbox kill");
+    assert_eq!(mock.created.load(Ordering::SeqCst), 1);
+    assert_eq!(mock.killed.load(Ordering::SeqCst), 0);
+    assert!(
+        !rollback_connect.is_finished(),
+        "connect must still be awaiting ConnectGuard::abort while kill is paused"
+    );
+
+    rollback_connect.abort();
+    let _ = rollback_connect.await;
+    assert_eq!(mock.killed.load(Ordering::SeqCst), 0);
+
+    let e2b_reconnect_one = e2b.clone();
+    let reconnect_one = tokio::spawn(async move {
+        e2b_reconnect_one
+            .connect(E2bConnectRequest {
+                name: "clean-box".into(),
+                template: None,
+                timeout_seconds: None,
+                remote_root: None,
+                endpoint_binary: None,
+                remote_binary_path: None,
+                ready_timeout_seconds: Some(15),
+            })
+            .await
+    });
+
+    mock.resume_start.notify_waiters();
+    mock.resume_kill.notify_one();
+
+    let connected_two = tokio::time::timeout(WAIT_TIMEOUT, reconnect_one)
+        .await
+        .expect("same-name reconnect must not hang on stranded Cleaning after abort cancellation")
+        .expect("reconnect task join")
+        .expect("same-name reconnect after cancelled rollback must succeed");
+    assert_eq!(connected_two.status.sandbox_id, "mock-sbx-2");
+    assert_eq!(mock.created.load(Ordering::SeqCst), 2);
+    assert_eq!(mock.killed.load(Ordering::SeqCst), 1);
+    assert!(envs.has_target(&target));
+
+    mock.pause_next_kill.store(true, Ordering::SeqCst);
+    let e2b_for_disconnect = e2b.clone();
+    let target_for_disconnect = target.clone();
+    let disconnect_task =
+        tokio::spawn(async move { e2b_for_disconnect.disconnect(&target_for_disconnect).await });
+
+    tokio::time::timeout(WAIT_TIMEOUT, mock.kill_paused.notified())
+        .await
+        .expect("disconnect must enter Cleaning and reach sandbox kill");
+    assert_eq!(mock.killed.load(Ordering::SeqCst), 1);
+    assert!(
+        !disconnect_task.is_finished(),
+        "disconnect must still be awaiting Cleaning while kill is paused"
+    );
+
+    disconnect_task.abort();
+    let _ = disconnect_task.await;
+    assert_eq!(mock.killed.load(Ordering::SeqCst), 1);
+
+    let e2b_reconnect_two = e2b.clone();
+    let reconnect_two = tokio::spawn(async move {
+        e2b_reconnect_two
+            .connect(E2bConnectRequest {
+                name: "clean-box".into(),
+                template: None,
+                timeout_seconds: None,
+                remote_root: None,
+                endpoint_binary: None,
+                remote_binary_path: None,
+                ready_timeout_seconds: Some(15),
+            })
+            .await
+    });
+
+    mock.resume_kill.notify_one();
+
+    let connected_three = tokio::time::timeout(WAIT_TIMEOUT, reconnect_two)
+        .await
+        .expect(
+            "same-name reconnect must not hang on stranded Cleaning after disconnect cancellation",
+        )
+        .expect("reconnect task join")
+        .expect("same-name reconnect after cancelled disconnect must succeed");
+    assert_eq!(connected_three.status.sandbox_id, "mock-sbx-3");
+    assert_eq!(mock.created.load(Ordering::SeqCst), 3);
+    assert_eq!(mock.killed.load(Ordering::SeqCst), 2);
+    assert!(envs.has_target(&target));
+
+    assert!(e2b.disconnect(&target).await.unwrap());
+    assert_eq!(mock.killed.load(Ordering::SeqCst), 3);
+    envs.wait_removed(&target, WAIT_TIMEOUT)
+        .await
+        .expect("services must be removed after disconnect");
+    assert!(e2b.status().await.is_empty());
+
+    let renewals_after_disconnect = mock.renewals.lock().unwrap().len();
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    assert_eq!(
+        mock.renewals.lock().unwrap().len(),
+        renewals_after_disconnect,
+        "renewal tasks must stop after teardown"
+    );
 
     server.shutdown();
     server.join().await.unwrap();

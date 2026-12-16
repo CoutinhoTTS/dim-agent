@@ -17,7 +17,7 @@ use rutis_link_e2b::{
     E2bSandboxSpec,
 };
 use serde::{Deserialize, Serialize};
-use tokio::sync::Notify;
+use tokio::sync::watch;
 use tokio_util::task::TaskTracker;
 
 use crate::environment::{EnvironmentError, EnvironmentSnapshot, ExecutionEnvironments};
@@ -119,11 +119,10 @@ enum TargetSlot {
     Connecting {
         attempt: u64,
         view: Option<FiberView>,
-        cleanup_done: Arc<Notify>,
     },
     Connected(ActiveE2bEnvironment),
     Cleaning {
-        cleanup_done: Arc<Notify>,
+        done: watch::Receiver<bool>,
     },
 }
 
@@ -145,27 +144,34 @@ struct ConnectGuard {
 }
 
 impl ConnectGuard {
-    fn attach_view(&self, view: FiberView) -> bool {
+    fn attach_view(&mut self, view: FiberView) -> Result<(), watch::Receiver<bool>> {
         let mut state = self.state.lock().unwrap();
-        if state.closing {
-            return false;
-        }
-        match state.slots.get_mut(&self.target) {
-            Some(TargetSlot::Connecting {
+        if !state.closing
+            && let Some(TargetSlot::Connecting {
                 attempt,
                 view: slot_view,
-                ..
-            }) if *attempt == self.attempt => {
-                *slot_view = Some(view);
-                true
-            }
-            _ => false,
+            }) = state.slots.get_mut(&self.target)
+            && *attempt == self.attempt
+        {
+            *slot_view = Some(view);
+            return Ok(());
         }
+        self.committed = true;
+        let (done_tx, done_rx) = watch::channel(false);
+        self.cleanup_tasks.spawn_on(
+            async move {
+                let _ = view.dispose().await;
+                let _ = done_tx.send(true);
+            },
+            &self.runtime,
+        );
+        Err(done_rx)
     }
 
     fn commit(&mut self, entry: ActiveE2bEnvironment) -> Result<(), ActiveE2bEnvironment> {
         let mut state = self.state.lock().unwrap();
         if state.closing {
+            self.committed = true;
             return Err(entry);
         }
         let matches_attempt = matches!(
@@ -173,132 +179,103 @@ impl ConnectGuard {
             Some(TargetSlot::Connecting { attempt, .. }) if *attempt == self.attempt
         );
         if !matches_attempt {
+            self.committed = true;
             return Err(entry);
         }
-        if let Some(TargetSlot::Connecting { cleanup_done, .. }) = state
+        state
             .slots
-            .insert(self.target.clone(), TargetSlot::Connected(entry))
-        {
-            cleanup_done.notify_waiters();
-        }
+            .insert(self.target.clone(), TargetSlot::Connected(entry));
         self.committed = true;
         Ok(())
     }
 
-    async fn abort(mut self) {
+    fn begin_cleanup(&mut self) -> Option<watch::Receiver<bool>> {
+        if self.committed {
+            return None;
+        }
         self.committed = true;
-        let pending = {
-            let mut state = self.state.lock().unwrap();
-            match state.slots.get(&self.target) {
-                Some(TargetSlot::Connecting { attempt, .. }) if *attempt == self.attempt => {
-                    match state.slots.remove(&self.target) {
-                        Some(TargetSlot::Connecting {
-                            view: Some(view),
-                            cleanup_done,
-                            ..
-                        }) => {
-                            state.slots.insert(
-                                self.target.clone(),
-                                TargetSlot::Cleaning {
-                                    cleanup_done: cleanup_done.clone(),
-                                },
-                            );
-                            Some((view, cleanup_done))
-                        }
-                        Some(TargetSlot::Connecting {
-                            view: None,
-                            cleanup_done,
-                            ..
-                        }) => {
-                            cleanup_done.notify_waiters();
-                            None
-                        }
-                        _ => None,
-                    }
-                }
-                _ => None,
-            }
-        };
-        if let Some((view, cleanup_done)) = pending {
-            dispose_target(
-                view,
-                &self.target,
+        let mut state = self.state.lock().unwrap();
+        let matches_attempt = matches!(
+            state.slots.get(&self.target),
+            Some(TargetSlot::Connecting { attempt, .. }) if *attempt == self.attempt
+        );
+        if !matches_attempt {
+            return None;
+        }
+        match state.slots.remove(&self.target) {
+            Some(TargetSlot::Connecting {
+                view: Some(view), ..
+            }) => Some(spawn_cleaning(
+                &mut state,
                 &self.state,
+                self.target.clone(),
+                view,
                 &self.environments,
-                cleanup_done,
-            )
-            .await;
+                &self.cleanup_tasks,
+                &self.runtime,
+            )),
+            _ => None,
+        }
+    }
+
+    async fn abort(mut self) {
+        if let Some(mut done) = self.begin_cleanup() {
+            let _ = done.wait_for(|finished| *finished).await;
         }
     }
 }
 
 impl Drop for ConnectGuard {
     fn drop(&mut self) {
-        if self.committed {
-            return;
-        }
-        let pending = {
-            let mut state = self.state.lock().unwrap();
-            match state.slots.get(&self.target) {
-                Some(TargetSlot::Connecting { attempt, .. }) if *attempt == self.attempt => {
-                    match state.slots.remove(&self.target) {
-                        Some(TargetSlot::Connecting {
-                            view: Some(view),
-                            cleanup_done,
-                            ..
-                        }) => {
-                            state.slots.insert(
-                                self.target.clone(),
-                                TargetSlot::Cleaning {
-                                    cleanup_done: cleanup_done.clone(),
-                                },
-                            );
-                            Some((view, cleanup_done))
-                        }
-                        Some(TargetSlot::Connecting {
-                            view: None,
-                            cleanup_done,
-                            ..
-                        }) => {
-                            cleanup_done.notify_waiters();
-                            None
-                        }
-                        _ => None,
-                    }
-                }
-                _ => None,
-            }
-        };
-        if let Some((view, cleanup_done)) = pending {
-            let target = self.target.clone();
-            let state = self.state.clone();
-            let environments = self.environments.clone();
-            self.cleanup_tasks.spawn_on(
-                async move {
-                    dispose_target(view, &target, &state, &environments, cleanup_done).await;
-                },
-                &self.runtime,
-            );
-        }
+        let _ = self.begin_cleanup();
     }
+}
+
+fn spawn_cleaning(
+    state: &mut E2bManagerState,
+    state_arc: &Arc<Mutex<E2bManagerState>>,
+    target: MountTarget,
+    view: FiberView,
+    environments: &Arc<ExecutionEnvironments>,
+    cleanup_tasks: &TaskTracker,
+    runtime: &tokio::runtime::Handle,
+) -> watch::Receiver<bool> {
+    let (done_tx, done_rx) = watch::channel(false);
+    state.slots.insert(
+        target.clone(),
+        TargetSlot::Cleaning {
+            done: done_rx.clone(),
+        },
+    );
+    let state_for_task = state_arc.clone();
+    let environments_for_task = environments.clone();
+    cleanup_tasks.spawn_on(
+        async move {
+            dispose_target(view, target, state_for_task, environments_for_task, done_tx).await;
+        },
+        runtime,
+    );
+    done_rx
 }
 
 async fn dispose_target(
     view: FiberView,
-    target: &MountTarget,
-    state: &Mutex<E2bManagerState>,
-    environments: &ExecutionEnvironments,
-    cleanup_done: Arc<Notify>,
+    target: MountTarget,
+    state: Arc<Mutex<E2bManagerState>>,
+    environments: Arc<ExecutionEnvironments>,
+    done_tx: watch::Sender<bool>,
 ) {
     let _ = view.dispose().await;
-    let _ = environments.wait_removed(target, REMOVE_WAIT_TIMEOUT).await;
+    let _ = environments
+        .wait_removed(&target, REMOVE_WAIT_TIMEOUT)
+        .await;
     {
         let mut guard = state.lock().unwrap();
-        if matches!(guard.slots.get(target), Some(TargetSlot::Cleaning { .. })) {
-            guard.slots.remove(target);
+        if matches!(guard.slots.get(&target), Some(TargetSlot::Cleaning { .. })) {
+            guard.slots.remove(&target);
         }
     }
-    cleanup_done.notify_waiters();
+    let _ = done_tx.send(true);
 }
 
 pub struct E2bEnvironments {
@@ -428,8 +405,8 @@ impl E2bEnvironments {
             }
         };
         let view = self.root.plugin(plugin);
-        if !guard.attach_view(view.clone()) {
-            let _ = view.dispose().await;
+        if let Err(mut done) = guard.attach_view(view.clone()) {
+            let _ = done.wait_for(|finished| *finished).await;
             return Err(E2bEnvironmentError::Runtime(
                 "e2b connect was cancelled".into(),
             ));
@@ -510,9 +487,7 @@ impl E2bEnvironments {
                     ));
                 }
                 match state.slots.get(target) {
-                    Some(TargetSlot::Cleaning { cleanup_done }) => {
-                        Some(cleanup_done.clone().notified_owned())
-                    }
+                    Some(TargetSlot::Cleaning { done }) => Some(done.clone()),
                     Some(TargetSlot::Connecting { .. } | TargetSlot::Connected(_)) => {
                         return Err(E2bEnvironmentError::AlreadyConnected {
                             target: target.clone(),
@@ -521,13 +496,11 @@ impl E2bEnvironments {
                     None => {
                         state.next_attempt += 1;
                         let attempt = state.next_attempt;
-                        let cleanup_done = Arc::new(Notify::new());
                         state.slots.insert(
                             target.clone(),
                             TargetSlot::Connecting {
                                 attempt,
                                 view: None,
-                                cleanup_done,
                             },
                         );
                         return Ok(ConnectGuard {
@@ -542,8 +515,8 @@ impl E2bEnvironments {
                     }
                 }
             };
-            if let Some(notified) = wait_cleanup {
-                notified.await;
+            if let Some(mut done) = wait_cleanup {
+                let _ = done.wait_for(|finished| *finished).await;
             }
         }
     }
@@ -570,53 +543,50 @@ impl E2bEnvironments {
     }
 
     pub async fn disconnect(&self, target: &MountTarget) -> Result<bool, E2bEnvironmentError> {
-        let pending = {
+        let (cleanup_done, disconnected) = {
             let mut state = self.state.lock().unwrap();
             match state.slots.remove(target) {
-                Some(TargetSlot::Connected(entry)) => {
-                    let cleanup_done = Arc::new(Notify::new());
-                    state.slots.insert(
+                Some(TargetSlot::Connected(entry)) => (
+                    Some(spawn_cleaning(
+                        &mut state,
+                        &self.state,
                         target.clone(),
-                        TargetSlot::Cleaning {
-                            cleanup_done: cleanup_done.clone(),
-                        },
-                    );
-                    Some((entry.view, cleanup_done))
-                }
+                        entry.view,
+                        &self.environments,
+                        &self.cleanup_tasks,
+                        &self.runtime,
+                    )),
+                    true,
+                ),
                 Some(TargetSlot::Connecting {
-                    view: Some(view),
-                    cleanup_done,
-                    ..
-                }) => {
-                    state.slots.insert(
+                    view: Some(view), ..
+                }) => (
+                    Some(spawn_cleaning(
+                        &mut state,
+                        &self.state,
                         target.clone(),
-                        TargetSlot::Cleaning {
-                            cleanup_done: cleanup_done.clone(),
-                        },
-                    );
-                    Some((view, cleanup_done))
-                }
-                Some(TargetSlot::Connecting {
-                    view: None,
-                    cleanup_done,
-                    ..
-                }) => {
-                    cleanup_done.notify_waiters();
-                    return Ok(true);
-                }
-                Some(TargetSlot::Cleaning { cleanup_done }) => {
+                        view,
+                        &self.environments,
+                        &self.cleanup_tasks,
+                        &self.runtime,
+                    )),
+                    true,
+                ),
+                Some(TargetSlot::Connecting { view: None, .. }) => return Ok(true),
+                Some(TargetSlot::Cleaning { done }) => {
+                    let wait = done.clone();
                     state
                         .slots
-                        .insert(target.clone(), TargetSlot::Cleaning { cleanup_done });
-                    return Ok(false);
+                        .insert(target.clone(), TargetSlot::Cleaning { done });
+                    (Some(wait), false)
                 }
                 None => return Ok(false),
             }
         };
-        if let Some((view, cleanup_done)) = pending {
-            dispose_target(view, target, &self.state, &self.environments, cleanup_done).await;
+        if let Some(mut done) = cleanup_done {
+            let _ = done.wait_for(|finished| *finished).await;
         }
-        Ok(true)
+        Ok(disconnected)
     }
 
     pub async fn status(&self) -> Vec<E2bEnvironmentStatus> {
@@ -652,38 +622,24 @@ impl E2bEnvironments {
     }
 
     pub async fn disconnect_all(&self) {
-        let pending: Vec<(MountTarget, FiberView, Arc<Notify>)> = {
+        let pending: Vec<FiberView> = {
             let mut state = self.state.lock().unwrap();
             state.closing = true;
             let slots = std::mem::take(&mut state.slots);
             let mut out = Vec::new();
-            for (target, slot) in slots {
+            for (_, slot) in slots {
                 match slot {
-                    TargetSlot::Connected(entry) => {
-                        out.push((target, entry.view, Arc::new(Notify::new())));
-                    }
+                    TargetSlot::Connected(entry) => out.push(entry.view),
                     TargetSlot::Connecting {
-                        view: Some(view),
-                        cleanup_done,
-                        ..
-                    } => {
-                        out.push((target, view, cleanup_done));
-                    }
-                    TargetSlot::Connecting {
-                        view: None,
-                        cleanup_done,
-                        ..
-                    }
-                    | TargetSlot::Cleaning { cleanup_done } => {
-                        cleanup_done.notify_waiters();
-                    }
+                        view: Some(view), ..
+                    } => out.push(view),
+                    TargetSlot::Connecting { view: None, .. } | TargetSlot::Cleaning { .. } => {}
                 }
             }
             out
         };
-        for (_, view, cleanup_done) in pending {
+        for view in pending {
             let _ = view.dispose().await;
-            cleanup_done.notify_waiters();
         }
         self.cleanup_tasks.close();
         self.cleanup_tasks.wait().await;
