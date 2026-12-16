@@ -760,6 +760,7 @@ fn a_child_that_lost_the_store_is_reaped_and_a_successor_starts() {
     write_progress_note(&note, pid, 50);
     let watched = note.clone();
     let stale = format!("pid={pid}");
+    let daemon_log = home.0.join("rust/daemon.log");
     let mut client = home
         .command()
         .env("DIM_TEST_DAEMON_START_TIMEOUT_MS", "15000")
@@ -769,7 +770,7 @@ fn a_child_that_lost_the_store_is_reaped_and_a_successor_starts() {
         .spawn()
         .unwrap();
     let started = Instant::now();
-    while fs::read_to_string(&note).is_ok_and(|text| text.contains(&stale)) {
+    while !daemon_log.exists() {
         assert!(
             client.try_wait().unwrap().is_none(),
             "the client stopped before it spawned"
@@ -780,6 +781,11 @@ fn a_child_that_lost_the_store_is_reaped_and_a_successor_starts() {
         );
         thread::sleep(Duration::from_millis(10));
     }
+    thread::sleep(Duration::from_millis(20));
+    assert!(
+        fs::read_to_string(&note).is_ok_and(|text| text.contains(&stale)),
+        "the client must not unlink the shared progress note without holding the store lock"
+    );
     assert!(
         client.try_wait().unwrap().is_none(),
         "the client stopped before the endpoint answered"
@@ -1291,5 +1297,102 @@ fn a_concurrent_cli_loser_reads_its_own_failure_note_without_touching_the_owners
     assert!(
         leftover_failures.is_empty(),
         "parent CLI must clean up its child's per-pid failure note after reading: {leftover_failures:?}"
+    );
+}
+
+#[test]
+fn a_late_live_owner_suppresses_spawn_and_keeps_its_progress_note_intact() {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let home = Home::new();
+    let note = note_path(&home);
+    let mut dead = Command::new("true").spawn().unwrap();
+    let dead_pid = dead.id();
+    dead.wait().unwrap();
+    write_progress_note(&note, dead_pid, 1);
+
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    options.mode(0o600);
+    let start_lock = options.open(home.0.join("rust/daemon.start.lock")).unwrap();
+    start_lock.lock().unwrap();
+
+    let spawned_marker = home.0.join("late-owner-competitor-spawned");
+    let server = script(
+        &home,
+        "late-owner-server",
+        &format!("touch '{}'\nexec sleep 10", spawned_marker.display()),
+    );
+    let client = home
+        .command()
+        .env("DIM_TEST_START_LOCK_TIMEOUT_MS", "5000")
+        .env("DIM_TEST_DAEMON_START_TIMEOUT_MS", "800")
+        .args(["--server", server.to_str().unwrap(), "models", "fixture"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    thread::sleep(Duration::from_millis(150));
+    let owner = std::process::id();
+    let successor_contents = format!(
+        "dimcode-startup-progress v1 pid={owner}\nstore-upgrade from=61 to=64 progress=4 stage=verify\n"
+    );
+    fs::write(&note, &successor_contents).unwrap();
+    fs::set_permissions(&note, fs::Permissions::from_mode(0o600)).unwrap();
+    start_lock.unlock().unwrap();
+
+    let output = wait(client);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !spawned_marker.exists(),
+        "a live owner published before spawn must suppress spawning a competitor: {stderr}"
+    );
+    assert_eq!(
+        fs::read_to_string(&note).unwrap(),
+        successor_contents,
+        "successor progress must survive stale-note handling without being unlinked by the CLI"
+    );
+    assert!(
+        stderr.contains(&format!("pid {owner}"))
+            && stderr.contains("v61")
+            && stderr.contains("v64"),
+        "stalled late live owner must be diagnosed with its pid and versions: {stderr}"
+    );
+}
+
+#[test]
+fn predecessor_failure_consumption_preserves_a_successors_shared_progress_note() {
+    let home = Home::new();
+    let note = note_path(&home);
+    let owner = std::process::id();
+    let successor_contents = format!(
+        "dimcode-startup-progress v1 pid={owner}\nstore-upgrade from=61 to=64 progress=11 stage=verify\n"
+    );
+    let server = script(
+        &home,
+        "failing-predecessor",
+        &format!(
+            "target='{note}.failure.'\"$$\"\ntmp='{note}.tmp.'\"$$\"\nprintf 'dimcode-startup-failure v1 pid=%s\\nCannot open native store.\\n  Store format: v999\\n' \"$$\" > \"$target\"\nchmod 0600 \"$target\"\nprintf 'dimcode-startup-progress v1 pid={owner}\\nstore-upgrade from=61 to=64 progress=11 stage=verify\\n' > \"$tmp\"\nchmod 0600 \"$tmp\"\nmv \"$tmp\" '{note}'\nexit 1",
+            note = note.display()
+        ),
+    );
+    let output = home
+        .command()
+        .env("DIM_TEST_DAEMON_START_TIMEOUT_MS", "5000")
+        .args(["--server", server.to_str().unwrap(), "models", "fixture"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("Store format: v999"),
+        "parent CLI must still consume its child's failure diagnostic: {stderr}"
+    );
+    assert_eq!(
+        fs::read_to_string(&note).unwrap(),
+        successor_contents,
+        "consuming a predecessor failure note must leave a successor's progress note intact"
     );
 }

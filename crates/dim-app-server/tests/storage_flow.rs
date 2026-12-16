@@ -5540,7 +5540,11 @@ fn read_startup_note_file(path: &std::path::Path) -> String {
 }
 
 fn read_startup_note(database: &std::path::Path) -> String {
-    read_startup_note_file(&startup_note(database))
+    assert!(
+        !startup_note(database).exists(),
+        "startup failures must write to the per-pid note rather than the shared progress note"
+    );
+    read_startup_note_file(&startup_failure_note(database, std::process::id()))
 }
 
 #[test]

@@ -1053,7 +1053,6 @@ async fn adopt(
     mut client: Client,
     start: bool,
     server: &Server,
-    startup_note: &Path,
     desired: u32,
     locale: crate::locale::Locale,
     home: &Path,
@@ -1061,21 +1060,18 @@ async fn adopt(
     let version = client.server_version().to_owned();
     let protocol = client.connection_config().protocol_version;
     if !(start && server.embedded) {
-        let _ = std::fs::remove_file(startup_note);
         return Ok(Some(Link {
             client,
             notice: None,
         }));
     }
     if crate::update::newer(env!("CARGO_PKG_VERSION"), &version) && protocol >= desired {
-        let _ = std::fs::remove_file(startup_note);
         return Ok(Some(Link {
             client,
             notice: None,
         }));
     }
     if version == env!("CARGO_PKG_VERSION") && protocol >= desired {
-        let _ = std::fs::remove_file(startup_note);
         let kind = match (dim_agent_capabilities::build::build_id(), client.build_id()) {
             (Some(ours), Some(daemon)) if ours == daemon => {
                 return Ok(Some(Link {
@@ -1113,7 +1109,6 @@ async fn adopt(
         shutdown(client).await?;
         return Ok(None);
     };
-    let _ = std::fs::remove_file(startup_note);
     if protocol < desired {
         return Err(crate::daemon_too_old(locale, &version, counts, protocol).into());
     }
@@ -1437,16 +1432,7 @@ pub(crate) async fn connect_local_with_features(
     )
     .await?;
     if let Some(client) = found
-        && let Some(link) = adopt(
-            client,
-            start,
-            &server,
-            &startup_note,
-            desired,
-            locale,
-            &home,
-        )
-        .await?
+        && let Some(link) = adopt(client, start, &server, desired, locale, &home).await?
     {
         return Ok(Some(link));
     }
@@ -1569,17 +1555,7 @@ pub(crate) async fn connect_local_with_features(
         )
         .await?
         {
-            match adopt(
-                client,
-                start,
-                &server,
-                &startup_note,
-                desired,
-                locale,
-                &home,
-            )
-            .await?
-            {
+            match adopt(client, start, &server, desired, locale, &home).await? {
                 Some(link) => return Ok(Some(link)),
                 None => {
                     if let Some(mut child) = child.take() {
@@ -1619,7 +1595,13 @@ pub(crate) async fn connect_local_with_features(
             }
         }
         if child.is_none() {
-            remove_stale_startup_note(&startup_note);
+            if let Some(active) =
+                another_daemon_starting(&startup_note).filter(|pid| pid_alive(*pid))
+            {
+                waiting = Some(active);
+                wait.rebind(daemon_start_timeout());
+                continue;
+            }
             wait.rebind(daemon_start_timeout());
             child = Some(command.spawn()?);
             poll = Duration::from_millis(5);
@@ -1706,13 +1688,6 @@ fn confirm_offline_migration(options: &Options, home: &Path, diagnostic: &str) -
     }
 }
 
-fn remove_stale_startup_note(note: &Path) {
-    if another_daemon_starting(note).is_some_and(pid_alive) {
-        return;
-    }
-    let _ = std::fs::remove_file(note);
-}
-
 fn stalled_owner_error(pid: u32, kind: Option<ProgressKind>, log_path: &Path) -> String {
     let status = match kind {
         Some(ProgressKind::StoreUpgrade {
@@ -1759,11 +1734,7 @@ fn startup_failure(startup_note: &Path, pid: u32) -> Option<(String, StartupFail
     if per_pid_found.is_some() {
         return per_pid_found;
     }
-    let shared_found = parse_startup_failure(startup_note, pid);
-    if shared_found.is_some() {
-        let _ = std::fs::remove_file(startup_note);
-    }
-    shared_found
+    parse_startup_failure(startup_note, pid)
 }
 
 fn parse_startup_failure(path: &Path, pid: u32) -> Option<(String, StartupFailure)> {

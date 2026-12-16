@@ -962,11 +962,6 @@ fn write_note(target: &Path, note: &str) {
 }
 
 pub(super) fn write_startup_failure(path: &std::path::Path, failure: StartupFailure) {
-    write_note(&startup_note_path(path), &failure.note(path));
-}
-
-pub(super) fn write_owned_startup_failure(path: &std::path::Path, upgrade: Option<UpgradeNote>) {
-    let failure = StartupFailure::Owned { upgrade };
     write_note(
         &startup_failure_note_path(path, std::process::id()),
         &failure.note(path),
@@ -994,8 +989,62 @@ pub(super) fn owned_database_error(
 
 const STALE_FAILURE_NOTE_AGE: Duration = Duration::from_secs(60);
 
+fn pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        let Ok(pid) = libc::pid_t::try_from(pid) else {
+            return false;
+        };
+        // SAFETY: kill with signal 0 only checks process existence and does not send a signal.
+        let result = unsafe { libc::kill(pid, 0) };
+        result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED};
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        // SAFETY: OpenProcess queries an existing process handle without mutating process state.
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            return std::io::Error::last_os_error().raw_os_error()
+                == Some(ERROR_ACCESS_DENIED as i32);
+        }
+        // SAFETY: handle is a non-null process handle returned by OpenProcess above.
+        unsafe { CloseHandle(handle) };
+        true
+    }
+}
+
+fn parse_failure_note_pid(file_name: &str, prefix: &str) -> Option<u32> {
+    let suffix = file_name.strip_prefix(prefix)?;
+    if suffix.is_empty() || !suffix.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let pid: u32 = suffix.parse().ok()?;
+    (pid != 0 && pid.to_string() == suffix).then_some(pid)
+}
+
+fn is_genuine_failure_note(path: &std::path::Path, pid: u32) -> bool {
+    let Some(text) = read_note(path) else {
+        return false;
+    };
+    let Some((header, _)) = text.split_once('\n') else {
+        return false;
+    };
+    header == format!("dimcode-startup-failure v1 pid={pid}")
+}
+
 fn sweep_stale_failure_notes(path: &std::path::Path) {
-    let _ = std::fs::remove_file(startup_failure_note_path(path, std::process::id()));
+    let self_pid = std::process::id();
+    let self_note = startup_failure_note_path(path, self_pid);
+    if is_genuine_failure_note(&self_note, self_pid) {
+        let _ = std::fs::remove_file(&self_note);
+    }
     let Some(parent) = path.parent() else {
         return;
     };
@@ -1011,20 +1060,24 @@ fn sweep_stale_failure_notes(path: &std::path::Path) {
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
-        let Some(name) = name.to_str() else {
+        let Some(pid) = name
+            .to_str()
+            .and_then(|name| parse_failure_note_pid(name, &prefix))
+        else {
             continue;
         };
-        if !name.starts_with(&prefix) {
+        if pid == self_pid || pid_alive(pid) {
             continue;
         }
-        let stale = entry
-            .metadata()
+        let entry_path = entry.path();
+        let aged = std::fs::symlink_metadata(&entry_path)
             .ok()
+            .filter(|meta| meta.is_file())
             .and_then(|meta| meta.modified().ok())
             .and_then(|modified| modified.elapsed().ok())
             .is_some_and(|age| age >= STALE_FAILURE_NOTE_AGE);
-        if stale {
-            let _ = std::fs::remove_file(entry.path());
+        if aged && is_genuine_failure_note(&entry_path, pid) {
+            let _ = std::fs::remove_file(&entry_path);
         }
     }
 }
@@ -1792,7 +1845,7 @@ impl SqliteStorage {
             Ok(lease) => lease,
             Err(()) => {
                 let upgrade = upgrade_note(&path);
-                write_owned_startup_failure(&path, upgrade);
+                write_startup_failure(&path, StartupFailure::Owned { upgrade });
                 return Err(owned_database_error(&path, upgrade));
             }
         };
@@ -3865,4 +3918,102 @@ async fn a_cutover_open_timeout_reports_journal_recovery_only_while_cutover_is_p
 
     let reopened = SqliteStorage::open(path).expect("the migrated store must open cleanly");
     reopened.close().await.unwrap();
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn sweep_stale_failure_notes_removes_only_aged_genuine_dead_pid_notes() {
+    let directory = tempfile::tempdir().unwrap();
+    let db = directory.path().join("history.sqlite");
+    let seed = SqliteStorage::open(db.clone()).unwrap();
+    seed.close().await.unwrap();
+
+    let backdate = |file: &Path| {
+        let opened = std::fs::OpenOptions::new().write(true).open(file).unwrap();
+        opened
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(120))
+            .unwrap();
+    };
+    let make_private = |file: &Path| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        #[cfg(not(unix))]
+        let _ = file;
+    };
+
+    let unrelated_suffix = directory
+        .path()
+        .join("history.sqlite.startup.failure.backup");
+    std::fs::write(&unrelated_suffix, b"precious backup").unwrap();
+    make_private(&unrelated_suffix);
+    backdate(&unrelated_suffix);
+
+    let dead_pid = |fallback: u32| -> u32 {
+        #[cfg(unix)]
+        {
+            let _ = fallback;
+            let mut gone = std::process::Command::new("true").spawn().unwrap();
+            let pid = gone.id();
+            gone.wait().unwrap();
+            pid
+        }
+        #[cfg(not(unix))]
+        {
+            fallback
+        }
+    };
+    let dead_pid_aged = dead_pid(u32::MAX - 1);
+    let dead_pid_other = dead_pid(u32::MAX - 2);
+    let dead_pid_fresh = dead_pid(u32::MAX - 3);
+
+    let unrelated_numeric = startup_failure_note_path(&db, dead_pid_other);
+    std::fs::write(
+        &unrelated_numeric,
+        b"not a startup failure header\nkeep me\n",
+    )
+    .unwrap();
+    make_private(&unrelated_numeric);
+    backdate(&unrelated_numeric);
+
+    let fresh_genuine = startup_failure_note_path(&db, dead_pid_fresh);
+    std::fs::write(
+        &fresh_genuine,
+        format!("dimcode-startup-failure v1 pid={dead_pid_fresh}\nCannot open native store.\n"),
+    )
+    .unwrap();
+    make_private(&fresh_genuine);
+
+    let aged_genuine = startup_failure_note_path(&db, dead_pid_aged);
+    std::fs::write(
+        &aged_genuine,
+        format!("dimcode-startup-failure v1 pid={dead_pid_aged}\nCannot open native store.\n"),
+    )
+    .unwrap();
+    make_private(&aged_genuine);
+    backdate(&aged_genuine);
+
+    let reopened = SqliteStorage::open(db.clone()).unwrap();
+    reopened.close().await.unwrap();
+
+    assert_eq!(
+        std::fs::read(&unrelated_suffix).unwrap(),
+        b"precious backup",
+        "non-numeric sibling sharing the failure prefix must survive normal store open"
+    );
+    assert_eq!(
+        std::fs::read(&unrelated_numeric).unwrap(),
+        b"not a startup failure header\nkeep me\n",
+        "aged numeric sibling without the failure header must survive normal store open"
+    );
+    assert!(
+        fresh_genuine.is_file(),
+        "fresh genuine failure note must survive so a parent CLI can consume its child diagnostic"
+    );
+    assert!(
+        !aged_genuine.exists(),
+        "aged genuine failure note from an exited process must be cleaned up on store open"
+    );
 }
