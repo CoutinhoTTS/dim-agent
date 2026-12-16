@@ -6,7 +6,6 @@ use dim_agent_capabilities::file_storage::{
 };
 use reqwest::{Client, StatusCode};
 use rutis::Ctx;
-use rutis::host::CtxHost;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -622,10 +621,11 @@ impl Service {
         let state_key = self.state_key;
         let expected_own = (expected.get(key).cloned(), expected.get(state_key).cloned());
         let next = doc;
-        let caller = Ctx::root().map_err(|_| OAuthError::Transient(None))?;
-        match self
-            .files
-            .update(&caller, UpdateRequest { path }, move |current| {
+        match FileStorage::update_with_cancel(
+            &self.files,
+            &CancellationToken::new(),
+            UpdateRequest { path },
+            move |current| {
                 let next = next.clone();
                 let expected_own = expected_own.clone();
                 Box::pin(async move {
@@ -663,8 +663,9 @@ impl Service {
                     bytes.push(b'\n');
                     Ok(Some(Bytes::new(bytes)))
                 })
-            })
-            .await
+            },
+        )
+        .await
         {
             Ok(_) | Err(FileError::Unsynced { .. }) => Ok(state),
             Err(FileError::Rejected { reason, message }) => {

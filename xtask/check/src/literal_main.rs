@@ -131,7 +131,7 @@ fn unrelated(file: &str, text: &str, offset: usize) -> bool {
     })
 }
 
-fn sources(root: &Path) -> Vec<PathBuf> {
+pub(crate) fn sources(root: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
     if let Ok(entries) = fs::read_dir(root.join("crates")) {
         for entry in entries.flatten() {
@@ -352,7 +352,7 @@ impl<'ast> Visit<'ast> for RustLiterals {
     }
 }
 
-fn item_attributes(item: &syn::Item) -> &[syn::Attribute] {
+pub(crate) fn item_attributes(item: &syn::Item) -> &[syn::Attribute] {
     match item {
         syn::Item::Const(item) => &item.attrs,
         syn::Item::Enum(item) => &item.attrs,
@@ -373,7 +373,7 @@ fn item_attributes(item: &syn::Item) -> &[syn::Attribute] {
     }
 }
 
-fn impl_item_attributes(item: &syn::ImplItem) -> &[syn::Attribute] {
+pub(crate) fn impl_item_attributes(item: &syn::ImplItem) -> &[syn::Attribute] {
     match item {
         syn::ImplItem::Const(item) => &item.attrs,
         syn::ImplItem::Fn(item) => &item.attrs,
@@ -383,7 +383,7 @@ fn impl_item_attributes(item: &syn::ImplItem) -> &[syn::Attribute] {
     }
 }
 
-fn trait_item_attributes(item: &syn::TraitItem) -> &[syn::Attribute] {
+pub(crate) fn trait_item_attributes(item: &syn::TraitItem) -> &[syn::Attribute] {
     match item {
         syn::TraitItem::Const(item) => &item.attrs,
         syn::TraitItem::Fn(item) => &item.attrs,
@@ -403,7 +403,7 @@ fn foreign_item_attributes(item: &syn::ForeignItem) -> &[syn::Attribute] {
     }
 }
 
-fn stmt_attributes(statement: &syn::Stmt) -> &[syn::Attribute] {
+pub(crate) fn stmt_attributes(statement: &syn::Stmt) -> &[syn::Attribute] {
     match statement {
         syn::Stmt::Item(item) => item_attributes(item),
         syn::Stmt::Local(item) => &item.attrs,
@@ -449,7 +449,7 @@ fn generic_param_attributes(parameter: &syn::GenericParam) -> &[syn::Attribute] 
     }
 }
 
-fn expr_attributes(expression: &syn::Expr) -> &[syn::Attribute] {
+pub(crate) fn expr_attributes(expression: &syn::Expr) -> &[syn::Attribute] {
     match expression {
         syn::Expr::Array(item) => &item.attrs,
         syn::Expr::Assign(item) => &item.attrs,
@@ -495,7 +495,7 @@ fn expr_attributes(expression: &syn::Expr) -> &[syn::Attribute] {
     }
 }
 
-fn test_only(attributes: &[syn::Attribute]) -> bool {
+pub(crate) fn test_only(attributes: &[syn::Attribute]) -> bool {
     attributes.iter().any(|attribute| {
         attribute.path().is_ident("cfg")
             && match &attribute.meta {

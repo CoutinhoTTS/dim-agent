@@ -17,21 +17,25 @@ pub const WHOLE_LIMIT: u64 = 16 * 1024 * 1024 + 64 * 1024;
 pub const PAGE_LIMIT: u64 = 64 * 1024;
 pub const CHUNK_LIMIT: u64 = 8 * 1024 * 1024;
 
-struct CallerCancel(tokio::task::JoinHandle<()>);
+struct CallerCancel(Option<tokio::task::JoinHandle<()>>);
 impl Drop for CallerCancel {
     fn drop(&mut self) {
-        self.0.abort();
+        if let Some(task) = self.0.take() {
+            task.abort();
+        }
     }
 }
-fn caller_cancel(cancel: &CancellationToken, caller: &Ctx) -> CallerCancel {
-    caller_token_cancel(cancel, caller.cancellation_token())
-}
-fn caller_token_cancel(cancel: &CancellationToken, caller: CancellationToken) -> CallerCancel {
+fn caller_token_cancel(cancel: &CancellationToken, caller: &CancellationToken) -> CallerCancel {
+    if caller.is_cancelled() {
+        cancel.cancel();
+        return CallerCancel(None);
+    }
     let cancel = cancel.clone();
-    CallerCancel(tokio::spawn(async move {
+    let caller = caller.clone();
+    CallerCancel(Some(tokio::spawn(async move {
         caller.cancelled().await;
         cancel.cancel();
-    }))
+    })))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -620,34 +624,11 @@ impl FileStorage {
     where
         F: Fn() -> BoxFuture<'static, Result<Option<Bytes>, FileError>>,
     {
-        let cancel = self.stopping.child_token();
-        let _guard = cancel.clone().drop_guard();
-        let _caller = caller_cancel(&cancel, caller);
-        let path = self.resolve(Path::new(&request.path))?;
-        let (_operation, parent, name) = self.open_parent(&path, &cancel).await?;
-        let held = self.hold(parent, name, &cancel).await?;
-        let source = source;
-        let size = self
-            .replace_stream(&held, request.permissions.mode(), &cancel, move || source())
-            .await?;
-        Ok(Written { size })
+        Self::write_with_cancel(self, &caller.cancellation_token(), request, source).await
     }
 
     pub async fn import(&self, caller: &Ctx, request: ImportRequest) -> Result<Written, FileError> {
-        let cancel = self.stopping.child_token();
-        let _guard = cancel.clone().drop_guard();
-        let _caller = caller_cancel(&cancel, caller);
-        let path = self.resolve(Path::new(&request.path))?;
-        let (_operation, parent, name) = self.open_parent(&path, &cancel).await?;
-        let held = self.hold(parent, name, &cancel).await?;
-        let source = open_source(&request.source, request.max_bytes).await?;
-        let size = self
-            .replace_stream(&held, request.permissions.mode(), &cancel, move || {
-                let source = source.clone();
-                Box::pin(async move { next_chunk(source).await })
-            })
-            .await?;
-        Ok(Written { size })
+        Self::import_with_cancel(self, &caller.cancellation_token(), request).await
     }
 
     pub async fn update<F>(
@@ -659,32 +640,7 @@ impl FileStorage {
     where
         F: Fn(Option<Bytes>) -> BoxFuture<'static, Result<Option<Bytes>, FileError>>,
     {
-        self.update_inner(caller.cancellation_token(), request, change)
-            .await
-    }
-
-    async fn update_inner<F>(
-        &self,
-        caller: CancellationToken,
-        request: UpdateRequest,
-        change: F,
-    ) -> Result<Updated, FileError>
-    where
-        F: Fn(Option<Bytes>) -> BoxFuture<'static, Result<Option<Bytes>, FileError>>,
-    {
-        let cancel = self.stopping.child_token();
-        let _guard = cancel.clone().drop_guard();
-        let _caller = caller_token_cancel(&cancel, caller);
-        let path = self.resolve(Path::new(&request.path))?;
-        let (_operation, parent, name) = self.open_parent(&path, &cancel).await?;
-        let held = self.hold(parent, name, &cancel).await?;
-        match self
-            .update_under(&held.parent, &held.name, &cancel, &change)
-            .await?
-        {
-            Some(()) => Ok(Updated { applied: true }),
-            None => Ok(Updated { applied: false }),
-        }
+        Self::update_with_cancel(self, &caller.cancellation_token(), request, change).await
     }
 
     pub async fn create_directory(&self, request: PathRequest) -> Result<(), FileError> {
@@ -712,25 +668,7 @@ impl FileStorage {
     }
 
     pub async fn remove(&self, caller: &Ctx, request: RemoveTarget) -> Result<(), FileError> {
-        let cancel = self.stopping.child_token();
-        let _guard = cancel.clone().drop_guard();
-        let _caller = caller_cancel(&cancel, caller);
-        let path = match request {
-            RemoveTarget::Path { path } => self.resolve(Path::new(&path))?,
-            RemoveTarget::Entry { parent, name } => {
-                let name = name.as_os();
-                let mut components = Path::new(name).components();
-                if components.next() != Some(std::path::Component::Normal(name))
-                    || components.next().is_some()
-                {
-                    return Err(FileError::invalid("expected a single directory entry name"));
-                }
-                let parent = self.resolve(Path::new(&parent))?;
-                self.path(parent.root, parent.relative.join(name))?
-            }
-        };
-        self.remove_path(&path, &cancel).await?;
-        Ok(())
+        Self::remove_with_cancel(self, &caller.cancellation_token(), request).await
     }
 }
 
@@ -755,11 +693,103 @@ impl FileStorageRoots {
     where
         F: Fn(Option<Bytes>) -> BoxFuture<'static, Result<Option<Bytes>, FileError>>,
     {
-        self.0.update_inner(cancel.clone(), request, change).await
+        FileStorage::update_with_cancel(&self.0, cancel, request, change).await
     }
 }
 
 impl FileStorage {
+    pub async fn write_with_cancel<F>(
+        storage: &Self,
+        caller: &CancellationToken,
+        request: WriteRequest,
+        source: F,
+    ) -> Result<Written, FileError>
+    where
+        F: Fn() -> BoxFuture<'static, Result<Option<Bytes>, FileError>>,
+    {
+        let cancel = storage.stopping.child_token();
+        let _guard = cancel.clone().drop_guard();
+        let _caller = caller_token_cancel(&cancel, caller);
+        let path = storage.resolve(Path::new(&request.path))?;
+        let (_operation, parent, name) = storage.open_parent(&path, &cancel).await?;
+        let held = storage.hold(parent, name, &cancel).await?;
+        let source = source;
+        let size = storage
+            .replace_stream(&held, request.permissions.mode(), &cancel, move || source())
+            .await?;
+        Ok(Written { size })
+    }
+
+    pub async fn import_with_cancel(
+        storage: &Self,
+        caller: &CancellationToken,
+        request: ImportRequest,
+    ) -> Result<Written, FileError> {
+        let cancel = storage.stopping.child_token();
+        let _guard = cancel.clone().drop_guard();
+        let _caller = caller_token_cancel(&cancel, caller);
+        let path = storage.resolve(Path::new(&request.path))?;
+        let (_operation, parent, name) = storage.open_parent(&path, &cancel).await?;
+        let held = storage.hold(parent, name, &cancel).await?;
+        let source = open_source(&request.source, request.max_bytes).await?;
+        let size = storage
+            .replace_stream(&held, request.permissions.mode(), &cancel, move || {
+                let source = source.clone();
+                Box::pin(async move { next_chunk(source).await })
+            })
+            .await?;
+        Ok(Written { size })
+    }
+
+    pub async fn update_with_cancel<F>(
+        storage: &Self,
+        caller: &CancellationToken,
+        request: UpdateRequest,
+        change: F,
+    ) -> Result<Updated, FileError>
+    where
+        F: Fn(Option<Bytes>) -> BoxFuture<'static, Result<Option<Bytes>, FileError>>,
+    {
+        let cancel = storage.stopping.child_token();
+        let _guard = cancel.clone().drop_guard();
+        let _caller = caller_token_cancel(&cancel, caller);
+        let path = storage.resolve(Path::new(&request.path))?;
+        let (_operation, parent, name) = storage.open_parent(&path, &cancel).await?;
+        let held = storage.hold(parent, name, &cancel).await?;
+        match storage
+            .update_under(&held.parent, &held.name, &cancel, &change)
+            .await?
+        {
+            Some(()) => Ok(Updated { applied: true }),
+            None => Ok(Updated { applied: false }),
+        }
+    }
+
+    pub async fn remove_with_cancel(
+        storage: &Self,
+        caller: &CancellationToken,
+        request: RemoveTarget,
+    ) -> Result<(), FileError> {
+        let cancel = storage.stopping.child_token();
+        let _guard = cancel.clone().drop_guard();
+        let _caller = caller_token_cancel(&cancel, caller);
+        let path = match request {
+            RemoveTarget::Path { path } => storage.resolve(Path::new(&path))?,
+            RemoveTarget::Entry { parent, name } => {
+                let name = name.as_os();
+                let mut components = Path::new(name).components();
+                if components.next() != Some(std::path::Component::Normal(name))
+                    || components.next().is_some()
+                {
+                    return Err(FileError::invalid("expected a single directory entry name"));
+                }
+                let parent = storage.resolve(Path::new(&parent))?;
+                storage.path(parent.root, parent.relative.join(name))?
+            }
+        };
+        storage.remove_path(&path, &cancel).await?;
+        Ok(())
+    }
     async fn update_under<F>(
         &self,
         parent: &std::fs::File,

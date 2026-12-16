@@ -2,7 +2,7 @@ use super::{CredentialKey, McpAuthError};
 use dim_agent_capabilities::file_storage::{
     FileError, FileStorage, ReadRequest, RootRef, UpdateRequest,
 };
-use rutis::host::{BoxFuture, CtxHost};
+use rutis::host::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::sync::Arc;
@@ -199,10 +199,11 @@ impl Store {
         let failure_slot = failure.clone();
         let stored = Arc::new(std::sync::Mutex::new(None));
         let stored_bytes = stored.clone();
-        let caller = rutis::Ctx::root().map_err(|_| McpAuthError::Unavailable)?;
-        let outcome = self
-            .files
-            .update(&caller, UpdateRequest { path }, move |current| {
+        let outcome = FileStorage::update_with_cancel(
+            &self.files,
+            &CancellationToken::new(),
+            UpdateRequest { path },
+            move |current| {
                 let result_slot = result_slot.clone();
                 let stored_bytes = stored_bytes.clone();
                 let failure_slot = failure_slot.clone();
@@ -243,8 +244,9 @@ impl Store {
                         bytes,
                     )))
                 })
-            })
-            .await;
+            },
+        )
+        .await;
         if let Some(error) = failure.lock().unwrap().take() {
             return Err(error);
         }

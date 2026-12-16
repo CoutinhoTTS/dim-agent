@@ -16,7 +16,6 @@ use dim_agent_capabilities::{
 use openid::{Discovery, TokenReply, has_plan, receive};
 use reqwest::{Client, StatusCode};
 use rutis::Ctx;
-use rutis::host::CtxHost;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -362,12 +361,14 @@ impl ChatGpt {
     async fn commit(&self, expected: Option<(Uuid, u64)>, state: &Store) -> Result<()> {
         let path = self.path().await?;
         let bytes = serde_json::to_vec(state).map_err(|_| ManagedError::InvalidStore)?;
-        let caller = Ctx::root().map_err(|_| ManagedError::Transient)?;
+        let cancel = CancellationToken::new();
         if expected.is_none() {
             let bytes = Arc::new(Mutex::new(Some(bytes)));
-            return self
-                .files
-                .update(&caller, UpdateRequest { path }, move |current| {
+            return FileStorage::update_with_cancel(
+                &self.files,
+                &cancel,
+                UpdateRequest { path },
+                move |current| {
                     let bytes = bytes.clone();
                     Box::pin(async move {
                         if current.is_some() {
@@ -378,15 +379,18 @@ impl ChatGpt {
                         }
                         Ok(bytes.lock().unwrap().take().map(Bytes::new))
                     })
-                })
-                .await
-                .map(|_| ())
-                .map_err(storage);
+                },
+            )
+            .await
+            .map(|_| ())
+            .map_err(storage);
         }
         let bytes = Arc::new(Mutex::new(Some(bytes)));
-        let outcome = self
-            .files
-            .update(&caller, UpdateRequest { path }, move |current| {
+        let outcome = FileStorage::update_with_cancel(
+            &self.files,
+            &cancel,
+            UpdateRequest { path },
+            move |current| {
                 let bytes = bytes.clone();
                 Box::pin(async move {
                     let current = match current {
@@ -408,8 +412,9 @@ impl ChatGpt {
                     }
                     Ok(bytes.lock().unwrap().take().map(Bytes::new))
                 })
-            })
-            .await;
+            },
+        )
+        .await;
         match outcome {
             Ok(_) | Err(FileError::Unsynced { .. }) => Ok(()),
             Err(error) => Err(storage(error)),

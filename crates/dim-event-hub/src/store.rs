@@ -5,13 +5,12 @@ use crate::{
 };
 use dim_agent_types::InputMode;
 use dim_app_server::plugin_files::{PluginFileError, PluginFiles, WithLock, WithLockChange};
-use rutis::Ctx;
-use rutis::host::CtxHost;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashSet},
     sync::Arc,
 };
+use tokio_util::sync::CancellationToken;
 
 pub const SUBSCRIPTIONS_FILE: &str = "eventhub/subscriptions.json";
 const FORMAT_VERSION: u32 = 1;
@@ -217,34 +216,32 @@ impl Store {
         Self { files, state }
     }
 
-    pub(crate) async fn reload(&self) -> Result<(), String> {
+    pub(crate) async fn reload(&self, cancel: &CancellationToken) -> Result<(), String> {
         let _guard = self.state.change_lock().await;
-        let caller = Ctx::root().map_err(|_| "event hub has no runtime")?;
-        let value = self
-            .files
-            .with_lock(
-                &caller,
-                WithLock {
-                    name: SUBSCRIPTIONS_FILE.into(),
-                },
-                move |current| {
-                    Box::pin(async move {
-                        match decode(current.as_deref()) {
-                            Ok(document) => Ok(Some(WithLockChange {
-                                text: None,
-                                value: serde_json::to_value(document)
-                                    .map_err(|error| PluginFileError::Io(error.to_string()))?,
-                            })),
-                            Err(error) => Err(PluginFileError::Rejected {
-                                reason: String::new(),
-                                message: error,
-                            }),
-                        }
-                    })
-                },
-            )
-            .await
-            .map_err(|error| error.to_string())?;
+        let value = PluginFiles::with_lock_with_cancel(
+            &self.files,
+            cancel,
+            WithLock {
+                name: SUBSCRIPTIONS_FILE.into(),
+            },
+            move |current| {
+                Box::pin(async move {
+                    match decode(current.as_deref()) {
+                        Ok(document) => Ok(Some(WithLockChange {
+                            text: None,
+                            value: serde_json::to_value(document)
+                                .map_err(|error| PluginFileError::Io(error.to_string()))?,
+                        })),
+                        Err(error) => Err(PluginFileError::Rejected {
+                            reason: String::new(),
+                            message: error,
+                        }),
+                    }
+                })
+            },
+        )
+        .await
+        .map_err(|error| error.to_string())?;
         let document: Document =
             serde_json::from_value(value).map_err(|error| error.to_string())?;
         self.state.replace_subscriptions(document);
@@ -267,54 +264,52 @@ impl Store {
         R: Send + Serialize + serde::de::DeserializeOwned + 'static,
     {
         let _guard = self.state.change_lock().await;
-        let caller = Ctx::root().map_err(|_| EventHubError::storage("event hub has no runtime"))?;
         let change = std::sync::Arc::new(std::sync::Mutex::new(Some(change)));
-        let outcome = self
-            .files
-            .with_lock(
-                &caller,
-                WithLock {
-                    name: SUBSCRIPTIONS_FILE.into(),
-                },
-                move |current| {
-                    let change = change
-                        .lock()
-                        .unwrap()
-                        .take()
-                        .expect("one subscription change");
-                    Box::pin(async move {
-                        let mut document = match decode(current.as_deref()) {
-                            Ok(document) => document,
-                            Err(error) => {
-                                return Err(PluginFileError::Rejected {
-                                    reason: String::new(),
-                                    message: error,
-                                });
-                            }
-                        };
-                        let (text, value) = match change(&mut document) {
-                            Ok((true, value)) => {
-                                document.prune_guides();
-                                (Some(encode(&document)), value)
-                            }
-                            Ok((false, value)) => (None, value),
-                            Err(error) => {
-                                return Err(PluginFileError::Rejected {
-                                    reason: error.code().into(),
-                                    message: error.message().to_owned(),
-                                });
-                            }
-                        };
-                        Ok(Some(WithLockChange {
-                            text,
-                            value: serde_json::to_value((document, value))
-                                .map_err(|error| PluginFileError::Io(error.to_string()))?,
-                        }))
-                    })
-                },
-            )
-            .await
-            .map_err(storage_error)?;
+        let outcome = PluginFiles::with_lock_with_cancel(
+            &self.files,
+            &CancellationToken::new(),
+            WithLock {
+                name: SUBSCRIPTIONS_FILE.into(),
+            },
+            move |current| {
+                let change = change
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .expect("one subscription change");
+                Box::pin(async move {
+                    let mut document = match decode(current.as_deref()) {
+                        Ok(document) => document,
+                        Err(error) => {
+                            return Err(PluginFileError::Rejected {
+                                reason: String::new(),
+                                message: error,
+                            });
+                        }
+                    };
+                    let (text, value) = match change(&mut document) {
+                        Ok((true, value)) => {
+                            document.prune_guides();
+                            (Some(encode(&document)), value)
+                        }
+                        Ok((false, value)) => (None, value),
+                        Err(error) => {
+                            return Err(PluginFileError::Rejected {
+                                reason: error.code().into(),
+                                message: error.message().to_owned(),
+                            });
+                        }
+                    };
+                    Ok(Some(WithLockChange {
+                        text,
+                        value: serde_json::to_value((document, value))
+                            .map_err(|error| PluginFileError::Io(error.to_string()))?,
+                    }))
+                })
+            },
+        )
+        .await
+        .map_err(storage_error)?;
         let (document, value): (Document, R) = serde_json::from_value(outcome)
             .map_err(|error| EventHubError::storage(error.to_string()))?;
         self.state.replace_subscriptions(document);

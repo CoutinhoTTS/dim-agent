@@ -155,11 +155,14 @@ impl DynPlugin for EventHubPlugin {
             let files = ctx.require_at(&self.files)?;
             let sessions = ctx.require_at(&self.sessions)?;
             let store = Arc::new(store::Store::new(files, self.state.clone()));
-            store.reload().await.map_err(|error| {
-                rutis::Error::from(rutis::host::ErrorKind::PluginFailed(
-                    format!("event hub subscriptions: {error}").into(),
-                ))
-            })?;
+            store
+                .reload(&ctx.cancellation_token())
+                .await
+                .map_err(|error| {
+                    rutis::Error::from(rutis::host::ErrorKind::PluginFailed(
+                        format!("event hub subscriptions: {error}").into(),
+                    ))
+                })?;
             let shared = Arc::new(Shared {
                 ctx: ctx.clone(),
                 activity: ctx.require_at(&self.activity)?,
