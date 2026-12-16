@@ -248,8 +248,13 @@ fn start_prepared(
     model: ModelId,
     connection: crate::host::ResolvedModelConnection,
 ) -> Result<Option<dim_agent_runtime::InputWrite>> {
-    let owner = line.service::<AgentLoop>()?;
-    let provider = line.service::<crate::model_provider::ModelProvider>()?;
+    let dispatch_or_lookup_error = |error| line.dispatch().failure.map_or(error, AgentError::from);
+    let owner = line
+        .service::<AgentLoop>()
+        .map_err(dispatch_or_lookup_error)?;
+    let provider = line
+        .service::<crate::model_provider::ModelProvider>()
+        .map_err(dispatch_or_lookup_error)?;
     let mut slot = owner.turn.lock().unwrap();
     let progress = line.dispatch();
     if let Some(failure) = progress.failure {

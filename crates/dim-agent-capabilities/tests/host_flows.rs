@@ -6163,6 +6163,7 @@ async fn prepared_turn_is_conditional_consumed_and_deduplicated() {
         .collect();
     assert_eq!(consumed, expected);
     let head = line.sequence();
+    let mut held = dim_agent_runtime::testing::hold_close(session.id(), &branch);
     let owner = line.service::<AgentLoop>().unwrap();
     let _fault = dim_agent_runtime::testing::timeline_before(
         line.timeline(),
@@ -6175,35 +6176,35 @@ async fn prepared_turn_is_conditional_consumed_and_deduplicated() {
         },
     )
     .unwrap();
-    let mut racing = input.clone();
-    racing.submission_id = Some(uuid::Uuid::new_v4().to_string());
-    assert!(
-        matches!(submit(head, &racing).await, Err(AgentError::Fault { component, message }) if component == "Loop" && message == "dispatch stopped")
-    );
-    assert_eq!(line.timeline().committed(), head);
-    assert!(
-        line.context()
-            .lookup(racing.submission_id.unwrap())
-            .await
-            .unwrap()
-            .is_none()
-    );
+    let assert_rejected = async || {
+        let mut fresh = input.clone();
+        fresh.submission_id = Some(uuid::Uuid::new_v4().to_string());
+        let error = submit(head, &fresh).await.unwrap_err();
+        assert!(
+            matches!(&error, AgentError::Fault { component, message } if component == "Loop" && message == "dispatch stopped"),
+            "unexpected prepared turn error: {error:?}"
+        );
+        assert_eq!(line.timeline().committed(), head);
+        assert_eq!(line.sequence(), head);
+        assert!(
+            line.context()
+                .lookup(fresh.submission_id.unwrap())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(requests.lock().unwrap().len(), 2);
+    };
+    assert_rejected().await;
+    tokio::time::timeout(FLOW_GUARD, held.arrived())
+        .await
+        .unwrap();
     assert_eq!(
         submit(head, &input).await.unwrap().unwrap().event.id,
         accepted.event.id
     );
-    input.submission_id = Some(uuid::Uuid::new_v4().to_string());
-    assert!(
-        matches!(submit(head, &input).await, Err(AgentError::Fault { component, message }) if component == "Loop" && message == "dispatch stopped")
-    );
-    assert_eq!(line.sequence(), head);
-    assert!(
-        line.context()
-            .lookup(input.submission_id.unwrap())
-            .await
-            .unwrap()
-            .is_none()
-    );
+    assert_rejected().await;
+    held.release();
     assert!(
         session
             .close()
@@ -6212,6 +6213,7 @@ async fn prepared_turn_is_conditional_consumed_and_deduplicated() {
             .to_string()
             .contains("dispatch stopped")
     );
+    assert_rejected().await;
     agent.close().await.unwrap();
 }
 
