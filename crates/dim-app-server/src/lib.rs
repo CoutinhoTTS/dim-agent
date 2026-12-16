@@ -13,6 +13,7 @@ mod connection;
 #[path = "../tests/fixtures/content_encoding.rs"]
 mod content_encoding_fixture;
 mod control;
+pub mod e2b_environment;
 pub mod endpoint;
 pub mod environment;
 mod exec_shell_settings;
@@ -43,6 +44,7 @@ pub mod protocol;
 pub mod provider;
 pub mod provider_settings;
 pub mod runtime_manager;
+pub mod sandbox_settings;
 pub mod session_grants;
 pub mod session_language;
 mod session_tool_mode;
@@ -1221,6 +1223,16 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
             )?))
         })?);
         rows.push(register_part(&mut builtins, builder.catalog(), |names| {
+            Ok(Box::new(sandbox_settings::SandboxSettingsPlugin::new(
+                names,
+            )?))
+        })?);
+        rows.push(register_part(&mut builtins, builder.catalog(), |names| {
+            Ok(Box::new(e2b_environment::E2bEnvironmentsPlugin::new(
+                names,
+            )?))
+        })?);
+        rows.push(register_part(&mut builtins, builder.catalog(), |names| {
             Ok(Box::new(web::WebPlugin::new(names)?))
         })?);
         if config.model_catalog.is_some() || product_root.is_some() {
@@ -1817,6 +1829,8 @@ pub(crate) fn register_names(catalog: &mut dim_agent_runtime::names::ServiceCata
         methods::ManagementMethods,
     >());
     register::<environment::ExecutionEnvironments>(catalog, None);
+    register::<sandbox_settings::SandboxSettings>(catalog, None);
+    register::<e2b_environment::E2bEnvironments>(catalog, None);
     register::<runtime_manager::RuntimeService>(catalog, None);
     register::<collaboration::CollaborationSession>(catalog, Some(SESSION_GROUP));
     catalog.register_shared_instance("collaborationSession", SESSION_GROUP);
@@ -1844,6 +1858,7 @@ pub fn register_faces(builder: &mut dim_agent_runtime::AgentBuilder) {
         ("contextModelHost", "hot-path"),
         ("contextPreparationOwner", "owner-api"),
         ("contextUsage", "hot-path"),
+        ("e2bEnvironments", "owner-api"),
         ("executionEnvironments", "owner-api"),
         ("fileReads", "hot-path"),
         ("grokOAuthService", "secret"),
@@ -1855,6 +1870,7 @@ pub fn register_faces(builder: &mut dim_agent_runtime::AgentBuilder) {
         ("prepareContextHost", "hot-path"),
         ("prepareModelHost", "hot-path"),
         ("providerConnectionResolver", "host-resource"),
+        ("sandboxSettings", "secret"),
         ("sessionStore", "owner-api"),
         ("timelineFactory", "control"),
         ("toolBinding", "hot-path"),

@@ -377,6 +377,116 @@ test('Git installer installs bundle, sets bin +x, records provenance, and checks
   })
 })
 
+test('marketplace management pages preserve exact targets and reject stale or ambiguous reads', async () => {
+  await withTempDir(async home => {
+    const state = new Map()
+    let dispatch
+    const services = {
+      hostPlatform: { info: async () => ({ home }) },
+      managementMethods: {
+        register(namespace, declarations, handler) {
+          if (namespace !== 'compat_marketplace') return
+          assert.equal(declarations.find(d => d.name === 'compat_marketplace.page').mutating, false)
+          dispatch = handler
+        },
+      },
+      pluginFiles: {
+        async createDirectory({ name }) {
+          const dir = path.join(home, name)
+          await fs.mkdir(dir, { recursive: true })
+          return dir
+        },
+        async withLock({ name }, change) {
+          const { text, value } = await change(state.get(name) ?? null)
+          if (text !== undefined) state.set(name, text)
+          return value
+        },
+      },
+    }
+    await compatPlugins.apply({ use: name => services[name] })
+    const call = (action, params) => dispatch({ method: `compat_marketplace.${action}`, params })
+    const source = path.join(home, 'market')
+    const file = path.join(source, '.agents', 'plugins', 'marketplace.json')
+    const marketplace = 'acme'
+    const filters = { marketplace, query: ' Match ', category: ' Tools ' }
+    const plugins = Array.from({ length: 10_000 }, (_, i) => ({
+      name: `kit-${i}`, version: '1.0', category: 'tools', description: `Match ${i}`, source: './kit',
+    }))
+    await writeJson(file, { plugins: [] })
+    assert.equal((await call('add', { source, name: marketplace })).kind, 'value')
+    for (const count of [0, 1, 47, 48, 49, 10_000]) {
+      const entries = plugins.slice(0, count)
+      if (count < 10_000) entries.unshift(
+        { name: 'hidden', category: 'tools' }, { name: 'match', category: 'other' },
+      )
+      await writeJson(file, { plugins: entries })
+      const { items } = (await call('items', filters)).value
+      assert.equal(items.length, count)
+      const cards = []
+      let continuation = {}
+      do {
+        const { value: page } = await call('page', { ...filters, ...continuation })
+        assert.equal(page.total, count)
+        assert.equal(page.cards.length, Math.min(48, count - cards.length))
+        if (cards.length) assert.equal(page.revision, continuation.revision)
+        cards.push(...page.cards)
+        assert.equal('next' in page, cards.length < count)
+        continuation = { after: page.next, revision: page.revision }
+      } while (continuation.after)
+      assert.deepEqual(cards, items.map(({ marketplace, name, version, category, description }) =>
+        ({ marketplace, name, version, category, description })))
+    }
+
+    const entries = plugins.slice(0, 49)
+    await writeJson(file, { plugins: entries })
+    const { next: after, revision } = (await call('page', { ...filters, limit: 2 })).value
+    const request = { marketplace, query: 'match', category: 'tools', limit: 2, after, revision }
+    assert.equal((await call('page', request)).value.cards[0].name, 'kit-2')
+    for (const limit of [0, -1, 49, 1.5, '2', null]) {
+      assert.equal((await call('page', { marketplace, limit })).code, 'invalid_params')
+    }
+    for (const change of [
+      { marketplace: '' }, { marketplace: 'other' }, { query: 'kit' }, { category: 'other' }, { limit: 3 },
+      { after: undefined }, { after: 2 }, { after: `4${after.slice(1)}` }, { after: null },
+      { revision: undefined }, { revision: '' }, { revision: 1 }, { revision: '0'.repeat(64) },
+    ]) {
+      assert.equal((await call('page', { ...request, ...change })).code, 'invalid_params')
+    }
+    await fs.writeFile(file, '{', 'utf8')
+    assert.equal((await call('page', request)).code, 'invalid_marketplace')
+    await fs.rename(source, `${source}-unavailable`)
+    assert.equal((await call('page', request)).code, 'ENOENT')
+    await fs.rename(`${source}-unavailable`, source)
+
+    entries[48] = { ...entries[48], source: './alt' }
+    await writeJson(file, { plugins: entries })
+    assert.equal((await call('page', request)).code, 'catalog_changed')
+
+    await writeJson(file, { plugins: plugins.slice(0, 49) })
+    await compatPlugins.apply({ use: name => services[name] })
+    assert.equal((await call('page', request)).code, 'catalog_changed')
+
+    entries[0] = { name: 'kit-48', category: 'other', version: 'first' }
+    await writeJson(file, { plugins: entries })
+    const onlyLast = { ...filters, query: 'match 48' }
+    assert.equal((await call('items', onlyLast)).value.items.length, 1)
+    const failed = await call('page', onlyLast)
+    assert.equal(failed.code, 'ambiguous_target')
+    assert.match(failed.message, /kit-48@acme/)
+    const target = 'kit-48@acme'
+    assert.equal((await call('info', { target })).value.version, 'first')
+    assert.equal((await call('install', { target })).code, 'unsupported_source')
+
+    await writeJson(file, { plugins: plugins.slice(0, 49) })
+    const first = (await call('page', filters)).value
+    assert.equal(first.cards.length, 48)
+    assert.ok(first.next)
+    assert.equal((await call('remove', { name: marketplace })).kind, 'value')
+    assert.equal((await call('page', { ...filters, after: first.next, revision: first.revision })).code, 'catalog_changed')
+    assert.equal((await call('page', filters)).code, 'marketplace_not_found')
+  })
+})
+
 test('MarketplaceRegistry parses Codex/Claude catalogs, synthesizes loose skills, and rejects npm install', async () => {
   await withTempDir(async tmp => {
     const mktDir = path.join(tmp, 'local-market')
