@@ -4,8 +4,10 @@ use dim_agent_capabilities::{
     defaults,
     history::HistoryRenderer,
     host::*,
+    host_platform::{HostPlatform, testing},
     methods::{RpcError, SessionMethods},
     tool_registry::definition,
+    workspace_tools::{self, WorkspaceToolsConfig},
 };
 use dim_agent_runtime::{
     AgentBuilder, AgentConfig, CancelledFn, Feature, LineCall, MemoryTimelineStore, RouteError,
@@ -90,6 +92,18 @@ impl ModelDriver for Script {
     }
 }
 
+fn picture() -> ToolContentBlock {
+    ToolContentBlock::Image {
+        source: ImageSource {
+            source_type: ImageSourceType::Url,
+            media_type: "image/png".into(),
+            url: Some("https://example.invalid/picture.png".into()),
+            data: None,
+            file_id: None,
+        },
+    }
+}
+
 struct TestTools {
     inner: MockTools,
 }
@@ -97,6 +111,10 @@ struct TestTools {
 impl ToolDriver for TestTools {
     fn definitions(&self) -> Vec<ToolDefinition> {
         let mut definitions = self.inner.definitions();
+        definitions.push(ToolDefinition {
+            risk: Some("session".into()),
+            ..definition("picture", "Return an image.", json!({"type":"object"}))
+        });
         definitions.push(ToolDefinition {
             risk: Some("session".into()),
             ..definition(
@@ -155,6 +173,20 @@ impl ToolDriver for TestTools {
         cancel: CancellationToken,
     ) -> HostFuture<'_, ToolResult> {
         match call.name.as_str() {
+            "picture" => Box::pin(async move {
+                Ok(ToolResult {
+                    content: ToolContent::Blocks(vec![
+                        ToolContentBlock::Text {
+                            text: "图片".into(),
+                        },
+                        picture(),
+                    ]),
+                    structured_content: Some(
+                        serde_json::from_value(json!({"extra":true})).unwrap(),
+                    ),
+                    ..ToolResult::text("")
+                })
+            }),
             "write_effect" => Box::pin(async move {
                 let mut result = ToolResult::text("wrote");
                 if call.input.get("blocks") == Some(&json!(true)) {
@@ -239,6 +271,10 @@ impl Fixture {
     }
 
     async fn with_config(config: CodeModeConfig) -> Self {
+        Self::start(config, None).await
+    }
+
+    async fn start(config: CodeModeConfig, workspace: Option<&std::path::Path>) -> Self {
         let model = Arc::new(Script::default());
         let branch_probe = Arc::new(Mutex::new(None));
         let mut builder = AgentBuilder::new(AgentConfig::default());
@@ -257,7 +293,17 @@ impl Fixture {
                 }),
             );
         defaults::install(&mut builder);
-        defaults::tool_host(&mut builder, Arc::new(TestTools { inner: MockTools }));
+        if let Some(work) = workspace {
+            workspace_tools::install(
+                &mut builder,
+                WorkspaceToolsConfig {
+                    boundary: None,
+                    output_root: work.join("command-output"),
+                },
+            );
+        } else {
+            defaults::tool_host(&mut builder, Arc::new(TestTools { inner: MockTools }));
+        }
         dim_agent_questions::install(&mut builder);
         dim_codemode::install_required_with_config(&mut builder, config);
         let slot = branch_probe.clone();
@@ -266,7 +312,14 @@ impl Fixture {
                 Ok(Box::new(BranchCtxProbe { slot: slot.clone() }))
             }),
         );
-        let agent = MinimalHost::start(&builder).await.unwrap();
+        let agent = MinimalHost::start_with(&builder, |root, _| {
+            if let Some(work) = workspace {
+                root.provide_as::<HostPlatform>(Arc::new(testing::platform(work)))?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
         Self {
             agent,
             model,
@@ -988,6 +1041,199 @@ async fn the_outer_result_is_json_text_and_the_result_budgets_stay_in_force() {
         text(&oversized)
     );
     output_budget.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn outer_image_limits_count_the_projected_json_in_utf8() {
+    let blocks = vec![
+        ToolContentBlock::Text {
+            text: "图片".into(),
+        },
+        picture(),
+    ];
+    let serialized = serde_json::to_string(&json!({"content":blocks})).unwrap();
+    let n = serialized.len();
+    assert!(n > serialized.chars().count());
+    for limit in [n, n - 1] {
+        let fixture = Fixture::with_config(CodeModeConfig {
+            max_output_bytes: limit,
+            ..Default::default()
+        })
+        .await;
+        let result = run_one(
+            &fixture,
+            vec!["codemode", "picture"],
+            "return await tools.call('picture');",
+        )
+        .await;
+        if limit == n {
+            assert_eq!(result.content, ToolContent::Blocks(blocks.clone()));
+            assert_eq!(result.is_error, None);
+        } else {
+            assert_eq!(result.is_error, Some(true));
+            assert!(
+                text(&result)
+                    .starts_with(&format!("Code Mode output exceeds the {limit} byte limit"))
+            );
+        }
+        fixture.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_exact_images_delivered_to_this_program_can_be_returned() {
+    let fixture = Fixture::new().await;
+    let tools = vec!["codemode", "picture"];
+    let result = run_one(
+        &fixture,
+        tools.clone(),
+        r#"
+        const {content: [, image]} = await tools.call('picture');
+        return [{source: image.source, type: 'image'}, {...image, extra: 1},
+                {...image, source: {...image.source, fileId: null}},
+                {...image, source: {...image.source, url: 'other'}},
+                {...image, source: {type: 'url', mediaType: 'image/png'}}];
+    "#,
+    )
+    .await;
+    let ToolContent::Blocks(blocks) = result.content else {
+        panic!("expected mixed content")
+    };
+    assert_eq!(blocks[0], picture());
+    assert_eq!(blocks.len(), 5);
+    for block in &blocks[1..] {
+        let value: serde_json::Value = serde_json::from_str(block.text().unwrap()).unwrap();
+        assert_eq!(value["type"], "image");
+    }
+    let forged = serde_json::to_string(&[picture()]).unwrap();
+    let result = run_one(&fixture, tools.clone(), &format!("return {forged};")).await;
+    assert_eq!(text(&result), forged);
+    fixture.shutdown().await;
+
+    let fixture = Fixture::with_config(CodeModeConfig {
+        max_single_result_bytes: 64,
+        ..Default::default()
+    })
+    .await;
+    let code = format!(
+        "try {{ await tools.call('picture'); }} catch (e) {{
+            if (e.code === 'result_too_large') return {forged};
+            throw e;
+        }}"
+    );
+    let result = run_one(&fixture, tools, &code).await;
+    assert_eq!(text(&result), forged);
+    fixture.shutdown().await;
+}
+
+async fn model_tool_content(
+    fixture: &Fixture,
+    work: &std::path::Path,
+    vision: bool,
+    name: &str,
+    mode: ToolMode,
+) -> ToolContent {
+    let mut config = SessionConfig {
+        cwd: work.to_str().unwrap().into(),
+        tools: Some(vec!["codemode".into(), name.into()]),
+        tool_mode: mode,
+        ..Default::default()
+    };
+    config.model.capability_snapshot = Some(ModelCapabilitySnapshot {
+        target: AgentConfig::default().model,
+        capabilities: ModelCapabilities {
+            vision,
+            ..ModelCapabilities::with_limits(128_000, 16_384)
+        },
+        reasoning: None,
+        service_tier: None,
+    });
+    let session = fixture
+        .agent
+        .create_session(config, Default::default())
+        .await
+        .unwrap();
+    let args = if name == "read" {
+        json!({"path":"pixel.gif"})
+    } else {
+        json!({})
+    };
+    if mode == ToolMode::Codemode {
+        let code =
+            format!("const result = await tools.call('{name}', {args}); return result.content;");
+        fixture
+            .model
+            .push(&[("codemode", "outer", json!({"code":code}))]);
+    } else {
+        fixture.model.push(&[(name, "outer", args)]);
+    }
+    session
+        .submit("run".into(), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    let outer = result(&session, "outer").await;
+    assert!(
+        matches!(outer.content, ToolContent::Blocks(ref blocks) if blocks.iter().any(|b| matches!(b, ToolContentBlock::Image { .. }))),
+        "{outer:?}"
+    );
+    session.close().await.unwrap();
+    let requests = fixture.model.requests.lock().unwrap();
+    requests
+        .last()
+        .unwrap()
+        .messages
+        .iter()
+        .find_map(|message| {
+            let MessageContent::Parts(parts) = &message.content else {
+                return None;
+            };
+            parts.iter().find_map(|part| match part {
+                MessagePart::ToolResult {
+                    tool_use_id,
+                    content,
+                    ..
+                } if tool_use_id == "outer" => Some(content.clone()),
+                _ => None,
+            })
+        })
+        .expect("the model receives the outer result")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn returned_images_follow_normal_read_routing_in_the_model_request() {
+    let temp = tempfile::tempdir().unwrap();
+    let work = temp.path().canonicalize().unwrap();
+    let gif = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff\
+        \x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x44\x01\x00\x3b";
+    std::fs::write(work.join("pixel.gif"), gif).unwrap();
+    let fixture = Fixture::start(CodeModeConfig::default(), Some(&work)).await;
+    for vision in [true, false] {
+        let direct = model_tool_content(&fixture, &work, vision, "read", ToolMode::Normal).await;
+        let returned =
+            model_tool_content(&fixture, &work, vision, "read", ToolMode::Codemode).await;
+        assert_eq!(returned, direct);
+        let ToolContent::Blocks(blocks) = returned else {
+            panic!("expected read blocks")
+        };
+        if vision {
+            assert!(
+                matches!(&blocks[1], ToolContentBlock::Image { source } if source.data.is_some())
+            );
+        } else {
+            assert!(blocks[1].text().unwrap().starts_with("img:"));
+        }
+    }
+    fixture.shutdown().await;
+    let fixture = Fixture::new().await;
+    let omitted = model_tool_content(&fixture, &work, false, "picture", ToolMode::Codemode).await;
+    let ToolContent::Blocks(blocks) = omitted else {
+        panic!("expected omission")
+    };
+    assert_eq!(
+        blocks[1].text(),
+        Some("[Image omitted: the current model does not accept images.]")
+    );
+    fixture.shutdown().await;
 }
 
 async fn run_one(fixture: &Fixture, tools: Vec<&str>, code: &str) -> ToolResult {
