@@ -3,7 +3,8 @@ use dim_agent_runtime::Names;
 use dim_agent_runtime::wait_active;
 use dim_app_server::{
     mcp::{
-        McpChange, McpError, McpOperations, McpPlugin, McpService, McpSource, RegisterMcpPlugin,
+        McpChange, McpError, McpOperations, McpPlugin, McpPluginRequest, McpService, McpSource,
+        RegisterMcpPlugin,
         config::{
             McpPluginServers, McpProjectEnablement, McpSecrets, McpServerSettings, McpSettings,
             RemoteTransport,
@@ -2676,6 +2677,124 @@ async fn a_moved_reference_url_is_split_between_the_skeleton_and_the_overlay() {
         };
         assert_eq!(read_back, url, "a read back returns the stored text");
     }
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn plugin_server_references_require_one_declared_pair() {
+    let fixture = Fixture::new().await;
+    let cancel = CancellationToken::new();
+    let service = fixture.root.get::<McpService>().unwrap();
+    let dir = fixture.home.join("plugin-dir");
+    fs::create_dir_all(&dir).unwrap();
+    let registration = |plugin: &str, id: &str| RegisterMcpPlugin {
+        plugin: plugin.into(),
+        dir: dir.to_string_lossy().into_owned(),
+        document: json!({"mcpServers": { (id): {"command": "server"} }}),
+    };
+    for (plugin, id) in [("a", "b:c"), ("a:b", "c"), ("compat:bundle", "c")] {
+        let refusal = service
+            .register(registration(plugin, id))
+            .await
+            .unwrap_err();
+        assert!(refusal.to_string().contains("must not contain ':'"));
+    }
+    assert!(service.plugins().await.unwrap().is_empty());
+
+    for (plugin, id) in [
+        ("a:b", "c"),
+        ("compat:", "c"),
+        ("compat:b:c", "d"),
+        ("compat:b", "c:d"),
+    ] {
+        assert!(
+            service
+                .register_runtime(&fixture.root, registration(plugin, id))
+                .await
+                .is_err()
+        );
+    }
+    let stored = json!({"plugins": {
+        "compat": {"dir": dir, "mcpServers": {"bundle:c": {"command": "legacy"}}},
+        "a": {"dir": dir, "mcpServers": {
+            "b:c": {"command": "first"}, "b:d": {"command": "valid"},
+            "ok": {"command": "unaffected"}
+        }},
+        "a:b": {"dir": dir, "mcpServers": {
+            "c": {"command": "second"}, "d": {"command": false}
+        }}
+    }});
+    fs::write(
+        fixture.home.join("mcp-plugins.json"),
+        serde_json::to_vec(&stored).unwrap(),
+    )
+    .unwrap();
+    service
+        .register_runtime(&fixture.root, registration("compat:bundle", "c"))
+        .await
+        .unwrap();
+    let source = McpSource::Plugins;
+    let catalog = fixture.mcp.catalog(None, &cancel).await.unwrap();
+    assert!(catalog.servers.contains_key("a:ok"));
+    for id in ["a:b:c", "a:b:d", "compat:bundle:c"] {
+        assert!(!catalog.servers.contains_key(id));
+        let invalid = catalog.invalid.iter().find(|entry| entry.id == id).unwrap();
+        assert_eq!(invalid.error.expected, "a unique plugin/server pair");
+        assert!(
+            matches!(fixture.mcp.entry(source, id.into(), &cancel).await,
+            Err(McpError::InvalidEntry(error)) if error == invalid.error)
+        );
+        assert!(
+            matches!(fixture.mcp.editable(source, id.into(), &cancel).await,
+            Err(McpError::InvalidEntry(error)) if error == invalid.error)
+        );
+    }
+    service
+        .withdraw_runtime(
+            &fixture.root,
+            McpPluginRequest {
+                plugin: "compat:bundle".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let restored = fixture
+        .mcp
+        .entry(source, "compat:bundle:c".into(), &cancel)
+        .await
+        .unwrap();
+    assert!(
+        matches!(restored.configuration, McpServerSettings::Stdio { command, .. } if command == "legacy")
+    );
+    service
+        .withdraw(McpPluginRequest {
+            plugin: "a:b".into(),
+        })
+        .await
+        .unwrap();
+    let declared = fixture
+        .mcp
+        .editable(source, "a:b:c".into(), &cancel)
+        .await
+        .unwrap();
+    assert!(matches!(declared.configuration,
+            McpServerSettings::Stdio { command, cwd: None, .. } if command == "first"));
+    let resolved = fixture
+        .mcp
+        .entry(source, "a:b:c".into(), &cancel)
+        .await
+        .unwrap();
+    assert!(matches!(resolved.configuration,
+            McpServerSettings::Stdio { command, cwd: Some(cwd), .. }
+                if command == "first" && std::path::Path::new(&cwd) == dir));
+    service
+        .withdraw(McpPluginRequest { plugin: "a".into() })
+        .await
+        .unwrap();
+    assert!(matches!(
+        fixture.mcp.entry(source, "a:b:c".into(), &cancel).await,
+        Err(McpError::UnknownServer)
+    ));
     fixture.close().await;
 }
 
