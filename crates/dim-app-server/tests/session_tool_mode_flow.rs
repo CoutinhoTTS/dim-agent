@@ -98,6 +98,15 @@ impl ModelDriver for HiddenCallModel {
                     name: "echo".into(),
                     input: serde_json::from_value(json!({"text": "hi"})).expect("echo input"),
                 })),
+                Ok(ModelChunk::ToolStart {
+                    id: "h2".into(),
+                    name: "codemod".into(),
+                }),
+                Ok(ModelChunk::ToolUse(ToolCall {
+                    id: "h2".into(),
+                    name: "codemod".into(),
+                    input: Default::default(),
+                })),
                 Ok(ModelChunk::MessageStop {
                     message_id: "hidden".into(),
                     reason: ModelStopReason::ToolUse,
@@ -753,17 +762,15 @@ async fn a_top_level_call_outside_the_mode_is_refused() {
     let events = chain_events(&live_session(&server, &session), "main", ..)
         .await
         .unwrap();
-    let refused = events.iter().any(|event| {
-        matches!(
-            &event.kind,
-            EventKind::ToolResult(batch)
-                if batch.results.iter().any(|entry|
-                    entry.result.is_error == Some(true)
-                        && serde_json::to_string(&entry.result.content).unwrap().contains("Unknown tool: echo")
-                )
-        )
-    });
-    assert!(refused, "the top-level echo call is refused: {events:?}");
+    let errors = error_results(&events);
+    assert_eq!(errors.len(), 2, "{errors:?}");
+    for name in ["echo", "codemod"] {
+        let expected = format!("Unknown tool: {name}. Available tools: codemode");
+        assert!(
+            errors.contains(&serde_json::to_string(&expected).unwrap()),
+            "{errors:?}"
+        );
+    }
     let completed = events.iter().any(|event| {
         matches!(
             &event.kind,
