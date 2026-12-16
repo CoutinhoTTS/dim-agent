@@ -649,23 +649,26 @@ export class MarketplaceRegistry {
       }
     }
 
+    const catalogChanged = 'marketplace catalog changed, restart from the first page'
     const { marketplaces } = await this.store.read()
     if (!Object.hasOwn(marketplaces, marketplace)) {
+      if (previous !== undefined) throw new CompatError('catalog_changed', catalogChanged)
       throw new CompatError('marketplace_not_found', `unknown marketplace ${JSON.stringify(marketplace)}`)
     }
     const record = marketplaces[marketplace]
     const file = await readCatalogFile(record.dir)
+    const { rawList } = parseCatalog(file)
     const revision = crypto.createHash('sha256')
       .update(JSON.stringify([this.owner, marketplace, record.source, file.filePath, file.format]))
       .update(file.bytes).digest('hex')
     if (previous !== undefined && previous !== revision) {
-      throw new CompatError('catalog_changed', 'marketplace catalog changed, restart from the first page')
+      throw new CompatError('catalog_changed', catalogChanged)
     }
 
     const names = new Set<string>()
     const cards: MarketplaceCard[] = []
     let total = 0
-    for (const { card } of catalogEntries(parseCatalog(file).rawList, marketplace)) {
+    for (const { card } of catalogEntries(rawList, marketplace)) {
       if (names.has(card.name)) {
         throw new CompatError('ambiguous_target', `duplicate marketplace target ${card.name}@${marketplace}`)
       }

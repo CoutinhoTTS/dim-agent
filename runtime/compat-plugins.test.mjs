@@ -452,6 +452,12 @@ test('marketplace management pages preserve exact targets and reject stale or am
     ]) {
       assert.equal((await call('page', { ...request, ...change })).code, 'invalid_params')
     }
+    await fs.writeFile(file, '{', 'utf8')
+    assert.equal((await call('page', request)).code, 'invalid_marketplace')
+    await fs.rename(source, `${source}-unavailable`)
+    assert.equal((await call('page', request)).code, 'ENOENT')
+    await fs.rename(`${source}-unavailable`, source)
+
     entries[48] = { ...entries[48], source: './alt' }
     await writeJson(file, { plugins: entries })
     assert.equal((await call('page', request)).code, 'catalog_changed')
@@ -470,6 +476,14 @@ test('marketplace management pages preserve exact targets and reject stale or am
     const target = 'kit-48@acme'
     assert.equal((await call('info', { target })).value.version, 'first')
     assert.equal((await call('install', { target })).code, 'unsupported_source')
+
+    await writeJson(file, { plugins: plugins.slice(0, 49) })
+    const first = (await call('page', filters)).value
+    assert.equal(first.cards.length, 48)
+    assert.ok(first.next)
+    assert.equal((await call('remove', { name: marketplace })).kind, 'value')
+    assert.equal((await call('page', { ...filters, after: first.next, revision: first.revision })).code, 'catalog_changed')
+    assert.equal((await call('page', filters)).code, 'marketplace_not_found')
   })
 })
 
