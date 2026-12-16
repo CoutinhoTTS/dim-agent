@@ -790,12 +790,28 @@ fn a_child_that_lost_the_store_is_reaped_and_a_successor_starts() {
         let shutdown = wire.read("daemon.shutdown");
         assert_eq!(shutdown["params"], json!({"ifIdle": true}));
         let started = Instant::now();
-        while !watched.exists() {
+        let parent = watched.parent().unwrap();
+        let failure_prefix = format!(
+            "{}.failure.",
+            watched.file_name().unwrap().to_string_lossy()
+        );
+        let has_failure_note = || {
+            fs::read_dir(parent)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|entry| {
+                    entry
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|name| name.starts_with(&failure_prefix))
+                })
+        };
+        while !has_failure_note() {
             assert!(
                 started.elapsed() < Duration::from_secs(30),
                 "the spawned child did not fail admission: {:?}",
-                std::fs::read_to_string(watched.parent().unwrap().join("daemon.log"))
-                    .unwrap_or_default()
+                std::fs::read_to_string(parent.join("daemon.log")).unwrap_or_default()
             );
             thread::sleep(Duration::from_millis(10));
         }
@@ -1082,5 +1098,198 @@ fn an_assembly_note_after_a_store_upgrade_prints_no_second_line() {
     assert!(
         !stderr.contains("Upgrading the local store · "),
         "an assembly note prints no stage display: {stderr}"
+    );
+}
+
+#[test]
+fn a_stalled_live_owner_is_reported_without_deleting_its_note_or_spawning_a_competitor() {
+    let home = Home::new();
+    let note = note_path(&home);
+    let owner = std::process::id();
+    let contents = format!(
+        "dimcode-startup-progress v1 pid={owner}\nstore-upgrade from=61 to=64 progress=3 stage=verify\n"
+    );
+    fs::write(&note, &contents).unwrap();
+    fs::set_permissions(&note, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let spawned_marker = home.0.join("competitor-spawned");
+    let server = script(
+        &home,
+        "competitor-server",
+        &format!("touch '{}'\nexec sleep 10", spawned_marker.display()),
+    );
+    let output = home
+        .command()
+        .env("DIM_TEST_DAEMON_START_TIMEOUT_MS", "800")
+        .args(["--server", server.to_str().unwrap(), "models", "fixture"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !spawned_marker.exists(),
+        "a stalled live owner must not cause the waiting CLI to spawn a competing daemon: {stderr}"
+    );
+    assert_eq!(
+        fs::read_to_string(&note).unwrap(),
+        contents,
+        "a waiting CLI must not delete or alter a live owner's progress note"
+    );
+    assert!(
+        stderr.contains(&format!("pid {owner}")),
+        "stall diagnostic must name the live owner pid: {stderr}"
+    );
+    assert!(
+        stderr.contains("v61") && stderr.contains("v64") && stderr.contains("verify"),
+        "stall diagnostic must include upgrade versions and last stage: {stderr}"
+    );
+    assert!(
+        stderr.contains("daemon.log"),
+        "stall diagnostic must point to daemon.log: {stderr}"
+    );
+}
+
+#[test]
+fn a_lease_loser_reports_upgrade_details_without_clobbering_the_owners_progress_note() {
+    let home = Home::new();
+    let database = home.0.join("rust/dimcode.sqlite");
+    fs::write(&database, b"").unwrap();
+    let lease = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(home.0.join("rust/dimcode.sqlite.lock"))
+        .unwrap();
+    lease.lock().unwrap();
+    let note = note_path(&home);
+    let owner = std::process::id();
+    let contents = format!(
+        "dimcode-startup-progress v1 pid={owner}\nstore-upgrade from=61 to=64 progress=7 stage=verify\n"
+    );
+    fs::write(&note, &contents).unwrap();
+    fs::set_permissions(&note, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let direct = Command::new(env!("CARGO_BIN_EXE_dimcode"))
+        .env("DIMCODE_HOME", &home.0)
+        .args([
+            "app-server",
+            "--product-home",
+            home.0.to_str().unwrap(),
+            "--database",
+            database.to_str().unwrap(),
+            "--unix",
+            home.0.join("rust/app-server.sock").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(direct.status.code(), Some(1), "{direct:?}");
+    let direct_stderr = String::from_utf8_lossy(&direct.stderr);
+    assert!(
+        direct_stderr.contains("another process owns the SQLite database"),
+        "direct app-server must report lease conflict: {direct_stderr}"
+    );
+    assert!(
+        direct_stderr.contains(&format!(
+            "pid {owner} is upgrading it from format v61 to v64"
+        )),
+        "direct app-server must preserve upgrade details in stderr: {direct_stderr}"
+    );
+    assert_eq!(
+        fs::read_to_string(&note).unwrap(),
+        contents,
+        "direct app-server lease loser must leave the owner's progress note intact"
+    );
+
+    let offline = home
+        .command()
+        .args([
+            "daemon",
+            "migrate",
+            "--database",
+            database.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(offline.status.code(), Some(1), "{offline:?}");
+    let offline_stderr = String::from_utf8_lossy(&offline.stderr);
+    assert!(
+        offline_stderr.contains(&format!(
+            "pid {owner} is upgrading it from format v61 to v64"
+        )),
+        "offline daemon migrate must preserve upgrade details when losing the lease: {offline_stderr}"
+    );
+    assert_eq!(
+        fs::read_to_string(&note).unwrap(),
+        contents,
+        "offline daemon migrate must not remove or clobber a live owner's progress note"
+    );
+    lease.unlock().unwrap();
+}
+
+#[test]
+fn a_concurrent_cli_loser_reads_its_own_failure_note_without_touching_the_owners_progress() {
+    let home = Home::new();
+    let lease = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(home.0.join("rust/dimcode.sqlite.lock"))
+        .unwrap();
+    lease.lock().unwrap();
+    let note = note_path(&home);
+    let owner = std::process::id();
+    let contents = format!(
+        "dimcode-startup-progress v1 pid={owner}\nstore-upgrade from=61 to=64 progress=9 stage=verify\n"
+    );
+    let racing_server = script(
+        &home,
+        "racing-server",
+        &format!(
+            "printf 'dimcode-startup-progress v1 pid={owner}\\nstore-upgrade from=61 to=64 progress=9 stage=verify\\n' > '{note}.tmp.$$'\nchmod 0600 '{note}.tmp.$$'\nmv '{note}.tmp.$$' '{note}'\nexec '{}' app-server \"$@\"",
+            env!("CARGO_BIN_EXE_dimcode"),
+            note = note.display()
+        ),
+    );
+    let output = home
+        .command()
+        .env("DIM_TEST_DAEMON_START_TIMEOUT_MS", "15000")
+        .args([
+            "--server",
+            racing_server.to_str().unwrap(),
+            "models",
+            "fixture",
+        ])
+        .output()
+        .unwrap();
+    lease.unlock().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(&format!(
+            "Another dimcode-server (pid {owner}) is upgrading it from format v61 to v64."
+        )),
+        "CLI must show its child's per-pid failure note with upgrade details: {stderr}"
+    );
+    assert!(stderr.contains("Details:"), "{stderr}");
+    assert_eq!(
+        fs::read_to_string(&note).unwrap(),
+        contents,
+        "neither the lease loser nor its parent CLI may clobber or remove the owner's progress note"
+    );
+    let leftover_failures: Vec<_> = fs::read_dir(note.parent().unwrap())
+        .unwrap()
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.contains(".startup.failure."))
+        })
+        .collect();
+    assert!(
+        leftover_failures.is_empty(),
+        "parent CLI must clean up its child's per-pid failure note after reading: {leftover_failures:?}"
     );
 }

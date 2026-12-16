@@ -350,6 +350,14 @@ impl UpgradeStage {
             _ => None,
         }
     }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Images => "images",
+            Self::Index => "index",
+            Self::Verify => "verify",
+        }
+    }
 }
 
 struct ProgressNote {
@@ -579,6 +587,14 @@ impl<'a> StartupWait<'a> {
 
     fn expired(&self) -> bool {
         tokio::time::Instant::now() >= self.deadline
+    }
+
+    fn observed_pid(&self) -> Option<u32> {
+        self.watch.pid
+    }
+
+    fn observed_kind(&self) -> Option<ProgressKind> {
+        self.watch.kind
     }
     async fn reply(&mut self, client: &mut Client, id: u64) -> Result<Value> {
         let reply = client.response(id);
@@ -1577,15 +1593,33 @@ pub(crate) async fn connect_local_with_features(
         if let Some(pid) = waiting {
             if pid_alive(pid) {
                 wait.observe(None);
+                if let Some(active) = wait.observed_pid().filter(|active| {
+                    *active != pid && *active != std::process::id() && pid_alive(*active)
+                }) {
+                    waiting = Some(active);
+                    tokio::time::sleep(STARTUP_POLL).await;
+                    continue;
+                }
                 if !wait.expired() {
                     tokio::time::sleep(STARTUP_POLL).await;
                     continue;
                 }
+                let kind = wait.observed_kind().or_else(|| {
+                    read_progress_note(&startup_note)
+                        .filter(|note| note.pid == pid)
+                        .map(|note| note.kind)
+                });
+                return Err(stalled_owner_error(pid, kind, &log_path).into());
             }
-            waiting = None;
+            waiting = another_daemon_starting(&startup_note).filter(|next| pid_alive(*next));
+            if waiting.is_some() {
+                wait.rebind(daemon_start_timeout());
+                tokio::time::sleep(STARTUP_POLL).await;
+                continue;
+            }
         }
         if child.is_none() {
-            let _ = std::fs::remove_file(&startup_note);
+            remove_stale_startup_note(&startup_note);
             wait.rebind(daemon_start_timeout());
             child = Some(command.spawn()?);
             poll = Duration::from_millis(5);
@@ -1595,7 +1629,6 @@ pub(crate) async fn connect_local_with_features(
         let spawned = child.as_mut().expect("the loop spawned a child");
         if let Some(status) = spawned.try_wait()? {
             let cause = startup_failure(&startup_note, spawned.id());
-            let _ = std::fs::remove_file(&startup_note);
             if let Some((diagnostic, StartupFailure::MigrationRequired(from))) = &cause
                 && server.embedded
             {
@@ -1673,13 +1706,67 @@ fn confirm_offline_migration(options: &Options, home: &Path, diagnostic: &str) -
     }
 }
 
+fn remove_stale_startup_note(note: &Path) {
+    if another_daemon_starting(note).is_some_and(pid_alive) {
+        return;
+    }
+    let _ = std::fs::remove_file(note);
+}
+
+fn stalled_owner_error(pid: u32, kind: Option<ProgressKind>, log_path: &Path) -> String {
+    let status = match kind {
+        Some(ProgressKind::StoreUpgrade {
+            from,
+            to,
+            stage: Some(stage),
+        }) => format!(
+            "Another dimcode-server (pid {pid}) is still upgrading the local store from format v{from} to v{to} (last stage: {}) and stopped reporting progress.",
+            stage.as_str()
+        ),
+        Some(ProgressKind::StoreUpgrade {
+            from,
+            to,
+            stage: None,
+        }) => format!(
+            "Another dimcode-server (pid {pid}) is still upgrading the local store from format v{from} to v{to} and stopped reporting progress."
+        ),
+        Some(ProgressKind::Assembly) | None => format!(
+            "Another dimcode-server (pid {pid}) is still starting and stopped reporting progress."
+        ),
+    };
+    format!(
+        "{status}\n  Wait for it to finish or inspect that process, then run the command again.\n  Details: {}",
+        log_path.display()
+    )
+}
+
+fn startup_failure_note_for(startup_note: &Path, pid: u32) -> std::path::PathBuf {
+    let mut path = startup_note.as_os_str().to_os_string();
+    path.push(format!(".failure.{pid}"));
+    std::path::PathBuf::from(path)
+}
+
 enum StartupFailure {
     Newer(u32),
     MigrationRequired(u32),
     Other,
 }
 
-fn startup_failure(path: &Path, pid: u32) -> Option<(String, StartupFailure)> {
+fn startup_failure(startup_note: &Path, pid: u32) -> Option<(String, StartupFailure)> {
+    let per_pid = startup_failure_note_for(startup_note, pid);
+    let per_pid_found = parse_startup_failure(&per_pid, pid);
+    let _ = std::fs::remove_file(&per_pid);
+    if per_pid_found.is_some() {
+        return per_pid_found;
+    }
+    let shared_found = parse_startup_failure(startup_note, pid);
+    if shared_found.is_some() {
+        let _ = std::fs::remove_file(startup_note);
+    }
+    shared_found
+}
+
+fn parse_startup_failure(path: &Path, pid: u32) -> Option<(String, StartupFailure)> {
     let text = read_note(path)?;
     let (header, body) = text.split_once('\n')?;
     if header != format!("dimcode-startup-failure v1 pid={pid}") {

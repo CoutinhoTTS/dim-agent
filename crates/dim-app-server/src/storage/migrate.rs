@@ -4,10 +4,10 @@ use super::{
     identities, members, reclaim,
     sqlite::{
         DERIVED_INDEXES, FORMAT, FORMAT_BEFORE_CONTENT_COMPRESSION, LEGACY_V61_FORMAT, SCHEMA,
-        UpgradeStage, WAL_LIMIT_BYTES, error, functions, grew, known_format, markers, schema,
-        single_marker, startup_note_path, store_bytes, try_lock_database,
-        upgrade_additive_format_in_place, upgrade_legacy_to_v61, violations, wal_path,
-        write_startup_progress,
+        UpgradeStage, WAL_LIMIT_BYTES, error, functions, grew, known_format, markers,
+        owned_database_error, schema, single_marker, startup_note_path, store_bytes,
+        try_lock_database, upgrade_additive_format_in_place, upgrade_legacy_to_v61, upgrade_note,
+        violations, wal_path, write_startup_progress,
     },
     text,
     timeline::{Row, insert_timeline_event_row, output_row, read_sequence, sql_sequence},
@@ -255,8 +255,12 @@ pub(super) struct MigrationHeartbeat {
 
 impl MigrationHeartbeat {
     fn start(path: &Path, from: u32) -> Self {
+        Self::start_at(path, from, UpgradeStage::Images)
+    }
+
+    fn start_at(path: &Path, from: u32, initial_stage: UpgradeStage) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
-        let stage = Arc::new(Mutex::new(UpgradeStage::Images));
+        let stage = Arc::new(Mutex::new(initial_stage));
         let path = path.to_path_buf();
         let thread = {
             let stop = stop.clone();
@@ -576,7 +580,6 @@ fn finish_cutover_with_replace_mode(
     verify_installed_database(path, fault, progress)?;
     remove_sqlite_files(&staging_v61);
     let _ = std::fs::remove_file(&old_path);
-    let _ = std::fs::remove_file(startup_note_path(path));
     if let Err(failure) = std::fs::remove_file(&commit_file)
         && failure.kind() != std::io::ErrorKind::NotFound
     {
@@ -645,6 +648,7 @@ struct StagingCleanup {
     staging_v62: PathBuf,
     commit_file: PathBuf,
     startup_note: PathBuf,
+    keep_startup_note: bool,
 }
 
 impl Drop for StagingCleanup {
@@ -652,7 +656,9 @@ impl Drop for StagingCleanup {
         remove_sqlite_files(&self.staging_v61);
         if !self.commit_file.exists() {
             remove_sqlite_files(&self.staging_v62);
-            let _ = std::fs::remove_file(&self.startup_note);
+            if !self.keep_startup_note {
+                let _ = std::fs::remove_file(&self.startup_note);
+            }
         }
     }
 }
@@ -942,14 +948,13 @@ pub fn migrate_store_prepare_with_fault(
     let _lease = match try_lock_database(&path)? {
         Ok(lease) => lease,
         Err(()) => {
-            return Err(error(format!(
-                "another process owns the SQLite database: {}",
-                path.display()
-            )));
+            return Err(owned_database_error(&path, upgrade_note(&path)));
         }
     };
     let progress = MigrationProgress::new(progress);
-    prepare_store_with_progress(&path, OfflineMigration::Allow, fault, &progress)?;
+    let prepared = prepare_store_with_progress(&path, OfflineMigration::Allow, fault, &progress)?;
+    drop(prepared.heartbeat);
+    let _ = std::fs::remove_file(startup_note_path(&path));
     Ok(())
 }
 
@@ -961,15 +966,16 @@ fn migrate_store_locked(
     let _lease = match try_lock_database(&path)? {
         Ok(lease) => lease,
         Err(()) => {
-            return Err(error(format!(
-                "another process owns the SQLite database: {}",
-                path.display()
-            )));
+            return Err(owned_database_error(&path, upgrade_note(&path)));
         }
     };
     let progress = MigrationProgress::new(None);
     let mut active_cutover = None;
-    migrate_store_inner(&path, None, fault, &progress, &mut active_cutover)
+    let (migrated, heartbeat) =
+        migrate_store_inner(&path, None, fault, &progress, &mut active_cutover)?;
+    drop(heartbeat);
+    let _ = std::fs::remove_file(startup_note_path(&path));
+    Ok(migrated)
 }
 
 #[cfg(unix)]
@@ -1077,12 +1083,17 @@ fn migration_fault_point(fault: Option<fn(&str) -> Result<()>>, stage: &'static 
     Ok(())
 }
 
+pub(super) struct PreparedStore {
+    pub(super) migrated: bool,
+    pub(super) heartbeat: Option<MigrationHeartbeat>,
+}
+
 pub(super) fn prepare_store_with_progress(
     path: &Path,
     offline_migration: OfflineMigration,
     fault: Option<fn(&str) -> Result<()>>,
     progress: &MigrationProgress,
-) -> Result<bool> {
+) -> Result<PreparedStore> {
     let pending = has_pending_cutover(path);
     let from = if pending {
         None
@@ -1090,7 +1101,10 @@ pub(super) fn prepare_store_with_progress(
         format_needing_offline_migration(path)?
     };
     if !pending && from.is_none() {
-        return Ok(false);
+        return Ok(PreparedStore {
+            migrated: false,
+            heartbeat: None,
+        });
     }
     if let Some(from) = from
         && !matches!(offline_migration, OfflineMigration::Allow)
@@ -1109,7 +1123,10 @@ pub(super) fn prepare_store_with_progress(
     }
     let mut active_cutover = None;
     match migrate_store_inner(path, None, fault, progress, &mut active_cutover) {
-        Ok(_) => Ok(true),
+        Ok((_, heartbeat)) => Ok(PreparedStore {
+            migrated: true,
+            heartbeat,
+        }),
         Err(failure) => {
             let (from, backup) = match active_cutover {
                 Some(cutover) => {
@@ -1137,7 +1154,7 @@ fn migrate_store_inner(
     fault: Option<fn(&str) -> Result<()>>,
     progress: &MigrationProgress,
     active_cutover: &mut Option<PendingCutover>,
-) -> Result<MigratedStore> {
+) -> Result<(MigratedStore, Option<MigrationHeartbeat>)> {
     super::binding::needs_binding(path, session_store_id)?;
     migrate_store_run(path, fault, progress, active_cutover)
         .map_err(|failure| progress.interrupted(failure))
@@ -1148,13 +1165,15 @@ fn migrate_store_run(
     fault: Option<fn(&str) -> Result<()>>,
     progress: &MigrationProgress,
     active_cutover: &mut Option<PendingCutover>,
-) -> Result<MigratedStore> {
+) -> Result<(MigratedStore, Option<MigrationHeartbeat>)> {
     progress.cancel().checkpoint()?;
 
     if let Some(pending) = read_pending_cutover(path)? {
         *active_cutover = Some(pending.clone());
         progress.set_cutover_pending(true);
-        return finish_cutover(path, &pending, fault, progress);
+        let heartbeat = MigrationHeartbeat::start_at(path, pending.from, UpgradeStage::Verify);
+        let migrated = finish_cutover(path, &pending, fault, progress)?;
+        return Ok((migrated, Some(heartbeat)));
     }
     if !path.is_file() {
         return Err(error(format!("No dimcode database at {}", path.display())));
@@ -1186,13 +1205,16 @@ fn migrate_store_run(
         if from == FORMAT {
             let _ = source.execute_batch("COMMIT");
             source.close().map_err(|(_, failure)| error(failure))?;
-            return Ok(MigratedStore {
-                from: FORMAT,
-                to: FORMAT,
-                before_bytes,
-                after_bytes: before_bytes,
-                backup: None,
-            });
+            return Ok((
+                MigratedStore {
+                    from: FORMAT,
+                    to: FORMAT,
+                    before_bytes,
+                    after_bytes: before_bytes,
+                    backup: None,
+                },
+                None,
+            ));
         }
         let fk = {
             let _lease = progress.lease(store_bytes(path));
@@ -1226,13 +1248,16 @@ fn migrate_store_run(
             let _ = upgraded.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)");
         }
         upgraded.close().map_err(|(_, failure)| error(failure))?;
-        return Ok(MigratedStore {
-            from,
-            to: FORMAT,
-            before_bytes,
-            after_bytes: store_bytes(path),
-            backup: None,
-        });
+        return Ok((
+            MigratedStore {
+                from,
+                to: FORMAT,
+                before_bytes,
+                after_bytes: store_bytes(path),
+                backup: None,
+            },
+            None,
+        ));
     }
 
     let staging_v61 = sibling_with_suffix(path, ".migrate-v61");
@@ -1241,11 +1266,12 @@ fn migrate_store_run(
     let startup_note = startup_note_path(path);
     remove_sqlite_files(&staging_v61);
     remove_sqlite_files(&staging_v62);
-    let _cleanup = StagingCleanup {
+    let mut cleanup = StagingCleanup {
         staging_v61: staging_v61.clone(),
         staging_v62: staging_v62.clone(),
         commit_file,
         startup_note,
+        keep_startup_note: false,
     };
 
     require_migration_space(path, from, before_bytes)?;
@@ -1507,11 +1533,12 @@ fn migrate_store_run(
         backup: backup_path,
         staging_sha256,
     };
-    drop(heartbeat);
     write_pending_cutover(path, &pending, progress, active_cutover)?;
     migration_fault_point(fault, "after_commit_marker")?;
 
-    finish_cutover(path, &pending, fault, progress)
+    let migrated = finish_cutover(path, &pending, fault, progress)?;
+    cleanup.keep_startup_note = true;
+    Ok((migrated, Some(heartbeat)))
 }
 
 #[cfg(test)]
@@ -1897,4 +1924,89 @@ async fn two_step_replace_cancels_between_renames_and_recovers_on_restart() {
     let reopened = super::sqlite::SqliteStorage::open(path.clone())
         .expect("the recovered canonical store must open cleanly");
     reopened.close().await.unwrap();
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn prepare_store_keeps_heartbeat_active_through_cutover_recovery_until_dropped() {
+    let directory = tempfile::tempdir().unwrap();
+    let built = directory.path().join("built.sqlite");
+    let seed = super::sqlite::SqliteStorage::open(built.clone()).unwrap();
+    seed.close().await.unwrap();
+
+    let path = directory.path().join("dimcode.sqlite");
+    let staging = sibling_with_suffix(&path, ".migrate-staging");
+    let backup = sibling_with_suffix(&path, ".v61.bak");
+    std::fs::copy(&built, &staging).unwrap();
+    std::fs::write(&path, b"pre-cutover-store").unwrap();
+    std::fs::write(&backup, b"pre-cutover-store").unwrap();
+
+    let staging_sha256 = file_sha256(&staging, &MigrationProgress::new(None)).unwrap();
+    let pending = PendingCutover {
+        from: LEGACY_V61_FORMAT,
+        to: FORMAT,
+        before_bytes: 17,
+        backup,
+        staging_sha256,
+    };
+    let mut active_cutover = None;
+    write_pending_cutover(
+        &path,
+        &pending,
+        &MigrationProgress::new(None),
+        &mut active_cutover,
+    )
+    .unwrap();
+
+    let note = startup_note_path(&path);
+    let prefix = format!("store-upgrade from={LEGACY_V61_FORMAT} to={FORMAT} progress=");
+    let counter = || {
+        std::fs::read_to_string(&note).ok().and_then(|text| {
+            text.lines()
+                .find_map(|line| line.strip_prefix(prefix.as_str()))
+                .and_then(|rest| rest.split_once(' '))
+                .and_then(|(counter, stage)| {
+                    (stage == "stage=verify")
+                        .then(|| counter.parse::<u64>().ok())
+                        .flatten()
+                })
+        })
+    };
+
+    let prepared = prepare_store_with_progress(
+        &path,
+        OfflineMigration::Allow,
+        None,
+        &MigrationProgress::new(None),
+    )
+    .unwrap();
+    assert!(prepared.migrated);
+    let heartbeat = prepared
+        .heartbeat
+        .expect("cutover recovery must return an active heartbeat for post-cutover opening");
+    let deadline = std::time::Instant::now() + HEARTBEAT_INTERVAL * 4;
+    let mut first = None;
+    let mut advanced = false;
+    while std::time::Instant::now() < deadline {
+        if let Some(current) = counter() {
+            let start = *first.get_or_insert(current);
+            if current > start {
+                advanced = true;
+                break;
+            }
+        }
+        std::thread::sleep(HEARTBEAT_INTERVAL / 4);
+    }
+    assert!(
+        advanced,
+        "heartbeat must stay active on verify stage after finish_cutover until dropped"
+    );
+
+    drop(heartbeat);
+    let _ = std::fs::remove_file(&note);
+    std::thread::sleep(HEARTBEAT_INTERVAL * 2);
+    assert!(
+        !note.exists(),
+        "dropping the heartbeat before removing the note must prevent late rewrites"
+    );
 }
