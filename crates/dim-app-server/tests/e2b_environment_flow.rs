@@ -1238,6 +1238,285 @@ async fn cancelled_disconnect_all_finishes_both_targets_and_repeat_waits() {
     let _ = std::fs::remove_dir_all(&remote_dir);
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn pre_mount_disconnect_and_disconnect_all_race_with_atomic_mount() {
+    let home = scratch_dir("pre-mount-home");
+    let remote_dir = scratch_dir("pre-mount-remote");
+    let (api_url, sandbox_url, mock) = start_mock_e2b(remote_dir.clone()).await;
+
+    let config = ServerConfig {
+        product_home: Some(home.clone()),
+        target_home: Some(home.join("rust")),
+        platform_home: Some(home.clone()),
+        websocket_address: Some(([127, 0, 0, 1], 0).into()),
+        startup_timeout: Duration::from_secs(30),
+        ..ServerConfig::default()
+    };
+    let builder = dim_agent_runtime::AgentBuilder::new(dim_agent_runtime::AgentConfig::default());
+    let server = serve(builder, config).await.expect("start app server");
+
+    let settings = server.service::<Settings>().unwrap();
+    let sandbox_settings = server.service::<SandboxSettings>().unwrap();
+    let envs = server.service::<ExecutionEnvironments>().unwrap();
+    let e2b = server.service::<E2bEnvironments>().unwrap();
+
+    apply_sandbox_settings(
+        &settings,
+        &sandbox_settings,
+        json!({
+            "e2b": {
+                "apiUrl": api_url,
+                "sandboxUrl": sandbox_url,
+                "apiKey": TEST_API_KEY,
+                "template": "base",
+                "timeoutSeconds": 10,
+                "renewIntervalSeconds": 1,
+                "renewTimeoutSeconds": 60,
+                "remoteRoot": remote_dir.to_string_lossy()
+            }
+        }),
+        true,
+    )
+    .await;
+
+    let fifo_one = home.join("pre-mount-fifo-1");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo_one)
+            .status()
+            .expect("invoke mkfifo")
+            .success()
+    );
+    let target_one = MountTarget::remote("pre-mount-disc").unwrap();
+    let e2b_one = e2b.clone();
+    let fifo_one_arg = fifo_one.to_string_lossy().into_owned();
+    let connect_one = tokio::spawn(async move {
+        e2b_one
+            .connect(E2bConnectRequest {
+                name: "pre-mount-disc".into(),
+                template: None,
+                timeout_seconds: None,
+                remote_root: None,
+                endpoint_binary: Some(fifo_one_arg),
+                remote_binary_path: Some("/tmp/dimcode".into()),
+                ready_timeout_seconds: Some(15),
+            })
+            .await
+    });
+
+    let fifo_one_writer = fifo_one.clone();
+    let mut writer_one = tokio::time::timeout(
+        WAIT_TIMEOUT,
+        tokio::task::spawn_blocking(move || {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&fifo_one_writer)
+        }),
+    )
+    .await
+    .expect("timed out waiting for connect to open fifo_one")
+    .expect("join fifo_one opener")
+    .expect("open fifo_one for write");
+    assert_eq!(mock.created.load(Ordering::SeqCst), 0);
+    assert!(!connect_one.is_finished());
+
+    assert!(
+        e2b.disconnect(&target_one)
+            .await
+            .expect("disconnect pre-mount target"),
+        "disconnect must remove reserved Connecting slot"
+    );
+    writer_one.write_all(b"#!/bin/sh\n").unwrap();
+    drop(writer_one);
+
+    let err_one = tokio::time::timeout(WAIT_TIMEOUT, connect_one)
+        .await
+        .expect("resumed connect_one must settle")
+        .expect("connect_one task join")
+        .expect_err("connect_one cancelled before mount must fail");
+    assert!(matches!(err_one, E2bEnvironmentError::Runtime(_)));
+    assert_eq!(
+        mock.created.load(Ordering::SeqCst),
+        0,
+        "pre-mount disconnect must prevent any sandbox creation on resume"
+    );
+    assert!(!envs.has_target(&target_one));
+    assert!(e2b.status().await.is_empty());
+
+    let target_two = MountTarget::remote("mount-wins").unwrap();
+    mock.pause_next_start.store(true, Ordering::SeqCst);
+    mock.pause_next_kill.store(true, Ordering::SeqCst);
+    let start_paused_two = mock.start_paused.notified();
+    let e2b_two = e2b.clone();
+    let connect_two = tokio::spawn(async move {
+        e2b_two
+            .connect(E2bConnectRequest {
+                name: "mount-wins".into(),
+                template: None,
+                timeout_seconds: None,
+                remote_root: None,
+                endpoint_binary: None,
+                remote_binary_path: None,
+                ready_timeout_seconds: Some(15),
+            })
+            .await
+    });
+    tokio::time::timeout(WAIT_TIMEOUT, start_paused_two)
+        .await
+        .expect("mount-wins connect must mount plugin and reach start");
+    assert_eq!(mock.created.load(Ordering::SeqCst), 1);
+
+    let e2b_disc_two = e2b.clone();
+    let target_two_for_disc = target_two.clone();
+    let disconnect_two =
+        tokio::spawn(async move { e2b_disc_two.disconnect(&target_two_for_disc).await });
+    tokio::time::timeout(WAIT_TIMEOUT, mock.kill_paused.notified())
+        .await
+        .expect("disconnect must own and dispose mounted Connecting view");
+    assert!(
+        !disconnect_two.is_finished(),
+        "disconnect must wait for view disposal before returning"
+    );
+
+    mock.resume_start.notify_waiters();
+    mock.resume_kill.notify_one();
+    assert!(
+        tokio::time::timeout(WAIT_TIMEOUT, disconnect_two)
+            .await
+            .expect("disconnect_two settles")
+            .expect("disconnect_two join")
+            .expect("disconnect_two result")
+    );
+    assert_eq!(
+        mock.killed.load(Ordering::SeqCst),
+        1,
+        "disconnect must kill mounted sandbox before returning"
+    );
+    assert!(!envs.has_target(&target_two));
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, connect_two)
+        .await
+        .expect("connect_two settles")
+        .expect("connect_two join")
+        .expect_err("connect_two disposed by disconnect must fail");
+    assert_eq!(mock.created.load(Ordering::SeqCst), 1);
+
+    let fifo_three = home.join("pre-mount-fifo-3");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo_three)
+            .status()
+            .expect("invoke mkfifo")
+            .success()
+    );
+    let target_pre_close = MountTarget::remote("pre-mount-closing").unwrap();
+    let e2b_pre_close = e2b.clone();
+    let fifo_three_arg = fifo_three.to_string_lossy().into_owned();
+    let connect_pre_close = tokio::spawn(async move {
+        e2b_pre_close
+            .connect(E2bConnectRequest {
+                name: "pre-mount-closing".into(),
+                template: None,
+                timeout_seconds: None,
+                remote_root: None,
+                endpoint_binary: Some(fifo_three_arg),
+                remote_binary_path: Some("/tmp/dimcode".into()),
+                ready_timeout_seconds: Some(15),
+            })
+            .await
+    });
+    let fifo_three_writer = fifo_three.clone();
+    let mut writer_three = tokio::time::timeout(
+        WAIT_TIMEOUT,
+        tokio::task::spawn_blocking(move || {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&fifo_three_writer)
+        }),
+    )
+    .await
+    .expect("timed out waiting for connect_pre_close to open fifo_three")
+    .expect("join fifo_three opener")
+    .expect("open fifo_three for write");
+
+    let target_mounted_close = MountTarget::remote("mounted-closing").unwrap();
+    mock.pause_next_start.store(true, Ordering::SeqCst);
+    mock.pause_next_kill.store(true, Ordering::SeqCst);
+    let start_paused_close = mock.start_paused.notified();
+    let e2b_mounted_close = e2b.clone();
+    let connect_mounted_close = tokio::spawn(async move {
+        e2b_mounted_close
+            .connect(E2bConnectRequest {
+                name: "mounted-closing".into(),
+                template: None,
+                timeout_seconds: None,
+                remote_root: None,
+                endpoint_binary: None,
+                remote_binary_path: None,
+                ready_timeout_seconds: Some(15),
+            })
+            .await
+    });
+    tokio::time::timeout(WAIT_TIMEOUT, start_paused_close)
+        .await
+        .expect("mounted-closing connect must mount plugin and reach start");
+    assert_eq!(mock.created.load(Ordering::SeqCst), 2);
+
+    let e2b_close = e2b.clone();
+    let close_task = tokio::spawn(async move {
+        e2b_close.disconnect_all().await;
+    });
+    tokio::time::timeout(WAIT_TIMEOUT, mock.kill_paused.notified())
+        .await
+        .expect("disconnect_all must own and dispose mounted-closing view");
+    assert!(
+        !close_task.is_finished(),
+        "disconnect_all must wait for mounted view disposal before returning"
+    );
+
+    mock.resume_start.notify_waiters();
+    mock.resume_kill.notify_one();
+    tokio::time::timeout(WAIT_TIMEOUT, close_task)
+        .await
+        .expect("disconnect_all settles")
+        .expect("disconnect_all join");
+    assert_eq!(
+        mock.killed.load(Ordering::SeqCst),
+        2,
+        "disconnect_all must kill mounted view before returning"
+    );
+    assert!(!envs.has_target(&target_mounted_close));
+
+    writer_three.write_all(b"#!/bin/sh\n").unwrap();
+    drop(writer_three);
+    let err_pre_close = tokio::time::timeout(WAIT_TIMEOUT, connect_pre_close)
+        .await
+        .expect("connect_pre_close settles after disconnect_all")
+        .expect("connect_pre_close join")
+        .expect_err("connect_pre_close resumed after disconnect_all must fail");
+    assert!(matches!(err_pre_close, E2bEnvironmentError::Runtime(_)));
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, connect_mounted_close)
+        .await
+        .expect("connect_mounted_close settles")
+        .expect("connect_mounted_close join")
+        .expect_err("connect_mounted_close disposed by disconnect_all must fail");
+    assert_eq!(
+        mock.created.load(Ordering::SeqCst),
+        2,
+        "resuming connect after disconnect_all must create zero additional sandboxes"
+    );
+    assert_eq!(mock.killed.load(Ordering::SeqCst), 2);
+    assert!(!envs.has_target(&target_pre_close));
+    assert!(!envs.has_target(&target_mounted_close));
+    assert!(e2b.status().await.is_empty());
+
+    server.shutdown();
+    server.join().await.unwrap();
+    assert_eq!(mock.killed.load(Ordering::SeqCst), 2);
+    let _ = std::fs::remove_dir_all(&home);
+    let _ = std::fs::remove_dir_all(&remote_dir);
+}
+
 #[tokio::test]
 #[ignore = "requires E2B_API_KEY, E2B_API_URL, E2B_SANDBOX_URL, and DIM_E2B_ENDPOINT_BINARY"]
 async fn live_e2b_sandbox_full_dim_remote_execution_environment() {

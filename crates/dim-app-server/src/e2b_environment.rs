@@ -144,7 +144,7 @@ struct ConnectGuard {
 }
 
 impl ConnectGuard {
-    fn attach_view(&mut self, view: FiberView) -> Result<(), watch::Receiver<bool>> {
+    fn mount_plugin(&mut self, root: &Ctx, plugin: E2bLinkPlugin) -> Option<FiberView> {
         let mut state = self.state.lock().unwrap();
         if !state.closing
             && let Some(TargetSlot::Connecting {
@@ -153,19 +153,12 @@ impl ConnectGuard {
             }) = state.slots.get_mut(&self.target)
             && *attempt == self.attempt
         {
-            *slot_view = Some(view);
-            return Ok(());
+            let view = root.plugin(plugin);
+            *slot_view = Some(view.clone());
+            return Some(view);
         }
         self.committed = true;
-        let (done_tx, done_rx) = watch::channel(false);
-        self.cleanup_tasks.spawn_on(
-            async move {
-                let _ = view.dispose().await;
-                let _ = done_tx.send(true);
-            },
-            &self.runtime,
-        );
-        Err(done_rx)
+        None
     }
 
     fn commit(&mut self, entry: ActiveE2bEnvironment) -> Result<(), ActiveE2bEnvironment> {
@@ -240,6 +233,7 @@ fn spawn_cleaning(
     cleanup_tasks: &TaskTracker,
     runtime: &tokio::runtime::Handle,
 ) -> watch::Receiver<bool> {
+    debug_assert!(!state.closing, "cleaning cannot be spawned while closing");
     let (done_tx, done_rx) = watch::channel(false);
     state.slots.insert(
         target.clone(),
@@ -404,13 +398,11 @@ impl E2bEnvironments {
                 return Err(error.into());
             }
         };
-        let view = self.root.plugin(plugin);
-        if let Err(mut done) = guard.attach_view(view.clone()) {
-            let _ = done.wait_for(|finished| *finished).await;
+        let Some(view) = guard.mount_plugin(&self.root, plugin) else {
             return Err(E2bEnvironmentError::Runtime(
                 "e2b connect was cancelled".into(),
             ));
-        }
+        };
 
         if let Err(error) = wait_fiber_active(&view, &target, ready_deadline).await {
             guard.abort().await;
@@ -624,7 +616,6 @@ impl E2bEnvironments {
     pub async fn disconnect_all(&self) {
         {
             let mut state = self.state.lock().unwrap();
-            state.closing = true;
             let slots = std::mem::take(&mut state.slots);
             for (target, slot) in slots {
                 match slot {
@@ -658,6 +649,7 @@ impl E2bEnvironments {
                     }
                 }
             }
+            state.closing = true;
             self.cleanup_tasks.close();
         }
         self.cleanup_tasks.wait().await;
