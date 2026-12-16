@@ -185,6 +185,9 @@ async fn record(
             Ok(run) => run,
             Err(error) => {
                 pending.release().await;
+                if shared.stop.is_cancelled() {
+                    return Err(SchedulerError::service_reloading("Scheduler is closing"));
+                }
                 return Err(error);
             }
         };

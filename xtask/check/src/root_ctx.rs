@@ -2,30 +2,37 @@ use crate::literal_main::{
     expr_attributes, impl_item_attributes, item_attributes, sources, stmt_attributes, test_only,
     trait_item_attributes,
 };
-use std::{collections::BTreeSet, error::Error, fs, path::Path};
+use proc_macro2::{Spacing, TokenStream, TokenTree};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    error::Error,
+    fs,
+    path::Path,
+};
 use syn::visit::Visit;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
+const ROOT_OWNERS: [&str; 2] = ["Ctx", "CtxHost"];
 const ROOT_METHODS: [&str; 3] = ["root", "root_with", "root_with_sink"];
 
-const ALLOWED_ROOT_OWNERS: [&str; 9] = [
-    "crates/dim-agent-runtime/src/testing.rs",
-    "crates/dim-app-server/src/endpoint.rs",
-    "crates/dim-app-server/src/lib.rs",
-    "crates/dim-app-server/src/storage/prompt_migration.rs",
-    "crates/dim-cli/src/lib.rs",
-    "crates/dim-cli/src/migration_command.rs",
-    "crates/dim-cli/src/session_host.rs",
-    "crates/dim-oauth/src/remote_host.rs",
-    "crates/dim-terminal-transport/src/main.rs",
+const ALLOWED_ROOT_OWNERS: [(&str, usize); 9] = [
+    ("crates/dim-agent-runtime/src/testing.rs", 1),
+    ("crates/dim-app-server/src/endpoint.rs", 1),
+    ("crates/dim-app-server/src/lib.rs", 1),
+    ("crates/dim-app-server/src/storage/prompt_migration.rs", 1),
+    ("crates/dim-cli/src/lib.rs", 1),
+    ("crates/dim-cli/src/migration_command.rs", 1),
+    ("crates/dim-cli/src/session_host.rs", 1),
+    ("crates/dim-oauth/src/remote_host.rs", 1),
+    ("crates/dim-terminal-transport/src/main.rs", 1),
 ];
 
 pub fn check(root: &Path) -> Result<()> {
     check_with_allowlist(root, &ALLOWED_ROOT_OWNERS)
 }
 
-fn check_with_allowlist(root: &Path, allowed: &[&str]) -> Result<()> {
+fn check_with_allowlist(root: &Path, allowed: &[(&str, usize)]) -> Result<()> {
     let files = sources(root);
     let mut parsed = Vec::with_capacity(files.len());
     let mut test_submodules = BTreeSet::new();
@@ -40,8 +47,9 @@ fn check_with_allowlist(root: &Path, allowed: &[&str]) -> Result<()> {
         parsed.push((file, text, ast));
     }
 
+    let allow_counts: BTreeMap<&str, usize> = allowed.iter().copied().collect();
+    let mut observed_allowed: BTreeMap<&str, usize> = BTreeMap::new();
     let mut errors = Vec::new();
-    let mut matched_allowed = BTreeSet::new();
     let mut allowed_calls = 0usize;
 
     for (file, text, ast) in &parsed {
@@ -53,15 +61,31 @@ fn check_with_allowlist(root: &Path, allowed: &[&str]) -> Result<()> {
         if visitor.calls.is_empty() {
             continue;
         }
-        if allowed.contains(&file.as_str()) {
-            matched_allowed.insert(file.as_str());
-            allowed_calls += visitor.calls.len();
+        if let Some(&expected) = allow_counts.get(file.as_str()) {
+            let actual = visitor.calls.len();
+            observed_allowed.insert(file.as_str(), actual);
+            if actual == expected {
+                allowed_calls += actual;
+                continue;
+            }
+            let lines: Vec<String> = visitor
+                .calls
+                .iter()
+                .map(|(offset, owner, method)| {
+                    format!("{file}:{} (`{owner}::{method}`)", line_at(text, *offset))
+                })
+                .collect();
+            errors.push(format!(
+                "{file}: expected {expected} production root context call(s) in \
+                 ALLOWED_ROOT_OWNERS, found {actual}: {}",
+                lines.join(", ")
+            ));
             continue;
         }
-        for (offset, method) in visitor.calls {
+        for (offset, owner, method) in visitor.calls {
             let line = line_at(text, offset);
             errors.push(format!(
-                "{file}:{line}: creating a Rutis root context (`Ctx::{method}`) spawns an \
+                "{file}:{line}: creating a Rutis root context (`{owner}::{method}`) spawns an \
                  immortal driver task until `shutdown().await`; reuse an enclosing `Ctx` or pass \
                  a `CancellationToken` to `FileStorage::*_with_cancel` / \
                  `PluginFiles::*_with_cancel` instead"
@@ -69,11 +93,11 @@ fn check_with_allowlist(root: &Path, allowed: &[&str]) -> Result<()> {
         }
     }
 
-    for entry in allowed {
-        if !matched_allowed.contains(entry) {
+    for (entry, expected) in allowed {
+        if !observed_allowed.contains_key(entry) {
             errors.push(format!(
-                "{entry}: listed in ALLOWED_ROOT_OWNERS in xtask/check/src/root_ctx.rs, \
-                 but contains no production `Ctx::root*` call"
+                "{entry}: listed in ALLOWED_ROOT_OWNERS (expected {expected}) in \
+                 xtask/check/src/root_ctx.rs, but contains no production `Ctx::root*` call"
             ));
         }
     }
@@ -81,7 +105,7 @@ fn check_with_allowlist(root: &Path, allowed: &[&str]) -> Result<()> {
     if errors.is_empty() {
         println!(
             "root ctx passed ({allowed_calls} calls in {} runtime owners)",
-            matched_allowed.len()
+            observed_allowed.len()
         );
         Ok(())
     } else {
@@ -159,7 +183,7 @@ fn explicit_path(attributes: &[syn::Attribute]) -> Option<String> {
 
 #[derive(Default)]
 struct RootCallVisitor {
-    calls: Vec<(usize, String)>,
+    calls: Vec<(usize, String, String)>,
     gated: bool,
 }
 
@@ -225,28 +249,86 @@ impl<'ast> Visit<'ast> for RootCallVisitor {
 
     fn visit_expr_path(&mut self, node: &'ast syn::ExprPath) {
         if !self.gated
-            && let Some((offset, method)) = root_call(&node.path)
+            && let Some(hit) = root_call(&node.path)
         {
-            self.calls.push((offset, method));
+            self.calls.push(hit);
         }
         syn::visit::visit_expr_path(self, node);
+    }
+
+    fn visit_macro(&mut self, node: &'ast syn::Macro) {
+        if !self.gated {
+            scan_macro_tokens(&node.tokens, &mut self.calls);
+        }
+        syn::visit::visit_macro(self, node);
     }
 
     fn visit_attribute(&mut self, _: &'ast syn::Attribute) {}
 }
 
-fn root_call(path: &syn::Path) -> Option<(usize, String)> {
+fn root_call(path: &syn::Path) -> Option<(usize, String, String)> {
     let count = path.segments.len();
     if count < 2 {
         return None;
     }
-    let owner = &path.segments[count - 2].ident;
+    let owner = path.segments[count - 2].ident.to_string();
     let method = &path.segments[count - 1].ident;
     let method_name = method.to_string();
-    if owner == "Ctx" && ROOT_METHODS.contains(&method_name.as_str()) {
-        Some((method.span().byte_range().start, method_name))
+    if ROOT_OWNERS.contains(&owner.as_str()) && ROOT_METHODS.contains(&method_name.as_str()) {
+        Some((method.span().byte_range().start, owner, method_name))
     } else {
         None
+    }
+}
+
+fn scan_macro_tokens(tokens: &TokenStream, calls: &mut Vec<(usize, String, String)>) {
+    let stream: Vec<TokenTree> = tokens.clone().into_iter().collect();
+    for window in stream.windows(4) {
+        if let [
+            TokenTree::Ident(owner),
+            TokenTree::Punct(first),
+            TokenTree::Punct(second),
+            TokenTree::Ident(method),
+        ] = window
+            && first.as_char() == ':'
+            && first.spacing() == Spacing::Joint
+            && second.as_char() == ':'
+        {
+            let owner_name = owner.to_string();
+            let method_name = method.to_string();
+            if ROOT_OWNERS.contains(&owner_name.as_str())
+                && ROOT_METHODS.contains(&method_name.as_str())
+            {
+                calls.push((method.span().byte_range().start, owner_name, method_name));
+            }
+        }
+    }
+    for window in stream.windows(5) {
+        if let [
+            TokenTree::Ident(owner),
+            TokenTree::Punct(angle),
+            TokenTree::Punct(first),
+            TokenTree::Punct(second),
+            TokenTree::Ident(method),
+        ] = window
+            && angle.as_char() == '>'
+            && first.as_char() == ':'
+            && first.spacing() == Spacing::Joint
+            && second.as_char() == ':'
+        {
+            let owner_name = owner.to_string();
+            let method_name = method.to_string();
+            if ROOT_OWNERS.contains(&owner_name.as_str())
+                && ROOT_METHODS.contains(&method_name.as_str())
+            {
+                calls.push((method.span().byte_range().start, owner_name, method_name));
+            }
+        }
+    }
+    for tree in stream {
+        if let TokenTree::Group(group) = tree {
+            scan_macro_tokens(&group.stream(), calls);
+        }
     }
 }
 
@@ -273,13 +355,26 @@ mod tests {
             "refused",
             &[(
                 "crates/example/src/lib.rs",
-                "fn read() {\n    let _ = rutis::Ctx::root();\n    let _ = Ctx::root_with(h);\n}\n",
+                concat!(
+                    "fn read() {\n",
+                    "    let _ = rutis::Ctx::root();\n",
+                    "    let _ = Ctx::root_with(h);\n",
+                    "    let _ = rutis::host::CtxHost::root();\n",
+                    "    let _ = <Ctx as CtxHost>::root_with_sink(h, s);\n",
+                    "    let _ = vec![Ctx::root()];\n",
+                    "    let _ = vec![<Ctx as CtxHost>::root()];\n",
+                    "}\n",
+                ),
             )],
         );
         let error = check_with_allowlist(&root, &[]).unwrap_err().to_string();
         fs::remove_dir_all(&root).unwrap();
-        assert!(error.contains("crates/example/src/lib.rs:2:"), "{error}");
-        assert!(error.contains("crates/example/src/lib.rs:3:"), "{error}");
+        for line in 2..=7 {
+            assert!(
+                error.contains(&format!("crates/example/src/lib.rs:{line}:")),
+                "missing line {line} in:\n{error}"
+            );
+        }
     }
 
     #[test]
@@ -289,7 +384,11 @@ mod tests {
             &[
                 (
                     "crates/example/src/lib.rs",
-                    "#[cfg(test)]\nmod helper;\n#[cfg(test)]\n#[path = \"extra_tests.rs\"]\nmod extra;\n#[cfg(test)]\nfn unit() { let _ = Ctx::root(); }\n",
+                    concat!(
+                        "#[cfg(test)]\nmod helper;\n",
+                        "#[cfg(test)]\n#[path = \"extra_tests.rs\"]\nmod extra;\n",
+                        "#[cfg(test)]\nfn unit() { let _ = vec![Ctx::root()]; }\n",
+                    ),
                 ),
                 (
                     "crates/example/src/helper.rs",
@@ -297,7 +396,7 @@ mod tests {
                 ),
                 (
                     "crates/example/src/extra_tests.rs",
-                    "pub fn make() { let _ = Ctx::root_with(h); }\n",
+                    "pub fn make() { let _ = CtxHost::root_with(h); }\n",
                 ),
                 (
                     "crates/example/src/tests.rs",
@@ -310,7 +409,7 @@ mod tests {
     }
 
     #[test]
-    fn allowlisted_owners_pass_and_stale_entries_fail() {
+    fn allowlisted_owners_enforce_exact_call_counts() {
         let root = tree(
             "allowed",
             &[
@@ -318,13 +417,45 @@ mod tests {
                     "crates/example/src/main.rs",
                     "fn boot() { let _ = Ctx::root(); }\n",
                 ),
+                (
+                    "crates/example/src/extra.rs",
+                    "fn boot() { let _ = Ctx::root(); let _ = Ctx::root(); }\n",
+                ),
                 ("crates/example/src/other.rs", "fn idle() {}\n"),
             ],
         );
-        check_with_allowlist(&root, &["crates/example/src/main.rs"]).unwrap();
+        check_with_allowlist(
+            &root,
+            &[
+                ("crates/example/src/main.rs", 1),
+                ("crates/example/src/extra.rs", 2),
+            ],
+        )
+        .unwrap();
+
+        let over = check_with_allowlist(
+            &root,
+            &[
+                ("crates/example/src/main.rs", 1),
+                ("crates/example/src/extra.rs", 1),
+            ],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            over.contains(
+                "expected 1 production root context call(s) in ALLOWED_ROOT_OWNERS, found 2"
+            ),
+            "{over}"
+        );
+
         let stale = check_with_allowlist(
             &root,
-            &["crates/example/src/main.rs", "crates/example/src/other.rs"],
+            &[
+                ("crates/example/src/main.rs", 1),
+                ("crates/example/src/extra.rs", 2),
+                ("crates/example/src/other.rs", 1),
+            ],
         )
         .unwrap_err()
         .to_string();
