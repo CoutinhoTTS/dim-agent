@@ -23,7 +23,9 @@ tools.describe(name) -> full declaration | undefined (check unfamiliar tools fir
 tools.call(name, args) -> the whole tool result
   args is a JSON object.
   {content, structuredContent?, isError?, and other optional fields}: content is a string or content blocks, structuredContent is the tool's structured data; neither replaces the other.
-  Unless you need structured fields, return (await tools.call(name, args)).content
+  Returning an unmodified result, even inside arrays or objects, outputs only {content}.
+  For the value alone, use return (await tools.call(name, args)).content
+  For structured data, select fields from result.structuredContent explicitly.
   A failed tool throws ToolCallError with code, message and optional data. Catch only expected probe failures.
   Use Promise.all for independent reads and await edits before tests.
   codemode cannot call itself.
