@@ -62,6 +62,8 @@ fn json_response(status: StatusCode, value: Value) -> impl IntoResponse {
     )
 }
 
+type StartedCmds = Arc<Mutex<Vec<(String, Vec<String>)>>>;
+
 #[derive(Clone)]
 struct MockE2bState {
     remote_dir: PathBuf,
@@ -69,6 +71,7 @@ struct MockE2bState {
     killed: Arc<AtomicUsize>,
     renewals: Arc<Mutex<Vec<u64>>>,
     uploads: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+    started_cmds: StartedCmds,
     processes: Arc<Mutex<HashMap<u32, MockProc>>>,
     next_pid: Arc<AtomicUsize>,
     pause_next_start: Arc<AtomicBool>,
@@ -150,6 +153,7 @@ async fn start_mock_e2b(remote_dir: PathBuf) -> (String, String, MockE2bState) {
         killed: Arc::new(AtomicUsize::new(0)),
         renewals: Arc::new(Mutex::new(Vec::new())),
         uploads: Arc::new(Mutex::new(HashMap::new())),
+        started_cmds: Arc::new(Mutex::new(Vec::new())),
         processes: Arc::new(Mutex::new(HashMap::new())),
         next_pid: Arc::new(AtomicUsize::new(200)),
         pause_next_start: Arc::new(AtomicBool::new(false)),
@@ -294,6 +298,11 @@ async fn mock_start(
             .into_response();
     }
 
+    state
+        .started_cmds
+        .lock()
+        .unwrap()
+        .push((cmd.to_owned(), args.clone()));
     let endpoint_name = args
         .windows(2)
         .find(|pair| pair[0] == "--name")
@@ -1545,6 +1554,10 @@ struct MockReleaseState {
     checksums_body: Arc<Mutex<String>>,
     checksums_hits: Arc<AtomicUsize>,
     archive_hits: Arc<AtomicUsize>,
+    archive_b_bytes: Bytes,
+    checksums_b_body: Arc<Mutex<String>>,
+    checksums_b_hits: Arc<AtomicUsize>,
+    archive_b_hits: Arc<AtomicUsize>,
 }
 
 fn build_endpoint_tar_gz(entry_path: &str, payload: &[u8]) -> Vec<u8> {
@@ -1576,6 +1589,8 @@ async fn start_mock_release_server(
     archive_name: String,
     archive_bytes: Vec<u8>,
     initial_checksums: String,
+    archive_b_bytes: Vec<u8>,
+    checksums_b: String,
 ) -> (String, MockReleaseState) {
     let state = MockReleaseState {
         archive_name,
@@ -1583,6 +1598,10 @@ async fn start_mock_release_server(
         checksums_body: Arc::new(Mutex::new(initial_checksums)),
         checksums_hits: Arc::new(AtomicUsize::new(0)),
         archive_hits: Arc::new(AtomicUsize::new(0)),
+        archive_b_bytes: Bytes::from(archive_b_bytes),
+        checksums_b_body: Arc::new(Mutex::new(checksums_b)),
+        checksums_b_hits: Arc::new(AtomicUsize::new(0)),
+        archive_b_hits: Arc::new(AtomicUsize::new(0)),
     };
     let app = Router::new()
         .route(
@@ -1602,6 +1621,53 @@ async fn start_mock_release_server(
                     }
                     state.archive_hits.fetch_add(1, Ordering::SeqCst);
                     (StatusCode::OK, state.archive_bytes.clone()).into_response()
+                },
+            ),
+        )
+        .route(
+            "/releases-b/SHA256SUMS",
+            get(|State(state): State<MockReleaseState>| async move {
+                state.checksums_b_hits.fetch_add(1, Ordering::SeqCst);
+                let body = state.checksums_b_body.lock().unwrap().clone();
+                (StatusCode::OK, body)
+            }),
+        )
+        .route(
+            "/releases-b/{name}",
+            get(
+                |State(state): State<MockReleaseState>, Path(name): Path<String>| async move {
+                    if name != state.archive_name {
+                        return StatusCode::NOT_FOUND.into_response();
+                    }
+                    state.archive_b_hits.fetch_add(1, Ordering::SeqCst);
+                    (StatusCode::OK, state.archive_b_bytes.clone()).into_response()
+                },
+            ),
+        )
+        .route(
+            "/stalled/SHA256SUMS",
+            get(|| async move {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                (StatusCode::OK, "")
+            }),
+        )
+        .route(
+            "/releases-bad/SHA256SUMS",
+            get(|State(state): State<MockReleaseState>| async move {
+                (
+                    StatusCode::OK,
+                    format!("{}  {}\n", "f".repeat(64), state.archive_name),
+                )
+            }),
+        )
+        .route(
+            "/releases-bad/{name}",
+            get(
+                |State(state): State<MockReleaseState>, Path(name): Path<String>| async move {
+                    if name != state.archive_name {
+                        return StatusCode::NOT_FOUND.into_response();
+                    }
+                    (StatusCode::OK, state.archive_b_bytes.clone()).into_response()
                 },
             ),
         )
@@ -1632,15 +1698,23 @@ async fn auto_prepare_downloads_verifies_caches_and_rejects_bad_checksum() {
 
     let version = env!("CARGO_PKG_VERSION");
     let archive_name = format!("dim-endpoint-linux-x64-{version}.tar.gz");
-    let endpoint_payload = b"#!/bin/sh\necho dim-endpoint-auto-prepared\n";
+    let endpoint_payload = b"#!/bin/sh\necho dim-endpoint-auto-prepared-a\n";
     let archive_bytes =
         build_endpoint_tar_gz("dim-endpoint-linux-x64/bin/dim-endpoint", endpoint_payload);
     let valid_sha = sha256_hex(&archive_bytes);
+    let endpoint_payload_b = b"#!/bin/sh\necho dim-endpoint-auto-prepared-b\n";
+    let archive_b_bytes = build_endpoint_tar_gz(
+        "dim-endpoint-linux-x64/bin/dim-endpoint",
+        endpoint_payload_b,
+    );
+    let valid_sha_b = sha256_hex(&archive_b_bytes);
     let wrong_sha = "0".repeat(64);
     let (release_origin, release) = start_mock_release_server(
         archive_name.clone(),
         archive_bytes,
         format!("{wrong_sha}  {archive_name}\n"),
+        archive_b_bytes,
+        format!("{valid_sha_b}  {archive_name}\n"),
     )
     .await;
 
@@ -1693,11 +1767,23 @@ async fn auto_prepare_downloads_verifies_caches_and_rejects_bad_checksum() {
         );
     }
 
+    let release_a_url = format!("{release_origin}/releases");
+    let release_b_url = format!("{release_origin}/releases-b");
+    let source_a_hash = &sha256_hex(release_a_url.as_bytes())[..16];
+    let source_b_hash = &sha256_hex(release_b_url.as_bytes())[..16];
     let cache_path = home
         .join("cache")
         .join("endpoints")
         .join(version)
         .join("linux-x64")
+        .join(source_a_hash)
+        .join("dim-endpoint");
+    let cache_path_b = home
+        .join("cache")
+        .join("endpoints")
+        .join(version)
+        .join("linux-x64")
+        .join(source_b_hash)
         .join("dim-endpoint");
 
     apply_sandbox_settings(
@@ -1710,7 +1796,106 @@ async fn auto_prepare_downloads_verifies_caches_and_rejects_bad_checksum() {
                 "apiKey": TEST_API_KEY,
                 "timeoutSeconds": 60,
                 "renewIntervalSeconds": 0,
-                "endpointReleaseUrl": format!("{release_origin}/releases"),
+                "endpointBinary": "auto",
+                "endpointReleaseUrl": release_a_url,
+                "remoteRoot": remote_dir.to_string_lossy()
+            }
+        }),
+        true,
+    )
+    .await;
+
+    let cold_preinstalled = e2b
+        .connect(E2bConnectRequest {
+            name: "preinstalled-cold".into(),
+            template: None,
+            timeout_seconds: None,
+            remote_root: None,
+            endpoint_binary: Some("preinstalled".into()),
+            remote_binary_path: Some("/usr/local/bin/dimcode".into()),
+            ready_timeout_seconds: Some(15),
+        })
+        .await
+        .expect("preinstalled override on cold cache must skip download and upload");
+    assert_eq!(cold_preinstalled.status.sandbox_id, "mock-sbx-1");
+    assert_eq!(release.checksums_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(release.archive_hits.load(Ordering::SeqCst), 0);
+    assert!(mock.uploads.lock().unwrap().is_empty());
+    assert!(!cache_path.exists());
+    let (pre_cmd, pre_args) = mock.started_cmds.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(pre_cmd, "/usr/local/bin/dimcode");
+    assert_eq!(
+        pre_args,
+        vec![
+            "endpoint",
+            "--stdio",
+            "--name",
+            "preinstalled-cold",
+            "--root",
+            &remote_dir.to_string_lossy(),
+            "--home",
+            &remote_dir.to_string_lossy(),
+        ]
+    );
+    assert!(
+        e2b.disconnect(&MountTarget::remote("preinstalled-cold").unwrap())
+            .await
+            .unwrap()
+    );
+    let created_before_errors = mock.created.load(Ordering::SeqCst);
+
+    apply_sandbox_settings(
+        &settings,
+        &sandbox_settings,
+        json!({
+            "e2b": {
+                "apiUrl": api_url,
+                "sandboxUrl": sandbox_url,
+                "apiKey": TEST_API_KEY,
+                "timeoutSeconds": 60,
+                "renewIntervalSeconds": 0,
+                "endpointReleaseUrl": format!("{release_origin}/stalled"),
+                "remoteRoot": remote_dir.to_string_lossy()
+            }
+        }),
+        true,
+    )
+    .await;
+
+    let stalled_err = e2b
+        .connect(E2bConnectRequest {
+            name: "deadline-target".into(),
+            template: None,
+            timeout_seconds: None,
+            remote_root: None,
+            endpoint_binary: None,
+            remote_binary_path: None,
+            ready_timeout_seconds: Some(1),
+        })
+        .await
+        .expect_err("stalled download must respect readyTimeoutSeconds before sandbox creation");
+    assert!(
+        matches!(
+            stalled_err,
+            E2bEnvironmentError::Environment(
+                dim_app_server::environment::EnvironmentError::Timeout { .. }
+            )
+        ),
+        "expected timeout, got {stalled_err:?}"
+    );
+    assert_eq!(mock.created.load(Ordering::SeqCst), created_before_errors);
+
+    apply_sandbox_settings(
+        &settings,
+        &sandbox_settings,
+        json!({
+            "e2b": {
+                "apiUrl": api_url,
+                "sandboxUrl": sandbox_url,
+                "apiKey": TEST_API_KEY,
+                "timeoutSeconds": 60,
+                "renewIntervalSeconds": 0,
+                "endpointReleaseUrl": release_a_url,
                 "remoteRoot": remote_dir.to_string_lossy()
             }
         }),
@@ -1734,7 +1919,7 @@ async fn auto_prepare_downloads_verifies_caches_and_rejects_bad_checksum() {
         bad_checksum_err,
         E2bEnvironmentError::EndpointPrepare(_)
     ));
-    assert_eq!(mock.created.load(Ordering::SeqCst), 0);
+    assert_eq!(mock.created.load(Ordering::SeqCst), created_before_errors);
     assert!(!cache_path.exists());
 
     apply_sandbox_settings(
@@ -1771,7 +1956,7 @@ async fn auto_prepare_downloads_verifies_caches_and_rejects_bad_checksum() {
         bad_redirect_err,
         E2bEnvironmentError::EndpointPrepare(_)
     ));
-    assert_eq!(mock.created.load(Ordering::SeqCst), 0);
+    assert_eq!(mock.created.load(Ordering::SeqCst), created_before_errors);
     assert!(!cache_path.exists());
 
     *release.checksums_body.lock().unwrap() =
@@ -1788,7 +1973,7 @@ async fn auto_prepare_downloads_verifies_caches_and_rejects_bad_checksum() {
                 "apiKey": TEST_API_KEY,
                 "timeoutSeconds": 60,
                 "renewIntervalSeconds": 0,
-                "endpointReleaseUrl": format!("{release_origin}/releases"),
+                "endpointReleaseUrl": release_a_url,
                 "remoteRoot": remote_dir.to_string_lossy()
             }
         }),
@@ -1798,7 +1983,7 @@ async fn auto_prepare_downloads_verifies_caches_and_rejects_bad_checksum() {
 
     let first = e2b
         .connect(E2bConnectRequest {
-            name: "auto-box-1".into(),
+            name: "deadline-target".into(),
             template: None,
             timeout_seconds: None,
             remote_root: None,
@@ -1807,8 +1992,8 @@ async fn auto_prepare_downloads_verifies_caches_and_rejects_bad_checksum() {
             ready_timeout_seconds: Some(15),
         })
         .await
-        .expect("auto-prepare connect must download, verify, cache, and upload");
-    assert_eq!(first.status.sandbox_id, "mock-sbx-1");
+        .expect("timed-out target must be reusable and auto-prepare must download, verify, cache, and upload");
+    assert_eq!(first.status.sandbox_id, "mock-sbx-2");
     assert_eq!(release.checksums_hits.load(Ordering::SeqCst), 1);
     assert_eq!(release.archive_hits.load(Ordering::SeqCst), 1);
     assert_eq!(
@@ -1840,26 +2025,119 @@ async fn auto_prepare_downloads_verifies_caches_and_rejects_bad_checksum() {
             ready_timeout_seconds: Some(15),
         })
         .await
-        .expect("second auto-prepare connect must reuse local cache");
-    assert_eq!(second.status.sandbox_id, "mock-sbx-2");
+        .expect("second auto-prepare connect must reuse local cache for same source");
+    assert_eq!(second.status.sandbox_id, "mock-sbx-3");
     assert_eq!(release.checksums_hits.load(Ordering::SeqCst), 1);
     assert_eq!(release.archive_hits.load(Ordering::SeqCst), 1);
 
     mock.uploads.lock().unwrap().clear();
-    let preinstalled = e2b
+    apply_sandbox_settings(
+        &settings,
+        &sandbox_settings,
+        json!({
+            "e2b": {
+                "apiUrl": api_url,
+                "sandboxUrl": sandbox_url,
+                "apiKey": TEST_API_KEY,
+                "timeoutSeconds": 60,
+                "renewIntervalSeconds": 0,
+                "endpointReleaseUrl": release_b_url,
+                "remoteRoot": remote_dir.to_string_lossy()
+            }
+        }),
+        true,
+    )
+    .await;
+
+    let from_b = e2b
         .connect(E2bConnectRequest {
-            name: "preinstalled-box".into(),
+            name: "auto-box-b1".into(),
             template: None,
             timeout_seconds: None,
             remote_root: None,
-            endpoint_binary: Some("preinstalled".into()),
-            remote_binary_path: Some("/usr/local/bin/dimcode".into()),
+            endpoint_binary: None,
+            remote_binary_path: None,
             ready_timeout_seconds: Some(15),
         })
         .await
-        .expect("preinstalled override must skip upload");
-    assert_eq!(preinstalled.status.sandbox_id, "mock-sbx-3");
-    assert!(mock.uploads.lock().unwrap().is_empty());
+        .expect(
+            "switching endpointReleaseUrl to source B must fetch and upload B's verified bytes",
+        );
+    assert_eq!(from_b.status.sandbox_id, "mock-sbx-4");
+    assert_eq!(release.checksums_b_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(release.archive_b_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        std::fs::read(&cache_path_b).expect("read cached dim-endpoint for source B"),
+        endpoint_payload_b
+    );
+    let uploaded_b = mock
+        .uploads
+        .lock()
+        .unwrap()
+        .get("/tmp/dim-endpoint")
+        .cloned()
+        .expect("source B must upload /tmp/dim-endpoint");
+    assert!(
+        uploaded_b
+            .windows(endpoint_payload_b.len())
+            .any(|window| window == endpoint_payload_b),
+        "switching sources must upload source B's bytes, not cached source A"
+    );
+
+    let from_b_cached = e2b
+        .connect(E2bConnectRequest {
+            name: "auto-box-b2".into(),
+            template: None,
+            timeout_seconds: None,
+            remote_root: None,
+            endpoint_binary: None,
+            remote_binary_path: None,
+            ready_timeout_seconds: Some(15),
+        })
+        .await
+        .expect("reconnecting to source B must reuse source B cache");
+    assert_eq!(from_b_cached.status.sandbox_id, "mock-sbx-5");
+    assert_eq!(release.checksums_b_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(release.archive_b_hits.load(Ordering::SeqCst), 1);
+
+    let created_before_bad_switch = mock.created.load(Ordering::SeqCst);
+    apply_sandbox_settings(
+        &settings,
+        &sandbox_settings,
+        json!({
+            "e2b": {
+                "apiUrl": api_url,
+                "sandboxUrl": sandbox_url,
+                "apiKey": TEST_API_KEY,
+                "timeoutSeconds": 60,
+                "renewIntervalSeconds": 0,
+                "endpointReleaseUrl": format!("{release_origin}/releases-bad"),
+                "remoteRoot": remote_dir.to_string_lossy()
+            }
+        }),
+        true,
+    )
+    .await;
+    let bad_switch_err = e2b
+        .connect(E2bConnectRequest {
+            name: "auto-box-bad-switch".into(),
+            template: None,
+            timeout_seconds: None,
+            remote_root: None,
+            endpoint_binary: None,
+            remote_binary_path: None,
+            ready_timeout_seconds: Some(15),
+        })
+        .await
+        .expect_err("switching to an unverified source must fail before sandbox creation");
+    assert!(matches!(
+        bad_switch_err,
+        E2bEnvironmentError::EndpointPrepare(_)
+    ));
+    assert_eq!(
+        mock.created.load(Ordering::SeqCst),
+        created_before_bad_switch
+    );
 
     let empty_err = e2b
         .connect(E2bConnectRequest {
@@ -1875,14 +2153,19 @@ async fn auto_prepare_downloads_verifies_caches_and_rejects_bad_checksum() {
         .expect_err("whitespace endpointBinary override must be rejected");
     assert!(matches!(empty_err, E2bEnvironmentError::InvalidArgument(_)));
 
-    for name in ["auto-box-1", "auto-box-2", "preinstalled-box"] {
+    for name in [
+        "deadline-target",
+        "auto-box-2",
+        "auto-box-b1",
+        "auto-box-b2",
+    ] {
         assert!(
             e2b.disconnect(&MountTarget::remote(name).unwrap())
                 .await
                 .unwrap()
         );
     }
-    assert_eq!(mock.killed.load(Ordering::SeqCst), 3);
+    assert_eq!(mock.killed.load(Ordering::SeqCst), 5);
 
     server.shutdown();
     server.join().await.unwrap();

@@ -376,6 +376,12 @@ impl E2bEnvironments {
             None => resolved.endpoint_binary,
         };
 
+        let Some(ready_deadline) = tokio::time::Instant::now().checked_add(ready_timeout) else {
+            return Err(E2bEnvironmentError::InvalidArgument(
+                "readyTimeoutSeconds exceeds representable time".into(),
+            ));
+        };
+
         let mut guard = self.reserve_target(&target).await?;
 
         let mut uploads = Vec::new();
@@ -384,6 +390,8 @@ impl E2bEnvironments {
             &self.prepare_lock,
             &endpoint_binary,
             env!("CARGO_PKG_VERSION"),
+            &target,
+            ready_deadline,
         )
         .await
         {
@@ -427,12 +435,15 @@ impl E2bEnvironments {
                 return Err(error.into());
             }
         };
-        let Some(ready_deadline) = tokio::time::Instant::now().checked_add(ready_timeout) else {
+        if ready_deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .is_zero()
+        {
             guard.abort().await;
-            return Err(E2bEnvironmentError::InvalidArgument(
-                "readyTimeoutSeconds exceeds representable time".into(),
+            return Err(E2bEnvironmentError::Environment(
+                EnvironmentError::Timeout { target },
             ));
-        };
+        }
         let Some(view) = guard.mount_plugin(&self.root, plugin) else {
             return Err(E2bEnvironmentError::Runtime(
                 "e2b connect was cancelled".into(),
@@ -867,41 +878,63 @@ async fn prepare_endpoint_binary(
     prepare_lock: &tokio::sync::Mutex<()>,
     source: &EndpointBinarySource,
     version: &str,
+    target: &MountTarget,
+    ready_deadline: tokio::time::Instant,
 ) -> Result<Option<Vec<u8>>, E2bEnvironmentError> {
+    let timeout_error = || {
+        E2bEnvironmentError::Environment(EnvironmentError::Timeout {
+            target: target.clone(),
+        })
+    };
     match source {
         EndpointBinarySource::Preinstalled => Ok(None),
         EndpointBinarySource::LocalFile(path) => {
-            tokio::fs::read(path).await.map(Some).map_err(|source| {
-                E2bEnvironmentError::EndpointBinary {
+            tokio::time::timeout_at(ready_deadline, tokio::fs::read(path))
+                .await
+                .map_err(|_| timeout_error())?
+                .map(Some)
+                .map_err(|source| E2bEnvironmentError::EndpointBinary {
                     path: path.display().to_string(),
                     source,
-                }
-            })
+                })
         }
         EndpointBinarySource::Auto {
             platform,
             release_base_url,
         } => {
-            let cache_path = endpoint_cache_path(cache_root, version, *platform);
+            let cache_path = endpoint_cache_path(cache_root, version, *platform, release_base_url);
             if let Some(bytes) = read_cached_binary(&cache_path).await {
                 return Ok(Some(bytes));
             }
-            let _guard = prepare_lock.lock().await;
+            let _guard = tokio::time::timeout_at(ready_deadline, prepare_lock.lock())
+                .await
+                .map_err(|_| timeout_error())?;
             if let Some(bytes) = read_cached_binary(&cache_path).await {
                 return Ok(Some(bytes));
             }
-            let bytes =
-                download_and_cache_endpoint(&cache_path, *platform, release_base_url, version)
-                    .await?;
+            let bytes = tokio::time::timeout_at(
+                ready_deadline,
+                download_and_cache_endpoint(&cache_path, *platform, release_base_url, version),
+            )
+            .await
+            .map_err(|_| timeout_error())??;
             Ok(Some(bytes))
         }
     }
 }
 
-fn endpoint_cache_path(cache_root: &Path, version: &str, platform: EndpointPlatform) -> PathBuf {
+fn endpoint_cache_path(
+    cache_root: &Path,
+    version: &str,
+    platform: EndpointPlatform,
+    release_base_url: &Url,
+) -> PathBuf {
+    let normalized = release_base_url.as_str().trim_end_matches('/');
+    let source_hash = &sha256_hex(normalized.as_bytes())[..16];
     cache_root
         .join(version)
         .join(platform.as_str())
+        .join(source_hash)
         .join("dim-endpoint")
 }
 
