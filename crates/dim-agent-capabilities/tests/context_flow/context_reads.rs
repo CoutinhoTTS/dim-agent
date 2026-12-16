@@ -6100,6 +6100,7 @@ async fn multi_step_turn_folds_incrementally_and_releases_projection_on_idle() {
 #[tokio::test]
 async fn incremental_fold_matches_full_stream_across_child_branches_compaction_and_fallback() {
     use super::checkpoint_projection::completed;
+    use dim_agent_capabilities::history::validate_context_boundary_at;
 
     let store = Arc::new(CountContextReads::default());
     store
@@ -6223,7 +6224,13 @@ async fn incremental_fold_matches_full_stream_across_child_branches_compaction_a
         )
         .unwrap();
     let delayed = parent
-        .append(EventKind::InputMessage(InputMessageData::text("delayed from parent", None)).into())
+        .append(
+            EventKind::InputMessage(InputMessageData::text(
+                "delayed from parent",
+                Some(InputMode::Append),
+            ))
+            .into(),
+        )
         .unwrap();
     let cut = parent.sequence();
 
@@ -6271,7 +6278,7 @@ async fn incremental_fold_matches_full_stream_across_child_branches_compaction_a
         fold0.context(),
         &renderer.rendered_stream(&child, t0, 2).await.unwrap()
     );
-    child
+    let inherited = child
         .append(
             EventKind::InputConsumed(InputConsumedData {
                 input_id: delayed.id.clone(),
@@ -6324,7 +6331,7 @@ async fn incremental_fold_matches_full_stream_across_child_branches_compaction_a
             .into(),
         )
         .unwrap();
-    child
+    let model_start = child
         .append(
             EventKind::ModelStart(ModelStartData {
                 turn_id: "t1".into(),
@@ -6358,7 +6365,7 @@ async fn incremental_fold_matches_full_stream_across_child_branches_compaction_a
             .into(),
         )
         .unwrap();
-    child
+    let model_end = child
         .append(
             EventKind::ModelOutputEnd(ModelOutputEndData {
                 turn_id: "t1".into(),
@@ -6385,12 +6392,33 @@ async fn incremental_fold_matches_full_stream_across_child_branches_compaction_a
         )
         .unwrap();
     let t1 = child.sequence();
+    for at in [model_start.sequence, model_end.sequence] {
+        let expected = dim_agent_capabilities::history::validate_context_boundary(
+            &renderer.replay_context(&child, at).await.unwrap(),
+        );
+        assert!(expected.is_err());
+        assert_eq!(
+            validate_context_boundary_at(&child, at).await.unwrap(),
+            expected
+        );
+    }
+    assert_eq!(
+        validate_context_boundary_at(&child, t1).await.unwrap(),
+        Ok(())
+    );
 
     store.context_pages.lock().unwrap().clear();
     let fold1 = renderer
         .rendered_stream_incremental(&child, t1, 2, Some(fold0))
         .await
         .unwrap();
+    assert!(
+        fold1
+            .context()
+            .history
+            .iter()
+            .any(|entry| entry.event_id == inherited.id)
+    );
     let pages1 = store.context_pages.lock().unwrap().clone();
     assert!(!pages1.is_empty());
     assert!(
@@ -6458,6 +6486,17 @@ async fn incremental_fold_matches_full_stream_across_child_branches_compaction_a
     );
     assert!(fold3.context().compaction.is_some());
     assert!(fold3.context().compaction_cut.is_some());
+    assert!(
+        !fold3
+            .context()
+            .history
+            .iter()
+            .any(|entry| entry.event_id == inherited.id)
+    );
+    assert_eq!(
+        validate_context_boundary_at(&child, t3).await.unwrap(),
+        Ok(())
+    );
 
     let post = child
         .append(EventKind::InputMessage(InputMessageData::text("after compaction", None)).into())

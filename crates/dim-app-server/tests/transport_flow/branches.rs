@@ -24,6 +24,16 @@ async fn through(client: &mut Client, session: &str, branch: &str) -> u64 {
 
 async fn open_line(client: &mut Client, session: &str, parent: &str, prompt: &str) -> String {
     let at = through(client, session, parent).await;
+    open_line_at(client, session, parent, at, prompt).await
+}
+
+async fn open_line_at(
+    client: &mut Client,
+    session: &str,
+    parent: &str,
+    at: u64,
+    prompt: &str,
+) -> String {
     let created = client
         .rpc(
             "session.branch_create",
@@ -714,6 +724,101 @@ async fn last_request(
             _ => None,
         })
         .expect("the branch made a model request")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn passive_operator_inputs_are_inherited_at_the_submission_cut() {
+    use dim_agent_runtime::testing::branch_events;
+    use dim_agent_types::{Message, Role};
+
+    let store = Store::new();
+    let (server, agent) = launch_with_agent(Arc::new(MockTools), store.config()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let created = client.rpc("session.create", create_with_branch()).await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap();
+    let session = agent.get_session(id).unwrap();
+    let observations = ["build passed", "release tagged"];
+    let mut cuts = Vec::new();
+    for text in observations {
+        let reply = client
+            .rpc(
+                "session.submit",
+                json!({"sessionId":id,"branchId":"main","mode":"append","text":text}),
+            )
+            .await;
+        assert_ok(&reply);
+        cuts.push(reply["result"]["event"]["sequence"].as_u64().unwrap());
+    }
+    let expected = observations.map(|text| Arc::new(Message::text(Role::User, text)));
+    let early = open_line_at(&mut client, id, "main", cuts[0], "early").await;
+    let first = open_line_at(&mut client, id, "main", cuts[1], "summarize").await;
+    let second = open_line_at(&mut client, id, "main", cuts[1], "explain").await;
+    for (child, prompt, count) in [
+        (&early, "early", 1),
+        (&first, "summarize", 2),
+        (&second, "explain", 2),
+    ] {
+        session.idle(child).await.unwrap();
+        let request = last_request(&session, child).await;
+        assert_eq!(
+            serde_json::to_string(&request.messages[..count]).unwrap(),
+            serde_json::to_string(&expected[..count]).unwrap()
+        );
+        let suffix = &request.messages[count..];
+        assert!(suffix.contains(&Arc::new(Message::text(Role::User, prompt))));
+        assert!(!suffix.iter().any(|message| expected.contains(message)));
+    }
+    session.idle("main").await.unwrap();
+    let parent = branch_events(&session, "main", ..).await.unwrap();
+    assert!(!parent.iter().any(|event| matches!(
+        event.kind,
+        EventKind::TurnStart(_) | EventKind::ModelCall(_) | EventKind::InputConsumed(_)
+    )));
+    drop(client);
+    drop(session);
+    drop(agent);
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let (server, agent) = launch_with_agent(Arc::new(MockTools), store.config()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    assert_ok(&client.rpc("session.attach", json!({"sessionId":id})).await);
+    let session = agent.get_session(id).unwrap();
+    let nested = open_line(&mut client, id, &first, "nested").await;
+    session.idle(&nested).await.unwrap();
+    let request = last_request(&session, &nested).await;
+    assert!(request.messages.starts_with(&expected));
+
+    for mode in ["queue", "steer"] {
+        let text = format!("parent only {mode}");
+        let reply = client
+            .rpc(
+                "session.submit",
+                json!({"sessionId":id,"branchId":"main","text":text,"mode":mode}),
+            )
+            .await;
+        assert_ok(&reply);
+        let at = reply["result"]["event"]["sequence"].as_u64().unwrap();
+        session.idle("main").await.unwrap();
+        let child = open_line_at(&mut client, id, "main", at, "inspect").await;
+        session.idle(&child).await.unwrap();
+        let request = last_request(&session, &child).await;
+        assert!(!sent_text(&request).contains(&text));
+        for request in [last_request(&session, "main").await, request] {
+            assert!(
+                request
+                    .messages
+                    .iter()
+                    .filter(|m| expected.contains(m))
+                    .eq(expected.iter())
+            );
+        }
+    }
+    drop(client);
+    drop(agent);
+    server.shutdown();
+    server.join().await.unwrap();
 }
 
 const NEW_DAY: &str = "<dim-state source=\"dim/environment/date\">2026-10-01</dim-state>";
