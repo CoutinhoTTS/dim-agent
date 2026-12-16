@@ -221,6 +221,10 @@ impl AimuxModels {
         })
     }
 
+    pub(crate) fn has_provider(&self, provider: &str) -> bool {
+        self.providers.contains_key(provider)
+    }
+
     pub(crate) fn get(&self, provider: &str, model: &str) -> Result<&Model, HostError> {
         self.providers
             .get(provider)

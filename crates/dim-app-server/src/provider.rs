@@ -2748,6 +2748,22 @@ impl ProviderService {
         .map(|(selection, _)| selection)
     }
 
+    pub(crate) async fn has_provider(
+        self: &Arc<Self>,
+        id: String,
+        cancel: &CancellationToken,
+    ) -> Result<bool, HostError> {
+        let db = self.db.clone();
+        self.owned(cancel, move |_| {
+            Box::pin(async move {
+                db.run_read(move |connection| Ok(persistence::header(connection, &id)?.is_some()))
+                    .await
+                    .map_err(failure)
+            })
+        })
+        .await
+    }
+
     pub(crate) async fn adopt_capabilities(
         self: &Arc<Self>,
         mut selection: ModelSelection,

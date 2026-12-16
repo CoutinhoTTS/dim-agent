@@ -261,6 +261,11 @@ impl DynPlugin for ConfiguredModelPlugin {
             let defaults = models
                 .get(&model.provider_id, &model.model_id)
                 .map_err(|error| {
+                    if description.restored && !models.has_provider(&model.provider_id) {
+                        return rutis::Error::from(ErrorKind::PluginFailed(
+                            crate::session_profile_mismatch(&model.provider_id).into(),
+                        ));
+                    }
                     rutis::Error::from(ErrorKind::Validation {
                         issues: vec![error.to_string()],
                     })
