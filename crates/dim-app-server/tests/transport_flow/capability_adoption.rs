@@ -306,6 +306,10 @@ async fn opening_a_stored_session_reports_only_missing_providers_as_profile_mism
             .rpc("session.attach", params.clone())
             .await;
         let message = reply["error"]["message"].as_str().expect("attach failed");
+        assert_eq!(
+            reply["error"]["data"]["appError"], "session_invalid_input",
+            "{reply}"
+        );
         for hint in ["profile mismatch", "file-only", "--model-config", "--home"] {
             assert!(message.contains(hint), "{reply}");
         }
@@ -329,6 +333,30 @@ async fn opening_a_stored_session_reports_only_missing_providers_as_profile_mism
     write_config(root, "file-only", MODEL_ID);
     let server = launch(root, &file_profile).await;
     assert_ok(&connect(&server).await.rpc("session.attach", params).await);
+    shutdown(server).await;
+
+    // A real file profile can use the same model ID as an unbound import.
+    let default = AgentConfig::default().model;
+    write_config(root, &default.provider_id, &default.model_id);
+    let server = launch(root, &file_profile).await;
+    let created = connect(&server)
+        .await
+        .rpc("session.create", json!({"cwd":root}))
+        .await;
+    assert_ok(&created);
+    shutdown(server).await;
+    let server = launch(root, &product).await;
+    let reply = connect(&server)
+        .await
+        .rpc(
+            "session.attach",
+            json!({"sessionId":created["result"]["sessionId"]}),
+        )
+        .await;
+    assert_eq!(
+        reply["error"]["data"]["appError"], "session_invalid_input",
+        "{reply}"
+    );
     shutdown(server).await;
 }
 
