@@ -5936,24 +5936,155 @@ async fn offline_migration_flushes_staging_and_backup_and_preserves_existing_bac
             .readonly(),
         "backup must preserve the source file's read-only attribute"
     );
-    let mut cleanup_writable = std::fs::metadata(&readonly_backup).unwrap().permissions();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        cleanup_writable.set_mode(cleanup_writable.mode() | 0o200);
+        assert_eq!(
+            std::fs::symlink_metadata(&readonly_backup)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o400,
+            "read-only backup must stay owner-only on Unix"
+        );
     }
-    #[cfg(not(unix))]
-    {
-        #[allow(
-            clippy::permissions_set_readonly_false,
-            reason = "Windows clears FILE_ATTRIBUTE_READONLY without setting Unix world-write bits"
-        )]
-        cleanup_writable.set_readonly(false);
-    }
-    std::fs::set_permissions(&readonly_backup, cleanup_writable).unwrap();
+    let make_writable_for_cleanup = |target: &std::path::Path| {
+        let mut perms = std::fs::metadata(target).unwrap().permissions();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            perms.set_mode(perms.mode() | 0o200);
+        }
+        #[cfg(not(unix))]
+        {
+            #[allow(
+                clippy::permissions_set_readonly_false,
+                reason = "Windows clears FILE_ATTRIBUTE_READONLY without setting Unix world-write bits"
+            )]
+            perms.set_readonly(false);
+        }
+        std::fs::set_permissions(target, perms).unwrap();
+    };
+    let assert_effectively_readonly = |target: &std::path::Path| {
+        assert!(
+            std::fs::metadata(target).unwrap().permissions().readonly(),
+            "surviving linked file must keep read-only metadata: {}",
+            target.display()
+        );
+        let root_user = {
+            #[cfg(unix)]
+            {
+                // SAFETY: geteuid reads process credentials with no preconditions.
+                unsafe { libc::geteuid() == 0 }
+            }
+            #[cfg(not(unix))]
+            {
+                false
+            }
+        };
+        if !root_user {
+            let open_write = std::fs::OpenOptions::new().write(true).open(target);
+            assert!(
+                matches!(
+                    open_write,
+                    Err(ref failure) if failure.kind() == std::io::ErrorKind::PermissionDenied
+                ),
+                "surviving linked file must stay effectively read-only: {open_write:?}"
+            );
+        }
+    };
+    make_writable_for_cleanup(&readonly_backup);
 
     let reopened = SqliteStorage::open(readonly_source.0.clone()).unwrap();
     reopened.close().await.unwrap();
+
+    let startup_hardlink_case = Database::new();
+    drop(v13_store(&startup_hardlink_case.0));
+    let startup_unrelated = startup_hardlink_case
+        .0
+        .parent()
+        .unwrap()
+        .join("unrelated-hardlink-startup.txt");
+    std::fs::write(&startup_unrelated, b"startup-hardlink-target").unwrap();
+    let mut startup_ro = std::fs::metadata(&startup_unrelated).unwrap().permissions();
+    startup_ro.set_readonly(true);
+    std::fs::set_permissions(&startup_unrelated, startup_ro).unwrap();
+    let startup_staging_link =
+        PathBuf::from(format!("{}.migrate-v61", startup_hardlink_case.0.display()));
+    let startup_old_link =
+        PathBuf::from(format!("{}.migrate-old", startup_hardlink_case.0.display()));
+    std::fs::hard_link(&startup_unrelated, &startup_staging_link).unwrap();
+    std::fs::hard_link(&startup_unrelated, &startup_old_link).unwrap();
+
+    let migrated_startup_hardlink =
+        dim_app_server::storage::migrate_store(startup_hardlink_case.0.clone()).unwrap();
+    assert_eq!(migrated_startup_hardlink.from, 13);
+    assert_eq!(migrated_startup_hardlink.to, STORE_FORMAT);
+    assert!(std::fs::symlink_metadata(&startup_staging_link).is_err());
+    assert!(std::fs::symlink_metadata(&startup_old_link).is_err());
+    assert_eq!(
+        std::fs::read(&startup_unrelated).unwrap(),
+        b"startup-hardlink-target"
+    );
+    assert_effectively_readonly(&startup_unrelated);
+    make_writable_for_cleanup(&startup_unrelated);
+
+    fn fail_after_commit_marker(stage: &str) -> dim_agent_runtime::Result<()> {
+        if stage == "after_commit_marker" {
+            return Err(dim_agent_runtime::AgentError::Storage(
+                "injected after_commit_marker".into(),
+            ));
+        }
+        Ok(())
+    }
+    let recovery_hardlink_case = Database::new();
+    drop(v13_store(&recovery_hardlink_case.0));
+    assert!(
+        dim_app_server::storage::migrate_store_prepare_with_fault(
+            recovery_hardlink_case.0.clone(),
+            Some(fail_after_commit_marker),
+            None,
+        )
+        .is_err(),
+        "injected after_commit_marker fault must leave a pending cutover for recovery"
+    );
+    let recovery_unrelated = recovery_hardlink_case
+        .0
+        .parent()
+        .unwrap()
+        .join("unrelated-hardlink-recovery.txt");
+    std::fs::write(&recovery_unrelated, b"recovery-hardlink-target").unwrap();
+    let mut recovery_ro = std::fs::metadata(&recovery_unrelated)
+        .unwrap()
+        .permissions();
+    recovery_ro.set_readonly(true);
+    std::fs::set_permissions(&recovery_unrelated, recovery_ro).unwrap();
+    let recovery_staging_link = PathBuf::from(format!(
+        "{}.migrate-v61",
+        recovery_hardlink_case.0.display()
+    ));
+    let recovery_old_link = PathBuf::from(format!(
+        "{}.migrate-old",
+        recovery_hardlink_case.0.display()
+    ));
+    let _ = std::fs::remove_file(&recovery_staging_link);
+    let _ = std::fs::remove_file(&recovery_old_link);
+    std::fs::hard_link(&recovery_unrelated, &recovery_staging_link).unwrap();
+    std::fs::hard_link(&recovery_unrelated, &recovery_old_link).unwrap();
+
+    let recovered_hardlink =
+        dim_app_server::storage::migrate_store(recovery_hardlink_case.0.clone()).unwrap();
+    assert_eq!(recovered_hardlink.from, 13);
+    assert_eq!(recovered_hardlink.to, STORE_FORMAT);
+    assert!(std::fs::symlink_metadata(&recovery_staging_link).is_err());
+    assert!(std::fs::symlink_metadata(&recovery_old_link).is_err());
+    assert_eq!(
+        std::fs::read(&recovery_unrelated).unwrap(),
+        b"recovery-hardlink-target"
+    );
+    assert_effectively_readonly(&recovery_unrelated);
+    make_writable_for_cleanup(&recovery_unrelated);
 
     #[cfg(unix)]
     {

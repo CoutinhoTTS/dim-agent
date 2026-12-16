@@ -341,29 +341,155 @@ pub(super) fn has_pending_cutover(path: &Path) -> bool {
 }
 
 #[cfg(windows)]
-fn clear_readonly_on_regular_file(path: &Path) -> Result<()> {
-    let metadata = std::fs::symlink_metadata(path).map_err(error)?;
-    if !metadata.is_file() {
-        return Err(error(format!(
-            "refusing to change permissions on non-regular path {}",
-            path.display()
-        )));
+fn get_file_info_windows(
+    file: &File,
+) -> std::io::Result<windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+
+    let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::zeroed();
+    // SAFETY: `file` is a valid open handle and `info` points to writable `BY_HANDLE_FILE_INFORMATION` storage.
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) != 0 };
+    if !ok {
+        return Err(std::io::Error::last_os_error());
     }
-    let mut permissions = metadata.permissions();
-    if permissions.readonly() {
-        #[allow(
-            clippy::permissions_set_readonly_false,
-            reason = "Windows clears FILE_ATTRIBUTE_READONLY without setting Unix world-write bits"
-        )]
-        permissions.set_readonly(false);
-        std::fs::set_permissions(path, permissions).map_err(error)?;
+    // SAFETY: `GetFileInformationByHandle` succeeded and initialized `info`.
+    Ok(unsafe { info.assume_init() })
+}
+
+#[cfg(windows)]
+fn set_file_attributes_windows(file: &File, attributes: u32) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_NORMAL, FILE_BASIC_INFO, FileBasicInfo, SetFileInformationByHandle,
+    };
+
+    let basic = FILE_BASIC_INFO {
+        CreationTime: 0,
+        LastAccessTime: 0,
+        LastWriteTime: 0,
+        ChangeTime: 0,
+        FileAttributes: if attributes == 0 {
+            FILE_ATTRIBUTE_NORMAL
+        } else {
+            attributes
+        },
+    };
+    // SAFETY: `file` is an open handle with `FILE_WRITE_ATTRIBUTES` access and `basic` matches `FileBasicInfo`.
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileBasicInfo,
+            (&raw const basic).cast(),
+            std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+        ) != 0
+    };
+    if !ok {
+        return Err(std::io::Error::last_os_error());
     }
     Ok(())
 }
 
+#[cfg(windows)]
+fn open_exclusive_regular_attributes_windows(path: &Path) -> Result<(File, u32)> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FILE_WRITE_ATTRIBUTES,
+    };
+
+    let file = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .map_err(error)?;
+    let info = get_file_info_windows(&file).map_err(error)?;
+    if (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0
+        || info.nNumberOfLinks != 1
+    {
+        return Err(error(format!(
+            "refusing to change attributes on non-exclusive or non-regular path {}",
+            path.display()
+        )));
+    }
+    Ok((file, info.dwFileAttributes))
+}
+
+#[cfg(windows)]
+fn clear_readonly_on_regular_file(path: &Path) -> Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_READONLY;
+
+    let (file, attributes) = open_exclusive_regular_attributes_windows(path)?;
+    if (attributes & FILE_ATTRIBUTE_READONLY) != 0 {
+        set_file_attributes_windows(&file, attributes & !FILE_ATTRIBUTE_READONLY).map_err(error)?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn remove_readonly_temp_file_windows(path: &Path) {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+        FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO_EX,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, FileDispositionInfoEx, SetFileInformationByHandle,
+    };
+
+    let Ok(file) = std::fs::OpenOptions::new()
+        .access_mode(DELETE | FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+    else {
+        return;
+    };
+    let Ok(info) = get_file_info_windows(&file) else {
+        return;
+    };
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+        return;
+    }
+    let disposition = FILE_DISPOSITION_INFO_EX {
+        Flags: FILE_DISPOSITION_FLAG_DELETE
+            | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS
+            | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+    };
+    // SAFETY: `file` is an open handle with `DELETE` access and `disposition` matches `FileDispositionInfoEx`.
+    let unlinked = unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileDispositionInfoEx,
+            (&raw const disposition).cast(),
+            std::mem::size_of::<FILE_DISPOSITION_INFO_EX>() as u32,
+        ) != 0
+    };
+    if unlinked {
+        drop(file);
+        return;
+    }
+    let exclusive_regular =
+        (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 && info.nNumberOfLinks == 1;
+    drop(file);
+    if exclusive_regular && clear_readonly_on_regular_file(path).is_ok() {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 fn remove_owned_temp_file(path: &Path) {
     #[cfg(windows)]
-    let _ = clear_readonly_on_regular_file(path);
+    if let Err(failure) = std::fs::remove_file(path)
+        && failure.kind() != std::io::ErrorKind::NotFound
+    {
+        remove_readonly_temp_file_windows(path);
+    }
+    #[cfg(not(windows))]
     let _ = std::fs::remove_file(path);
 }
 
@@ -630,38 +756,32 @@ enum BackupCopyOutcome {
 
 #[cfg(windows)]
 fn sync_file(path: &Path, progress: &MigrationProgress) -> Result<()> {
-    let metadata = std::fs::symlink_metadata(path).map_err(error)?;
-    if !metadata.is_file() {
-        return Err(error(format!(
-            "refusing to flush non-regular path {}",
-            path.display()
-        )));
-    }
-    let original = metadata.permissions();
-    let restore = if original.readonly() {
-        let mut writable = original.clone();
-        #[allow(
-            clippy::permissions_set_readonly_false,
-            reason = "Windows clears FILE_ATTRIBUTE_READONLY without setting Unix world-write bits"
-        )]
-        writable.set_readonly(false);
-        std::fs::set_permissions(path, writable).map_err(error)?;
-        Some(original)
-    } else {
-        None
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_READONLY, FILE_FLAG_OPEN_REPARSE_POINT,
     };
+
+    let (attr_file, original_attributes) = open_exclusive_regular_attributes_windows(path)?;
+    let was_readonly = (original_attributes & FILE_ATTRIBUTE_READONLY) != 0;
+    if was_readonly {
+        set_file_attributes_windows(&attr_file, original_attributes & !FILE_ATTRIBUTE_READONLY)
+            .map_err(error)?;
+    }
     let sync_outcome = (|| -> Result<()> {
         let file = std::fs::OpenOptions::new()
             .write(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)
             .map_err(error)?;
         let bytes = file.metadata().map_err(error)?.len();
         let _lease = progress.lease(bytes);
         file.sync_all().map_err(error)
     })();
-    let restore_outcome = restore
-        .map(|permissions| std::fs::set_permissions(path, permissions).map_err(error))
-        .transpose();
+    let restore_outcome = if was_readonly {
+        set_file_attributes_windows(&attr_file, original_attributes).map_err(error)
+    } else {
+        Ok(())
+    };
     sync_outcome?;
     restore_outcome?;
     Ok(())
@@ -742,29 +862,56 @@ fn copy_new_file(
 }
 
 #[cfg(not(windows))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CopyPhase {
+    DuringCopy,
+    BeforeSync,
+}
+
+#[cfg(not(windows))]
+type CopyPhaseHook<'a> = &'a mut dyn FnMut(CopyPhase, &Path) -> Result<()>;
+
+#[cfg(not(windows))]
 fn copy_new_file(
     source: &Path,
     destination: &Path,
     preserve_readonly: bool,
     progress: &MigrationProgress,
 ) -> Result<BackupCopyOutcome> {
+    copy_new_file_with_hook(source, destination, preserve_readonly, progress, None)
+}
+
+#[cfg(not(windows))]
+fn copy_new_file_with_hook(
+    source: &Path,
+    destination: &Path,
+    preserve_readonly: bool,
+    progress: &MigrationProgress,
+    mut on_phase: Option<CopyPhaseHook<'_>>,
+) -> Result<BackupCopyOutcome> {
     progress.cancel().checkpoint()?;
     let mut input = File::open(source).map_err(error)?;
     let source_meta = input.metadata().map_err(error)?;
     let bytes = source_meta.len();
-    let mut permissions = source_meta.permissions();
-    if !preserve_readonly {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            permissions.set_mode(permissions.mode() | 0o200);
-        }
-    }
-    let mut output = match std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(destination)
+    #[cfg(unix)]
+    let final_permissions = {
+        use std::os::unix::fs::PermissionsExt;
+        let source_mode = source_meta.permissions().mode() & 0o777;
+        let mode = if preserve_readonly {
+            source_mode & 0o600
+        } else {
+            0o600
+        };
+        std::fs::Permissions::from_mode(mode)
+    };
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
     {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut output = match options.open(destination) {
         Ok(file) => file,
         Err(failure) if failure.kind() == std::io::ErrorKind::AlreadyExists => {
             return Ok(BackupCopyOutcome::AlreadyExists);
@@ -773,9 +920,44 @@ fn copy_new_file(
     };
     let finish = (|| -> Result<()> {
         let _lease = progress.lease(bytes);
-        std::io::copy(&mut input, &mut output).map_err(error)?;
+        let mut buffer = [0u8; 64 * 1024];
+        let mut notified_copy = false;
+        loop {
+            progress.cancel().checkpoint()?;
+            let count = input.read(&mut buffer).map_err(error)?;
+            if count == 0 {
+                break;
+            }
+            output.write_all(&buffer[..count]).map_err(error)?;
+            if !notified_copy {
+                notified_copy = true;
+                if let Some(hook) = on_phase.as_deref_mut() {
+                    hook(CopyPhase::DuringCopy, destination)?;
+                }
+            }
+            progress.report();
+        }
+        if !notified_copy && let Some(hook) = on_phase.as_deref_mut() {
+            hook(CopyPhase::DuringCopy, destination)?;
+        }
+        #[cfg(unix)]
+        output.set_permissions(final_permissions).map_err(error)?;
+        #[cfg(not(unix))]
+        {
+            let mut permissions = source_meta.permissions();
+            if !preserve_readonly && permissions.readonly() {
+                #[allow(
+                    clippy::permissions_set_readonly_false,
+                    reason = "non-Unix fallback clears readonly on a staging copy"
+                )]
+                permissions.set_readonly(false);
+            }
+            output.set_permissions(permissions).map_err(error)?;
+        }
+        if let Some(hook) = on_phase {
+            hook(CopyPhase::BeforeSync, destination)?;
+        }
         output.sync_all().map_err(error)?;
-        output.set_permissions(permissions).map_err(error)?;
         Ok(())
     })();
     if let Err(failure) = finish {
@@ -2050,6 +2232,199 @@ fn remove_owned_temp_file_unlinks_symlink_without_changing_readonly_target() {
         );
         std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
+}
+
+#[cfg(test)]
+#[test]
+fn remove_owned_temp_file_unlinks_hard_link_without_changing_readonly_target() {
+    let directory = tempfile::tempdir().unwrap();
+    let target = directory.path().join("readonly-hardlink-target.sqlite");
+    std::fs::write(&target, b"preserve-readonly-hardlink-target").unwrap();
+    let mut readonly = std::fs::metadata(&target).unwrap().permissions();
+    readonly.set_readonly(true);
+    std::fs::set_permissions(&target, readonly).unwrap();
+
+    let staging_link = directory.path().join("dimcode.sqlite.migrate-v61");
+    let staging_wal_link = wal_path(&staging_link);
+    let old_link = directory.path().join("dimcode.sqlite.migrate-old");
+    std::fs::hard_link(&target, &staging_link).unwrap();
+    std::fs::hard_link(&target, &staging_wal_link).unwrap();
+    std::fs::hard_link(&target, &old_link).unwrap();
+
+    remove_sqlite_files(&staging_link);
+    remove_owned_temp_file(&old_link);
+
+    assert!(
+        std::fs::symlink_metadata(&staging_link).is_err(),
+        "stale staging hard link must be unlinked"
+    );
+    assert!(
+        std::fs::symlink_metadata(&staging_wal_link).is_err(),
+        "stale staging WAL hard link must be unlinked"
+    );
+    assert!(
+        std::fs::symlink_metadata(&old_link).is_err(),
+        "stale .migrate-old hard link must be unlinked"
+    );
+    assert_eq!(
+        std::fs::read(&target).unwrap(),
+        b"preserve-readonly-hardlink-target",
+        "unlinking hard links must leave the surviving file's bytes intact"
+    );
+    assert!(
+        std::fs::metadata(&target).unwrap().permissions().readonly(),
+        "unlinking hard links must keep the surviving file's read-only metadata"
+    );
+    let root_user = {
+        #[cfg(unix)]
+        {
+            // SAFETY: geteuid reads process credentials with no preconditions.
+            unsafe { libc::geteuid() == 0 }
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    };
+    if !root_user {
+        let open_write = std::fs::OpenOptions::new().write(true).open(&target);
+        assert!(
+            matches!(
+                open_write,
+                Err(ref failure) if failure.kind() == std::io::ErrorKind::PermissionDenied
+            ),
+            "surviving linked file must stay effectively read-only: {open_write:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    #[cfg(windows)]
+    clear_readonly_on_regular_file(&target).unwrap();
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn copy_new_file_keeps_private_permissions_during_copy_after_interruption_and_on_completion() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = tempfile::tempdir().unwrap();
+    let payload = vec![0x5au8; 128 * 1024];
+    let private_source = directory.path().join("private.sqlite");
+    std::fs::write(&private_source, &payload).unwrap();
+    std::fs::set_permissions(&private_source, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let readonly_source = directory.path().join("readonly.sqlite");
+    std::fs::write(&readonly_source, &payload).unwrap();
+    std::fs::set_permissions(&readonly_source, std::fs::Permissions::from_mode(0o400)).unwrap();
+
+    let wide_source = directory.path().join("wide.sqlite");
+    std::fs::write(&wide_source, &payload).unwrap();
+    std::fs::set_permissions(&wide_source, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    let progress = MigrationProgress::new(None);
+    for (label, source, preserve_readonly, expected_final) in [
+        ("staging-private", &private_source, false, 0o600),
+        ("staging-readonly", &readonly_source, false, 0o600),
+        ("staging-wide", &wide_source, false, 0o600),
+        ("backup-private", &private_source, true, 0o600),
+        ("backup-readonly", &readonly_source, true, 0o400),
+        ("backup-wide", &wide_source, true, 0o600),
+    ] {
+        let destination = directory.path().join(format!("{label}.out"));
+        let mut saw_during = false;
+        let mut saw_before_sync = false;
+        let mut inspect = |phase: CopyPhase, path: &Path| -> Result<()> {
+            let meta = std::fs::symlink_metadata(path).map_err(error)?;
+            let mode = meta.permissions().mode() & 0o777;
+            match phase {
+                CopyPhase::DuringCopy => {
+                    saw_during = true;
+                    assert!(meta.len() > 0, "{label}: bytes must be written during copy");
+                    assert_eq!(
+                        mode, 0o600,
+                        "{label}: destination must be strictly 0600 while copying bytes"
+                    );
+                }
+                CopyPhase::BeforeSync => {
+                    saw_before_sync = true;
+                    assert_eq!(
+                        mode, expected_final,
+                        "{label}: final mode must be applied before sync_all"
+                    );
+                }
+            }
+            Ok(())
+        };
+        assert_eq!(
+            copy_new_file_with_hook(
+                source,
+                &destination,
+                preserve_readonly,
+                &progress,
+                Some(&mut inspect),
+            )
+            .unwrap(),
+            BackupCopyOutcome::Created
+        );
+        assert!(saw_during, "{label}: must observe permissions during copy");
+        assert!(
+            saw_before_sync,
+            "{label}: must observe final permissions before sync_all"
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(&destination)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            expected_final,
+            "{label}: completed copy must hold expected final permissions"
+        );
+        assert_eq!(std::fs::read(&destination).unwrap(), payload);
+
+        let interrupted = directory.path().join(format!("{label}.interrupted"));
+        let mut observed_interrupted_mode = None;
+        let mut interrupt = |phase: CopyPhase, path: &Path| -> Result<()> {
+            if phase == CopyPhase::DuringCopy {
+                let mode = std::fs::symlink_metadata(path)
+                    .map_err(error)?
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                observed_interrupted_mode = Some(mode);
+                return Err(error("injected mid-copy interruption"));
+            }
+            Ok(())
+        };
+        assert!(
+            copy_new_file_with_hook(
+                source,
+                &interrupted,
+                preserve_readonly,
+                &progress,
+                Some(&mut interrupt),
+            )
+            .is_err(),
+            "{label}: mid-copy interruption must surface an error"
+        );
+        assert_eq!(
+            observed_interrupted_mode,
+            Some(0o600),
+            "{label}: partial file on disk at interruption must be strictly 0600"
+        );
+        assert!(
+            std::fs::symlink_metadata(&interrupted).is_err(),
+            "{label}: interrupted partial copy must be cleaned up"
+        );
+    }
+
+    std::fs::set_permissions(&readonly_source, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let readonly_backup = directory.path().join("backup-readonly.out");
+    std::fs::set_permissions(&readonly_backup, std::fs::Permissions::from_mode(0o600)).unwrap();
 }
 
 #[cfg(test)]
