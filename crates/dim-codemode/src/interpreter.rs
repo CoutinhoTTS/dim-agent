@@ -25,8 +25,10 @@ const CODEMODE_TOOL: &str = "codemode";
 const EFFECTS_WARNING: &str =
     "Some child calls may have completed; check their effects before retrying.";
 
-const TOOLS_FACTORY: &str = r#"
-(function (__host) {
+const RUN_PROGRAM: &str = r#"
+(async function (__host, program) {
+  const results = new WeakMap();
+  const stringify = JSON.stringify;
   const resultText = (content) => {
     if (typeof content === "string") return content;
     if (Array.isArray(content)) {
@@ -36,14 +38,30 @@ const TOOLS_FACTORY: &str = r#"
     }
     return "";
   };
-  return {
+  const tools = {
     list: () => JSON.parse(__host.list()),
     describe: (name) => {
       const value = __host.describe(String(name));
       return value === null ? undefined : JSON.parse(value);
     },
     call: async (name, args) => {
-      const value = JSON.parse(await __host.call(String(name), JSON.stringify(args ?? {})));
+      const json = await __host.call(String(name), JSON.stringify(args ?? {}));
+      const invalidate = (operation) => (...args) => {
+        const changed = operation(...args);
+        if (changed) handler.modified = true;
+        return changed;
+      };
+      const handler = {
+        __proto__: null,
+        modified: false,
+        defineProperty: invalidate(Reflect.defineProperty),
+        deleteProperty: invalidate(Reflect.deleteProperty),
+        setPrototypeOf: invalidate(Reflect.setPrototypeOf),
+        preventExtensions: invalidate(Reflect.preventExtensions),
+      };
+      const value = JSON.parse(json, (_, item) =>
+        item !== null && typeof item === "object" ? new Proxy(item, handler) : item
+      );
       if (value.isError) {
         const error = new Error(value.message || resultText(value.content) || "tool failed");
         error.name = "ToolCallError";
@@ -51,9 +69,14 @@ const TOOLS_FACTORY: &str = r#"
         if (value.structuredContent !== undefined) error.data = value.structuredContent;
         throw error;
       }
+      results.set(value, handler);
       return value;
     },
   };
+  const output = await program(tools);
+  return stringify(output === undefined ? null : output, (_, item) =>
+    results.get(item)?.modified === false ? {content: item.content} : item
+  );
 })
 "#;
 
@@ -164,23 +187,11 @@ pub(crate) async fn run_program(
         .map_err(js_error)?;
         host_tools.set("call", call).map_err(js_error)?;
 
-        let factory: Function = ctx.eval(TOOLS_FACTORY).map_err(js_error)?;
-        let tools: Object = factory.call((host_tools,)).map_err(js_error)?;
-
-        let program = format!(
-            r#"
-(async function(tools) {{
-  const __value = await (async () => {{
-{code}
-  }})();
-  return JSON.stringify(__value === undefined ? null : __value);
-}})
-"#
-        );
-        let runner: Function = ctx
-            .eval(program)
+        let runner: Function = ctx.eval(RUN_PROGRAM).map_err(js_error)?;
+        let program: Function = ctx
+            .eval(format!("(async function(tools) {{\n{code}\n}})"))
             .map_err(|error| rquickjs::CaughtError::from_error(&ctx, error).to_string())?;
-        let promise: Promise = runner.call((tools,)).map_err(js_error)?;
+        let promise: Promise = runner.call((host_tools, program)).map_err(js_error)?;
         match promise.into_future::<String>().await {
             Ok(output) => Ok(output),
             Err(error) => Err(rquickjs::CaughtError::from_error(&ctx, error).to_string()),

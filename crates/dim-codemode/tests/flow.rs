@@ -102,7 +102,11 @@ impl ToolDriver for TestTools {
             ..definition(
                 "write_effect",
                 "Return a confirmed write effect.",
-                json!({"type": "object", "additionalProperties": false}),
+                json!({
+                    "type": "object",
+                    "properties": { "blocks": { "type": "boolean" } },
+                    "additionalProperties": false
+                }),
             )
         });
         definitions.push(ToolDefinition {
@@ -153,6 +157,11 @@ impl ToolDriver for TestTools {
         match call.name.as_str() {
             "write_effect" => Box::pin(async move {
                 let mut result = ToolResult::text("wrote");
+                if call.input.get("blocks") == Some(&json!(true)) {
+                    result.content = ToolContent::Blocks(vec![ToolContentBlock::Text {
+                        text: "wrote".into(),
+                    }]);
+                }
                 result.structured_content = Some(
                     json!({"path": "/tmp/codemode"})
                         .as_object()
@@ -165,7 +174,14 @@ impl ToolDriver for TestTools {
                 Ok(result)
             }),
             "run" => Box::pin(async move { Ok(ToolResult::text("ran")) }),
-            "fail" => Box::pin(async move { Ok(ToolResult::error("boom")) }),
+            "fail" => Box::pin(async move {
+                Ok(ToolResult {
+                    structured_content: Some(
+                        serde_json::from_value(json!({"retry": false})).unwrap(),
+                    ),
+                    ..ToolResult::error("boom")
+                })
+            }),
             "blocks" => Box::pin(async move {
                 Ok(ToolResult {
                     content: ToolContent::Blocks(vec![
@@ -427,27 +443,89 @@ async fn the_program_calls_a_pinned_tool_and_the_outer_result_carries_its_value(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_child_result_reaches_the_program_whole() {
+async fn only_unmodified_child_results_are_projected_at_output() {
     let fixture = Fixture::new().await;
-    let session = fixture
-        .session_with_tools(
-            vec!["codemode".into(), "write_effect".into()],
-            false,
-            PermissionPolicy::default(),
-        )
-        .await;
-    let code = r#"const value = await tools.call("write_effect", {}); return value;"#;
-    fixture
-        .model
-        .push(&[("codemode", "c1", json!({ "code": code }))]);
-    session
-        .submit("write".into(), InputMode::Queue, "main")
-        .await
-        .unwrap();
-    let result = result(&session, "c1").await;
-    let value: serde_json::Value = serde_json::from_str(text(&result)).unwrap();
-    assert_eq!(value["content"], "wrote");
-    assert_eq!(value["structuredContent"], json!({"path": "/tmp/codemode"}));
+    let tools = vec!["codemode", "write_effect"];
+    let direct = run_one(
+        &fixture,
+        tools.clone(),
+        r#"const r = await tools.call("write_effect", {}); return r;"#,
+    )
+    .await;
+    let effect = ToolEffect::FileWritten {
+        path: "/tmp/codemode".into(),
+    };
+    assert_eq!(text(&direct), r#"{"content":"wrote"}"#);
+    assert_eq!(direct.effects, Some(vec![effect.clone()]));
+
+    let content = run_one(
+        &fixture,
+        tools.clone(),
+        r#"return (await tools.call("write_effect", {})).content;"#,
+    )
+    .await;
+    assert_eq!(text(&content), r#""wrote""#);
+
+    let blocks = run_one(
+        &fixture,
+        tools.clone(),
+        r#"return {item: await tools.call("write_effect", {blocks: true})};"#,
+    )
+    .await;
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(text(&blocks)).unwrap(),
+        json!({"item":{"content":[{"type":"text", "text":"wrote"}]}})
+    );
+
+    let nested = run_one(
+        &fixture,
+        tools.clone(),
+        r#"
+        const r = await tools.call("write_effect", {});
+        const {content, structuredContent, effects} = r;
+        return [r, {item: r}, {...r}, {content, structuredContent, effects},
+                JSON.stringify(r), structuredContent.path, content];
+        "#,
+    )
+    .await;
+    let value: serde_json::Value = serde_json::from_str(text(&nested)).unwrap();
+    let full = json!({"content":"wrote", "structuredContent":{"path":"/tmp/codemode"}, "effects":[effect]});
+    assert_eq!(value[0], json!({"content":"wrote"}));
+    assert_eq!(value[1], json!({"item":{"content":"wrote"}}));
+    assert_eq!(value[2], full);
+    assert_eq!(value[3], full);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(value[4].as_str().unwrap()).unwrap(),
+        full
+    );
+    assert_eq!(value[5], "/tmp/codemode");
+    assert_eq!(value[6], "wrote");
+
+    let edited = run_one(
+        &fixture,
+        tools,
+        r#"
+        const [added, changed, removed, nested] = await Promise.all(
+          Array.from({length: 4}, () => tools.call("write_effect", {}))
+        );
+        added.note = 1;
+        changed.content = "edited";
+        delete removed.effects;
+        nested.structuredContent.path = "edited";
+        return [added, changed, removed, nested];
+        "#,
+    )
+    .await;
+    let value: serde_json::Value = serde_json::from_str(text(&edited)).unwrap();
+    assert_eq!(value[0]["note"], 1);
+    assert_eq!(value[1]["content"], "edited");
+    assert_eq!(value[1]["effects"], full["effects"]);
+    assert_eq!(
+        value[2],
+        json!({"content":"wrote", "structuredContent":{"path":"/tmp/codemode"}})
+    );
+    assert_eq!(value[3]["structuredContent"]["path"], "edited");
+    assert_eq!(edited.effects, Some(vec![effect; 4]));
     fixture.shutdown().await;
 }
 
@@ -962,11 +1040,14 @@ async fn interpreter_lists_errors_limits_and_isolation() {
     let caught = run_one(
         &fixture,
         vec!["codemode", "fail"],
-        r#"try { await tools.call("fail", {}); } catch (error) { return {code: error.code}; }"#,
+        r#"try { await tools.call("fail", {}); } catch ({name, code, message, data}) { return {name, code, message, data}; }"#,
     )
     .await;
     let value: serde_json::Value = serde_json::from_str(text(&caught)).unwrap();
-    assert_eq!(value["code"], "tool_error");
+    assert_eq!(
+        value,
+        json!({"name":"ToolCallError", "code":"tool_error", "message":"boom", "data":{"retry":false}})
+    );
 
     let unawaited = run_one(
         &fixture,
