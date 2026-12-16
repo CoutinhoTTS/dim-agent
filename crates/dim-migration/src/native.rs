@@ -367,8 +367,7 @@ impl Native {
         let receipt_value = receipt.clone();
         let previous_receipt = previous.clone();
         let plugin = name.to_owned();
-        let cancelled = cancel.clone();
-        if cancelled.is_cancelled() {
+        if cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
         Self::save_document(
@@ -378,7 +377,7 @@ impl Native {
         )?;
         FileStorage::update_with_cancel(
             &self.files,
-            &cancelled,
+            &CancellationToken::new(),
             UpdateRequest { path },
             move |current| {
                 let slot = slot.clone();
@@ -955,6 +954,157 @@ mod native_tests {
         std::fs::write(&path, b"attachment").unwrap();
         native.discard_files(&["attachments".into()]).await.unwrap();
         assert!(!path.exists());
+        plugin.dispose().await.unwrap();
+        root.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn blocked_plugin_choice_settles_after_interrupt_while_preserving_conflicts() {
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path().canonicalize().unwrap();
+        let root = Ctx::root().unwrap();
+        let plugin = root.plugin(FileStoragePlugin::new(vec![home.clone()]));
+        (&plugin).await.unwrap();
+        let files = root.get::<FileStorage>().unwrap();
+        let native = Native::open(files.clone(), Path::new("rust"))
+            .await
+            .unwrap();
+        let plugins_path = native.at("plugins.json");
+
+        let pre_cancelled = CancellationToken::new();
+        pre_cancelled.cancel();
+        assert!(matches!(
+            native.plugin("pre-cancelled", true, &pre_cancelled).await,
+            Err(Error::Cancelled)
+        ));
+        assert!(
+            native
+                .document("migration/plugin/pre-cancelled")
+                .unwrap()
+                .is_none()
+        );
+        assert!(!Path::new(&plugins_path).exists());
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let entered = Arc::new(Mutex::new(Some(entered_tx)));
+        let release = Arc::new(tokio::sync::Mutex::new(Some(release_rx)));
+        let holder_files = files.clone();
+        let holder_path = plugins_path.clone();
+        let holder = tokio::spawn(async move {
+            FileStorage::update_with_cancel(
+                &holder_files,
+                &CancellationToken::new(),
+                UpdateRequest { path: holder_path },
+                move |_| {
+                    let entered = entered.clone();
+                    let release = release.clone();
+                    Box::pin(async move {
+                        if let Some(tx) = entered.lock().unwrap().take() {
+                            let _ = tx.send(());
+                        }
+                        if let Some(rx) = release.lock().await.take() {
+                            let _ = rx.await;
+                        }
+                        Ok(None)
+                    })
+                },
+            )
+            .await
+        });
+        entered_rx.await.unwrap();
+
+        let cancel = CancellationToken::new();
+        let write = native.plugin("web", true, &cancel);
+        tokio::pin!(write);
+        tokio::select! {
+            biased;
+            result = &mut write => panic!("plugin write did not wait on plugins.json lock: {result:?}"),
+            _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
+        }
+        assert_eq!(
+            native.document("migration/plugin/web").unwrap(),
+            Some(json!({"enabled": true, "complete": false}))
+        );
+
+        cancel.cancel();
+        tokio::select! {
+            biased;
+            result = &mut write => panic!("admitted plugin write aborted on stop while blocked: {result:?}"),
+            _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
+        }
+
+        let _ = release_tx.send(());
+        holder.await.unwrap().unwrap();
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), write)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(outcome, Outcome::Imported);
+        assert_eq!(
+            native.document("migration/plugin/web").unwrap(),
+            Some(json!({"enabled": true, "complete": true}))
+        );
+        let choices: Value =
+            serde_json::from_slice(&std::fs::read(&plugins_path).unwrap()).unwrap();
+        assert_eq!(
+            choices,
+            json!({"version": 1, "names": {"web": {"off": false}}})
+        );
+        assert_eq!(
+            native
+                .plugin("web", true, &CancellationToken::new())
+                .await
+                .unwrap(),
+            Outcome::AlreadyImported
+        );
+
+        FileStorage::update_with_cancel(
+            &files,
+            &CancellationToken::new(),
+            UpdateRequest {
+                path: plugins_path.clone(),
+            },
+            |current| {
+                Box::pin(async move {
+                    let bytes = current.unwrap().decode().unwrap();
+                    let mut record: Value = serde_json::from_slice(&bytes).unwrap();
+                    record["names"]["custom"] = json!({"off": true});
+                    Ok(Some(Bytes::new(
+                        serde_json::to_vec_pretty(&record).unwrap(),
+                    )))
+                })
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            native
+                .plugin("custom", true, &CancellationToken::new())
+                .await
+                .unwrap(),
+            Outcome::Conflict
+        );
+        assert_eq!(
+            native
+                .plugin("custom", true, &CancellationToken::new())
+                .await
+                .unwrap(),
+            Outcome::Conflict
+        );
+        assert_eq!(
+            native
+                .plugin("web", false, &CancellationToken::new())
+                .await
+                .unwrap(),
+            Outcome::Conflict
+        );
+        let after: Value = serde_json::from_slice(&std::fs::read(&plugins_path).unwrap()).unwrap();
+        assert_eq!(
+            after,
+            json!({"version": 1, "names": {"web": {"off": false}, "custom": {"off": true}}})
+        );
+
         plugin.dispose().await.unwrap();
         root.shutdown().await.unwrap();
     }
