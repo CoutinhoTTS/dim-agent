@@ -1181,3 +1181,53 @@ async fn a_cancelled_blocked_record_write_keeps_admission_until_settled() {
         dim_app_server::ShutdownReason::Graceful
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scheduler_ticks_do_not_leak_runtime_tasks() {
+    let home = home();
+    let server = start(home.path(), Arc::new(Script::default())).await;
+    let mut client = connect(&server).await;
+    let metrics = tokio::runtime::Handle::current().metrics();
+
+    step(home.path(), 2).await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let idle_baseline = metrics.num_alive_tasks();
+
+    step(home.path(), 65).await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let after_idle = metrics.num_alive_tasks();
+    assert!(
+        after_idle <= idle_baseline + 2,
+        "idle scheduler ticks leaked tasks: baseline={idle_baseline}, after={after_idle}"
+    );
+
+    client
+        .typed::<Value>(
+            "schedule.save",
+            json!({"job": {
+                "name": "future-job",
+                "schedule": {"at": "2099-01-01T00:00:00Z"},
+                "prompt": "Wait in the future.",
+                "target": {"kind": "launch", "cwd": home.path(), "max_run_minutes": 5}
+            }}),
+        )
+        .await
+        .unwrap();
+    step(home.path(), 2).await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let active_baseline = metrics.num_alive_tasks();
+
+    step(home.path(), 65).await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let after_active = metrics.num_alive_tasks();
+    assert!(
+        after_active <= active_baseline + 2,
+        "enabled-job scheduler ticks leaked tasks: baseline={active_baseline}, after={after_active}"
+    );
+
+    shutdown_when_idle(&mut client).await;
+    assert_eq!(
+        server.join().await.unwrap(),
+        dim_app_server::ShutdownReason::Graceful
+    );
+}

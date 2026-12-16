@@ -3,8 +3,7 @@ use crate::{
     native::Native,
     source::{Source, fingerprint},
 };
-use dim_agent_capabilities::file_storage::{Bytes, UpdateRequest};
-use rutis::{Ctx, host::CtxHost};
+use dim_agent_capabilities::file_storage::{Bytes, FileStorage, UpdateRequest};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
@@ -17,59 +16,56 @@ async fn insert(
     file: &str,
     id: &str,
     fields: Map<String, Value>,
-    _cancel: &CancellationToken,
+    cancel: &CancellationToken,
 ) -> Result<Outcome> {
     let path = target.at(file);
     let outcome = Arc::new(std::sync::Mutex::new(None));
     let slot = outcome.clone();
     let id = id.to_owned();
-    target
-        .files
-        .update(
-            &Ctx::root().unwrap(),
-            UpdateRequest { path },
-            move |current| {
-                let slot = slot.clone();
-                let id = id.clone();
-                let fields = fields.clone();
-                Box::pin(async move {
-                    let mut doc: Value = match current {
-                        None => json!({}),
-                        Some(data) => {
-                            let bytes =
-                                data.decode().map_err(|error| rejected(error.to_string()))?;
-                            serde_json::from_slice(&bytes)
-                                .map_err(|_| rejected("Invalid target account file is preserved"))?
-                        }
-                    };
-                    let doc = doc
-                        .as_object_mut()
-                        .ok_or_else(|| rejected("Invalid target account file is preserved"))?;
-                    let receipt = format!("migration:{id}");
-                    let digest =
-                        fingerprint(&fields).map_err(|error| rejected(error.to_string()))?;
-                    if let Some(previous) = doc.get(&receipt) {
-                        *slot.lock().unwrap() = Some(if previous == &digest {
-                            Outcome::AlreadyImported
-                        } else {
-                            Outcome::Conflict
-                        });
-                        return Ok(None);
+    FileStorage::update_with_cancel(
+        &target.files,
+        cancel,
+        UpdateRequest { path },
+        move |current| {
+            let slot = slot.clone();
+            let id = id.clone();
+            let fields = fields.clone();
+            Box::pin(async move {
+                let mut doc: Value = match current {
+                    None => json!({}),
+                    Some(data) => {
+                        let bytes = data.decode().map_err(|error| rejected(error.to_string()))?;
+                        serde_json::from_slice(&bytes)
+                            .map_err(|_| rejected("Invalid target account file is preserved"))?
                     }
-                    if fields.keys().any(|key| doc.contains_key(key)) {
-                        *slot.lock().unwrap() = Some(Outcome::Conflict);
-                        return Ok(None);
-                    }
-                    doc.extend(fields);
-                    doc.insert(receipt, Value::String(digest));
-                    let bytes = serde_json::to_vec_pretty(doc)
-                        .map_err(|error| rejected(error.to_string()))?;
-                    *slot.lock().unwrap() = Some(Outcome::Imported);
-                    Ok(Some(Bytes::new(bytes)))
-                })
-            },
-        )
-        .await?;
+                };
+                let doc = doc
+                    .as_object_mut()
+                    .ok_or_else(|| rejected("Invalid target account file is preserved"))?;
+                let receipt = format!("migration:{id}");
+                let digest = fingerprint(&fields).map_err(|error| rejected(error.to_string()))?;
+                if let Some(previous) = doc.get(&receipt) {
+                    *slot.lock().unwrap() = Some(if previous == &digest {
+                        Outcome::AlreadyImported
+                    } else {
+                        Outcome::Conflict
+                    });
+                    return Ok(None);
+                }
+                if fields.keys().any(|key| doc.contains_key(key)) {
+                    *slot.lock().unwrap() = Some(Outcome::Conflict);
+                    return Ok(None);
+                }
+                doc.extend(fields);
+                doc.insert(receipt, Value::String(digest));
+                let bytes =
+                    serde_json::to_vec_pretty(doc).map_err(|error| rejected(error.to_string()))?;
+                *slot.lock().unwrap() = Some(Outcome::Imported);
+                Ok(Some(Bytes::new(bytes)))
+            })
+        },
+    )
+    .await?;
     Ok(outcome.lock().unwrap().take().expect("one account outcome"))
 }
 
@@ -389,64 +385,60 @@ async fn import_mcp(
     let id = id.to_owned();
     let canonical = canonical.clone();
     let digest = fingerprint(entry)?;
-    target
-        .files
-        .update(
-            &Ctx::root().unwrap(),
-            UpdateRequest { path },
-            move |current| {
-                let slot = slot.clone();
-                let id = id.clone();
-                let canonical = canonical.clone();
-                let record = record.clone();
-                let digest = digest.clone();
-                Box::pin(async move {
-                    let mut doc: Value = match current {
-                        None => json!({"version":1,"credentials":[]}),
-                        Some(data) => {
-                            let bytes =
-                                data.decode().map_err(|error| rejected(error.to_string()))?;
-                            serde_json::from_slice(&bytes).map_err(|_| {
-                                rejected(
-                                    "Legacy MCP OAuth binding is incompatible; source preserved",
-                                )
-                            })?
-                        }
-                    };
-                    if doc["version"] != 1 {
-                        return Err(rejected(
-                            "Legacy MCP OAuth binding is incompatible; source preserved",
-                        ));
+    FileStorage::update_with_cancel(
+        &target.files,
+        cancel,
+        UpdateRequest { path },
+        move |current| {
+            let slot = slot.clone();
+            let id = id.clone();
+            let canonical = canonical.clone();
+            let record = record.clone();
+            let digest = digest.clone();
+            Box::pin(async move {
+                let mut doc: Value = match current {
+                    None => json!({"version":1,"credentials":[]}),
+                    Some(data) => {
+                        let bytes = data.decode().map_err(|error| rejected(error.to_string()))?;
+                        serde_json::from_slice(&bytes).map_err(|_| {
+                            rejected("Legacy MCP OAuth binding is incompatible; source preserved")
+                        })?
                     }
-                    let receipt = format!("migration:{id}");
-                    if let Some(previous) = doc.get(&receipt) {
-                        *slot.lock().unwrap() = Some(if previous == &digest {
-                            Outcome::AlreadyImported
-                        } else {
-                            Outcome::Conflict
-                        });
-                        return Ok(None);
-                    }
-                    let records = doc["credentials"].as_array_mut().ok_or_else(|| {
-                        rejected("Legacy MCP OAuth binding is incompatible; source preserved")
-                    })?;
-                    if records
-                        .iter()
-                        .any(|r| r["serverId"] == id.as_str() && r["url"] == canonical.as_str())
-                    {
-                        *slot.lock().unwrap() = Some(Outcome::Conflict);
-                        return Ok(None);
-                    }
-                    records.push(record);
-                    doc[receipt] = Value::String(digest);
-                    let bytes = serde_json::to_vec_pretty(&doc)
-                        .map_err(|error| rejected(error.to_string()))?;
-                    *slot.lock().unwrap() = Some(Outcome::Imported);
-                    Ok(Some(Bytes::new(bytes)))
-                })
-            },
-        )
-        .await?;
+                };
+                if doc["version"] != 1 {
+                    return Err(rejected(
+                        "Legacy MCP OAuth binding is incompatible; source preserved",
+                    ));
+                }
+                let receipt = format!("migration:{id}");
+                if let Some(previous) = doc.get(&receipt) {
+                    *slot.lock().unwrap() = Some(if previous == &digest {
+                        Outcome::AlreadyImported
+                    } else {
+                        Outcome::Conflict
+                    });
+                    return Ok(None);
+                }
+                let records = doc["credentials"].as_array_mut().ok_or_else(|| {
+                    rejected("Legacy MCP OAuth binding is incompatible; source preserved")
+                })?;
+                if records
+                    .iter()
+                    .any(|r| r["serverId"] == id.as_str() && r["url"] == canonical.as_str())
+                {
+                    *slot.lock().unwrap() = Some(Outcome::Conflict);
+                    return Ok(None);
+                }
+                records.push(record);
+                doc[receipt] = Value::String(digest);
+                let bytes =
+                    serde_json::to_vec_pretty(&doc).map_err(|error| rejected(error.to_string()))?;
+                *slot.lock().unwrap() = Some(Outcome::Imported);
+                Ok(Some(Bytes::new(bytes)))
+            })
+        },
+    )
+    .await?;
     Ok(outcome
         .lock()
         .unwrap()

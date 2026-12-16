@@ -10,7 +10,6 @@ use dim_agent_runtime::{BranchRecord, SessionConfig, StoredEvent};
 use dim_agent_types::*;
 use dim_app_server::storage::{DatabaseLease, SqliteStorage};
 use rusqlite::{Connection, OptionalExtension, params};
-use rutis::{Ctx, host::CtxHost};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -119,45 +118,44 @@ impl Native {
         let path = self.home.join(&relative).to_string_lossy().into_owned();
         let bytes = Arc::new(Mutex::new(bytes));
         let offset = Arc::new(Mutex::new(0usize));
-        let cancel = cancel.clone();
-        let written = self
-            .files
-            .write(
-                &Ctx::root().unwrap(),
-                WriteRequest {
-                    path: path.clone(),
-                    permissions: Permissions::PrivateReadOnly,
-                },
-                move || {
-                    let bytes = bytes.clone();
-                    let offset = offset.clone();
-                    let cancel = cancel.clone();
-                    Box::pin(async move {
-                        if cancel.is_cancelled() {
-                            return Err(FileError::cancelled());
-                        }
-                        let bytes = bytes.lock().unwrap();
-                        let mut offset = offset.lock().unwrap();
-                        if *offset == bytes.len() {
-                            return Ok(None);
-                        }
-                        let end = (*offset + 64 * 1024).min(bytes.len());
-                        let chunk = bytes[*offset..end].to_vec();
-                        *offset = end;
-                        Ok(Some(Bytes::new(chunk)))
-                    })
+        let file_cancel = cancel.clone();
+        let written = FileStorage::write_with_cancel(
+            &self.files,
+            &file_cancel,
+            WriteRequest {
+                path: path.clone(),
+                permissions: Permissions::PrivateReadOnly,
+            },
+            move || {
+                let bytes = bytes.clone();
+                let offset = offset.clone();
+                let cancel = cancel.clone();
+                Box::pin(async move {
+                    if cancel.is_cancelled() {
+                        return Err(FileError::cancelled());
+                    }
+                    let bytes = bytes.lock().unwrap();
+                    let mut offset = offset.lock().unwrap();
+                    if *offset == bytes.len() {
+                        return Ok(None);
+                    }
+                    let end = (*offset + 64 * 1024).min(bytes.len());
+                    let chunk = bytes[*offset..end].to_vec();
+                    *offset = end;
+                    Ok(Some(Bytes::new(chunk)))
+                })
+            },
+        )
+        .await;
+        if written.is_err() {
+            FileStorage::remove_with_cancel(
+                &self.files,
+                &CancellationToken::new(),
+                RemoveTarget::Path {
+                    path: self.home.join(&directory).to_string_lossy().into_owned(),
                 },
             )
-            .await;
-        if written.is_err() {
-            self.files
-                .remove(
-                    &Ctx::root().unwrap(),
-                    RemoveTarget::Path {
-                        path: self.home.join(&directory).to_string_lossy().into_owned(),
-                    },
-                )
-                .await?;
+            .await?;
         }
         written?;
         Ok((id, path))
@@ -180,20 +178,20 @@ impl Native {
                 )
                 .map_err(failure)?;
             if !owned {
-                self.files
-                    .remove(
-                        &Ctx::root().unwrap(),
-                        RemoveTarget::Path {
-                            path: self
-                                .home
-                                .join(&self.directory)
-                                .join("dimcode.sqlite.session-files")
-                                .join(id)
-                                .to_string_lossy()
-                                .into_owned(),
-                        },
-                    )
-                    .await?;
+                FileStorage::remove_with_cancel(
+                    &self.files,
+                    &CancellationToken::new(),
+                    RemoveTarget::Path {
+                        path: self
+                            .home
+                            .join(&self.directory)
+                            .join("dimcode.sqlite.session-files")
+                            .join(id)
+                            .to_string_lossy()
+                            .into_owned(),
+                    },
+                )
+                .await?;
             }
         }
         Ok(())
@@ -378,62 +376,64 @@ impl Native {
             &receipt_key,
             &json!({"enabled":enabled,"complete":false}),
         )?;
-        self.files
-            .update(
-                &Ctx::root().unwrap(),
-                UpdateRequest { path },
-                move |current| {
-                    let slot = slot.clone();
-                    let plugin = plugin.clone();
-                    let previous_receipt = previous_receipt.clone();
-                    Box::pin(async move {
-                        let mut record: Value = match current {
-                            None => json!({"version":1,"names":{}}),
-                            Some(data) => {
-                                let bytes =
-                                    data.decode().map_err(|error| rejected(error.to_string()))?;
-                                serde_json::from_slice(&bytes).map_err(|_| {
-                                    rejected("Invalid target plugin configuration is preserved")
-                                })?
-                            }
-                        };
-                        if record["version"] != 1
-                            || !record.is_object()
-                            || record.as_object().unwrap().keys().any(|key| {
-                                !["version", "installed", "names"].contains(&key.as_str())
-                            })
-                        {
-                            return Err(rejected(
-                                "Unsupported target plugin configuration is preserved",
-                            ));
+        FileStorage::update_with_cancel(
+            &self.files,
+            &cancelled,
+            UpdateRequest { path },
+            move |current| {
+                let slot = slot.clone();
+                let plugin = plugin.clone();
+                let previous_receipt = previous_receipt.clone();
+                Box::pin(async move {
+                    let mut record: Value = match current {
+                        None => json!({"version":1,"names":{}}),
+                        Some(data) => {
+                            let bytes =
+                                data.decode().map_err(|error| rejected(error.to_string()))?;
+                            serde_json::from_slice(&bytes).map_err(|_| {
+                                rejected("Invalid target plugin configuration is preserved")
+                            })?
                         }
-                        if record.get("names").is_none() {
-                            record["names"] = json!({});
-                        }
-                        let names = record["names"].as_object_mut().ok_or_else(|| {
-                            rejected("Invalid target plugin choices are preserved")
-                        })?;
-                        if previous_receipt.is_some() {
-                            if names.get(&plugin) == Some(&json!({"off":!enabled})) {
-                                *slot.lock().unwrap() = Some(Outcome::AlreadyImported);
-                            } else {
-                                *slot.lock().unwrap() = Some(Outcome::Conflict);
-                            }
-                            return Ok(None);
-                        }
-                        if names.contains_key(&plugin) {
+                    };
+                    if record["version"] != 1
+                        || !record.is_object()
+                        || record
+                            .as_object()
+                            .unwrap()
+                            .keys()
+                            .any(|key| !["version", "installed", "names"].contains(&key.as_str()))
+                    {
+                        return Err(rejected(
+                            "Unsupported target plugin configuration is preserved",
+                        ));
+                    }
+                    if record.get("names").is_none() {
+                        record["names"] = json!({});
+                    }
+                    let names = record["names"]
+                        .as_object_mut()
+                        .ok_or_else(|| rejected("Invalid target plugin choices are preserved"))?;
+                    if previous_receipt.is_some() {
+                        if names.get(&plugin) == Some(&json!({"off":!enabled})) {
+                            *slot.lock().unwrap() = Some(Outcome::AlreadyImported);
+                        } else {
                             *slot.lock().unwrap() = Some(Outcome::Conflict);
-                            return Ok(None);
                         }
-                        names.insert(plugin, json!({"off":!enabled}));
-                        *slot.lock().unwrap() = Some(Outcome::Imported);
-                        let bytes = serde_json::to_vec_pretty(&record)
-                            .map_err(|error| rejected(error.to_string()))?;
-                        Ok(Some(Bytes::new(bytes)))
-                    })
-                },
-            )
-            .await?;
+                        return Ok(None);
+                    }
+                    if names.contains_key(&plugin) {
+                        *slot.lock().unwrap() = Some(Outcome::Conflict);
+                        return Ok(None);
+                    }
+                    names.insert(plugin, json!({"off":!enabled}));
+                    *slot.lock().unwrap() = Some(Outcome::Imported);
+                    let bytes = serde_json::to_vec_pretty(&record)
+                        .map_err(|error| rejected(error.to_string()))?;
+                    Ok(Some(Bytes::new(bytes)))
+                })
+            },
+        )
+        .await?;
         let outcome = outcome.lock().unwrap().take().expect("one plugin outcome");
         if outcome == Outcome::Imported {
             Self::save_document(

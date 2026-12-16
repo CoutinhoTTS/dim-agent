@@ -9,7 +9,6 @@ use dim_agent_capabilities::file_storage::{
 use dim_app_server::managed_provider::{AccountSnapshot, AccountView, ManagedError};
 use reqwest::Client;
 use rutis::Ctx;
-use rutis::host::CtxHost;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
@@ -370,45 +369,44 @@ impl AuthFile {
     }
     async fn write(&mut self, doc: &Doc) -> Result<()> {
         let next = doc.clone();
-        match self
-            .files
-            .update(
-                &Ctx::root().unwrap(),
-                UpdateRequest {
-                    path: self.path.clone(),
-                },
-                move |current| {
-                    let next = next.clone();
-                    Box::pin(async move {
-                        let mut current = match current {
-                            None => Map::new(),
-                            Some(data) => {
-                                let bytes = data.decode().map_err(|error| {
-                                    FileError::rejected("invalid", error.to_string())
-                                })?;
-                                document(&bytes).map_err(|_| {
-                                    FileError::rejected("invalid", "invalid account file")
-                                })?
+        match FileStorage::update_with_cancel(
+            &self.files,
+            &CancellationToken::new(),
+            UpdateRequest {
+                path: self.path.clone(),
+            },
+            move |current| {
+                let next = next.clone();
+                Box::pin(async move {
+                    let mut current = match current {
+                        None => Map::new(),
+                        Some(data) => {
+                            let bytes = data.decode().map_err(|error| {
+                                FileError::rejected("invalid", error.to_string())
+                            })?;
+                            document(&bytes).map_err(|_| {
+                                FileError::rejected("invalid", "invalid account file")
+                            })?
+                        }
+                    };
+                    for field in [TOKENS, STATE] {
+                        match next.get(field) {
+                            Some(value) => {
+                                current.insert(field.to_owned(), value.clone());
                             }
-                        };
-                        for field in [TOKENS, STATE] {
-                            match next.get(field) {
-                                Some(value) => {
-                                    current.insert(field.to_owned(), value.clone());
-                                }
-                                None => {
-                                    current.remove(field);
-                                }
+                            None => {
+                                current.remove(field);
                             }
                         }
-                        let mut bytes = serde_json::to_vec_pretty(&Value::Object(current))
-                            .map_err(|_| FileError::rejected("invalid", "cannot encode"))?;
-                        bytes.push(b'\n');
-                        Ok(Some(Bytes::new(bytes)))
-                    })
-                },
-            )
-            .await
+                    }
+                    let mut bytes = serde_json::to_vec_pretty(&Value::Object(current))
+                        .map_err(|_| FileError::rejected("invalid", "cannot encode"))?;
+                    bytes.push(b'\n');
+                    Ok(Some(Bytes::new(bytes)))
+                })
+            },
+        )
+        .await
         {
             Ok(_) | Err(FileError::Unsynced { .. }) => {}
             Err(error) => return Err(file_error(error)),
@@ -493,28 +491,26 @@ impl AuthFile {
             .decode()
             .map_err(file_error)?;
         let original = Arc::new(std::sync::Mutex::new(Some(original)));
-        let caller = Ctx::root().map_err(|_| ManagedError::StorageError)?;
-        let created = self
-            .files
-            .update(
-                &caller,
-                UpdateRequest {
-                    path: backup.clone(),
-                },
-                move |current| {
-                    let original = original.clone();
-                    Box::pin(async move {
-                        if current.is_some() {
-                            return Err(FileError::rejected(
-                                "exists",
-                                "the reset backup already exists",
-                            ));
-                        }
-                        Ok(original.lock().unwrap().take().map(Bytes::new))
-                    })
-                },
-            )
-            .await;
+        let created = FileStorage::update_with_cancel(
+            &self.files,
+            &CancellationToken::new(),
+            UpdateRequest {
+                path: backup.clone(),
+            },
+            move |current| {
+                let original = original.clone();
+                Box::pin(async move {
+                    if current.is_some() {
+                        return Err(FileError::rejected(
+                            "exists",
+                            "the reset backup already exists",
+                        ));
+                    }
+                    Ok(original.lock().unwrap().take().map(Bytes::new))
+                })
+            },
+        )
+        .await;
         match created {
             Ok(_) | Err(FileError::Unsynced { .. }) => {}
             Err(FileError::Rejected { reason, .. }) if reason == "exists" => {
@@ -766,33 +762,32 @@ impl Store {
         let answer = Arc::new(std::sync::Mutex::new(String::new()));
         let slot = answer.clone();
         let generated = id.clone();
-        self.files
-            .update(
-                &Ctx::root().unwrap(),
-                UpdateRequest { path },
-                move |current| {
-                    let id = generated.clone();
-                    let slot = slot.clone();
-                    Box::pin(async move {
-                        let current = current
-                            .map(|data| data.decode())
-                            .transpose()
-                            .map_err(|error| FileError::rejected("invalid", error.to_string()))?
-                            .map(|bytes| String::from_utf8(unwrap_record(&bytes).unwrap_or(bytes)))
-                            .transpose()
-                            .map_err(|_| FileError::rejected("invalid", "invalid device id"))?;
-                        if let Some(current) = current.filter(|current| !current.trim().is_empty())
-                        {
-                            *slot.lock().unwrap() = current.trim().to_owned();
-                            return Ok(None);
-                        }
-                        *slot.lock().unwrap() = id.clone();
-                        Ok(Some(Bytes::new(format!("{id}\n"))))
-                    })
-                },
-            )
-            .await
-            .map_err(file_error)?;
+        FileStorage::update_with_cancel(
+            &self.files,
+            &CancellationToken::new(),
+            UpdateRequest { path },
+            move |current| {
+                let id = generated.clone();
+                let slot = slot.clone();
+                Box::pin(async move {
+                    let current = current
+                        .map(|data| data.decode())
+                        .transpose()
+                        .map_err(|error| FileError::rejected("invalid", error.to_string()))?
+                        .map(|bytes| String::from_utf8(unwrap_record(&bytes).unwrap_or(bytes)))
+                        .transpose()
+                        .map_err(|_| FileError::rejected("invalid", "invalid device id"))?;
+                    if let Some(current) = current.filter(|current| !current.trim().is_empty()) {
+                        *slot.lock().unwrap() = current.trim().to_owned();
+                        return Ok(None);
+                    }
+                    *slot.lock().unwrap() = id.clone();
+                    Ok(Some(Bytes::new(format!("{id}\n"))))
+                })
+            },
+        )
+        .await
+        .map_err(file_error)?;
         let answer = answer.lock().unwrap().clone();
         Ok(answer)
     }

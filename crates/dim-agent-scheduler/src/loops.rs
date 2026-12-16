@@ -15,10 +15,10 @@ use dim_app_server::{
     plugin_files::{PluginFileError, PluginFiles, WithLock, WithLockChange},
 };
 use jiff::{SignedDuration, Timestamp};
-use rutis::{Ctx, host::CtxHost};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::Arc;
+use tokio_util::sync::CancellationToken;
 
 pub const LOOPS_FILE: &str = "scheduler/loops.json";
 const FORMAT_VERSION: u32 = 1;
@@ -249,32 +249,34 @@ fn encode(loops: Vec<Loop>) -> String {
     .expect("loop records contain only serializable fields")
 }
 
-pub async fn read(files: &PluginFiles) -> Result<Vec<Loop>, SchedulerError> {
-    let caller = Ctx::root().map_err(|_| SchedulerError::storage("scheduler has no runtime"))?;
-    let value = files
-        .with_lock(
-            &caller,
-            WithLock {
-                name: LOOPS_FILE.into(),
-            },
-            move |current| {
-                Box::pin(async move {
-                    match decode(current.as_deref()) {
-                        Ok(loops) => Ok(Some(WithLockChange {
-                            text: None,
-                            value: serde_json::to_value(loops)
-                                .map_err(|error| PluginFileError::Io(error.to_string()))?,
-                        })),
-                        Err(error) => Err(PluginFileError::Rejected {
-                            reason: error.stored_reason().into(),
-                            message: error.message().to_owned(),
-                        }),
-                    }
-                })
-            },
-        )
-        .await
-        .map_err(scheduler_error)?;
+pub async fn read(
+    files: &PluginFiles,
+    cancel: &CancellationToken,
+) -> Result<Vec<Loop>, SchedulerError> {
+    let value = PluginFiles::with_lock_with_cancel(
+        files,
+        cancel,
+        WithLock {
+            name: LOOPS_FILE.into(),
+        },
+        move |current| {
+            Box::pin(async move {
+                match decode(current.as_deref()) {
+                    Ok(loops) => Ok(Some(WithLockChange {
+                        text: None,
+                        value: serde_json::to_value(loops)
+                            .map_err(|error| PluginFileError::Io(error.to_string()))?,
+                    })),
+                    Err(error) => Err(PluginFileError::Rejected {
+                        reason: error.stored_reason().into(),
+                        message: error.message().to_owned(),
+                    }),
+                }
+            })
+        },
+    )
+    .await
+    .map_err(scheduler_error)?;
     serde_json::from_value(value).map_err(|error| SchedulerError::invalid_data(error.to_string()))
 }
 
@@ -283,6 +285,7 @@ fn scheduler_error(error: PluginFileError) -> SchedulerError {
         PluginFileError::Rejected { reason, message } => {
             SchedulerError::from_stored(&reason, message)
         }
+        PluginFileError::Cancelled => SchedulerError::cancelled("the loop operation was cancelled"),
         PluginFileError::InvalidData => {
             SchedulerError::invalid_data("the loop records are not a version 1 record")
         }
@@ -292,52 +295,52 @@ fn scheduler_error(error: PluginFileError) -> SchedulerError {
 
 async fn update<R: Send + 'static>(
     files: &PluginFiles,
+    cancel: &CancellationToken,
     change: impl FnOnce(&mut Vec<Loop>) -> Result<(bool, R), SchedulerError> + Send + 'static,
 ) -> Result<R, SchedulerError> {
     let result: std::sync::Arc<std::sync::Mutex<Option<R>>> =
         std::sync::Arc::new(std::sync::Mutex::new(None));
     let slot = result.clone();
     let change = std::sync::Arc::new(std::sync::Mutex::new(Some(change)));
-    let caller = Ctx::root().map_err(|_| SchedulerError::storage("scheduler has no runtime"))?;
-    files
-        .with_lock(
-            &caller,
-            WithLock {
-                name: LOOPS_FILE.into(),
-            },
-            move |current| {
-                let slot = slot.clone();
-                let change = change.lock().unwrap().take().expect("one loop change");
-                Box::pin(async move {
-                    let mut loops = match decode(current.as_deref()) {
-                        Ok(loops) => loops,
-                        Err(error) => {
-                            return Err(PluginFileError::Rejected {
-                                reason: error.stored_reason().into(),
-                                message: error.message().to_owned(),
-                            });
-                        }
-                    };
-                    let (text, value) = match change(&mut loops) {
-                        Ok((true, value)) => (Some(encode(loops)), value),
-                        Ok((false, value)) => (None, value),
-                        Err(error) => {
-                            return Err(PluginFileError::Rejected {
-                                reason: error.stored_reason().into(),
-                                message: error.message().to_owned(),
-                            });
-                        }
-                    };
-                    *slot.lock().unwrap() = Some(value);
-                    Ok(Some(WithLockChange {
-                        text,
-                        value: serde_json::Value::Null,
-                    }))
-                })
-            },
-        )
-        .await
-        .map_err(scheduler_error)?;
+    PluginFiles::with_lock_with_cancel(
+        files,
+        cancel,
+        WithLock {
+            name: LOOPS_FILE.into(),
+        },
+        move |current| {
+            let slot = slot.clone();
+            let change = change.lock().unwrap().take().expect("one loop change");
+            Box::pin(async move {
+                let mut loops = match decode(current.as_deref()) {
+                    Ok(loops) => loops,
+                    Err(error) => {
+                        return Err(PluginFileError::Rejected {
+                            reason: error.stored_reason().into(),
+                            message: error.message().to_owned(),
+                        });
+                    }
+                };
+                let (text, value) = match change(&mut loops) {
+                    Ok((true, value)) => (Some(encode(loops)), value),
+                    Ok((false, value)) => (None, value),
+                    Err(error) => {
+                        return Err(PluginFileError::Rejected {
+                            reason: error.stored_reason().into(),
+                            message: error.message().to_owned(),
+                        });
+                    }
+                };
+                *slot.lock().unwrap() = Some(value);
+                Ok(Some(WithLockChange {
+                    text,
+                    value: serde_json::Value::Null,
+                }))
+            })
+        },
+    )
+    .await
+    .map_err(scheduler_error)?;
     Ok(result
         .lock()
         .unwrap()
@@ -447,7 +450,8 @@ impl Loops {
         };
         record.validate().map_err(SchedulerError::invalid_data)?;
         let created = record.clone();
-        let stored = update(&self.shared.files, move |loops| {
+        let cancel = CancellationToken::new();
+        let stored = update(&self.shared.files, &cancel, move |loops| {
             let live = loops
                 .iter()
                 .filter(|item| item.session_id == created.session_id && item.state.is_live())
@@ -461,7 +465,7 @@ impl Loops {
             Ok((true, record))
         })
         .await?;
-        self.note_live(&read(&self.shared.files).await?);
+        self.note_live(&read(&self.shared.files, &cancel).await?);
         self.notice(&stored);
         Ok(stored)
     }
@@ -530,7 +534,7 @@ impl Loops {
         session_id: &str,
         branch_id: &str,
     ) -> Result<Vec<Loop>, SchedulerError> {
-        let mut own: Vec<Loop> = read(&self.shared.files)
+        let mut own: Vec<Loop> = read(&self.shared.files, &self.shared.stop)
             .await?
             .into_iter()
             .filter(|record| record.session_id == session_id && record.branch_id == branch_id)
@@ -557,7 +561,8 @@ impl Loops {
         let clock = self.shared.clock.clone();
         let session_id = session_id.to_owned();
         let loop_id = loop_id.to_owned();
-        let (record, answer, changed) = update(&self.shared.files, move |loops| {
+        let cancel = CancellationToken::new();
+        let (record, answer, changed) = update(&self.shared.files, &cancel, move |loops| {
             let Some(record) = loops
                 .iter_mut()
                 .find(|record| record.loop_id == loop_id && record.session_id == session_id)
@@ -575,7 +580,7 @@ impl Loops {
         })
         .await?;
         if changed {
-            self.note_live(&read(&self.shared.files).await?);
+            self.note_live(&read(&self.shared.files, &cancel).await?);
             self.notice(&record);
         }
         Ok((record, answer))
@@ -746,7 +751,7 @@ impl Loops {
     async fn evaluate_inner(&self) -> Result<(), SchedulerError> {
         let _hold = self.shared.loops.lock().await;
         let now = self.shared.now();
-        let snapshot = read(&self.shared.files).await?;
+        let snapshot = read(&self.shared.files, &self.shared.stop).await?;
         let retention_cut = now - RETENTION_AFTER_TERMINAL;
 
         let mut changes: Vec<Change> = Vec::new();
@@ -817,7 +822,7 @@ impl Loops {
                     Pending::Consumed => {}
                 }
             }
-            let marked = update(&self.shared.files, {
+            let marked = update(&self.shared.files, &self.shared.stop, {
                 let loop_id = record.loop_id.clone();
                 move |loops| {
                     let Some(item) = loops.iter_mut().find(|item| item.loop_id == loop_id) else {
@@ -901,7 +906,7 @@ impl Loops {
     async fn settle_delivering_inner(&self) -> Result<Lookup, SchedulerError> {
         let _hold = self.shared.loops.lock().await;
         let now = self.shared.now();
-        let snapshot = read(&self.shared.files).await?;
+        let snapshot = read(&self.shared.files, &self.shared.stop).await?;
         let mut changes: Vec<Change> = Vec::new();
         let mut cadence = Lookup::Settled;
         for record in snapshot
@@ -1016,7 +1021,8 @@ impl Loops {
             return Ok(());
         }
         let clock = self.shared.clock.clone();
-        let announced = update(&self.shared.files, move |loops| {
+        let cancel = CancellationToken::new();
+        let announced = update(&self.shared.files, &cancel, move |loops| {
             let mut touched: Vec<Loop> = Vec::new();
             for change in changes {
                 let Some(record) = loops
@@ -1033,7 +1039,7 @@ impl Loops {
             Ok((!touched.is_empty() || !prune.is_empty(), touched))
         })
         .await?;
-        let live = read(&self.shared.files).await?;
+        let live = read(&self.shared.files, &cancel).await?;
         self.note_live(&live);
         for record in announced {
             self.notice(&record);

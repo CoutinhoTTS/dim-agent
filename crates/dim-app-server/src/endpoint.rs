@@ -154,33 +154,37 @@ pub async fn mount_endpoint_plugins(
 pub async fn serve_channel(config: EndpointConfig, channel: Channel) -> Result<(), EndpointError> {
     let peer = config.peer_id()?;
     let root = Ctx::root().map_err(|error| EndpointError::Runtime(error.to_string()))?;
-    root.provide(LocalId(peer))
-        .map_err(|error| EndpointError::Runtime(error.to_string()))?;
+    let outcome = async {
+        root.provide(LocalId(peer))
+            .map_err(|error| EndpointError::Runtime(error.to_string()))?;
 
-    let mounted = mount_endpoint_plugins(&root, &config).await?;
-    let session = root.plugin(Session::new(channel));
+        let mounted = mount_endpoint_plugins(&root, &config).await?;
+        let session = root.plugin(Session::new(channel));
 
-    let mut states = session.watch();
-    loop {
-        let snapshot = states.borrow_and_update().clone();
-        if matches!(snapshot.state, FiberState::Failed | FiberState::Disposed) {
-            break;
-        }
-        tokio::select! {
-            biased;
-            _ = shutdown_signal() => break,
-            changed = states.changed() => {
-                if changed.is_err() {
-                    break;
+        let mut states = session.watch();
+        loop {
+            let snapshot = states.borrow_and_update().clone();
+            if matches!(snapshot.state, FiberState::Failed | FiberState::Disposed) {
+                break;
+            }
+            tokio::select! {
+                biased;
+                _ = shutdown_signal() => break,
+                changed = states.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
                 }
             }
         }
-    }
 
-    let _ = session.dispose().await;
-    mounted.dispose().await;
-    let _ = root.dispose_self();
-    Ok(())
+        let _ = session.dispose().await;
+        mounted.dispose().await;
+        Ok(())
+    }
+    .await;
+    let _ = root.shutdown().await;
+    outcome
 }
 
 pub fn run_cli(args: impl IntoIterator<Item = String>) -> Result<(), EndpointError> {
