@@ -5516,8 +5516,14 @@ fn startup_note(database: &std::path::Path) -> PathBuf {
     note.into()
 }
 
-fn read_startup_note(database: &std::path::Path) -> String {
-    let note = std::fs::read_to_string(startup_note(database)).unwrap();
+fn startup_failure_note(database: &std::path::Path, pid: u32) -> PathBuf {
+    let mut note = startup_note(database).into_os_string();
+    note.push(format!(".failure.{pid}"));
+    note.into()
+}
+
+fn read_startup_note_file(path: &std::path::Path) -> String {
+    let note = std::fs::read_to_string(path).unwrap();
     let (header, body) = note.split_once('\n').unwrap();
     assert_eq!(
         header,
@@ -5527,13 +5533,18 @@ fn read_startup_note(database: &std::path::Path) -> String {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(startup_note(database))
-            .unwrap()
-            .permissions()
-            .mode();
+        let mode = std::fs::metadata(path).unwrap().permissions().mode();
         assert_eq!(mode & 0o077, 0, "{note}");
     }
     body.to_owned()
+}
+
+fn read_startup_note(database: &std::path::Path) -> String {
+    assert!(
+        !startup_note(database).exists(),
+        "startup failures must write to the per-pid note rather than the shared progress note"
+    );
+    read_startup_note_file(&startup_failure_note(database, std::process::id()))
 }
 
 #[test]
@@ -5554,7 +5565,11 @@ fn an_owned_store_leaves_a_note_that_names_the_owner() {
         message.contains("another process owns the SQLite database"),
         "{message}"
     );
-    let note = read_startup_note(&database.0);
+    assert!(
+        !startup_note(&database.0).exists(),
+        "a lease loser must not create or clobber the shared progress note"
+    );
+    let note = read_startup_note_file(&startup_failure_note(&database.0, std::process::id()));
     assert!(
         note.contains("Another dimcode-server is using the store."),
         "{note}"
@@ -5563,14 +5578,11 @@ fn an_owned_store_leaves_a_note_that_names_the_owner() {
         note.contains("Wait for it to finish, then run the command again."),
         "{note}"
     );
-    std::fs::write(
-        startup_note(&database.0),
-        format!(
-            "dimcode-startup-progress v1 pid={}\nstore-upgrade from=34 to=36 progress=7\n",
-            std::process::id()
-        ),
-    )
-    .unwrap();
+    let progress_contents = format!(
+        "dimcode-startup-progress v1 pid={}\nstore-upgrade from=34 to=36 progress=7\n",
+        std::process::id()
+    );
+    std::fs::write(startup_note(&database.0), &progress_contents).unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -5587,13 +5599,42 @@ fn an_owned_store_leaves_a_note_that_names_the_owner() {
         message.contains("another process owns the SQLite database"),
         "{message}"
     );
-    let note = read_startup_note(&database.0);
+    assert!(
+        message.contains(&format!(
+            "pid {} is upgrading it from format v34 to v36",
+            std::process::id()
+        )),
+        "lease conflict error must preserve upgrade details: {message}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(startup_note(&database.0)).unwrap(),
+        progress_contents,
+        "a lease loser must leave the owner's progress note intact"
+    );
+    let note = read_startup_note_file(&startup_failure_note(&database.0, std::process::id()));
     assert!(
         note.contains(&format!(
             "Another dimcode-server (pid {}) is upgrading it from format v34 to v36.",
             std::process::id()
         )),
         "{note}"
+    );
+    let Err(AgentError::Storage(migrate_message)) =
+        dim_app_server::storage::migrate_store(database.0.clone())
+    else {
+        panic!("migrate_store must refuse an owned store");
+    };
+    assert!(
+        migrate_message.contains(&format!(
+            "pid {} is upgrading it from format v34 to v36",
+            std::process::id()
+        )),
+        "migrate_store lease conflict must preserve upgrade details: {migrate_message}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(startup_note(&database.0)).unwrap(),
+        progress_contents,
+        "migrate_store lease conflict must leave the owner's progress note intact"
     );
     lease.unlock().unwrap();
 }
@@ -5795,16 +5836,28 @@ fn a_failed_open_replaces_the_previous_startup_note() {
              INSERT INTO agent_store_format VALUES (34);",
         )
         .unwrap();
+    let pid = std::process::id();
+    let per_pid = startup_failure_note(&database.0, pid);
     std::fs::write(
-        startup_note(&database.0),
-        "dimcode-startup-failure v1 pid=1\nCannot open native store /previous.\n  Store format: v999999\n",
+        &per_pid,
+        format!(
+            "dimcode-startup-failure v1 pid={pid}\nCannot open native store /previous.\n  Store format: v999999\n"
+        ),
     )
     .unwrap();
+    let stale_shared = "dimcode-startup-failure v1 pid=1\nCannot open native store /legacy-shared.\n  Store format: v888888\n";
+    std::fs::write(startup_note(&database.0), stale_shared).unwrap();
     assert!(SqliteStorage::open(database.0.clone()).is_err());
-    let note = read_startup_note(&database.0);
+    let note = read_startup_note_file(&per_pid);
     assert!(note.contains("Store format: v34"), "{note}");
     assert!(!note.contains("/previous"), "{note}");
     assert!(!note.contains("v999999"), "{note}");
+    assert!(!note.contains("/legacy-shared"), "{note}");
+    assert_eq!(
+        std::fs::read_to_string(startup_note(&database.0)).unwrap(),
+        stale_shared,
+        "a failed open must not write or clobber the shared startup progress path"
+    );
 }
 
 #[test]
