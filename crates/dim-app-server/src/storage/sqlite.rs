@@ -1865,22 +1865,7 @@ impl SqliteStorage {
                 )));
             }
         };
-        struct UpgradeNoteGuard<'a> {
-            path: &'a Path,
-            heartbeat: Option<super::migrate::MigrationHeartbeat>,
-        }
-        impl Drop for UpgradeNoteGuard<'_> {
-            fn drop(&mut self) {
-                if let Some(heartbeat) = self.heartbeat.take() {
-                    drop(heartbeat);
-                    let _ = std::fs::remove_file(startup_note_path(self.path));
-                }
-            }
-        }
-        let upgrade_note = UpgradeNoteGuard {
-            path: &path,
-            heartbeat: prepared.heartbeat,
-        };
+        let migration_heartbeat = prepared.heartbeat;
         let mut migrated = prepared.migrated;
         migration_progress.cancel().checkpoint()?;
         let mut connection = Connection::open(&path).map_err(storage)?;
@@ -2005,7 +1990,7 @@ impl SqliteStorage {
                 .pragma_update(None, "fullfsync", true)
                 .map_err(storage)?;
         }
-        drop(upgrade_note);
+        drop(migration_heartbeat);
         let _ = std::fs::remove_file(startup_note_path(&path));
         sweep_stale_failure_notes(&path);
         opening_progress.unwatch(&mut connection)?;
@@ -4016,4 +4001,151 @@ async fn sweep_stale_failure_notes_removes_only_aged_genuine_dead_pid_notes() {
         !aged_genuine.exists(),
         "aged genuine failure note from an exited process must be cleaned up on store open"
     );
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn failed_fresh_and_resumed_cutover_retire_shared_progress_before_releasing_lease() {
+    static ACTIVE_FAULT: Mutex<Option<(&'static str, PathBuf, &'static str, bool)>> =
+        Mutex::new(None);
+
+    fn fail_after_visible_heartbeat(stage: &str) -> Result<()> {
+        let mut guard = ACTIVE_FAULT.lock().unwrap();
+        let Some((expected_stage, canonical, detail, saw_visible)) = guard.as_mut() else {
+            return Ok(());
+        };
+        if stage != *expected_stage {
+            return Ok(());
+        }
+        let note = startup_note_path(canonical);
+        let expected_pid = format!("dimcode-startup-progress v1 pid={}", std::process::id());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if let Some(text) = read_note(&note)
+                && text.starts_with(&expected_pid)
+            {
+                *saw_visible = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            *saw_visible,
+            "shared progress note must be visible before {expected_stage} fails"
+        );
+        assert!(
+            matches!(try_lock_database(canonical).unwrap(), Err(())),
+            "database lease must stay held while shared progress is visible at {expected_stage}"
+        );
+        Err(storage(*detail))
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("history.sqlite");
+    create_empty_v61_store(&path);
+    let canonical = path.canonicalize().unwrap();
+    let shared_note = startup_note_path(&canonical);
+    let failure_note = startup_failure_note_path(&canonical, std::process::id());
+    let commit_file = super::migrate::commit_path(&canonical);
+
+    *ACTIVE_FAULT.lock().unwrap() = Some((
+        "after_commit_marker",
+        canonical.clone(),
+        "injected fresh cutover failure",
+        false,
+    ));
+    let fresh = SqliteStorage::open_admitting(
+        path.clone(),
+        None,
+        None,
+        super::OfflineMigration::Allow,
+        || Ok(()),
+        Some(fail_after_visible_heartbeat),
+        super::migrate::MigrationProgress::new(None),
+    );
+    let saw_fresh = ACTIVE_FAULT
+        .lock()
+        .unwrap()
+        .take()
+        .map(|(_, _, _, saw)| saw)
+        .unwrap_or(false);
+    assert!(fresh.is_err(), "fresh cutover fault must return an error");
+    assert!(
+        saw_fresh,
+        "fresh cutover test must observe a visible heartbeat before failing"
+    );
+    assert!(
+        !shared_note.exists(),
+        "failed fresh cutover must retire shared progress before releasing the lease"
+    );
+    assert!(
+        commit_file.is_file(),
+        "failed fresh cutover must keep the recovery journal intact"
+    );
+    let fresh_diag = read_note(&failure_note).expect("per-pid diagnostic must stay readable");
+    assert!(
+        fresh_diag.contains("injected fresh cutover failure"),
+        "per-pid diagnostic must preserve fresh cutover failure detail: {fresh_diag}"
+    );
+    let lease = try_lock_database(&canonical)
+        .unwrap()
+        .expect("lease must be released after retiring shared progress");
+    drop(lease);
+
+    *ACTIVE_FAULT.lock().unwrap() = Some((
+        "after_remove_wal",
+        canonical.clone(),
+        "injected resumed cutover failure",
+        false,
+    ));
+    let resumed = SqliteStorage::open_admitting(
+        path.clone(),
+        None,
+        None,
+        super::OfflineMigration::Allow,
+        || Ok(()),
+        Some(fail_after_visible_heartbeat),
+        super::migrate::MigrationProgress::new(None),
+    );
+    let saw_resumed = ACTIVE_FAULT
+        .lock()
+        .unwrap()
+        .take()
+        .map(|(_, _, _, saw)| saw)
+        .unwrap_or(false);
+    assert!(
+        resumed.is_err(),
+        "resumed cutover fault must return an error"
+    );
+    assert!(
+        saw_resumed,
+        "resumed cutover test must observe a visible heartbeat before failing"
+    );
+    assert!(
+        !shared_note.exists(),
+        "failed resumed cutover must retire shared progress before releasing the lease"
+    );
+    assert!(
+        commit_file.is_file(),
+        "failed resumed cutover must keep the recovery journal intact"
+    );
+    let resumed_diag = read_note(&failure_note)
+        .expect("per-pid diagnostic must stay readable after resumed error");
+    assert!(
+        resumed_diag.contains("injected resumed cutover failure"),
+        "per-pid diagnostic must preserve resumed cutover failure detail: {resumed_diag}"
+    );
+    let lease = try_lock_database(&canonical)
+        .unwrap()
+        .expect("lease must be released after resumed failure retires shared progress");
+    drop(lease);
+
+    let recovered =
+        SqliteStorage::open(path).expect("subsequent open must recover while prior opener lives");
+    assert!(
+        !commit_file.exists(),
+        "successful recovery must retire the recovery journal"
+    );
+    assert!(!shared_note.exists());
+    recovered.close().await.unwrap();
 }

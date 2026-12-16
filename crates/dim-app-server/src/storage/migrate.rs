@@ -248,8 +248,8 @@ impl Drop for LeaseGuard<'_> {
 }
 
 pub(super) struct MigrationHeartbeat {
-    stop: Arc<AtomicBool>,
-    stage: Arc<Mutex<UpgradeStage>>,
+    state: Arc<(Mutex<(bool, UpgradeStage)>, std::sync::Condvar)>,
+    startup_note: PathBuf,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -259,40 +259,57 @@ impl MigrationHeartbeat {
     }
 
     fn start_at(path: &Path, from: u32, initial_stage: UpgradeStage) -> Self {
-        let stop = Arc::new(AtomicBool::new(false));
-        let stage = Arc::new(Mutex::new(initial_stage));
+        let state = Arc::new((
+            Mutex::new((false, initial_stage)),
+            std::sync::Condvar::new(),
+        ));
+        let startup_note = startup_note_path(path);
+        write_startup_progress(path, from, FORMAT, 1, initial_stage);
         let path = path.to_path_buf();
         let thread = {
-            let stop = stop.clone();
-            let stage = stage.clone();
+            let state = state.clone();
             std::thread::spawn(move || {
-                let mut counter = 0u64;
-                while !stop.load(Ordering::Relaxed) {
+                let mut counter = 1u64;
+                let (lock, wakeup) = &*state;
+                let mut guard = lock.lock().unwrap_or_else(|error| error.into_inner());
+                while !guard.0 {
+                    let (next, _) = wakeup
+                        .wait_timeout(guard, HEARTBEAT_INTERVAL)
+                        .unwrap_or_else(|error| error.into_inner());
+                    guard = next;
+                    if guard.0 {
+                        break;
+                    }
+                    let current = guard.1;
+                    drop(guard);
                     counter += 1;
-                    let current = *stage.lock().unwrap_or_else(|error| error.into_inner());
                     write_startup_progress(&path, from, FORMAT, counter, current);
-                    std::thread::sleep(HEARTBEAT_INTERVAL);
+                    guard = lock.lock().unwrap_or_else(|error| error.into_inner());
                 }
             })
         };
         Self {
-            stop,
-            stage,
+            state,
+            startup_note,
             thread: Some(thread),
         }
     }
 
     fn enter(&self, stage: UpgradeStage) {
-        *self.stage.lock().unwrap_or_else(|error| error.into_inner()) = stage;
+        let (lock, _) = &*self.state;
+        lock.lock().unwrap_or_else(|error| error.into_inner()).1 = stage;
     }
 }
 
 impl Drop for MigrationHeartbeat {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        let (lock, wakeup) = &*self.state;
+        lock.lock().unwrap_or_else(|error| error.into_inner()).0 = true;
+        wakeup.notify_all();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+        let _ = std::fs::remove_file(&self.startup_note);
     }
 }
 
@@ -647,8 +664,6 @@ struct StagingCleanup {
     staging_v61: PathBuf,
     staging_v62: PathBuf,
     commit_file: PathBuf,
-    startup_note: PathBuf,
-    keep_startup_note: bool,
 }
 
 impl Drop for StagingCleanup {
@@ -656,9 +671,6 @@ impl Drop for StagingCleanup {
         remove_sqlite_files(&self.staging_v61);
         if !self.commit_file.exists() {
             remove_sqlite_files(&self.staging_v62);
-            if !self.keep_startup_note {
-                let _ = std::fs::remove_file(&self.startup_note);
-            }
         }
     }
 }
@@ -954,7 +966,6 @@ pub fn migrate_store_prepare_with_fault(
     let progress = MigrationProgress::new(progress);
     let prepared = prepare_store_with_progress(&path, OfflineMigration::Allow, fault, &progress)?;
     drop(prepared.heartbeat);
-    let _ = std::fs::remove_file(startup_note_path(&path));
     Ok(())
 }
 
@@ -974,7 +985,6 @@ fn migrate_store_locked(
     let (migrated, heartbeat) =
         migrate_store_inner(&path, None, fault, &progress, &mut active_cutover)?;
     drop(heartbeat);
-    let _ = std::fs::remove_file(startup_note_path(&path));
     Ok(migrated)
 }
 
@@ -1263,15 +1273,12 @@ fn migrate_store_run(
     let staging_v61 = sibling_with_suffix(path, ".migrate-v61");
     let staging_v62 = sibling_with_suffix(path, ".migrate-staging");
     let commit_file = commit_path(path);
-    let startup_note = startup_note_path(path);
     remove_sqlite_files(&staging_v61);
     remove_sqlite_files(&staging_v62);
-    let mut cleanup = StagingCleanup {
+    let _cleanup = StagingCleanup {
         staging_v61: staging_v61.clone(),
         staging_v62: staging_v62.clone(),
         commit_file,
-        startup_note,
-        keep_startup_note: false,
     };
 
     require_migration_space(path, from, before_bytes)?;
@@ -1537,7 +1544,6 @@ fn migrate_store_run(
     migration_fault_point(fault, "after_commit_marker")?;
 
     let migrated = finish_cutover(path, &pending, fault, progress)?;
-    cleanup.keep_startup_note = true;
     Ok((migrated, Some(heartbeat)))
 }
 
@@ -1587,12 +1593,14 @@ fn the_migration_heartbeat_reports_progress_until_the_migration_finishes() {
     );
 
     drop(heartbeat);
-    let settled = counter().expect("the last heartbeat write stays readable");
+    assert!(
+        !note.exists(),
+        "dropping MigrationHeartbeat must retire the shared startup progress note"
+    );
     std::thread::sleep(HEARTBEAT_INTERVAL * 2);
-    assert_eq!(
-        counter(),
-        Some(settled),
-        "a finished migration must stop writing progress"
+    assert!(
+        !note.exists(),
+        "a retired migration heartbeat must not write any further progress notes"
     );
     std::fs::remove_dir_all(&directory).unwrap();
 }

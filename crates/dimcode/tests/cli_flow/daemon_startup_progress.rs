@@ -1396,3 +1396,83 @@ fn predecessor_failure_consumption_preserves_a_successors_shared_progress_note()
         "consuming a predecessor failure note must leave a successor's progress note intact"
     );
 }
+
+#[test]
+fn a_cli_recovers_after_a_live_in_process_caller_fails_cutover() {
+    use sha2::{Digest, Sha256};
+
+    let home = Home::new();
+    let db = home.0.join("rust/dimcode.sqlite");
+    let note = note_path(&home);
+    let staging = PathBuf::from(format!("{}.migrate-staging", db.display()));
+    let commit = PathBuf::from(format!("{}.migrate-commit", db.display()));
+    let backup = PathBuf::from(format!("{}.v61.bak", db.display()));
+    let failure_note = PathBuf::from(format!("{}.failure.{}", note.display(), std::process::id()));
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let seeded = dim_app_server::storage::SqliteStorage::open(db.clone()).unwrap();
+        seeded.close().await.unwrap();
+    });
+    fs::copy(&db, &backup).unwrap();
+    fs::rename(&db, &staging).unwrap();
+    let _ = fs::remove_file(format!("{}-wal", db.display()));
+    let _ = fs::remove_file(format!("{}-shm", db.display()));
+    let staged_bytes = fs::read(&staging).unwrap();
+    let real_sha256 = format!("{:x}", Sha256::digest(&staged_bytes));
+
+    let write_commit = |sha256: &str| {
+        let payload = json!({
+            "from": 61,
+            "to": dim_app_server::storage::STORE_FORMAT,
+            "before_bytes": staged_bytes.len(),
+            "backup": backup,
+            "staging_sha256": sha256,
+        });
+        fs::write(&commit, serde_json::to_vec(&payload).unwrap()).unwrap();
+    };
+    write_commit("0000000000000000000000000000000000000000000000000000000000000000");
+
+    let failed = dim_app_server::storage::SqliteStorage::open(db.clone());
+    assert!(
+        failed.is_err(),
+        "in-process opener must fail when pending cutover staging digest mismatches"
+    );
+    assert!(
+        !note.exists(),
+        "in-process opener must retire shared progress before releasing the lease"
+    );
+    assert!(
+        commit.is_file(),
+        "failed resumed cutover must keep the recovery journal intact"
+    );
+    assert!(
+        failure_note.is_file(),
+        "failed resumed cutover must keep its per-pid diagnostic intact"
+    );
+
+    write_commit(&real_sha256);
+    let output = home
+        .command()
+        .env("DIM_TEST_DAEMON_START_TIMEOUT_MS", "15000")
+        .args(["models", "fixture"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "CLI must recover the pending cutover while the former opener PID stays alive: {stderr}"
+    );
+    assert!(
+        !stderr.contains(&format!("pid {}", std::process::id())),
+        "CLI must not misdiagnose the live former opener as a stalled lease holder: {stderr}"
+    );
+    assert!(
+        !commit.exists(),
+        "CLI daemon must complete recovery and retire the cutover journal"
+    );
+    assert!(db.is_file(), "recovered native store must be installed");
+}
