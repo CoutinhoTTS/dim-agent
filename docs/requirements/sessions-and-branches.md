@@ -55,10 +55,10 @@ Product requirements and isolation boundaries for Session lifecycle, visibility,
 | Coordination | Parent–child async messaging & reads; tool branch sends final message on self-end | One active task per member at a time; automatic completion report; members cannot delegate | None after fork |
 
 ### 2.1 Timeline Branches (Lines)
-- **Interrupted creation.** When recovery finds an unfinished host or user branch creation, record a single retryable failure naming the restart. Correlate the error with the Session, branch and original operation in host logs. Ordinary cancellation and uncertain disconnects do not establish a restart. The terminal offers a fresh branch draft at the original cut from the parent. Only explicit submission creates a new branch. The failed branch stays closed.
+- **Interrupted creation.** If Session shutdown cancels an accepted host or user branch creation before it starts work, record a retryable cancellation naming the Session closure. If recovery finds an unfinished creation without a terminal outcome, record a retryable failure naming the restart. Preserve each terminal outcome across reopens. Correlate the error with the Session, branch and original operation in host logs. Ordinary cancellation and uncertain disconnects do not establish a restart. The terminal offers a fresh branch draft at the original cut from the parent. Only explicit submission creates a new branch. The failed branch stays closed.
 
 ```text
-Branch <id> failed after host restart
+Branch <id> interrupted by Session closure or host restart
   /lines -> <id> -> Enter -> new line from parent at original cut
                              Enter submits / Esc cancels
 ```

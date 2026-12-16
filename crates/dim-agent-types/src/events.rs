@@ -1090,6 +1090,8 @@ pub struct BranchCreateData {
 }
 
 pub const BRANCH_TITLE_LIMIT: usize = 120;
+pub const BRANCH_CREATE_SESSION_CLOSED: &str =
+    "session closed before branch creation completed; retry on the parent line";
 pub const BRANCH_CREATE_RESTARTED: &str =
     "host restart interrupted branch creation; retry on the parent line";
 
@@ -1207,7 +1209,10 @@ pub enum BranchCreateFailedData {
 
 impl BranchCreateFailedData {
     pub fn retryable(&self) -> bool {
-        matches!(self, Self::Failed { error, .. } if error == BRANCH_CREATE_RESTARTED)
+        match self {
+            Self::Failed { error, .. } => error == BRANCH_CREATE_RESTARTED,
+            Self::Cancelled { reason, .. } => reason == BRANCH_CREATE_SESSION_CLOSED,
+        }
     }
 }
 

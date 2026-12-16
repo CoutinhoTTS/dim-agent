@@ -2926,7 +2926,25 @@ mod tests {
         });
         let mut interrupted = create_failed_page(3, "b-7d");
         interrupted["data"]["error"] = dim_agent_types::BRANCH_CREATE_RESTARTED.into();
+        let cancelled = |reason: &str| {
+            let mut event = create_failed_page(3, "b-7d");
+            event["data"] = json!({"status": "cancelled", "branch": "b-7d", "createEvent": 2, "reason": reason});
+            event
+        };
         for (live, page, expected) in [
+            (
+                false,
+                vec![create.clone(), cancelled("branch creation cancelled")],
+                LineState::CreationFailed,
+            ),
+            (
+                false,
+                vec![
+                    create.clone(),
+                    cancelled(dim_agent_types::BRANCH_CREATE_SESSION_CLOSED),
+                ],
+                LineState::CreationInterrupted,
+            ),
             (true, vec![create.clone()], LineState::CreationFailed),
             (
                 false,

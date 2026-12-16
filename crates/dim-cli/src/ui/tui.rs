@@ -31175,7 +31175,23 @@ mod tests {
         for fullscreen in [false, true] {
             let (mut app, sent, _home) = isolated_line_app(fullscreen);
             let mut snapshot = line_title_snapshot(true, false);
-            snapshot.lines[1].state = LineState::CreationInterrupted;
+            let mut history = crate::projection::Projection::default();
+            for event in [
+                serde_json::json!({
+                    "id":"create", "sequence": 6, "create_at": 1000, "type":"branch", "name":"create",
+                    "data": {"branch":"b-titled", "at":{"kind":"sequence", "sequence":4},
+                        "title":"Parser regression", "prompt":"Original task",
+                        "source":{"kind":"user", "operation_id":"op"}}
+                }),
+                serde_json::json!({
+                    "id":"failed", "sequence": 7, "create_at": 2000, "type":"branch", "name":"create-failed",
+                    "data":{"branch":"b-titled", "status":"cancelled", "createEvent":6,
+                        "reason":dim_agent_types::BRANCH_CREATE_SESSION_CLOSED}
+                }),
+            ] {
+                history.replay("main", &serde_json::from_value(event).unwrap());
+            }
+            snapshot.lines[1] = history.line_views()[0].clone();
             app.apply(Update::Snapshot(Box::new(snapshot)));
             let press = |app: &mut App, code| {
                 app.handle(InputEvent::Key(crate::ui::terminal::KeyEvent::new(

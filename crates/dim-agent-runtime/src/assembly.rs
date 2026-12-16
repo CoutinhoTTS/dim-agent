@@ -1654,6 +1654,12 @@ impl DynPlugin for BranchScopePlugin {
 }
 
 impl TimelineFactory {
+    pub fn session_closing(&self) -> bool {
+        self.0
+            .upgrade()
+            .is_some_and(|parent| parent.closing.is_cancelled())
+    }
+
     pub fn startup_timeout(&self) -> Duration {
         self.0
             .upgrade()
