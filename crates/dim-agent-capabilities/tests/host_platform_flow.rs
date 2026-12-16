@@ -4633,29 +4633,178 @@ fn proxy_platform(
 }
 
 #[cfg(unix)]
+fn agent_command(dir: &std::path::Path, task_id: &str, command: &str) -> SpawnRequest {
+    SpawnRequest {
+        task_id: task_id.into(),
+        command: command.into(),
+        cwd: path_string(dir),
+        workspace: path_string(dir),
+        roots: vec![path_string(dir)],
+        output_dir: path_string(dir),
+        timeout_ms: Some(10_000),
+        confine: SpawnConfine::Settings,
+        program: None,
+        args: Vec::new(),
+        stdin: SpawnStdin::Null,
+        stdout: StdoutSink::Capture,
+        stderr: StderrSink::Merge,
+        env: Default::default(),
+        remove_env_prefixes: Vec::new(),
+    }
+}
+
+#[tokio::test]
+async fn sandbox_temporary_storage_follows_the_tree_and_fails_closed() {
+    const CHILD: &str = "DIM_TEST_SANDBOX_TEMP_WORKSPACE";
+    let Some(workspace) = std::env::var_os(CHILD) else {
+        let name = unique("dim-temp-probe");
+        let workspace = PathBuf::from("/var/tmp").join(&name);
+        let temporary = std::env::temp_dir().join(format!("{name}-host"));
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::create_dir(&temporary).unwrap();
+        let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "host_platform_flow::sandbox_temporary_storage_follows_the_tree_and_fails_closed",
+                "--nocapture",
+            ])
+            .env(CHILD, workspace.canonicalize().unwrap())
+            .env("TMPDIR", temporary.canonicalize().unwrap())
+            .output()
+            .await
+            .unwrap();
+        std::fs::remove_dir_all(workspace).unwrap();
+        if temporary.exists() {
+            std::fs::remove_dir_all(temporary).unwrap();
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed;"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    };
+    let dir = PathBuf::from(workspace);
+    let parent = std::env::temp_dir();
+    let host = proxy_platform(
+        &dir,
+        &[("TMPDIR", parent.to_str().unwrap())],
+        Switches {
+            sandbox: true,
+            ..switch_off()
+        },
+    );
+    let empty = || async {
+        tokio::time::timeout(FIXTURE_BOUND, async {
+            while parent.read_dir().unwrap().next().is_some() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("tree cleanup left temporary files");
+    };
+    if matches!(host.sandbox_backend(), SandboxBackend::Available) {
+        let error = host
+            .spawn(agent_command(&dir, "failed", "echo \0"), never_cancelled())
+            .await
+            .err()
+            .expect("invalid argument must prevent spawn");
+        assert!(
+            matches!(error, HostPlatformError::Invalid(ref message) if message.contains("Failed to spawn")),
+            "{error:?}"
+        );
+        empty().await;
+
+        let task_id = String::from("cancel");
+        let command = || agent_command(&dir, &task_id, "sleep 30");
+        host.spawn(command(), never_cancelled()).await.unwrap();
+        assert!(matches!(
+            host.spawn(command(), never_cancelled()).await,
+            Err(HostPlatformError::TaskExists)
+        ));
+        host.kill(TaskRequest {
+            task_id: task_id.clone(),
+        })
+        .await
+        .unwrap();
+        empty().await;
+        host.settle(TaskRequest { task_id }).await.unwrap();
+
+        let mut previous = None;
+        for task_id in ["first", "second"].map(String::from) {
+            host.shell(ShellRequest {
+                task_id: task_id.clone(),
+                cwd: path_string(&dir),
+                workspace: path_string(&dir),
+                roots: Vec::new(),
+                output_dir: path_string(&dir),
+                cols: 120,
+                rows: 40,
+            })
+            .await
+            .unwrap();
+            let write = async |command: &str| {
+                host.write(ShellWrite {
+                    task_id: task_id.clone(),
+                    data: base64::engine::general_purpose::STANDARD.encode(command),
+                    command: None,
+                    job: None,
+                })
+                .await
+                .unwrap();
+            };
+            #[cfg(target_os = "linux")]
+            write("test ! -e /tmp || exit 1\n").await;
+            write(&format!(
+                "test ! -r {0} && test ! -w {0} || exit 1\n",
+                quote(&parent)
+            ))
+            .await;
+            write("echo retained > \"$TMPDIR/marker\"\n").await;
+            write("test \"$(cat \"$TMPDIR/marker\")\" = retained && touch ready\n").await;
+            tokio::time::timeout(FIXTURE_BOUND, async {
+                while !dir.join("ready").exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            std::fs::remove_file(dir.join("ready")).unwrap();
+            let temporary = parent.read_dir().unwrap().next().unwrap().unwrap().path();
+            assert!(temporary.join("marker").is_file());
+            assert_ne!(previous.as_ref(), Some(&temporary));
+            previous = Some(temporary);
+            host.kill(TaskRequest {
+                task_id: task_id.clone(),
+            })
+            .await
+            .unwrap();
+            empty().await;
+            host.settle(TaskRequest { task_id }).await.unwrap();
+        }
+    }
+    std::fs::remove_dir(&parent).unwrap();
+    let error = host
+        .spawn(
+            agent_command(&dir, "unavailable", "touch ran"),
+            never_cancelled(),
+        )
+        .await
+        .err()
+        .expect("missing host temp directory must prevent launch");
+    assert!(
+        matches!(error, HostPlatformError::IsolationUnavailable(ref message) if message.contains("temporary directory")),
+        "{error:?}"
+    );
+    assert!(!dir.join("ran").exists());
+}
+
+#[cfg(unix)]
 async fn collect_agent_exec_env(platform: &HostPlatform, dir: &std::path::Path) -> String {
     let task_id = unique("agent-proxy-exec");
     platform
-        .spawn(
-            SpawnRequest {
-                task_id: task_id.clone(),
-                command: "env".into(),
-                cwd: path_string(dir),
-                workspace: path_string(dir),
-                roots: vec![path_string(dir)],
-                output_dir: path_string(dir),
-                timeout_ms: Some(10_000),
-                confine: SpawnConfine::Settings,
-                program: None,
-                args: Vec::new(),
-                stdin: SpawnStdin::Null,
-                stdout: StdoutSink::Capture,
-                stderr: StderrSink::Merge,
-                env: Default::default(),
-                remove_env_prefixes: Vec::new(),
-            },
-            never_cancelled(),
-        )
+        .spawn(agent_command(dir, &task_id, "env"), never_cancelled())
         .await
         .unwrap();
     let reply = platform

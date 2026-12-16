@@ -116,25 +116,23 @@ impl HostPlatform {
         let (mut writable, _) = roots(writable_paths, false).await.map_err(invalid)?;
         validate_overlap(&read_only, &read_only_files, &writable).map_err(invalid)?;
         read_only_files.extend(default_files);
+        let name = format!("dim-isolated-{}", uuid::Uuid::new_v4().simple());
+        let temporary = temporary_directory(&name).await.map_err(|error| ProcessSpecError {
+            code: "isolation_unavailable",
+            reason: format!(
+                "Isolated temporary directory: {error}; select Off in /settings > Process isolation"
+            ),
+        })?;
+        #[cfg(target_os = "macos")]
+        let destination = temporary.0.clone();
+        #[cfg(not(target_os = "macos"))]
+        let destination = Path::new("/").join(name);
+        writable.push((destination.clone(), temporary.0.clone()));
+        spec.env.retain(|(name, value)| {
+            name != "TMPDIR" && super::is_agent_allowed_env(name, value, &settings.env)
+        });
         spec.env
-            .retain(|(name, value)| super::is_agent_allowed_env(name, value, &settings.env));
-        let temporary = if cfg!(target_os = "macos") {
-            let temporary = temporary_directory()
-                .await
-                .map_err(|error| ProcessSpecError {
-                    code: "isolation_unavailable",
-                    reason: format!(
-                        "Isolated temporary directory: {error}; select Off in /settings > Process isolation"
-                    ),
-                })?;
-            writable.push((temporary.0.clone(), temporary.0.clone()));
-            spec.env.retain(|(name, _)| name != "TMPDIR");
-            spec.env
-                .push(("TMPDIR".into(), temporary.0.clone().into_os_string()));
-            Some(temporary)
-        } else {
-            None
-        };
+            .push(("TMPDIR".into(), destination.into_os_string()));
         let spec = prepare(
             self,
             spec,
@@ -144,7 +142,7 @@ impl HostPlatform {
             settings.network,
             SystemServices::None,
         )?;
-        Ok((spec, temporary, Some(Isolation)))
+        Ok((spec, Some(temporary), Some(Isolation)))
     }
 }
 
@@ -239,9 +237,9 @@ async fn git_configuration(
     files
 }
 
-async fn temporary_directory() -> std::io::Result<TemporaryDirectory> {
+async fn temporary_directory(name: &str) -> std::io::Result<TemporaryDirectory> {
     let parent = tokio::fs::canonicalize(std::env::temp_dir()).await?;
-    let path = parent.join(format!("dim-isolated-{}", uuid::Uuid::new_v4().simple()));
+    let path = parent.join(name);
     tokio::fs::DirBuilder::new()
         .mode(0o700)
         .create(&path)
