@@ -22,6 +22,7 @@ export type HelloResult = {
   serverVersion: string
   /** The daemon's artifact stamp; absent when its build left none. */
   buildId?: string
+  daemonProfile?: { kind: "product" | "mock" } | { kind: "configured"; modelConfigSha256: string }
   protocolVersion: number
   /** Methods and capabilities this connection may use (v3 always sends the list). */
   features: string[]

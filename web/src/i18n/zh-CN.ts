@@ -193,6 +193,7 @@ const zhCN: Messages = {
   "composer.noModels": "没有可用模型",
   "composer.providers": "服务商",
   "composer.notConfigured": "默认模型",
+  "composer.fixedModelConfig": "模型由 --model-config 指定的配置文件固定。",
   "composer.loadMoreModels": "加载更多模型",
   "composer.searchModels": "搜索模型...",
   "composer.searchingFiles": "正在搜索文件……",
