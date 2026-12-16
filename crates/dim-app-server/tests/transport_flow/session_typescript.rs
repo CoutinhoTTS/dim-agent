@@ -2962,7 +2962,8 @@ async fn node_session_typescript_call_channel_checks_the_call_and_the_connection
             json!({"sessionId": session}),
         )
         .await;
-    assert_eq!(unknown["result"]["code"], "gone", "{unknown}");
+    assert_eq!(unknown["result"]["notify"], "gone", "{unknown}");
+    assert_eq!(unknown["result"]["closed"], "gone", "{unknown}");
     server.shutdown();
     server.join().await.unwrap();
 }
