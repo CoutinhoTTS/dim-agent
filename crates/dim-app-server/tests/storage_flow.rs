@@ -5831,6 +5831,131 @@ fn a_successful_upgrade_removes_a_stale_startup_note() {
     );
 }
 
+#[tokio::test]
+async fn offline_migration_flushes_staging_and_backup_and_preserves_existing_backup_sidecars() {
+    let seed = Database::new();
+    let seed_wal = PathBuf::from(format!("{}-wal", seed.0.display()));
+    let (db_bytes, wal_bytes) = {
+        let connection = v13_store(&seed.0);
+        connection
+            .execute_batch(
+                "PRAGMA journal_mode=WAL;
+                 PRAGMA wal_autocheckpoint=0;
+                 PRAGMA wal_checkpoint(TRUNCATE);",
+            )
+            .unwrap();
+        connection.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        insert_documented_records(&connection, &["agent_sessions", "timeline_branches"]);
+        connection.execute_batch("COMMIT;").unwrap();
+        let db = std::fs::read(&seed.0).unwrap();
+        let wal = std::fs::read(&seed_wal).expect("v13 seed must have a non-empty WAL");
+        (db, wal)
+    };
+    assert!(
+        !wal_bytes.is_empty(),
+        "WAL fixture must carry committed frames"
+    );
+
+    let with_sidecars = Database::new();
+    std::fs::write(&with_sidecars.0, &db_bytes).unwrap();
+    let source_wal = PathBuf::from(format!("{}-wal", with_sidecars.0.display()));
+    std::fs::write(&source_wal, &wal_bytes).unwrap();
+    let default_backup = PathBuf::from(format!("{}.v13.bak", with_sidecars.0.display()));
+    let existing_wal = PathBuf::from(format!("{}-wal", default_backup.display()));
+    let existing_shm = PathBuf::from(format!("{}-shm", default_backup.display()));
+    std::fs::write(&existing_wal, b"pre-existing-backup-wal").unwrap();
+    std::fs::write(&existing_shm, b"pre-existing-backup-shm").unwrap();
+
+    let migrated = dim_app_server::storage::migrate_store(with_sidecars.0.clone()).unwrap();
+    assert_eq!(migrated.from, 13);
+    assert_eq!(migrated.to, STORE_FORMAT);
+    let chosen = migrated
+        .backup
+        .expect("offline migration must record the chosen backup path");
+    assert_ne!(
+        chosen, default_backup,
+        "backup selection must skip a slot whose -wal or -shm sidecar already exists"
+    );
+    assert!(
+        !default_backup.exists(),
+        "default backup slot must remain untouched when skipped for sidecar collision"
+    );
+    assert_eq!(
+        std::fs::read(&existing_wal).unwrap(),
+        b"pre-existing-backup-wal",
+        "pre-existing backup -wal sidecar must not be overwritten or deleted"
+    );
+    assert_eq!(
+        std::fs::read(&existing_shm).unwrap(),
+        b"pre-existing-backup-shm",
+        "pre-existing backup -shm sidecar must not be overwritten or deleted"
+    );
+    assert_eq!(
+        std::fs::read(&chosen).unwrap(),
+        db_bytes,
+        "chosen backup must preserve the original database bytes"
+    );
+    assert_eq!(
+        std::fs::read(format!("{}-wal", chosen.display())).unwrap(),
+        wal_bytes,
+        "chosen backup must preserve the source WAL bytes"
+    );
+    assert!(
+        !PathBuf::from(format!("{}-shm", chosen.display())).exists(),
+        "chosen backup slot must not carry a leftover -shm sidecar"
+    );
+    let opened = SqliteStorage::open(with_sidecars.0.clone()).unwrap();
+    let store = SqliteTimelineStore::new(opened.clone());
+    assert_eq!(
+        store.branches("s1").await.unwrap().len(),
+        2,
+        "committed WAL session must survive offline migration"
+    );
+    store.close().await.unwrap();
+    opened.close().await.unwrap();
+
+    let readonly_source = Database::new();
+    drop(v13_store(&readonly_source.0));
+    let original_bytes = std::fs::read(&readonly_source.0).unwrap();
+    let mut readonly = std::fs::metadata(&readonly_source.0).unwrap().permissions();
+    readonly.set_readonly(true);
+    std::fs::set_permissions(&readonly_source.0, readonly).unwrap();
+
+    let migrated_readonly =
+        dim_app_server::storage::migrate_store(readonly_source.0.clone()).unwrap();
+    assert_eq!(migrated_readonly.from, 13);
+    assert_eq!(migrated_readonly.to, STORE_FORMAT);
+    let readonly_backup = migrated_readonly
+        .backup
+        .expect("readonly migration must record the backup path");
+    assert_eq!(std::fs::read(&readonly_backup).unwrap(), original_bytes);
+    assert!(
+        std::fs::metadata(&readonly_backup)
+            .unwrap()
+            .permissions()
+            .readonly(),
+        "backup must preserve the source file's read-only attribute"
+    );
+    let mut cleanup_writable = std::fs::metadata(&readonly_backup).unwrap().permissions();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        cleanup_writable.set_mode(cleanup_writable.mode() | 0o200);
+    }
+    #[cfg(not(unix))]
+    {
+        #[allow(
+            clippy::permissions_set_readonly_false,
+            reason = "Windows clears FILE_ATTRIBUTE_READONLY without setting Unix world-write bits"
+        )]
+        cleanup_writable.set_readonly(false);
+    }
+    std::fs::set_permissions(&readonly_backup, cleanup_writable).unwrap();
+
+    let reopened = SqliteStorage::open(readonly_source.0.clone()).unwrap();
+    reopened.close().await.unwrap();
+}
+
 fn marker(connection: &Connection) -> Vec<i64> {
     connection
         .prepare("SELECT version FROM agent_store_format")

@@ -340,10 +340,15 @@ pub(super) fn has_pending_cutover(path: &Path) -> bool {
     commit_path(path).is_file()
 }
 
-fn remove_sqlite_files(path: &Path) {
+fn remove_owned_temp_file(path: &Path) {
+    let _ = make_owner_writable(path);
     let _ = std::fs::remove_file(path);
-    let _ = std::fs::remove_file(wal_path(path));
-    let _ = std::fs::remove_file(shm_path(path));
+}
+
+fn remove_sqlite_files(path: &Path) {
+    remove_owned_temp_file(path);
+    remove_owned_temp_file(&wal_path(path));
+    remove_owned_temp_file(&shm_path(path));
 }
 
 fn remove_sidecars(path: &Path, progress: &MigrationProgress) -> Result<()> {
@@ -497,7 +502,7 @@ fn replace_in_two_steps(
     progress: &MigrationProgress,
 ) -> Result<()> {
     if path.is_file() {
-        let _ = std::fs::remove_file(old_path);
+        remove_owned_temp_file(old_path);
         std::fs::rename(path, old_path).map_err(error)?;
         sync_parent_dir(path, progress)?;
     }
@@ -505,7 +510,7 @@ fn replace_in_two_steps(
     progress.cancel().checkpoint()?;
     std::fs::rename(staging, path).map_err(error)?;
     sync_parent_dir(path, progress)?;
-    let _ = std::fs::remove_file(old_path);
+    remove_owned_temp_file(old_path);
     sync_parent_dir(path, progress)?;
     Ok(())
 }
@@ -550,7 +555,7 @@ fn finish_cutover_with_replace_mode(
         } else {
             std::fs::rename(&staging_v62, path).map_err(error)?;
             sync_parent_dir(path, progress)?;
-            let _ = std::fs::remove_file(&old_path);
+            remove_owned_temp_file(&old_path);
         }
     } else if path.is_file() {
         let installed_digest = file_sha256(path, progress)?;
@@ -561,7 +566,7 @@ fn finish_cutover_with_replace_mode(
                 cutover.backup.display()
             )));
         }
-        let _ = std::fs::remove_file(&old_path);
+        remove_owned_temp_file(&old_path);
     } else {
         return Err(error(format!(
             "interrupted migration at {} is missing both staged and canonical files; source backup is preserved at {}",
@@ -575,7 +580,7 @@ fn finish_cutover_with_replace_mode(
     remove_sidecars(path, progress)?;
     verify_installed_database(path, fault, progress)?;
     remove_sqlite_files(&staging_v61);
-    let _ = std::fs::remove_file(&old_path);
+    remove_owned_temp_file(&old_path);
     let _ = std::fs::remove_file(startup_note_path(path));
     if let Err(failure) = std::fs::remove_file(&commit_file)
         && failure.kind() != std::io::ErrorKind::NotFound
@@ -595,6 +600,70 @@ fn finish_cutover_with_replace_mode(
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CopyTarget {
+    Staging,
+    Backup,
+}
+
+fn make_owner_writable(path: &Path) -> Result<()> {
+    let mut permissions = std::fs::metadata(path).map_err(error)?.permissions();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = permissions.mode();
+        if mode & 0o200 == 0 {
+            permissions.set_mode(mode | 0o200);
+            std::fs::set_permissions(path, permissions).map_err(error)?;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if permissions.readonly() {
+            #[allow(
+                clippy::permissions_set_readonly_false,
+                reason = "Windows clears FILE_ATTRIBUTE_READONLY without setting Unix world-write bits"
+            )]
+            permissions.set_readonly(false);
+            std::fs::set_permissions(path, permissions).map_err(error)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn sync_file(path: &Path, progress: &MigrationProgress) -> Result<()> {
+    let original = std::fs::metadata(path).map_err(error)?.permissions();
+    let restore = if original.readonly() {
+        let mut writable = original.clone();
+        #[allow(
+            clippy::permissions_set_readonly_false,
+            reason = "Windows clears FILE_ATTRIBUTE_READONLY without setting Unix world-write bits"
+        )]
+        writable.set_readonly(false);
+        std::fs::set_permissions(path, writable).map_err(error)?;
+        Some(original)
+    } else {
+        None
+    };
+    let sync_outcome = (|| -> Result<()> {
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .map_err(error)?;
+        let bytes = file.metadata().map_err(error)?.len();
+        let _lease = progress.lease(bytes);
+        file.sync_all().map_err(error)
+    })();
+    let restore_outcome = restore
+        .map(|permissions| std::fs::set_permissions(path, permissions).map_err(error))
+        .transpose();
+    sync_outcome?;
+    restore_outcome?;
+    Ok(())
+}
+
+#[cfg(not(windows))]
 fn sync_file(path: &Path, progress: &MigrationProgress) -> Result<()> {
     let file = File::open(path).map_err(error)?;
     let bytes = file.metadata().map_err(error)?.len();
@@ -602,25 +671,68 @@ fn sync_file(path: &Path, progress: &MigrationProgress) -> Result<()> {
     file.sync_all().map_err(error)
 }
 
-fn copy_and_sync(source: &Path, destination: &Path, progress: &MigrationProgress) -> Result<()> {
+fn path_is_absent(path: &Path) -> Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(false),
+        Err(failure) if failure.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(failure) => Err(error(failure)),
+    }
+}
+
+fn backup_slot_is_free(candidate: &Path) -> Result<bool> {
+    Ok(path_is_absent(candidate)?
+        && path_is_absent(&wal_path(candidate))?
+        && path_is_absent(&shm_path(candidate))?)
+}
+
+fn copy_and_sync(
+    source: &Path,
+    destination: &Path,
+    target: CopyTarget,
+    progress: &MigrationProgress,
+) -> Result<()> {
     progress.cancel().checkpoint()?;
+    if target == CopyTarget::Backup && !path_is_absent(destination)? {
+        return Err(error(format!(
+            "refusing to overwrite existing backup file at {}",
+            destination.display()
+        )));
+    }
     let bytes = std::fs::metadata(source).map_err(error)?.len();
     {
         let _lease = progress.lease(bytes);
         std::fs::copy(source, destination).map_err(error)?;
     }
+    if target == CopyTarget::Staging {
+        make_owner_writable(destination)?;
+    }
     sync_file(destination, progress)
 }
 
-fn choose_backup_path(path: &Path, from: u32) -> PathBuf {
+fn choose_backup_path(path: &Path, from: u32) -> Result<PathBuf> {
+    choose_backup_path_with_timestamp(path, from, dim_agent_runtime::core::unix_millis())
+}
+
+fn choose_backup_path_with_timestamp(path: &Path, from: u32, timestamp_ms: u64) -> Result<PathBuf> {
     let default = sibling_with_suffix(path, &format!(".v{from}.bak"));
-    if !default.exists() {
-        return default;
+    if backup_slot_is_free(&default)? {
+        return Ok(default);
     }
-    sibling_with_suffix(
-        path,
-        &format!(".v{from}.{}.bak", dim_agent_runtime::core::unix_millis()),
-    )
+    let stamped = sibling_with_suffix(path, &format!(".v{from}.{timestamp_ms}.bak"));
+    if backup_slot_is_free(&stamped)? {
+        return Ok(stamped);
+    }
+    for sequence in 1u64..=u64::MAX {
+        let candidate =
+            sibling_with_suffix(path, &format!(".v{from}.{timestamp_ms}.{sequence}.bak"));
+        if backup_slot_is_free(&candidate)? {
+            return Ok(candidate);
+        }
+    }
+    Err(error(format!(
+        "could not allocate a free backup slot for {}",
+        path.display()
+    )))
 }
 
 #[cfg(unix)]
@@ -1252,10 +1364,15 @@ fn migrate_store_run(
     let heartbeat = MigrationHeartbeat::start(path, from);
 
     let v61_source_path = if from < LEGACY_V61_FORMAT {
-        copy_and_sync(path, &staging_v61, progress)?;
+        copy_and_sync(path, &staging_v61, CopyTarget::Staging, progress)?;
         let source_wal = wal_path(path);
         if source_wal.is_file() {
-            copy_and_sync(&source_wal, &wal_path(&staging_v61), progress)?;
+            copy_and_sync(
+                &source_wal,
+                &wal_path(&staging_v61),
+                CopyTarget::Staging,
+                progress,
+            )?;
         }
         let mut staged = Connection::open(&staging_v61).map_err(error)?;
         progress.watch(&mut staged)?;
@@ -1492,11 +1609,16 @@ fn migrate_store_run(
     migration_fault_point(fault, "before_swap")?;
     progress.cancel().checkpoint()?;
 
-    let backup_path = choose_backup_path(path, from);
-    copy_and_sync(path, &backup_path, progress)?;
+    let backup_path = choose_backup_path(path, from)?;
+    copy_and_sync(path, &backup_path, CopyTarget::Backup, progress)?;
     let source_wal = wal_path(path);
     if source_wal.is_file() {
-        copy_and_sync(&source_wal, &wal_path(&backup_path), progress)?;
+        copy_and_sync(
+            &source_wal,
+            &wal_path(&backup_path),
+            CopyTarget::Backup,
+            progress,
+        )?;
     }
     sync_parent_dir(&backup_path, progress)?;
 
@@ -1613,7 +1735,7 @@ fn copy_and_sync_reports_progress_and_preserves_the_copy() {
     let progress = MigrationProgress::new(Some(external.clone()));
 
     let destination = directory.path().join("destination.bin");
-    copy_and_sync(&source, &destination, &progress).unwrap();
+    copy_and_sync(&source, &destination, CopyTarget::Backup, &progress).unwrap();
 
     assert!(
         external.last().is_some(),
@@ -1624,6 +1746,109 @@ fn copy_and_sync_reports_progress_and_preserves_the_copy() {
         contents,
         "the copy must be byte identical"
     );
+}
+
+#[cfg(test)]
+#[test]
+fn choose_backup_path_skips_occupied_sidecars_and_timestamp_collisions() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("dimcode.sqlite");
+    let timestamp_ms = 1_700_000_000_000u64;
+
+    assert_eq!(
+        choose_backup_path_with_timestamp(&path, 61, timestamp_ms).unwrap(),
+        sibling_with_suffix(&path, ".v61.bak")
+    );
+
+    let default_wal = sibling_with_suffix(&path, ".v61.bak-wal");
+    std::fs::write(&default_wal, b"existing-wal").unwrap();
+    assert_eq!(
+        choose_backup_path_with_timestamp(&path, 61, timestamp_ms).unwrap(),
+        sibling_with_suffix(&path, &format!(".v61.{timestamp_ms}.bak"))
+    );
+
+    std::fs::remove_file(&default_wal).unwrap();
+    let default_shm = sibling_with_suffix(&path, ".v61.bak-shm");
+    std::fs::write(&default_shm, b"existing-shm").unwrap();
+    assert_eq!(
+        choose_backup_path_with_timestamp(&path, 61, timestamp_ms).unwrap(),
+        sibling_with_suffix(&path, &format!(".v61.{timestamp_ms}.bak"))
+    );
+
+    let stamped_wal = sibling_with_suffix(&path, &format!(".v61.{timestamp_ms}.bak-wal"));
+    let first_seq_shm = sibling_with_suffix(&path, &format!(".v61.{timestamp_ms}.1.bak-shm"));
+    std::fs::write(&stamped_wal, b"stamped-wal").unwrap();
+    std::fs::write(&first_seq_shm, b"seq1-shm").unwrap();
+    assert_eq!(
+        choose_backup_path_with_timestamp(&path, 61, timestamp_ms).unwrap(),
+        sibling_with_suffix(&path, &format!(".v61.{timestamp_ms}.2.bak"))
+    );
+
+    #[cfg(unix)]
+    {
+        std::fs::remove_file(&default_shm).unwrap();
+        let dangling = directory.path().join("missing-target");
+        std::os::unix::fs::symlink(&dangling, &default_wal).unwrap();
+        assert_eq!(
+            choose_backup_path_with_timestamp(&path, 61, timestamp_ms).unwrap(),
+            sibling_with_suffix(&path, &format!(".v61.{timestamp_ms}.2.bak"))
+        );
+        assert!(
+            std::fs::symlink_metadata(&default_wal).is_ok(),
+            "slot selection must not delete a pre-existing dangling symlink"
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn copy_and_sync_backup_preserves_readonly_and_refuses_to_overwrite() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("source.bin");
+    std::fs::write(&source, b"readonly-source-bytes").unwrap();
+    let mut readonly = std::fs::metadata(&source).unwrap().permissions();
+    readonly.set_readonly(true);
+    std::fs::set_permissions(&source, readonly).unwrap();
+
+    let progress = MigrationProgress::new(None);
+    let backup = directory.path().join("backup.bin");
+    copy_and_sync(&source, &backup, CopyTarget::Backup, &progress).unwrap();
+    assert_eq!(std::fs::read(&backup).unwrap(), b"readonly-source-bytes");
+    assert!(
+        std::fs::metadata(&source).unwrap().permissions().readonly(),
+        "copying must not alter source read-only attributes"
+    );
+    assert!(
+        std::fs::metadata(&backup).unwrap().permissions().readonly(),
+        "backup copy must preserve read-only attributes"
+    );
+
+    let staging = directory.path().join("staging.bin");
+    copy_and_sync(&source, &staging, CopyTarget::Staging, &progress).unwrap();
+    assert!(
+        !std::fs::metadata(&staging)
+            .unwrap()
+            .permissions()
+            .readonly(),
+        "staging copy must be writable for subsequent SQLite upgrade"
+    );
+
+    let occupied = directory.path().join("occupied.bin");
+    std::fs::write(&occupied, b"pre-existing-bytes").unwrap();
+    let failure = copy_and_sync(&source, &occupied, CopyTarget::Backup, &progress)
+        .expect_err("backup copy must refuse to overwrite an existing file");
+    assert!(
+        failure.to_string().contains("refusing to overwrite"),
+        "unexpected overwrite refusal message: {failure}"
+    );
+    assert_eq!(
+        std::fs::read(&occupied).unwrap(),
+        b"pre-existing-bytes",
+        "pre-existing file contents must stay intact"
+    );
+
+    make_owner_writable(&source).unwrap();
+    make_owner_writable(&backup).unwrap();
 }
 
 #[cfg(test)]
@@ -1662,7 +1887,7 @@ fn copy_and_sync_refuses_to_start_when_already_cancelled() {
     let cancel = MigrationCancel::default();
     cancel.cancel();
     let progress = MigrationProgress::with_cancel(None, cancel);
-    let failure = copy_and_sync(&source, &destination, &progress)
+    let failure = copy_and_sync(&source, &destination, CopyTarget::Backup, &progress)
         .expect_err("a pre-cancelled copy must fail before starting");
     assert!(
         failure.to_string().contains("cancelled"),
