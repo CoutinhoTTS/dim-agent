@@ -7,10 +7,10 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::IntoResponse;
-use axum::routing::{delete, post};
+use axum::routing::{delete, get, post};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use bytes::Bytes;
@@ -25,10 +25,13 @@ use dim_app_server::sandbox_settings::{
 };
 use dim_app_server::settings::{ReadUser, ReplaceUser, Settings, SettingsScope};
 use dim_app_server::{ServerConfig, serve};
+use flate2::Compression;
+use flate2::write::GzEncoder;
 use rutis_bridge::channel::{Close, Closer};
 use rutis_bridge::pipe;
 use rutis_bridge::session::{Value as SessionValue, settle};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -59,6 +62,8 @@ fn json_response(status: StatusCode, value: Value) -> impl IntoResponse {
     )
 }
 
+type StartedCmds = Arc<Mutex<Vec<(String, Vec<String>)>>>;
+
 #[derive(Clone)]
 struct MockE2bState {
     remote_dir: PathBuf,
@@ -66,6 +71,7 @@ struct MockE2bState {
     killed: Arc<AtomicUsize>,
     renewals: Arc<Mutex<Vec<u64>>>,
     uploads: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+    started_cmds: StartedCmds,
     processes: Arc<Mutex<HashMap<u32, MockProc>>>,
     next_pid: Arc<AtomicUsize>,
     pause_next_start: Arc<AtomicBool>,
@@ -147,6 +153,7 @@ async fn start_mock_e2b(remote_dir: PathBuf) -> (String, String, MockE2bState) {
         killed: Arc::new(AtomicUsize::new(0)),
         renewals: Arc::new(Mutex::new(Vec::new())),
         uploads: Arc::new(Mutex::new(HashMap::new())),
+        started_cmds: Arc::new(Mutex::new(Vec::new())),
         processes: Arc::new(Mutex::new(HashMap::new())),
         next_pid: Arc::new(AtomicUsize::new(200)),
         pause_next_start: Arc::new(AtomicBool::new(false)),
@@ -226,13 +233,21 @@ async fn mock_kill(
     StatusCode::NO_CONTENT
 }
 
-async fn mock_upload(State(state): State<MockE2bState>, body: Bytes) -> impl IntoResponse {
+async fn mock_upload(
+    State(state): State<MockE2bState>,
+    Query(query): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> impl IntoResponse {
+    let path = query
+        .get("path")
+        .cloned()
+        .unwrap_or_else(|| "/tmp/dim-endpoint".into());
     state
         .uploads
         .lock()
         .unwrap()
-        .insert("/tmp/dimcode".into(), body.to_vec());
-    json_response(StatusCode::OK, json!([{ "path": "/tmp/dimcode" }]))
+        .insert(path.clone(), body.to_vec());
+    json_response(StatusCode::OK, json!([{ "path": path }]))
 }
 
 async fn mock_start(
@@ -283,6 +298,11 @@ async fn mock_start(
             .into_response();
     }
 
+    state
+        .started_cmds
+        .lock()
+        .unwrap()
+        .push((cmd.to_owned(), args.clone()));
     let endpoint_name = args
         .windows(2)
         .find(|pair| pair[0] == "--name")
@@ -591,12 +611,15 @@ async fn apply_sandbox_settings(
 
     let expected_timeout = document["e2b"]["timeoutSeconds"].as_u64();
     let expected_renew = document["e2b"]["renewIntervalSeconds"].as_u64();
+    let expected_release_url = document["e2b"]["endpointReleaseUrl"].as_str();
     let deadline = tokio::time::Instant::now() + WAIT_TIMEOUT;
     loop {
         let snap = sandbox_settings.snapshot();
         let matches = snap.e2b.as_ref().is_some_and(|e2b| {
             expected_timeout.is_none_or(|t| e2b.timeout_seconds == t)
                 && expected_renew.is_none_or(|r| e2b.renew_interval_seconds == r)
+                && expected_release_url
+                    .is_none_or(|u| e2b.endpoint_release_url.as_deref() == Some(u))
         });
         if matches && (!expect_valid_e2b || sandbox_settings.resolve_e2b().is_ok()) {
             return;
@@ -643,6 +666,7 @@ async fn aborted_connect_cleans_up_sandbox_and_allows_same_name_reconnect_and_sh
                 "timeoutSeconds": 10,
                 "renewIntervalSeconds": 1,
                 "renewTimeoutSeconds": 60,
+                "endpointBinary": "preinstalled",
                 "remoteRoot": remote_dir.to_string_lossy()
             }
         }),
@@ -756,6 +780,7 @@ async fn validates_renew_and_ready_timeouts_and_runs_automatic_renewal() {
                 "sandboxUrl": sandbox_url,
                 "apiKey": TEST_API_KEY,
                 "timeoutSeconds": 60,
+                "endpointBinary": "preinstalled",
                 "remoteRoot": remote_dir.to_string_lossy()
             }
         }),
@@ -795,6 +820,7 @@ async fn validates_renew_and_ready_timeouts_and_runs_automatic_renewal() {
                 "timeoutSeconds": 300,
                 "renewIntervalSeconds": 180,
                 "renewTimeoutSeconds": 600,
+                "endpointBinary": "preinstalled",
                 "remoteRoot": remote_dir.to_string_lossy()
             }
         }),
@@ -867,6 +893,7 @@ async fn validates_renew_and_ready_timeouts_and_runs_automatic_renewal() {
                 "timeoutSeconds": 10,
                 "renewIntervalSeconds": 1,
                 "renewTimeoutSeconds": 60,
+                "endpointBinary": "preinstalled",
                 "remoteRoot": remote_dir.to_string_lossy()
             }
         }),
@@ -963,6 +990,7 @@ async fn cancelled_rollback_and_disconnect_finish_cleaning_and_reconnect() {
                 "timeoutSeconds": 10,
                 "renewIntervalSeconds": 1,
                 "renewTimeoutSeconds": 60,
+                "endpointBinary": "preinstalled",
                 "remoteRoot": remote_dir.to_string_lossy()
             }
         }),
@@ -1134,6 +1162,7 @@ async fn cancelled_disconnect_all_finishes_both_targets_and_repeat_waits() {
                 "timeoutSeconds": 10,
                 "renewIntervalSeconds": 1,
                 "renewTimeoutSeconds": 60,
+                "endpointBinary": "preinstalled",
                 "remoteRoot": remote_dir.to_string_lossy()
             }
         }),
@@ -1273,6 +1302,7 @@ async fn pre_mount_disconnect_and_disconnect_all_race_with_atomic_mount() {
                 "timeoutSeconds": 10,
                 "renewIntervalSeconds": 1,
                 "renewTimeoutSeconds": 60,
+                "endpointBinary": "preinstalled",
                 "remoteRoot": remote_dir.to_string_lossy()
             }
         }),
@@ -1513,6 +1543,632 @@ async fn pre_mount_disconnect_and_disconnect_all_race_with_atomic_mount() {
     server.shutdown();
     server.join().await.unwrap();
     assert_eq!(mock.killed.load(Ordering::SeqCst), 2);
+    let _ = std::fs::remove_dir_all(&home);
+    let _ = std::fs::remove_dir_all(&remote_dir);
+}
+
+#[derive(Clone)]
+struct MockReleaseState {
+    archive_name: String,
+    archive_bytes: Bytes,
+    checksums_body: Arc<Mutex<String>>,
+    checksums_hits: Arc<AtomicUsize>,
+    archive_hits: Arc<AtomicUsize>,
+    archive_b_bytes: Bytes,
+    checksums_b_body: Arc<Mutex<String>>,
+    checksums_b_hits: Arc<AtomicUsize>,
+    archive_b_hits: Arc<AtomicUsize>,
+}
+
+fn build_endpoint_tar_gz(entry_path: &str, payload: &[u8]) -> Vec<u8> {
+    let encoder = GzEncoder::new(Vec::new(), Compression::default());
+    let mut builder = tar::Builder::new(encoder);
+    let mut header = tar::Header::new_gnu();
+    header.set_entry_type(tar::EntryType::Regular);
+    header.set_size(payload.len() as u64);
+    header.set_mode(0o755);
+    header.set_cksum();
+    builder
+        .append_data(&mut header, entry_path, payload)
+        .expect("append endpoint binary to tar");
+    let encoder = builder.into_inner().expect("finish tar builder");
+    encoder.finish().expect("finish gzip encoder")
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+async fn start_mock_release_server(
+    archive_name: String,
+    archive_bytes: Vec<u8>,
+    initial_checksums: String,
+    archive_b_bytes: Vec<u8>,
+    checksums_b: String,
+) -> (String, MockReleaseState) {
+    let state = MockReleaseState {
+        archive_name,
+        archive_bytes: Bytes::from(archive_bytes),
+        checksums_body: Arc::new(Mutex::new(initial_checksums)),
+        checksums_hits: Arc::new(AtomicUsize::new(0)),
+        archive_hits: Arc::new(AtomicUsize::new(0)),
+        archive_b_bytes: Bytes::from(archive_b_bytes),
+        checksums_b_body: Arc::new(Mutex::new(checksums_b)),
+        checksums_b_hits: Arc::new(AtomicUsize::new(0)),
+        archive_b_hits: Arc::new(AtomicUsize::new(0)),
+    };
+    let app = Router::new()
+        .route(
+            "/releases/SHA256SUMS",
+            get(|State(state): State<MockReleaseState>| async move {
+                state.checksums_hits.fetch_add(1, Ordering::SeqCst);
+                let body = state.checksums_body.lock().unwrap().clone();
+                (StatusCode::OK, body)
+            }),
+        )
+        .route(
+            "/releases/{name}",
+            get(
+                |State(state): State<MockReleaseState>, Path(name): Path<String>| async move {
+                    if name != state.archive_name {
+                        return StatusCode::NOT_FOUND.into_response();
+                    }
+                    state.archive_hits.fetch_add(1, Ordering::SeqCst);
+                    (StatusCode::OK, state.archive_bytes.clone()).into_response()
+                },
+            ),
+        )
+        .route(
+            "/releases-b/SHA256SUMS",
+            get(|State(state): State<MockReleaseState>| async move {
+                state.checksums_b_hits.fetch_add(1, Ordering::SeqCst);
+                let body = state.checksums_b_body.lock().unwrap().clone();
+                (StatusCode::OK, body)
+            }),
+        )
+        .route(
+            "/releases-b/{name}",
+            get(
+                |State(state): State<MockReleaseState>, Path(name): Path<String>| async move {
+                    if name != state.archive_name {
+                        return StatusCode::NOT_FOUND.into_response();
+                    }
+                    state.archive_b_hits.fetch_add(1, Ordering::SeqCst);
+                    (StatusCode::OK, state.archive_b_bytes.clone()).into_response()
+                },
+            ),
+        )
+        .route(
+            "/stalled/SHA256SUMS",
+            get(|| async move {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                (StatusCode::OK, "")
+            }),
+        )
+        .route(
+            "/releases-bad/SHA256SUMS",
+            get(|State(state): State<MockReleaseState>| async move {
+                (
+                    StatusCode::OK,
+                    format!("{}  {}\n", "f".repeat(64), state.archive_name),
+                )
+            }),
+        )
+        .route(
+            "/releases-bad/{name}",
+            get(
+                |State(state): State<MockReleaseState>, Path(name): Path<String>| async move {
+                    if name != state.archive_name {
+                        return StatusCode::NOT_FOUND.into_response();
+                    }
+                    (StatusCode::OK, state.archive_b_bytes.clone()).into_response()
+                },
+            ),
+        )
+        .route(
+            "/redirect/SHA256SUMS",
+            get(|| async move {
+                (
+                    StatusCode::FOUND,
+                    [(header::LOCATION, "http://example.com/disallowed")],
+                )
+            }),
+        )
+        .with_state(state.clone());
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://{addr}"), state)
+}
+
+#[tokio::test]
+async fn auto_prepare_downloads_verifies_caches_and_rejects_bad_checksum() {
+    let home = scratch_dir("auto-prepare-home");
+    let remote_dir = scratch_dir("auto-prepare-remote");
+    let (api_url, sandbox_url, mock) = start_mock_e2b(remote_dir.clone()).await;
+
+    let version = env!("CARGO_PKG_VERSION");
+    let archive_name = format!("dim-endpoint-linux-x64-{version}.tar.gz");
+    let endpoint_payload = b"#!/bin/sh\necho dim-endpoint-auto-prepared-a\n";
+    let archive_bytes =
+        build_endpoint_tar_gz("dim-endpoint-linux-x64/bin/dim-endpoint", endpoint_payload);
+    let valid_sha = sha256_hex(&archive_bytes);
+    let endpoint_payload_b = b"#!/bin/sh\necho dim-endpoint-auto-prepared-b\n";
+    let archive_b_bytes = build_endpoint_tar_gz(
+        "dim-endpoint-linux-x64/bin/dim-endpoint",
+        endpoint_payload_b,
+    );
+    let valid_sha_b = sha256_hex(&archive_b_bytes);
+    let wrong_sha = "0".repeat(64);
+    let (release_origin, release) = start_mock_release_server(
+        archive_name.clone(),
+        archive_bytes,
+        format!("{wrong_sha}  {archive_name}\n"),
+        archive_b_bytes,
+        format!("{valid_sha_b}  {archive_name}\n"),
+    )
+    .await;
+
+    let config = ServerConfig {
+        product_home: Some(home.clone()),
+        target_home: Some(home.join("rust")),
+        platform_home: Some(home.clone()),
+        websocket_address: Some(([127, 0, 0, 1], 0).into()),
+        startup_timeout: Duration::from_secs(30),
+        ..ServerConfig::default()
+    };
+    let builder = dim_agent_runtime::AgentBuilder::new(dim_agent_runtime::AgentConfig::default());
+    let server = serve(builder, config).await.expect("start app server");
+
+    let settings = server.service::<Settings>().unwrap();
+    let sandbox_settings = server.service::<SandboxSettings>().unwrap();
+    let e2b = server.service::<E2bEnvironments>().unwrap();
+
+    for bad_url in [
+        "http://example.com/releases",
+        "https://user:secret@example.com/releases",
+        "https://example.com/releases?token=1",
+    ] {
+        apply_sandbox_settings(
+            &settings,
+            &sandbox_settings,
+            json!({
+                "e2b": {
+                    "apiUrl": api_url,
+                    "sandboxUrl": sandbox_url,
+                    "apiKey": TEST_API_KEY,
+                    "timeoutSeconds": 60,
+                    "renewIntervalSeconds": 0,
+                    "endpointReleaseUrl": bad_url,
+                    "remoteRoot": remote_dir.to_string_lossy()
+                }
+            }),
+            false,
+        )
+        .await;
+        assert!(
+            matches!(
+                sandbox_settings.resolve_e2b(),
+                Err(SandboxSettingsError::InvalidField {
+                    field: "endpointReleaseUrl",
+                    ..
+                })
+            ),
+            "expected InvalidField for endpointReleaseUrl={bad_url}"
+        );
+    }
+
+    let release_a_url = format!("{release_origin}/releases");
+    let release_b_url = format!("{release_origin}/releases-b");
+    let source_a_hash = &sha256_hex(release_a_url.as_bytes())[..16];
+    let source_b_hash = &sha256_hex(release_b_url.as_bytes())[..16];
+    let cache_path = home
+        .join("cache")
+        .join("endpoints")
+        .join(version)
+        .join("linux-x64")
+        .join(source_a_hash)
+        .join("dim-endpoint");
+    let cache_path_b = home
+        .join("cache")
+        .join("endpoints")
+        .join(version)
+        .join("linux-x64")
+        .join(source_b_hash)
+        .join("dim-endpoint");
+
+    apply_sandbox_settings(
+        &settings,
+        &sandbox_settings,
+        json!({
+            "e2b": {
+                "apiUrl": api_url,
+                "sandboxUrl": sandbox_url,
+                "apiKey": TEST_API_KEY,
+                "timeoutSeconds": 60,
+                "renewIntervalSeconds": 0,
+                "endpointBinary": "auto",
+                "endpointReleaseUrl": release_a_url,
+                "remoteRoot": remote_dir.to_string_lossy()
+            }
+        }),
+        true,
+    )
+    .await;
+
+    let cold_preinstalled = e2b
+        .connect(E2bConnectRequest {
+            name: "preinstalled-cold".into(),
+            template: None,
+            timeout_seconds: None,
+            remote_root: None,
+            endpoint_binary: Some("preinstalled".into()),
+            remote_binary_path: Some("/usr/local/bin/dimcode".into()),
+            ready_timeout_seconds: Some(15),
+        })
+        .await
+        .expect("preinstalled override on cold cache must skip download and upload");
+    assert_eq!(cold_preinstalled.status.sandbox_id, "mock-sbx-1");
+    assert_eq!(release.checksums_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(release.archive_hits.load(Ordering::SeqCst), 0);
+    assert!(mock.uploads.lock().unwrap().is_empty());
+    assert!(!cache_path.exists());
+    let (pre_cmd, pre_args) = mock.started_cmds.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(pre_cmd, "/usr/local/bin/dimcode");
+    assert_eq!(
+        pre_args,
+        vec![
+            "endpoint",
+            "--stdio",
+            "--name",
+            "preinstalled-cold",
+            "--root",
+            &remote_dir.to_string_lossy(),
+            "--home",
+            &remote_dir.to_string_lossy(),
+        ]
+    );
+    assert!(
+        e2b.disconnect(&MountTarget::remote("preinstalled-cold").unwrap())
+            .await
+            .unwrap()
+    );
+    let created_before_errors = mock.created.load(Ordering::SeqCst);
+
+    apply_sandbox_settings(
+        &settings,
+        &sandbox_settings,
+        json!({
+            "e2b": {
+                "apiUrl": api_url,
+                "sandboxUrl": sandbox_url,
+                "apiKey": TEST_API_KEY,
+                "timeoutSeconds": 60,
+                "renewIntervalSeconds": 0,
+                "endpointReleaseUrl": format!("{release_origin}/stalled"),
+                "remoteRoot": remote_dir.to_string_lossy()
+            }
+        }),
+        true,
+    )
+    .await;
+
+    let stalled_err = e2b
+        .connect(E2bConnectRequest {
+            name: "deadline-target".into(),
+            template: None,
+            timeout_seconds: None,
+            remote_root: None,
+            endpoint_binary: None,
+            remote_binary_path: None,
+            ready_timeout_seconds: Some(1),
+        })
+        .await
+        .expect_err("stalled download must respect readyTimeoutSeconds before sandbox creation");
+    assert!(
+        matches!(
+            stalled_err,
+            E2bEnvironmentError::Environment(
+                dim_app_server::environment::EnvironmentError::Timeout { .. }
+            )
+        ),
+        "expected timeout, got {stalled_err:?}"
+    );
+    assert_eq!(mock.created.load(Ordering::SeqCst), created_before_errors);
+
+    apply_sandbox_settings(
+        &settings,
+        &sandbox_settings,
+        json!({
+            "e2b": {
+                "apiUrl": api_url,
+                "sandboxUrl": sandbox_url,
+                "apiKey": TEST_API_KEY,
+                "timeoutSeconds": 60,
+                "renewIntervalSeconds": 0,
+                "endpointReleaseUrl": release_a_url,
+                "remoteRoot": remote_dir.to_string_lossy()
+            }
+        }),
+        true,
+    )
+    .await;
+
+    let bad_checksum_err = e2b
+        .connect(E2bConnectRequest {
+            name: "bad-checksum".into(),
+            template: None,
+            timeout_seconds: None,
+            remote_root: None,
+            endpoint_binary: None,
+            remote_binary_path: None,
+            ready_timeout_seconds: Some(15),
+        })
+        .await
+        .expect_err("SHA-256 mismatch must abort connect before creating sandbox");
+    assert!(matches!(
+        bad_checksum_err,
+        E2bEnvironmentError::EndpointPrepare(_)
+    ));
+    assert_eq!(mock.created.load(Ordering::SeqCst), created_before_errors);
+    assert!(!cache_path.exists());
+
+    apply_sandbox_settings(
+        &settings,
+        &sandbox_settings,
+        json!({
+            "e2b": {
+                "apiUrl": api_url,
+                "sandboxUrl": sandbox_url,
+                "apiKey": TEST_API_KEY,
+                "timeoutSeconds": 60,
+                "renewIntervalSeconds": 0,
+                "endpointReleaseUrl": format!("{release_origin}/redirect"),
+                "remoteRoot": remote_dir.to_string_lossy()
+            }
+        }),
+        true,
+    )
+    .await;
+
+    let bad_redirect_err = e2b
+        .connect(E2bConnectRequest {
+            name: "bad-redirect".into(),
+            template: None,
+            timeout_seconds: None,
+            remote_root: None,
+            endpoint_binary: None,
+            remote_binary_path: None,
+            ready_timeout_seconds: Some(15),
+        })
+        .await
+        .expect_err("redirect to non-loopback HTTP must be rejected");
+    assert!(matches!(
+        bad_redirect_err,
+        E2bEnvironmentError::EndpointPrepare(_)
+    ));
+    assert_eq!(mock.created.load(Ordering::SeqCst), created_before_errors);
+    assert!(!cache_path.exists());
+
+    *release.checksums_body.lock().unwrap() =
+        format!("malformed-single-token-line\n\n{valid_sha}  {archive_name}\n");
+    release.checksums_hits.store(0, Ordering::SeqCst);
+    release.archive_hits.store(0, Ordering::SeqCst);
+    apply_sandbox_settings(
+        &settings,
+        &sandbox_settings,
+        json!({
+            "e2b": {
+                "apiUrl": api_url,
+                "sandboxUrl": sandbox_url,
+                "apiKey": TEST_API_KEY,
+                "timeoutSeconds": 60,
+                "renewIntervalSeconds": 0,
+                "endpointReleaseUrl": release_a_url,
+                "remoteRoot": remote_dir.to_string_lossy()
+            }
+        }),
+        true,
+    )
+    .await;
+
+    let first = e2b
+        .connect(E2bConnectRequest {
+            name: "deadline-target".into(),
+            template: None,
+            timeout_seconds: None,
+            remote_root: None,
+            endpoint_binary: None,
+            remote_binary_path: None,
+            ready_timeout_seconds: Some(15),
+        })
+        .await
+        .expect("timed-out target must be reusable and auto-prepare must download, verify, cache, and upload");
+    assert_eq!(first.status.sandbox_id, "mock-sbx-2");
+    assert_eq!(release.checksums_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(release.archive_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        std::fs::read(&cache_path).expect("read cached dim-endpoint"),
+        endpoint_payload
+    );
+    let uploaded = mock
+        .uploads
+        .lock()
+        .unwrap()
+        .get("/tmp/dim-endpoint")
+        .cloned()
+        .expect("default remoteBinaryPath must upload /tmp/dim-endpoint");
+    assert!(
+        uploaded
+            .windows(endpoint_payload.len())
+            .any(|window| window == endpoint_payload),
+        "uploaded multipart payload must contain extracted dim-endpoint bytes"
+    );
+
+    let second = e2b
+        .connect(E2bConnectRequest {
+            name: "auto-box-2".into(),
+            template: None,
+            timeout_seconds: None,
+            remote_root: None,
+            endpoint_binary: None,
+            remote_binary_path: None,
+            ready_timeout_seconds: Some(15),
+        })
+        .await
+        .expect("second auto-prepare connect must reuse local cache for same source");
+    assert_eq!(second.status.sandbox_id, "mock-sbx-3");
+    assert_eq!(release.checksums_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(release.archive_hits.load(Ordering::SeqCst), 1);
+
+    mock.uploads.lock().unwrap().clear();
+    apply_sandbox_settings(
+        &settings,
+        &sandbox_settings,
+        json!({
+            "e2b": {
+                "apiUrl": api_url,
+                "sandboxUrl": sandbox_url,
+                "apiKey": TEST_API_KEY,
+                "timeoutSeconds": 60,
+                "renewIntervalSeconds": 0,
+                "endpointReleaseUrl": release_b_url,
+                "remoteRoot": remote_dir.to_string_lossy()
+            }
+        }),
+        true,
+    )
+    .await;
+
+    let from_b = e2b
+        .connect(E2bConnectRequest {
+            name: "auto-box-b1".into(),
+            template: None,
+            timeout_seconds: None,
+            remote_root: None,
+            endpoint_binary: None,
+            remote_binary_path: None,
+            ready_timeout_seconds: Some(15),
+        })
+        .await
+        .expect(
+            "switching endpointReleaseUrl to source B must fetch and upload B's verified bytes",
+        );
+    assert_eq!(from_b.status.sandbox_id, "mock-sbx-4");
+    assert_eq!(release.checksums_b_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(release.archive_b_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        std::fs::read(&cache_path_b).expect("read cached dim-endpoint for source B"),
+        endpoint_payload_b
+    );
+    let uploaded_b = mock
+        .uploads
+        .lock()
+        .unwrap()
+        .get("/tmp/dim-endpoint")
+        .cloned()
+        .expect("source B must upload /tmp/dim-endpoint");
+    assert!(
+        uploaded_b
+            .windows(endpoint_payload_b.len())
+            .any(|window| window == endpoint_payload_b),
+        "switching sources must upload source B's bytes, not cached source A"
+    );
+
+    let from_b_cached = e2b
+        .connect(E2bConnectRequest {
+            name: "auto-box-b2".into(),
+            template: None,
+            timeout_seconds: None,
+            remote_root: None,
+            endpoint_binary: None,
+            remote_binary_path: None,
+            ready_timeout_seconds: Some(15),
+        })
+        .await
+        .expect("reconnecting to source B must reuse source B cache");
+    assert_eq!(from_b_cached.status.sandbox_id, "mock-sbx-5");
+    assert_eq!(release.checksums_b_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(release.archive_b_hits.load(Ordering::SeqCst), 1);
+
+    let created_before_bad_switch = mock.created.load(Ordering::SeqCst);
+    apply_sandbox_settings(
+        &settings,
+        &sandbox_settings,
+        json!({
+            "e2b": {
+                "apiUrl": api_url,
+                "sandboxUrl": sandbox_url,
+                "apiKey": TEST_API_KEY,
+                "timeoutSeconds": 60,
+                "renewIntervalSeconds": 0,
+                "endpointReleaseUrl": format!("{release_origin}/releases-bad"),
+                "remoteRoot": remote_dir.to_string_lossy()
+            }
+        }),
+        true,
+    )
+    .await;
+    let bad_switch_err = e2b
+        .connect(E2bConnectRequest {
+            name: "auto-box-bad-switch".into(),
+            template: None,
+            timeout_seconds: None,
+            remote_root: None,
+            endpoint_binary: None,
+            remote_binary_path: None,
+            ready_timeout_seconds: Some(15),
+        })
+        .await
+        .expect_err("switching to an unverified source must fail before sandbox creation");
+    assert!(matches!(
+        bad_switch_err,
+        E2bEnvironmentError::EndpointPrepare(_)
+    ));
+    assert_eq!(
+        mock.created.load(Ordering::SeqCst),
+        created_before_bad_switch
+    );
+
+    let empty_err = e2b
+        .connect(E2bConnectRequest {
+            name: "empty-override".into(),
+            template: None,
+            timeout_seconds: None,
+            remote_root: None,
+            endpoint_binary: Some("   ".into()),
+            remote_binary_path: None,
+            ready_timeout_seconds: Some(15),
+        })
+        .await
+        .expect_err("whitespace endpointBinary override must be rejected");
+    assert!(matches!(empty_err, E2bEnvironmentError::InvalidArgument(_)));
+
+    for name in [
+        "deadline-target",
+        "auto-box-2",
+        "auto-box-b1",
+        "auto-box-b2",
+    ] {
+        assert!(
+            e2b.disconnect(&MountTarget::remote(name).unwrap())
+                .await
+                .unwrap()
+        );
+    }
+    assert_eq!(mock.killed.load(Ordering::SeqCst), 5);
+
+    server.shutdown();
+    server.join().await.unwrap();
     let _ = std::fs::remove_dir_all(&home);
     let _ = std::fs::remove_dir_all(&remote_dir);
 }

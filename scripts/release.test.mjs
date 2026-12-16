@@ -1278,6 +1278,74 @@ test('the Alpha platform archive includes the sharing processes, mobile plugin a
   }
 });
 
+test('packs standalone Linux dim-endpoint archives alongside SHA256SUMS without altering npm packages', { skip: process.platform === 'win32' }, (t) => {
+  const temporary = fixture(t);
+  const platforms = ['darwin-arm64', 'darwin-x64', 'linux-arm64', 'linux-x64', 'windows-arm64', 'windows-x64'];
+  const plugins = stubPlugins(temporary);
+  const rustNotices = stubRustNotices(temporary);
+  for (const platform of platforms) {
+    const [osName, cpu] = platform.split('-');
+    const bin = path.join(temporary, `bin-${platform}`);
+    const stage = path.join(temporary, `stage-${platform}`);
+    const packed = path.join(temporary, `release-${platform}`);
+    mkdirSync(bin);
+    const cli = path.join(bin, osName === 'windows' ? 'dimcode.exe' : 'dimcode');
+    const header = Buffer.alloc(64);
+    if (osName === 'windows') {
+      header.writeUInt16LE(0x5a4d, 0);
+      header.writeUInt32LE(32, 0x3c);
+      header.writeUInt32LE(0x00004550, 32);
+      header.writeUInt16LE(cpu === 'arm64' ? 0xaa64 : 0x8664, 36);
+    } else if (osName === 'darwin') {
+      header.writeUInt32LE(0xfeedfacf, 0);
+      header.writeUInt32LE(cpu === 'arm64' ? 0x0100000c : 0x01000007, 4);
+    } else {
+      Buffer.from('7f454c460201', 'hex').copy(header);
+      header.writeUInt16LE(cpu === 'arm64' ? 183 : 62, 18);
+    }
+    const isHost = platform === `${process.platform}-${process.arch}`;
+    if (isHost) {
+      writeFileSync(cli, `#!/bin/sh\nprintf "dimcode ${version}\\n"\n`, { mode: 0o755 });
+    } else {
+      writeFileSync(cli, header, { mode: 0o755 });
+    }
+    const staged = run('stage-release.mjs', [bin, stage, version, commit, '--plugins', plugins, '--rust-notices', rustNotices], { DIM_BUILD_PLATFORM: platform });
+    assert.equal(staged.status, 0, staged.stderr);
+    const packArgs = [stage, packed];
+    if (osName === 'linux') {
+      const endpointBin = path.join(bin, 'dim-endpoint');
+      writeFileSync(endpointBin, header, { mode: 0o755 });
+      packArgs.push('--endpoint', endpointBin);
+    }
+    const packResult = run('pack-release.mjs', packArgs);
+    assert.equal(packResult.status, 0, packResult.stderr);
+    if (osName === 'linux') {
+      const manifest = JSON.parse(readFileSync(path.join(packed, 'release-manifest.json'), 'utf8'));
+      assert.equal(manifest.endpointArchives.length, 1);
+      const endpointArchive = path.join(packed, manifest.endpointArchives[0].file);
+      assert.deepEqual(
+        entries(endpointArchive).filter((entry) => !entry.endsWith('/')).sort(),
+        [`dim-endpoint-${platform}/LICENSE`, `dim-endpoint-${platform}/NOTICE`, `dim-endpoint-${platform}/bin/dim-endpoint`],
+      );
+      const npmEntries = entries(path.join(packed, manifest.npmPackages[0].file));
+      assert(!npmEntries.some((entry) => entry.includes('dim-endpoint')));
+    }
+  }
+  const dist = path.join(temporary, 'dist');
+  mkdirSync(dist, { recursive: true });
+  writeFileSync(path.join(dist, 'index.html'), '<!doctype html>');
+  writeFileSync(path.join(dist, 'THIRD-PARTY-NOTICES.txt'), 'Third-party license fixture');
+  assert.equal(run('stage-web.mjs', [path.join(temporary, 'release-web'), version, commit, '--dist', dist]).status, 0);
+  const complete = path.join(temporary, 'complete');
+  const collected = run('collect-release.mjs', [temporary, complete]);
+  assert.equal(collected.status, 0, collected.stderr);
+  const checked = run('check-native.mjs', [path.join(complete, 'native'), version, commit]);
+  assert.equal(checked.status, 0, checked.stderr);
+  const sums = readFileSync(path.join(complete, 'native', 'SHA256SUMS'), 'utf8');
+  assert.match(sums, new RegExp(`^[a-f0-9]{64}  dim-endpoint-linux-x64-${version.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\.tar\\.gz$`, 'm'));
+  assert.match(sums, new RegExp(`^[a-f0-9]{64}  dim-endpoint-linux-arm64-${version.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\.tar\\.gz$`, 'm'));
+});
+
 test('beta release notes preamble documents new, legacy v2, and isolated alpha user paths', async (t) => {
   const { releaseNotesPreamble } = await import('./release-notes.mjs');
   const betaNotes = releaseNotesPreamble('beta', '0.6.0-beta.0');

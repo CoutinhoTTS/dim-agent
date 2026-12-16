@@ -31,6 +31,16 @@ const manifests = platforms.map((platform) => {
     assert(lstatSync(archive).isFile(),'Artifact must be a regular file');
     assert.equal(createHash('sha256').update(readFileSync(archive)).digest('hex'),entry.sha256,'Artifact digest mismatch');
   }
+  if (manifest.endpointArchives !== undefined) {
+    assert(Array.isArray(manifest.endpointArchives) && manifest.endpointArchives.length === 1, 'Unexpected endpoint archive count');
+    const entry = manifest.endpointArchives[0];
+    assert.equal(entry.platform, platform, 'Endpoint archive platform mismatch');
+    assert.equal(entry.file, `dim-endpoint-${platform}-${manifest.version}.tar.gz`, 'Unexpected endpoint archive filename');
+    assert(/^[a-f0-9]{64}$/.test(entry.sha256), 'Invalid endpoint archive digest');
+    const archive = path.join(directory, entry.file);
+    assert(lstatSync(archive).isFile(), 'Endpoint archive must be a regular file');
+    assert.equal(createHash('sha256').update(readFileSync(archive)).digest('hex'), entry.sha256, 'Endpoint archive digest mismatch');
+  }
   return {directory,manifest};
 });
 const first = manifests[0].manifest;
@@ -70,6 +80,9 @@ try {
   for (const {directory,manifest} of [...manifests, web]) {
     copyFileSync(path.join(directory,manifest.npmPackages[0].file),path.join(npm,manifest.npmPackages[0].file));
     copyFileSync(path.join(directory,manifest.nativeArchives[0].file),path.join(native,manifest.nativeArchives[0].file));
+    for (const entry of manifest.endpointArchives ?? []) {
+      copyFileSync(path.join(directory,entry.file),path.join(native,entry.file));
+    }
   }
   cpSync(path.join(repo,'npm'),path.join(scratch,'package'),{recursive:true});
   if (alpha) copyFileSync(path.join(repo,'npm/README.alpha.md'),path.join(scratch,'package/README.md'));
@@ -90,14 +103,16 @@ try {
   const packed = spawnSync('tar',['-czf',path.join(npm,archive),'-C',scratch,'package'],{encoding:'utf8',env:{...process.env,COPYFILE_DISABLE:'1'}});
   assert.ifError(packed.error);
   assert.equal(packed.status,0,'Wrapper archive creation failed');
+  const endpointArchives = manifests.flatMap(({manifest}) => manifest.endpointArchives ?? []);
   const result = {schemaVersion:1,...common(first),
     npmPackages:[...manifests.flatMap(({manifest}) => manifest.npmPackages), ...web.manifest.npmPackages,
       {name:wrapperName,file:archive,sha256:createHash('sha256').update(readFileSync(path.join(npm,archive))).digest('hex')}],
     nativeArchives:[...manifests.flatMap(({manifest}) => manifest.nativeArchives), ...web.manifest.nativeArchives],
+    ...(endpointArchives.length > 0 ? { endpointArchives } : {}),
   };
   writeFileSync(path.join(npm,'release-manifest.json'),`${JSON.stringify(result,null,2)}\n`);
   copyFileSync(path.join(npm,'release-manifest.json'),path.join(native,'release-manifest.json'));
-  writeFileSync(path.join(native,'SHA256SUMS'),result.nativeArchives.map(({sha256,file})=>`${sha256}  ${file}\n`).join(''));
+  writeFileSync(path.join(native,'SHA256SUMS'),[...result.nativeArchives, ...endpointArchives].map(({sha256,file})=>`${sha256}  ${file}\n`).join(''));
   const checked = spawnSync(process.execPath,[path.join(repo,'scripts/publish-npm.mjs'),npm,first.version,first.sourceCommit],{stdio:'inherit'});
   assert.ifError(checked.error);
   assert.equal(checked.status,0,'Combined npm package validation failed');

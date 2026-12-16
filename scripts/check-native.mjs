@@ -17,4 +17,11 @@ for (const {platform,file,sha256} of manifest.nativeArchives) {
   assert(lstatSync(archive).isFile(),'Native archive must be a regular file');
   assert.equal(createHash('sha256').update(readFileSync(archive)).digest('hex'),sha256,'Native archive digest mismatch');
 }
+for (const {platform,file,sha256} of manifest.endpointArchives ?? []) {
+  assert(platform === 'linux-x64' || platform === 'linux-arm64', 'Invalid endpoint archive platform');
+  assert.equal(file, `dim-endpoint-${platform}-${version}.tar.gz`, 'Invalid endpoint archive name');
+  const archive = path.join(directory, file);
+  assert(lstatSync(archive).isFile(), 'Endpoint archive must be a regular file');
+  assert.equal(createHash('sha256').update(readFileSync(archive)).digest('hex'), sha256, 'Endpoint archive digest mismatch');
+}
 console.log(`Validated ${platforms.length} native archives and the Web workspace for ${version}.`);

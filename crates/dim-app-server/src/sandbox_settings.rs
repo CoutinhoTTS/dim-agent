@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
-use url::Url;
+use url::{Host, Url};
 
 use crate::settings::{
     ReadSettings, Settings, SettingsChanged, SettingsScope, SourceDeclaration, SourceId,
@@ -23,9 +23,12 @@ use crate::settings::{
 pub const SOURCE: &str = "sandbox";
 const USER_FILE: &str = "sandbox.json";
 const DEFAULT_API_KEY_ENV: &str = "E2B_API_KEY";
-const DEFAULT_REMOTE_BINARY_PATH: &str = "/tmp/dimcode";
+const DEFAULT_REMOTE_BINARY_PATH: &str = "/tmp/dim-endpoint";
 const DEFAULT_REMOTE_ROOT: &str = "/home/user";
 const DEFAULT_RENEW_INTERVAL_SECONDS: u64 = 180;
+const DEFAULT_ENDPOINT_RELEASE_REPO: &str = "https://github.com/arcships/dim/releases/download";
+const ENDPOINT_BINARY_AUTO: &str = "auto";
+const ENDPOINT_BINARY_PREINSTALLED: &str = "preinstalled";
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SandboxSettingsError {
@@ -70,6 +73,104 @@ fn default_remote_root() -> String {
     DEFAULT_REMOTE_ROOT.to_owned()
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub enum EndpointPlatform {
+    #[default]
+    #[serde(rename = "linux-x64")]
+    LinuxX64,
+    #[serde(rename = "linux-arm64")]
+    LinuxArm64,
+}
+
+impl EndpointPlatform {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::LinuxX64 => "linux-x64",
+            Self::LinuxArm64 => "linux-arm64",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EndpointBinarySource {
+    Auto {
+        platform: EndpointPlatform,
+        release_base_url: Url,
+    },
+    Preinstalled,
+    LocalFile(PathBuf),
+}
+
+pub fn parse_endpoint_binary_source(
+    raw: Option<&str>,
+    platform: EndpointPlatform,
+    release_base_url: Url,
+) -> EndpointBinarySource {
+    match raw.map(str::trim).filter(|value| !value.is_empty()) {
+        None | Some(ENDPOINT_BINARY_AUTO) => EndpointBinarySource::Auto {
+            platform,
+            release_base_url,
+        },
+        Some(ENDPOINT_BINARY_PREINSTALLED) => EndpointBinarySource::Preinstalled,
+        Some(path) => EndpointBinarySource::LocalFile(PathBuf::from(path)),
+    }
+}
+
+pub(crate) fn is_allowed_release_url(url: &Url) -> bool {
+    if !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    let Some(host) = url.host() else {
+        return false;
+    };
+    match url.scheme() {
+        "https" => true,
+        "http" => is_loopback_host(&host),
+        _ => false,
+    }
+}
+
+fn is_loopback_host(host: &Host<&str>) -> bool {
+    match host {
+        Host::Domain(domain) => domain.eq_ignore_ascii_case("localhost"),
+        Host::Ipv4(ip) => ip.is_loopback(),
+        Host::Ipv6(ip) => ip.is_loopback(),
+    }
+}
+
+fn default_endpoint_release_url() -> Url {
+    let raw = format!(
+        "{DEFAULT_ENDPOINT_RELEASE_REPO}/v{}",
+        env!("CARGO_PKG_VERSION")
+    );
+    Url::parse(&raw).expect("valid default endpoint release URL")
+}
+
+fn resolve_release_url(raw: Option<&str>) -> Result<Url, SandboxSettingsError> {
+    let Some(trimmed) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(default_endpoint_release_url());
+    };
+    let normalized = trimmed.trim_end_matches('/');
+    let url = Url::parse(normalized).map_err(|error| SandboxSettingsError::InvalidField {
+        field: "endpointReleaseUrl",
+        message: error.to_string(),
+    })?;
+    if !is_allowed_release_url(&url) {
+        return Err(SandboxSettingsError::InvalidField {
+            field: "endpointReleaseUrl",
+            message: "must use https:// (or http:// on loopback) without embedded credentials"
+                .into(),
+        });
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err(SandboxSettingsError::InvalidField {
+            field: "endpointReleaseUrl",
+            message: "must not include query parameters or a fragment".into(),
+        });
+    }
+    Ok(url)
+}
+
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct E2bSettingsDocument {
@@ -93,6 +194,10 @@ pub struct E2bSettingsDocument {
     pub renew_timeout_seconds: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub endpoint_binary: Option<String>,
+    #[serde(default)]
+    pub endpoint_platform: EndpointPlatform,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint_release_url: Option<String>,
     #[serde(default = "default_remote_binary_path")]
     pub remote_binary_path: String,
     #[serde(default = "default_remote_root")]
@@ -112,6 +217,8 @@ impl std::fmt::Debug for E2bSettingsDocument {
             .field("renew_interval_seconds", &self.renew_interval_seconds)
             .field("renew_timeout_seconds", &self.renew_timeout_seconds)
             .field("endpoint_binary", &self.endpoint_binary)
+            .field("endpoint_platform", &self.endpoint_platform)
+            .field("endpoint_release_url", &self.endpoint_release_url)
             .field("remote_binary_path", &self.remote_binary_path)
             .field("remote_root", &self.remote_root)
             .finish()
@@ -133,7 +240,9 @@ pub struct ResolvedE2bSettings {
     pub timeout: Duration,
     pub renew_interval: Option<Duration>,
     pub renew_timeout: Duration,
-    pub endpoint_binary: Option<PathBuf>,
+    pub endpoint_binary: EndpointBinarySource,
+    pub endpoint_platform: EndpointPlatform,
+    pub endpoint_release_url: Url,
     pub remote_binary_path: String,
     pub remote_root: String,
 }
@@ -148,6 +257,8 @@ impl std::fmt::Debug for ResolvedE2bSettings {
             .field("renew_interval", &self.renew_interval)
             .field("renew_timeout", &self.renew_timeout)
             .field("endpoint_binary", &self.endpoint_binary)
+            .field("endpoint_platform", &self.endpoint_platform)
+            .field("endpoint_release_url", &self.endpoint_release_url)
             .field("remote_binary_path", &self.remote_binary_path)
             .field("remote_root", &self.remote_root)
             .finish()
@@ -200,6 +311,12 @@ pub fn source_declaration() -> SourceDeclaration {
                             "default": DEFAULT_RENEW_TIMEOUT.as_secs()
                         },
                         "endpointBinary": { "type": "string", "minLength": 1 },
+                        "endpointPlatform": {
+                            "type": "string",
+                            "enum": ["linux-x64", "linux-arm64"],
+                            "default": "linux-x64"
+                        },
+                        "endpointReleaseUrl": { "type": "string", "minLength": 1 },
                         "remoteBinaryPath": {
                             "type": "string",
                             "minLength": 1,
@@ -327,6 +444,13 @@ fn resolve_e2b_document(
         }
     }
 
+    let endpoint_release_url = resolve_release_url(doc.endpoint_release_url.as_deref())?;
+    let endpoint_binary = parse_endpoint_binary_source(
+        doc.endpoint_binary.as_deref(),
+        doc.endpoint_platform,
+        endpoint_release_url.clone(),
+    );
+
     Ok(ResolvedE2bSettings {
         endpoints,
         api_key,
@@ -334,12 +458,9 @@ fn resolve_e2b_document(
         timeout,
         renew_interval,
         renew_timeout,
-        endpoint_binary: doc
-            .endpoint_binary
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from),
+        endpoint_binary,
+        endpoint_platform: doc.endpoint_platform,
+        endpoint_release_url,
         remote_binary_path: doc.remote_binary_path.clone(),
         remote_root: doc.remote_root.clone(),
     })

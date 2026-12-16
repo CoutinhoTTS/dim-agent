@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -10,6 +11,7 @@ use dim_agent_capabilities::methods::{
     Interruption, MethodCall, MethodDecl, RpcError, params, reply,
 };
 use dim_agent_runtime::Names;
+use flate2::read::GzDecoder;
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, FiberState, FiberView, Key, TypeKey};
 use rutis_link_e2b::{
@@ -17,19 +19,31 @@ use rutis_link_e2b::{
     E2bSandboxSpec,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 use tokio_util::task::TaskTracker;
+use url::Url;
+use uuid::Uuid;
 
 use crate::environment::{EnvironmentError, EnvironmentSnapshot, ExecutionEnvironments};
 use crate::methods::ManagementMethods;
 use crate::protocol::Empty;
-use crate::sandbox_settings::{SandboxSettings, SandboxSettingsError};
+use crate::sandbox_settings::{
+    EndpointBinarySource, EndpointPlatform, SandboxSettings, SandboxSettingsError,
+    is_allowed_release_url, parse_endpoint_binary_source,
+};
 
 const DEFAULT_READY_TIMEOUT: Duration = Duration::from_secs(60);
 const MIN_SANDBOX_TIMEOUT_SECONDS: u64 = 10;
 const MAX_SANDBOX_TIMEOUT_SECONDS: u64 = 86400;
 const MAX_READY_TIMEOUT_SECONDS: u64 = 3600;
 const REMOVE_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+const ENDPOINT_DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const ENDPOINT_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_CHECKSUMS_BYTES: usize = 1024 * 1024;
+const MAX_ENDPOINT_ARCHIVE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_ENDPOINT_BINARY_BYTES: usize = 64 * 1024 * 1024;
+const MAX_ENDPOINT_REDIRECTS: usize = 5;
 
 #[derive(Debug, thiserror::Error)]
 pub enum E2bEnvironmentError {
@@ -47,6 +61,8 @@ pub enum E2bEnvironmentError {
         #[source]
         source: std::io::Error,
     },
+    #[error("failed to prepare endpoint binary: {0}")]
+    EndpointPrepare(String),
     #[error("e2b link error: {0}")]
     Link(#[from] E2bError),
     #[error("environment mount error: {0}")]
@@ -276,6 +292,8 @@ pub struct E2bEnvironments {
     root: Ctx,
     settings: Arc<SandboxSettings>,
     environments: Arc<ExecutionEnvironments>,
+    cache_root: PathBuf,
+    prepare_lock: Arc<tokio::sync::Mutex<()>>,
     state: Arc<Mutex<E2bManagerState>>,
     cleanup_tasks: TaskTracker,
     runtime: tokio::runtime::Handle,
@@ -286,11 +304,14 @@ impl E2bEnvironments {
         root: Ctx,
         settings: Arc<SandboxSettings>,
         environments: Arc<ExecutionEnvironments>,
+        cache_root: PathBuf,
     ) -> Self {
         Self {
             root,
             settings,
             environments,
+            cache_root,
+            prepare_lock: Arc::new(tokio::sync::Mutex::new(())),
             state: Arc::new(Mutex::new(E2bManagerState::default())),
             cleanup_tasks: TaskTracker::new(),
             runtime: tokio::runtime::Handle::current(),
@@ -311,13 +332,6 @@ impl E2bEnvironments {
             Some(secs) => Duration::from_secs(secs),
             None => DEFAULT_READY_TIMEOUT,
         };
-        let ready_deadline = tokio::time::Instant::now()
-            .checked_add(ready_timeout)
-            .ok_or_else(|| {
-                E2bEnvironmentError::InvalidArgument(
-                    "readyTimeoutSeconds exceeds representable time".into(),
-                )
-            })?;
 
         let resolved = self.settings.resolve_e2b()?;
         let template = request.template.unwrap_or(resolved.template);
@@ -345,25 +359,48 @@ impl E2bEnvironments {
         let remote_binary_path = request
             .remote_binary_path
             .unwrap_or(resolved.remote_binary_path);
-        let endpoint_binary = request
-            .endpoint_binary
-            .map(PathBuf::from)
-            .or(resolved.endpoint_binary);
+        let endpoint_binary = match request.endpoint_binary.as_deref() {
+            Some(override_raw) => {
+                let trimmed = override_raw.trim();
+                if trimmed.is_empty() {
+                    return Err(E2bEnvironmentError::InvalidArgument(
+                        "endpointBinary must not be empty".into(),
+                    ));
+                }
+                parse_endpoint_binary_source(
+                    Some(trimmed),
+                    resolved.endpoint_platform,
+                    resolved.endpoint_release_url,
+                )
+            }
+            None => resolved.endpoint_binary,
+        };
+
+        let Some(ready_deadline) = tokio::time::Instant::now().checked_add(ready_timeout) else {
+            return Err(E2bEnvironmentError::InvalidArgument(
+                "readyTimeoutSeconds exceeds representable time".into(),
+            ));
+        };
 
         let mut guard = self.reserve_target(&target).await?;
 
         let mut uploads = Vec::new();
-        if let Some(path) = endpoint_binary {
-            let bytes = match tokio::fs::read(&path).await {
-                Ok(bytes) => bytes,
-                Err(source) => {
-                    guard.abort().await;
-                    return Err(E2bEnvironmentError::EndpointBinary {
-                        path: path.display().to_string(),
-                        source,
-                    });
-                }
-            };
+        if let Some(bytes) = match prepare_endpoint_binary(
+            &self.cache_root,
+            &self.prepare_lock,
+            &endpoint_binary,
+            env!("CARGO_PKG_VERSION"),
+            &target,
+            ready_deadline,
+        )
+        .await
+        {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                guard.abort().await;
+                return Err(error);
+            }
+        } {
             uploads.push(E2bFileUpload::new(remote_binary_path.clone(), bytes).executable(true));
         }
 
@@ -398,12 +435,20 @@ impl E2bEnvironments {
                 return Err(error.into());
             }
         };
+        if ready_deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .is_zero()
+        {
+            guard.abort().await;
+            return Err(E2bEnvironmentError::Environment(
+                EnvironmentError::Timeout { target },
+            ));
+        }
         let Some(view) = guard.mount_plugin(&self.root, plugin) else {
             return Err(E2bEnvironmentError::Runtime(
                 "e2b connect was cancelled".into(),
             ));
         };
-
         if let Err(error) = wait_fiber_active(&view, &target, ready_deadline).await {
             guard.abort().await;
             return Err(error);
@@ -660,14 +705,16 @@ pub struct E2bEnvironmentsPlugin {
     settings: Key<SandboxSettings>,
     environments: Key<ExecutionEnvironments>,
     methods: Key<ManagementMethods>,
+    cache_root: PathBuf,
 }
 
 impl E2bEnvironmentsPlugin {
-    pub fn new(names: &Names<'_>) -> rutis::Result<Self> {
+    pub fn new(names: &Names<'_>, cache_root: PathBuf) -> rutis::Result<Self> {
         Ok(Self {
             settings: names.key()?,
             environments: names.key()?,
             methods: names.key()?,
+            cache_root,
         })
     }
 }
@@ -686,11 +733,17 @@ impl DynPlugin for E2bEnvironmentsPlugin {
     }
 
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
+        let cache_root = self.cache_root.clone();
         Box::pin(async move {
             let settings = ctx.require_at(&self.settings)?;
             let environments = ctx.require_at(&self.environments)?;
             let methods = ctx.require_at(&self.methods)?;
-            let manager = Arc::new(E2bEnvironments::new(ctx.root_ctx(), settings, environments));
+            let manager = Arc::new(E2bEnvironments::new(
+                ctx.root_ctx(),
+                settings,
+                environments,
+                cache_root,
+            ));
 
             let cleanup_owner = manager.clone();
             ctx.effect(move || async move {
@@ -762,6 +815,9 @@ fn map_rpc_error(error: E2bEnvironmentError) -> RpcError {
         E2bEnvironmentError::EndpointBinary { .. } => {
             RpcError::app(-32000, "e2b_binary_unreadable", error.to_string())
         }
+        E2bEnvironmentError::EndpointPrepare(_) => {
+            RpcError::app(-32000, "e2b_endpoint_prepare_failed", error.to_string())
+        }
         E2bEnvironmentError::Link(_) => RpcError::app(-32000, "e2b_link_failed", error.to_string()),
         E2bEnvironmentError::Environment(_) | E2bEnvironmentError::Runtime(_) => {
             RpcError::app(-32000, "e2b_environment_failed", error.to_string())
@@ -815,4 +871,297 @@ async fn wait_fiber_active(
             }
         }
     }
+}
+
+async fn prepare_endpoint_binary(
+    cache_root: &Path,
+    prepare_lock: &tokio::sync::Mutex<()>,
+    source: &EndpointBinarySource,
+    version: &str,
+    target: &MountTarget,
+    ready_deadline: tokio::time::Instant,
+) -> Result<Option<Vec<u8>>, E2bEnvironmentError> {
+    let timeout_error = || {
+        E2bEnvironmentError::Environment(EnvironmentError::Timeout {
+            target: target.clone(),
+        })
+    };
+    match source {
+        EndpointBinarySource::Preinstalled => Ok(None),
+        EndpointBinarySource::LocalFile(path) => {
+            tokio::time::timeout_at(ready_deadline, tokio::fs::read(path))
+                .await
+                .map_err(|_| timeout_error())?
+                .map(Some)
+                .map_err(|source| E2bEnvironmentError::EndpointBinary {
+                    path: path.display().to_string(),
+                    source,
+                })
+        }
+        EndpointBinarySource::Auto {
+            platform,
+            release_base_url,
+        } => {
+            let cache_path = endpoint_cache_path(cache_root, version, *platform, release_base_url);
+            if let Some(bytes) = read_cached_binary(&cache_path).await {
+                return Ok(Some(bytes));
+            }
+            let _guard = tokio::time::timeout_at(ready_deadline, prepare_lock.lock())
+                .await
+                .map_err(|_| timeout_error())?;
+            if let Some(bytes) = read_cached_binary(&cache_path).await {
+                return Ok(Some(bytes));
+            }
+            let bytes = tokio::time::timeout_at(
+                ready_deadline,
+                download_and_cache_endpoint(&cache_path, *platform, release_base_url, version),
+            )
+            .await
+            .map_err(|_| timeout_error())??;
+            Ok(Some(bytes))
+        }
+    }
+}
+
+fn endpoint_cache_path(
+    cache_root: &Path,
+    version: &str,
+    platform: EndpointPlatform,
+    release_base_url: &Url,
+) -> PathBuf {
+    let normalized = release_base_url.as_str().trim_end_matches('/');
+    let source_hash = &sha256_hex(normalized.as_bytes())[..16];
+    cache_root
+        .join(version)
+        .join(platform.as_str())
+        .join(source_hash)
+        .join("dim-endpoint")
+}
+
+async fn read_cached_binary(path: &Path) -> Option<Vec<u8>> {
+    let bytes = tokio::fs::read(path).await.ok()?;
+    (!bytes.is_empty()).then_some(bytes)
+}
+
+async fn download_and_cache_endpoint(
+    cache_path: &Path,
+    platform: EndpointPlatform,
+    release_base_url: &Url,
+    version: &str,
+) -> Result<Vec<u8>, E2bEnvironmentError> {
+    let client = reqwest::Client::builder()
+        .connect_timeout(ENDPOINT_DOWNLOAD_CONNECT_TIMEOUT)
+        .timeout(ENDPOINT_DOWNLOAD_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= MAX_ENDPOINT_REDIRECTS {
+                return attempt.error("too many redirects");
+            }
+            if !is_allowed_release_url(attempt.url()) {
+                return attempt.error("refusing disallowed redirect target");
+            }
+            if let Some(prev) = attempt.previous().last()
+                && prev.scheme() == "https"
+                && attempt.url().scheme() != "https"
+            {
+                return attempt.error("refusing HTTPS downgrade on redirect");
+            }
+            attempt.follow()
+        }))
+        .build()
+        .map_err(|error| {
+            E2bEnvironmentError::EndpointPrepare(format!("failed to build HTTP client: {error}"))
+        })?;
+
+    let archive_name = format!("dim-endpoint-{}-{version}.tar.gz", platform.as_str());
+    let base = release_base_url.as_str().trim_end_matches('/');
+    let checksums_url = format!("{base}/SHA256SUMS");
+    let archive_url = format!("{base}/{archive_name}");
+
+    let checksums_bytes =
+        fetch_bounded(&client, &checksums_url, MAX_CHECKSUMS_BYTES, "SHA256SUMS").await?;
+    let checksums_text = String::from_utf8(checksums_bytes).map_err(|error| {
+        E2bEnvironmentError::EndpointPrepare(format!("SHA256SUMS is not valid UTF-8: {error}"))
+    })?;
+    let expected_sha256 = find_sha256_entry(&checksums_text, &archive_name).ok_or_else(|| {
+        E2bEnvironmentError::EndpointPrepare(format!("SHA256SUMS does not list `{archive_name}`"))
+    })?;
+
+    let archive_bytes = fetch_bounded(
+        &client,
+        &archive_url,
+        MAX_ENDPOINT_ARCHIVE_BYTES,
+        &archive_name,
+    )
+    .await?;
+    let actual_sha256 = sha256_hex(&archive_bytes);
+    if actual_sha256 != expected_sha256 {
+        return Err(E2bEnvironmentError::EndpointPrepare(format!(
+            "SHA-256 mismatch for `{archive_name}`: expected {expected_sha256}, got {actual_sha256}"
+        )));
+    }
+
+    let expected_entry = format!("dim-endpoint-{}/bin/dim-endpoint", platform.as_str());
+    let cache_path = cache_path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        extract_and_persist_binary(&archive_bytes, &expected_entry, &cache_path)
+    })
+    .await
+    .map_err(|error| {
+        E2bEnvironmentError::EndpointPrepare(format!("endpoint extraction task failed: {error}"))
+    })?
+}
+
+async fn fetch_bounded(
+    client: &reqwest::Client,
+    url: &str,
+    max_bytes: usize,
+    label: &str,
+) -> Result<Vec<u8>, E2bEnvironmentError> {
+    let mut response = client.get(url).send().await.map_err(|error| {
+        E2bEnvironmentError::EndpointPrepare(format!("failed to download {label}: {error}"))
+    })?;
+    if !response.status().is_success() {
+        return Err(E2bEnvironmentError::EndpointPrepare(format!(
+            "download {label} returned HTTP {}",
+            response.status()
+        )));
+    }
+    if let Some(content_length) = response.content_length()
+        && content_length > max_bytes as u64
+    {
+        return Err(E2bEnvironmentError::EndpointPrepare(format!(
+            "{label} exceeds {max_bytes}-byte limit"
+        )));
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|error| {
+        E2bEnvironmentError::EndpointPrepare(format!("failed reading {label}: {error}"))
+    })? {
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(E2bEnvironmentError::EndpointPrepare(format!(
+                "{label} exceeds {max_bytes}-byte limit"
+            )));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+fn find_sha256_entry(checksums: &str, filename: &str) -> Option<String> {
+    for line in checksums.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let Some(digest) = parts.next() else {
+            continue;
+        };
+        let Some(name) = parts.next() else {
+            continue;
+        };
+        if parts.next().is_some() {
+            continue;
+        }
+        let normalized_name = name.strip_prefix('*').unwrap_or(name);
+        if normalized_name == filename
+            && digest.len() == 64
+            && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Some(digest.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+fn extract_and_persist_binary(
+    archive_bytes: &[u8],
+    expected_entry: &str,
+    cache_path: &Path,
+) -> Result<Vec<u8>, E2bEnvironmentError> {
+    let decoder = GzDecoder::new(archive_bytes);
+    let mut archive = tar::Archive::new(decoder);
+    let entries = archive.entries().map_err(|error| {
+        E2bEnvironmentError::EndpointPrepare(format!("invalid endpoint archive: {error}"))
+    })?;
+    let mut binary: Option<Vec<u8>> = None;
+    for entry_result in entries {
+        let entry = entry_result.map_err(|error| {
+            E2bEnvironmentError::EndpointPrepare(format!("invalid endpoint archive entry: {error}"))
+        })?;
+        if !entry.header().entry_type().is_file() {
+            continue;
+        }
+        let path = entry.path().map_err(|error| {
+            E2bEnvironmentError::EndpointPrepare(format!("invalid archive entry path: {error}"))
+        })?;
+        let normalized = path
+            .to_string_lossy()
+            .trim_start_matches("./")
+            .replace('\\', "/");
+        if normalized == expected_entry {
+            let mut limited = entry.take((MAX_ENDPOINT_BINARY_BYTES as u64) + 1);
+            let mut buf = Vec::new();
+            limited.read_to_end(&mut buf).map_err(|error| {
+                E2bEnvironmentError::EndpointPrepare(format!(
+                    "failed extracting `{expected_entry}`: {error}"
+                ))
+            })?;
+            if buf.len() > MAX_ENDPOINT_BINARY_BYTES {
+                return Err(E2bEnvironmentError::EndpointPrepare(format!(
+                    "`{expected_entry}` exceeds {MAX_ENDPOINT_BINARY_BYTES}-byte limit"
+                )));
+            }
+            if buf.is_empty() {
+                return Err(E2bEnvironmentError::EndpointPrepare(format!(
+                    "`{expected_entry}` is empty"
+                )));
+            }
+            binary = Some(buf);
+            break;
+        }
+    }
+    let bytes = binary.ok_or_else(|| {
+        E2bEnvironmentError::EndpointPrepare(format!(
+            "archive is missing regular file `{expected_entry}`"
+        ))
+    })?;
+
+    if let Some(parent) = cache_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| {
+            E2bEnvironmentError::EndpointPrepare(format!(
+                "failed creating endpoint cache directory {}: {error}",
+                parent.display()
+            ))
+        })?;
+    }
+    let temp_path = cache_path.with_file_name(format!("dim-endpoint.tmp.{}", Uuid::new_v4()));
+    let write_result = (|| -> std::io::Result<()> {
+        std::fs::write(&temp_path, &bytes)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&temp_path, std::fs::Permissions::from_mode(0o755))?;
+        }
+        std::fs::rename(&temp_path, cache_path)?;
+        Ok(())
+    })();
+    if let Err(error) = write_result {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(E2bEnvironmentError::EndpointPrepare(format!(
+            "failed caching endpoint binary at {}: {error}",
+            cache_path.display()
+        )));
+    }
+    Ok(bytes)
 }

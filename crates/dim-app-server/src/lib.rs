@@ -1227,11 +1227,17 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
                 names,
             )?))
         })?);
-        rows.push(register_part(&mut builtins, builder.catalog(), |names| {
-            Ok(Box::new(e2b_environment::E2bEnvironmentsPlugin::new(
-                names,
-            )?))
-        })?);
+        let endpoint_cache = config.file_roots[home_root].join("cache").join("endpoints");
+        rows.push(register_part(
+            &mut builtins,
+            builder.catalog(),
+            move |names| {
+                Ok(Box::new(e2b_environment::E2bEnvironmentsPlugin::new(
+                    names,
+                    endpoint_cache.clone(),
+                )?))
+            },
+        )?);
         rows.push(register_part(&mut builtins, builder.catalog(), |names| {
             Ok(Box::new(web::WebPlugin::new(names)?))
         })?);
