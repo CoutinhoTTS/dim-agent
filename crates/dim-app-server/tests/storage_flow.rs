@@ -5954,6 +5954,38 @@ async fn offline_migration_flushes_staging_and_backup_and_preserves_existing_bac
 
     let reopened = SqliteStorage::open(readonly_source.0.clone()).unwrap();
     reopened.close().await.unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let symlink_case = Database::new();
+        drop(v13_store(&symlink_case.0));
+        let unrelated = symlink_case
+            .0
+            .parent()
+            .unwrap()
+            .join("unrelated-readonly.txt");
+        std::fs::write(&unrelated, b"do-not-modify").unwrap();
+        std::fs::set_permissions(&unrelated, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let staging_link = PathBuf::from(format!("{}.migrate-v61", symlink_case.0.display()));
+        let old_link = PathBuf::from(format!("{}.migrate-old", symlink_case.0.display()));
+        std::os::unix::fs::symlink(&unrelated, &staging_link).unwrap();
+        std::os::unix::fs::symlink(&unrelated, &old_link).unwrap();
+
+        let migrated_link = dim_app_server::storage::migrate_store(symlink_case.0.clone()).unwrap();
+        assert_eq!(migrated_link.from, 13);
+        assert_eq!(migrated_link.to, STORE_FORMAT);
+        assert!(std::fs::symlink_metadata(&staging_link).is_err());
+        assert!(std::fs::symlink_metadata(&old_link).is_err());
+        assert_eq!(std::fs::read(&unrelated).unwrap(), b"do-not-modify");
+        assert_eq!(
+            std::fs::metadata(&unrelated).unwrap().permissions().mode() & 0o777,
+            0o444,
+            "migration cleanup must not follow a stale staging symlink to alter target permissions"
+        );
+        std::fs::set_permissions(&unrelated, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
 }
 
 fn marker(connection: &Connection) -> Vec<i64> {
