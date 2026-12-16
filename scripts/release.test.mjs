@@ -1277,3 +1277,36 @@ test('the Alpha platform archive includes the sharing processes, mobile plugin a
     assert.equal(files[file], createHash('sha256').update(readFileSync(path.join(stage, file))).digest('hex'));
   }
 });
+
+test('beta release notes preamble documents new, legacy v2, and isolated alpha user paths', async (t) => {
+  const { releaseNotesPreamble } = await import('./release-notes.mjs');
+  const betaNotes = releaseNotesPreamble('beta', '0.6.0-beta.0');
+  for (const phrase of [
+    '0.6.0-beta.0',
+    'npm install -g dimcode@beta',
+    'dimcode@latest',
+    'dimcode migration',
+    'dimcode migration list',
+    'dimcode migration retry TASK',
+    'dimcode daemon migrate',
+    'dimcode-alpha',
+    '`dima`',
+    '`~/.dimcode-alpha`',
+    '`~/.dimcode`',
+  ]) {
+    assert(betaNotes.includes(phrase), `beta release notes must mention ${phrase}`);
+  }
+  assert.equal(releaseNotesPreamble('alpha', '0.1.0-alpha.36'), '');
+  assert.throws(() => releaseNotesPreamble('stable', '1.0.0'), /Unsupported release channel/);
+
+  const temporary = fixture(t);
+  const out = path.join(temporary, 'preamble.md');
+  const betaCli = run('release-notes.mjs', ['--channel', 'beta', '--version', '0.6.0-beta.0', '--output', out]);
+  assert.equal(betaCli.status, 0, betaCli.stderr);
+  assert.equal(readFileSync(out, 'utf8'), betaNotes);
+
+  const alphaOut = path.join(temporary, 'alpha-preamble.md');
+  const alphaCli = run('release-notes.mjs', ['--channel', 'alpha', '--version', '0.1.0-alpha.36', '--output', alphaOut]);
+  assert.equal(alphaCli.status, 0, alphaCli.stderr);
+  assert.equal(readFileSync(alphaOut, 'utf8'), '');
+});
