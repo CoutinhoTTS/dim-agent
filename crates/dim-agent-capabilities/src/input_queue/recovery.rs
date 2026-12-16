@@ -51,6 +51,92 @@ fn decode<T: DeserializeOwned>(value: QueryValue) -> Result<T> {
         .map_err(|error| AgentError::fault("InputQueue", error.to_string()))
 }
 
+fn pending_inputs(through: u64, handover: bool, fields: &[&str]) -> TimelineQuery {
+    let mut request = query(through, &["input/message"], fields);
+    let present = QueryFilter::Present {
+        value: QueryOperand::Field {
+            path: "data.handover".into(),
+        },
+    };
+    request.query.filter = Some(QueryFilter::And {
+        conditions: vec![
+            request.query.filter.take().unwrap(),
+            if handover {
+                present
+            } else {
+                QueryFilter::Not {
+                    condition: Box::new(present),
+                }
+            },
+            QueryFilter::Not {
+                condition: Box::new(QueryFilter::Exists {
+                    condition: Box::new(QueryFilter::And {
+                        conditions: vec![
+                            field(
+                                "kind",
+                                vec![json!("input/consumed"), json!("input/deleted")],
+                            ),
+                            QueryFilter::Compare {
+                                left: QueryOperand::Field {
+                                    path: "data.input_id".into(),
+                                },
+                                comparison: QueryComparison::Eq,
+                                right: QueryOperand::Outer { path: "id".into() },
+                            },
+                        ],
+                    }),
+                }),
+            },
+        ],
+    });
+    request
+}
+
+pub(crate) async fn inherit_operator_appends(
+    timeline: &Timeline,
+    through: u64,
+    opening: &mut Vec<EventDraft>,
+) -> Result<()> {
+    let mut request = pending_inputs(through, false, &["id"]);
+    request.query.filter = Some(QueryFilter::And {
+        conditions: vec![
+            request.query.filter.take().unwrap(),
+            field("data.mode", vec![json!("append")]),
+            QueryFilter::Present {
+                value: QueryOperand::Field {
+                    path: "data.user".into(),
+                },
+            },
+            QueryFilter::Not {
+                condition: Box::new(QueryFilter::Present {
+                    value: QueryOperand::Field {
+                        path: "data.blocks[0].type".into(),
+                    },
+                }),
+            },
+        ],
+    });
+    loop {
+        let reply = timeline.query(request.clone()).await?;
+        let QueryOutput::Rows { rows } = reply.result else {
+            unreachable!("pending operator input ids")
+        };
+        for row in rows {
+            let [id] = row.values.try_into().expect("one input id");
+            opening.push(
+                EventKind::InputConsumed(InputConsumedData {
+                    input_id: decode(id)?,
+                })
+                .into(),
+            );
+        }
+        let Some(next) = reply.next else {
+            return Ok(());
+        };
+        request.page.as_mut().unwrap().after = Some(next);
+    }
+}
+
 impl InputQueue {
     pub(super) fn write(
         &self,
@@ -236,9 +322,9 @@ impl InputQueue {
         let mut decisions = Vec::new();
         let mut latest_driver = 0;
         for handover in [false, true] {
-            let mut request = query(
+            let mut request = pending_inputs(
                 through,
-                &["input/message"],
+                handover,
                 &[
                     "id",
                     "position.sequence",
@@ -246,42 +332,6 @@ impl InputQueue {
                     "data.handover.turn_id",
                 ],
             );
-            let present = QueryFilter::Present {
-                value: QueryOperand::Field {
-                    path: "data.handover".into(),
-                },
-            };
-            request.query.filter = Some(QueryFilter::And {
-                conditions: vec![
-                    request.query.filter.take().unwrap(),
-                    if handover {
-                        present
-                    } else {
-                        QueryFilter::Not {
-                            condition: Box::new(present),
-                        }
-                    },
-                    QueryFilter::Not {
-                        condition: Box::new(QueryFilter::Exists {
-                            condition: Box::new(QueryFilter::And {
-                                conditions: vec![
-                                    field(
-                                        "kind",
-                                        vec![json!("input/consumed"), json!("input/deleted")],
-                                    ),
-                                    QueryFilter::Compare {
-                                        left: QueryOperand::Field {
-                                            path: "data.input_id".into(),
-                                        },
-                                        comparison: QueryComparison::Eq,
-                                        right: QueryOperand::Outer { path: "id".into() },
-                                    },
-                                ],
-                            }),
-                        }),
-                    },
-                ],
-            });
             loop {
                 let reply = self.timeline.query(request.clone()).await?;
                 dim_agent_runtime::opening_advanced(context);

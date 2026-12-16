@@ -6,6 +6,7 @@ pub use testing_ext::{SessionTreeExt, TreeTestExt, tree as session_tree};
 
 use crate::{
     host::{HostError, HostFuture, ToolExecutionContext},
+    input_queue::inherit_operator_appends,
     prompt_guide::{GuideEntries, GuideEntry, GuideScope},
     tool_registry::{ToolContribution, ToolHandler, ToolRegistry},
 };
@@ -1300,6 +1301,7 @@ impl TimelineTree {
                     Opening::Start { start, first } => (EventKind::BranchStart(start), first),
                     Opening::Resume => (EventKind::BranchResume(BranchResumeData {}), None),
                 };
+                let mut batch = vec![opening.into()];
                 if let (Some(parent), Some((timeline, cut)), Some(input)) =
                     (&info.parent, &validate, &mut first)
                 {
@@ -1308,6 +1310,7 @@ impl TimelineTree {
                             .keyed_live(parent, timeline, *cut, &roster_key())
                             .await?;
                         let above = owner.keyed_live(parent, timeline, *cut, &parent_key()).await?;
+                        inherit_operator_appends(timeline, *cut, &mut batch).await?;
                         Ok::<_, AgentError>((roster, above))
                     });
                     let (roster, above) = tokio::select! {
@@ -1326,10 +1329,10 @@ impl TimelineTree {
                         input.blocks.push(parent_open_block(parent, *cut));
                     }
                 }
-                let opened = context.timeline().append(opening.into())?;
+                let opened = context.timeline().append_batch(batch)?;
                 tokio::select! {
                     result = context.finish_opening(
-                        opened.sequence,
+                        opened.last().expect("opening event").sequence,
                         owner.factory.startup_timeout(),
                         kind,
                     ) => result?,

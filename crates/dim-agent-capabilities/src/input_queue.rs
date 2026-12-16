@@ -1,6 +1,6 @@
 mod pending;
 mod recovery;
-pub(crate) use recovery::settle_stored_line;
+pub(crate) use recovery::{inherit_operator_appends, settle_stored_line};
 
 use crate::{
     host::{CancelledFn, HostError, SessionFiles, cancelled_on},
