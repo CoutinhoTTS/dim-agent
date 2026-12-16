@@ -60,6 +60,7 @@ struct Turn {
     opened_at: Option<u64>,
     request: Option<Request>,
     ending: bool,
+    branch_ended: bool,
     interrupted: Option<String>,
     failed: Option<String>,
     continued: bool,
@@ -74,6 +75,7 @@ impl Turn {
             opened_at: None,
             request: None,
             ending: false,
+            branch_ended: false,
             interrupted: None,
             failed: None,
             continued: false,
@@ -553,6 +555,14 @@ impl AgentLoop {
                 turn,
                 TurnOutcome::Cancelled {
                     reason: reason.clone(),
+                },
+            );
+        }
+        if turn.branch_ended {
+            return self.end(
+                turn,
+                TurnOutcome::Completed {
+                    reason: "branch_end".into(),
                 },
             );
         }
@@ -1171,6 +1181,7 @@ impl AgentLoop {
                     ),
                     request: None,
                     ending: false,
+                    branch_ended: false,
                     interrupted: None,
                     failed: Some(CAPABILITY_RELOADING.into()),
                     continued: false,
@@ -1669,10 +1680,17 @@ impl AgentLoop {
             }
             EventKind::BranchEnd(data) => {
                 self.ending.store(true, Ordering::Release);
-                if !matches!(data.source, BranchSource::Tool { .. })
-                    && let Some(turn) = slot.as_mut().filter(|turn| turn.opened_at.is_none())
-                {
-                    turn.interrupted = Some("timeline closed".into());
+                match &data.source {
+                    BranchSource::Tool { turn_id, .. } if data.ancestor.is_none() => {
+                        if let Some(turn) = slot.as_mut().filter(|turn| &turn.id == turn_id) {
+                            turn.branch_ended = true;
+                        }
+                    }
+                    _ => {
+                        if let Some(turn) = slot.as_mut().filter(|turn| turn.opened_at.is_none()) {
+                            turn.interrupted = Some("timeline closed".into());
+                        }
+                    }
                 }
                 return Ok(());
             }
@@ -1760,7 +1778,7 @@ impl AgentLoop {
                 self.binding.retain_only(None);
                 self.publish(&slot);
                 let mut compaction = self.compaction.lock().unwrap();
-                if compaction.waiting() {
+                if !self.ending.load(Ordering::Acquire) && compaction.waiting() {
                     self.start_step(&mut compaction, None, event.sequence);
                     return Ok(());
                 }

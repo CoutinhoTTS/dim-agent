@@ -386,26 +386,30 @@ impl HoldModel {
                 .join("\n"),
         }
     }
-    fn call(id: &str, name: &str, input: Value) -> Vec<dim_agent_capabilities::host::ModelChunk> {
+    fn calls(
+        message_id: &str,
+        calls: &[(&str, &str, Value)],
+    ) -> Vec<dim_agent_capabilities::host::ModelChunk> {
         use dim_agent_capabilities::host::{ModelChunk, ModelStopReason};
-        vec![
-            ModelChunk::MessageStart {
-                message_id: id.into(),
-            },
-            ModelChunk::ToolStart {
-                id: id.into(),
-                name: name.into(),
-            },
-            ModelChunk::ToolUse(dim_agent_types::ToolCall {
-                id: id.into(),
-                name: name.into(),
-                input: serde_json::from_value(input).expect("tool input"),
-            }),
-            ModelChunk::MessageStop {
-                message_id: id.into(),
-                reason: ModelStopReason::ToolUse,
-            },
-        ]
+        let mut chunks = vec![ModelChunk::MessageStart {
+            message_id: message_id.into(),
+        }];
+        for (id, name, input) in calls {
+            chunks.push(ModelChunk::ToolStart {
+                id: (*id).into(),
+                name: (*name).into(),
+            });
+            chunks.push(ModelChunk::ToolUse(dim_agent_types::ToolCall {
+                id: (*id).into(),
+                name: (*name).into(),
+                input: serde_json::from_value(input.clone()).expect("tool input"),
+            }));
+        }
+        chunks.push(ModelChunk::MessageStop {
+            message_id: message_id.into(),
+            reason: ModelStopReason::ToolUse,
+        });
+        chunks
     }
 }
 impl dim_agent_capabilities::host::ModelDriver for HoldModel {
@@ -415,15 +419,6 @@ impl dim_agent_capabilities::host::ModelDriver for HoldModel {
         connection: dim_agent_capabilities::host::ModelConnection,
         cancel: CancellationToken,
     ) -> HostFuture<'_, dim_agent_capabilities::host::ModelStream> {
-        let messages: Vec<&dim_agent_types::Message> =
-            request.messages.iter().map(AsRef::as_ref).collect();
-        let held = messages.iter().any(|message| {
-            message.role == dim_agent_types::Role::User && Self::text(message).trim() == "hold"
-        });
-        let results = messages
-            .iter()
-            .filter(|message| message.role == dim_agent_types::Role::ToolResult)
-            .count();
         let holding = dim_agent_capabilities::adapters::EchoModel::last_message(&request)
             .is_some_and(|message| {
                 message.role == dim_agent_types::Role::User && Self::text(message).trim() == "hold"
@@ -431,23 +426,19 @@ impl dim_agent_capabilities::host::ModelDriver for HoldModel {
         if holding {
             return Box::pin(async {
                 Ok(Box::pin(futures_util::stream::iter(
-                    Self::call(
-                        "hold-end",
-                        "branch",
-                        json!({"action":"end","content":"the work is done"}),
+                    Self::calls(
+                        "hold-batch",
+                        &[
+                            (
+                                "hold-end",
+                                "branch",
+                                json!({"action":"end","content":"the work is done"}),
+                            ),
+                            ("hold-wait", "wait", json!({"millis":20000})),
+                        ],
                     )
                     .into_iter()
                     .map(Ok),
-                ))
-                    as dim_agent_capabilities::host::ModelStream)
-            });
-        }
-        if held && results == 1 {
-            return Box::pin(async {
-                Ok(Box::pin(futures_util::stream::iter(
-                    Self::call("hold-wait", "wait", json!({"millis":20000}))
-                        .into_iter()
-                        .map(Ok),
                 ))
                     as dim_agent_capabilities::host::ModelStream)
             });
