@@ -430,6 +430,9 @@ impl AgentLoop {
     }
     fn compact_inner(&self) -> Result<u64> {
         let mut compaction = self.compaction.lock().unwrap();
+        if self.ending.load(Ordering::Acquire) {
+            return Err(AgentError::BranchEnded(self.branch.clone()));
+        }
         if let Some(command) = &compaction.command {
             return Ok(command.sequence);
         }
@@ -581,6 +584,28 @@ impl AgentLoop {
             }
         }
         self.start_request(turn, source, chain)
+    }
+    fn cancel_compaction(
+        &self,
+        compaction: &mut CompactionSlot,
+        turn_id: Option<String>,
+        command: u64,
+        through: u64,
+        reason: String,
+    ) -> Result<()> {
+        self.timeline.append(
+            EventKind::ContextCompaction(ContextCompactionData {
+                turn_id,
+                request_id: None,
+                command: Some(command),
+                start: None,
+                through,
+                outcome: ContextCompactionResult::Cancelled { reason },
+            })
+            .into(),
+        )?;
+        compaction.command = None;
+        Ok(())
     }
     fn start_step(
         self: &Arc<Self>,
@@ -1719,20 +1744,14 @@ impl AgentLoop {
                             consumed: true,
                             ..
                         }) => {
-                            self.timeline.append(
-                                EventKind::ContextCompaction(ContextCompactionData {
-                                    turn_id: slot.as_ref().map(|turn| turn.id.clone()),
-                                    request_id: None,
-                                    command: Some(*sequence),
-                                    start: None,
-                                    through: event.sequence,
-                                    outcome: ContextCompactionResult::Cancelled {
-                                        reason: data.reason.clone(),
-                                    },
-                                })
-                                .into(),
+                            let sequence = *sequence;
+                            self.cancel_compaction(
+                                &mut compaction,
+                                slot.as_ref().map(|turn| turn.id.clone()),
+                                sequence,
+                                event.sequence,
+                                data.reason.clone(),
                             )?;
-                            compaction.command = None;
                         }
                         _ => {}
                     }
@@ -1778,7 +1797,21 @@ impl AgentLoop {
                 self.binding.retain_only(None);
                 self.publish(&slot);
                 let mut compaction = self.compaction.lock().unwrap();
-                if !self.ending.load(Ordering::Acquire) && compaction.waiting() {
+                if compaction.waiting() {
+                    if self.ending.load(Ordering::Acquire) {
+                        let sequence = compaction
+                            .command
+                            .as_ref()
+                            .expect("a waiting compaction command")
+                            .sequence;
+                        return self.cancel_compaction(
+                            &mut compaction,
+                            None,
+                            sequence,
+                            event.sequence,
+                            "timeline closed".into(),
+                        );
+                    }
                     self.start_step(&mut compaction, None, event.sequence);
                     return Ok(());
                 }
@@ -1832,6 +1865,15 @@ impl AgentLoop {
                             running: None,
                         })
                     }
+                }
+                if self.ending.load(Ordering::Acquire) {
+                    return self.cancel_compaction(
+                        &mut compaction,
+                        slot.as_ref().map(|turn| turn.id.clone()),
+                        event.sequence,
+                        event.sequence,
+                        "timeline closed".into(),
+                    );
                 }
                 if slot
                     .as_ref()

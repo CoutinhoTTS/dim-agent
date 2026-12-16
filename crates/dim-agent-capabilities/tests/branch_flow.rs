@@ -8891,7 +8891,7 @@ async fn a_tool_line_ends_itself_and_main_learns_it_from_the_roster() {
     assert_eq!(
         result.content,
         ToolContent::Text(format!(
-            "Line {child} is ending; your final message was sent to main."
+            "Line {child} is ending; your final message is pending delivery to main."
         ))
     );
     let events = until_events(&session, "main", |events| {
@@ -9026,7 +9026,7 @@ async fn a_second_end_in_the_same_turn_writes_no_second_final_message() {
     assert_eq!(
         pair[0].content,
         ToolContent::Text(format!(
-            "Line {child} is ending; your final message was sent to main."
+            "Line {child} is ending; your final message is pending delivery to main."
         ))
     );
     assert_eq!(pair[1].is_error, Some(true), "{:?}", pair[1].content);
@@ -16418,8 +16418,11 @@ async fn branch_end_tool_with_sibling_tool_settles_batch_without_extra_model_cal
 
     session
         .submit(
-            r#"double:branch {"action":"end","content":"done with sibling"} | echo {"text":"still settled"}"#
-                .into(),
+            concat!(
+                r#"double:branch {"action":"end","content":"done with sibling"}"#,
+                r#" | echo {"text":"still settled"}"#,
+            )
+            .into(),
             InputMode::Queue,
             &child,
         )
@@ -16690,6 +16693,179 @@ async fn branch_end_tool_skips_queued_compaction_and_closes_turn() {
         &event.kind,
         EventKind::ContextCompaction(data)
             if data.command == Some(compact_seq)
+                && matches!(data.outcome, ContextCompactionResult::Cancelled { .. })
+    )));
+    assert!(turn_events.iter().any(|event| matches!(
+        &event.kind,
+        EventKind::TurnEnd(TurnEndData {
+            outcome: TurnOutcome::Completed { reason },
+            ..
+        }) if reason == "branch_end"
+    )));
+
+    soon(agent.close()).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn branch_end_tool_rejects_or_cancels_compaction_while_final_delivery_is_held() {
+    let store = Arc::new(TestStore::default());
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    builder
+        .timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store.clone()))
+        .session_value(Arc::new(HistoryRenderer::default()))
+        .process_value(Arc::new(ModelHost(Arc::new(FlowModel))))
+        .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
+        .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
+        .session_value(Arc::new(ContextModelHost(Some(Arc::new(Roomy)))))
+        .session_value(Arc::new(CompactionStrategyHost(Some(Arc::new(Roomy)))))
+        .require_feature(
+            Feature::new("PrepareModelHost").session("PrepareModelHost", |names| {
+                Ok(Box::new(DefaultPrepareModelPlugin::new(names)?))
+            }),
+        )
+        .require_feature(
+            Feature::new("ContextMethods").session("ContextMethods", |names| {
+                Ok(Box::new(
+                    dim_agent_capabilities::context_methods::ContextMethodsPlugin::new(names)?,
+                ))
+            }),
+        );
+    defaults::install(&mut builder);
+    let agent = MinimalHost::start(&builder).await.unwrap();
+    let session = soon(agent.create_session(
+        SessionConfig {
+            model: ModelSelection {
+                provider_id: "test".into(),
+                model_id: "flow".into(),
+                capability_snapshot: None,
+                config: None,
+                metadata: None,
+            },
+            ..SessionConfig::default()
+        },
+        Default::default(),
+    ))
+    .await
+    .unwrap();
+    let child = open_line(&session, "hold final delivery").await;
+    soon(session.idle(&child)).await.unwrap();
+    let before = local_events(&session, &child)
+        .await
+        .last()
+        .map_or(0, |event| event.sequence);
+
+    store.hold_next_final("main");
+    session
+        .submit(
+            r#"tool:branch {"action":"end","content":"delivered after hold"}"#.into(),
+            InputMode::Queue,
+            &child,
+        )
+        .await
+        .unwrap();
+
+    patient(store.wait_holding()).await;
+    let turn_end_seq = until_events(&session, &child, |events| {
+        events
+            .iter()
+            .any(|event| event.sequence > before && matches!(event.kind, EventKind::TurnEnd(_)))
+    })
+    .await
+    .into_iter()
+    .find_map(|event| {
+        (event.sequence > before && matches!(event.kind, EventKind::TurnEnd(_)))
+            .then_some(event.sequence)
+    })
+    .expect("turn ended before final delivery released");
+    patient(session.reached(&child, turn_end_seq))
+        .await
+        .unwrap();
+
+    let methods = session.session_service::<SessionMethods>().unwrap();
+    let rpc_result = patient(
+        SessionMethods::call(
+            &methods,
+            "session.context.compact".into(),
+            serde_json::json!({"sessionId": session.id(), "branchId": child}),
+            None,
+            CancellationToken::new(),
+            |_| {},
+        )
+        .unwrap()
+        .reply,
+    )
+    .await
+    .expect("session.context.compact answers");
+    assert!(
+        rpc_result.is_err(),
+        "manual compact RPC after TurnEnd on an ending line must be rejected: {rpc_result:?}"
+    );
+    assert!(matches!(
+        session
+            .line(&child)
+            .and_then(|owner| owner.service::<dim_agent_capabilities::agent_loop::AgentLoop>())
+            .unwrap()
+            .compact(),
+        Err(dim_agent_capabilities::agent_loop::LoopOperationError::Closed { .. })
+    ));
+
+    let late_compact = session
+        .line(&child)
+        .unwrap()
+        .timeline()
+        .append(EventKind::ContextCompact(ContextCompactData {}).into())
+        .unwrap()
+        .sequence;
+    patient(session.reached(&child, late_compact))
+        .await
+        .unwrap();
+    until_events(&session, &child, |events| {
+        events.iter().any(|event| {
+            matches!(
+                &event.kind,
+                EventKind::ContextCompaction(data) if data.command == Some(late_compact)
+            )
+        })
+    })
+    .await;
+
+    store.release();
+    let main_events = until_events(&session, "main", |events| {
+        events.iter().any(
+            |event| matches!(&event.kind, EventKind::BranchEnded(data) if data.branch == child),
+        )
+    })
+    .await;
+    let finals = blocks_with(
+        &main_events,
+        &format!("<dim-branch-message from=\"{child}\" to=\"main\" final=\"true\">"),
+    );
+    assert_eq!(finals.len(), 1, "{finals:?}");
+    assert!(finals[0].contains("delivered after hold"));
+
+    let turn_events: Vec<_> = local_events(&session, &child)
+        .await
+        .into_iter()
+        .filter(|event| event.sequence > before)
+        .collect();
+    assert_eq!(
+        turn_events
+            .iter()
+            .filter(|event| matches!(event.kind, EventKind::ModelStart(_)))
+            .count(),
+        1,
+        "branch(end) must not trigger a second model request: {turn_events:?}"
+    );
+    assert!(
+        !turn_events
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::ContextCompactionStart(_))),
+        "late compaction after TurnEnd must not start: {turn_events:?}"
+    );
+    assert!(turn_events.iter().any(|event| matches!(
+        &event.kind,
+        EventKind::ContextCompaction(data)
+            if data.command == Some(late_compact)
                 && matches!(data.outcome, ContextCompactionResult::Cancelled { .. })
     )));
     assert!(turn_events.iter().any(|event| matches!(
