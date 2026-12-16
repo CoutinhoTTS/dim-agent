@@ -607,6 +607,11 @@ fn validate_plugin_registration(
         if let Some(error) = document.invalid_entries().values().next() {
             return Err(SettingsError::Document(error.to_string()));
         }
+        if plugin.contains(':') || document.entries().keys().any(|id| id.contains(':')) {
+            return Err(SettingsError::Invalid(
+                "MCP plugin and server names must not contain ':'",
+            ));
+        }
         document.extra.clear();
         let registration = McpPluginDocument {
             dir,
@@ -683,8 +688,9 @@ impl McpService {
             dir,
             document,
         } = request;
+        let name = plugin.strip_prefix("compat:").unwrap_or(&plugin);
         let registration =
-            validate_plugin_registration(&plugin, &dir, document).map_err(McpError::from)?;
+            validate_plugin_registration(name, &dir, document).map_err(McpError::from)?;
         let changed = self
             .publication
             .register_runtime(caller, plugin, registration)?;
