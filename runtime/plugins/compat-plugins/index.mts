@@ -225,7 +225,7 @@ export default Object.freeze({
     const sharedAgentsDir = path.join(info.home, '.agents', 'plugins')
 
     let serial: Promise<void> = Promise.resolve()
-    const runExclusive = <T>(work: () => Promise<T>): Promise<T> => {
+    const runExclusive = <T,>(work: () => Promise<T>): Promise<T> => {
       const next = serial.then(work, work)
       serial = next.then(
         () => undefined,
@@ -757,6 +757,7 @@ export default Object.freeze({
       { name: 'compat_marketplace.upgrade', mutating: true, interruption: 'report', progress: true },
       { name: 'compat_marketplace.remove', mutating: true, interruption: 'report', progress: false },
       { name: 'compat_marketplace.items', mutating: false, interruption: 'report', progress: false },
+      { name: 'compat_marketplace.page', mutating: false, interruption: 'report', progress: false },
       { name: 'compat_marketplace.info', mutating: false, interruption: 'report', progress: false },
       { name: 'compat_marketplace.install', mutating: true, interruption: 'report', progress: true },
     ]
@@ -803,6 +804,18 @@ export default Object.freeze({
               kind: 'value',
               value: { items } as unknown as BridgeJsonValue,
             }
+          }
+          case 'compat_marketplace.page': {
+            const request = {
+              marketplace: requiredString(params, 'marketplace'),
+              query: optionalStringParam(params, 'query'),
+              category: optionalStringParam(params, 'category'),
+              limit: params.limit,
+              after: params.after,
+              revision: params.revision,
+            }
+            const page = await runExclusive(() => marketplaces.page(request))
+            return { kind: 'value', value: page }
           }
           case 'compat_marketplace.info': {
             const target = requiredString(params, 'target')

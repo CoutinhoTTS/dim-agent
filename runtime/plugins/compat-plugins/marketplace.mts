@@ -149,10 +149,7 @@ function parseItemSource(
   return { installable: false, reason: `unsupported marketplace source kind ${JSON.stringify(kind)}` }
 }
 
-export async function readMarketplaceCatalog(
-  marketplaceDir: string,
-  marketplaceName: string,
-): Promise<ParsedCatalog> {
+async function readCatalogFile(marketplaceDir: string) {
   const realRoot = await fs.realpath(marketplaceDir)
   let detected: { format: MarketplaceFormat; filePath: string } | null = null
   for (const candidate of CATALOG_CANDIDATES) {
@@ -170,9 +167,20 @@ export async function readMarketplaceCatalog(
     )
   }
 
+  try {
+    return { ...detected, bytes: await fs.readFile(detected.filePath) }
+  } catch (error) {
+    throw new CompatError(
+      'invalid_marketplace',
+      `${detected.filePath}: ${error instanceof Error ? error.message : String(error)}`,
+    )
+  }
+}
+
+function parseCatalog(detected: { filePath: string; bytes: Buffer }) {
   let raw: unknown
   try {
-    raw = JSON.parse(await fs.readFile(detected.filePath, 'utf8'))
+    raw = JSON.parse(detected.bytes.toString('utf8'))
   } catch (error) {
     throw new CompatError(
       'invalid_marketplace',
@@ -198,7 +206,12 @@ export async function readMarketplaceCatalog(
     throw new CompatError('invalid_marketplace', `${detected.filePath} must contain a plugins array`)
   }
 
-  const items: MarketplaceItem[] = []
+  return { name, description, pluginRoot, rawList }
+}
+
+type MarketplaceCard = Pick<MarketplaceItem, 'marketplace' | 'name' | 'description' | 'version' | 'category'>
+
+function* catalogEntries(rawList: unknown[], marketplace: string) {
   for (const entry of rawList) {
     if (!isRecord(entry)) continue
     let itemName: string
@@ -207,6 +220,38 @@ export async function readMarketplaceCatalog(
     } catch {
       continue
     }
+    const iface = isRecord(entry.interface) ? entry.interface : undefined
+    const card: MarketplaceCard = {
+      marketplace,
+      name: itemName,
+      description:
+        optionalStr(entry, 'description') ??
+        (iface ? optionalStr(iface, 'shortDescription') : undefined),
+      version: optionalStr(entry, 'version'),
+      category: optionalStr(entry, 'category'),
+    }
+    yield { entry, card }
+  }
+}
+
+function matches(item: MarketplaceCard, needle?: string, category?: string): boolean {
+  if (category && item.category?.toLowerCase() !== category) return false
+  return (
+    !needle ||
+    item.name.toLowerCase().includes(needle) ||
+    (item.description?.toLowerCase().includes(needle) ?? false) ||
+    (item.category?.toLowerCase().includes(needle) ?? false)
+  )
+}
+
+export async function readMarketplaceCatalog(
+  marketplaceDir: string,
+  marketplaceName: string,
+): Promise<ParsedCatalog> {
+  const detected = await readCatalogFile(marketplaceDir)
+  const { name, description, pluginRoot, rawList } = parseCatalog(detected)
+  const items: MarketplaceItem[] = []
+  for (const { entry, card } of catalogEntries(rawList, marketplaceName)) {
     const strict = typeof entry.strict === 'boolean' ? entry.strict : true
     const skills = Array.isArray(entry.skills)
       ? entry.skills.filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
@@ -214,15 +259,8 @@ export async function readMarketplaceCatalog(
     const parsedSource = parseItemSource(entry.source, pluginRoot)
     const canSynthesizeLooseSkills = !strict && skills.length > 0
     const installable = parsedSource.installable || canSynthesizeLooseSkills
-    const iface = isRecord(entry.interface) ? entry.interface : undefined
     items.push({
-      marketplace: marketplaceName,
-      name: itemName,
-      description:
-        optionalStr(entry, 'description') ??
-        (iface ? optionalStr(iface, 'shortDescription') : undefined),
-      version: optionalStr(entry, 'version'),
-      category: optionalStr(entry, 'category'),
+      ...card,
       strict,
       skills,
       source: parsedSource.source,
@@ -362,6 +400,7 @@ async function readMarketplaceHead(record: MarketplaceRecord): Promise<string | 
 }
 
 export class MarketplaceRegistry {
+  private readonly owner = crypto.randomUUID()
   private readonly store: MarketplaceStore
   private readonly marketplacesDir: string
   private readonly ownedBundlesDir: string
@@ -575,19 +614,69 @@ export class MarketplaceRegistry {
       const record = state.marketplaces[name]
       const catalog = await readMarketplaceCatalog(record.dir, record.name)
       for (const item of catalog.items) {
-        if (category && item.category?.toLowerCase() !== category) continue
-        if (
-          needle &&
-          !item.name.toLowerCase().includes(needle) &&
-          !(item.description?.toLowerCase().includes(needle) ?? false) &&
-          !(item.category?.toLowerCase().includes(needle) ?? false)
-        ) {
-          continue
-        }
-        collected.push(item)
+        if (matches(item, needle, category)) collected.push(item)
       }
     }
     return collected
+  }
+
+  async page(request: {
+    marketplace: string
+    query?: string
+    category?: string
+    limit?: unknown
+    after?: unknown
+    revision?: unknown
+  }): Promise<{ cards: MarketplaceCard[]; revision: string; total: number; next?: string }> {
+    const { marketplace, limit = 48, after, revision: previous } = request
+    if (typeof limit !== 'number' || !Number.isInteger(limit) || limit < 1 || limit > 48) {
+      throw new CompatError('invalid_params', 'limit must be an integer from 1 to 48')
+    }
+    const needle = request.query?.trim().toLowerCase() || ''
+    const category = request.category?.trim().toLowerCase() || ''
+    const cursor = (offset: number, revision: string) => {
+      const binding = JSON.stringify([marketplace, needle, category, limit, offset, revision])
+      return `${offset}.${crypto.createHash('sha256').update(binding).digest('base64url')}`
+    }
+    let offset = 0
+    if (after !== undefined || previous !== undefined) {
+      if (typeof previous !== 'string' || !/^[a-f0-9]{64}$/.test(previous)) {
+        throw new CompatError('invalid_params', 'after requires a valid revision')
+      }
+      offset = typeof after === 'string' ? Number.parseInt(after, 10) : NaN
+      if (!Number.isSafeInteger(offset) || offset <= 0 || offset % limit !== 0 || after !== cursor(offset, previous)) {
+        throw new CompatError('invalid_params', 'after does not match this request and revision')
+      }
+    }
+
+    const { marketplaces } = await this.store.read()
+    if (!Object.hasOwn(marketplaces, marketplace)) {
+      throw new CompatError('marketplace_not_found', `unknown marketplace ${JSON.stringify(marketplace)}`)
+    }
+    const record = marketplaces[marketplace]
+    const file = await readCatalogFile(record.dir)
+    const revision = crypto.createHash('sha256')
+      .update(JSON.stringify([this.owner, marketplace, record.source, file.filePath, file.format]))
+      .update(file.bytes).digest('hex')
+    if (previous !== undefined && previous !== revision) {
+      throw new CompatError('catalog_changed', 'marketplace catalog changed, restart from the first page')
+    }
+
+    const names = new Set<string>()
+    const cards: MarketplaceCard[] = []
+    let total = 0
+    for (const { card } of catalogEntries(parseCatalog(file).rawList, marketplace)) {
+      if (names.has(card.name)) {
+        throw new CompatError('ambiguous_target', `duplicate marketplace target ${card.name}@${marketplace}`)
+      }
+      names.add(card.name)
+      if (!matches(card, needle, category)) continue
+      if (total >= offset && cards.length < limit) cards.push(card)
+      total++
+    }
+    if (offset && offset >= total) throw new CompatError('invalid_params', 'after exceeds matching items')
+    const end = offset + cards.length
+    return { cards, revision, total, ...(end < total ? { next: cursor(end, revision) } : {}) }
   }
 
   async info(target: string): Promise<MarketplaceItem> {
