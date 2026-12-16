@@ -110,23 +110,36 @@ pub(super) fn project_usage(envelope: &Body) -> Result<Usage, ManagedError> {
         ),
     ]);
     let totals = object(body.get("credits"));
-    let bucket = object(totals.get("subscription_bucket"));
-    let credits = defined([
-        (
-            "usedUnits",
-            number(bucket.get("used_units")).or_else(|| number(totals.get("used_units"))),
-        ),
-        (
-            "totalUnits",
-            number(bucket.get("total_units")).or_else(|| number(totals.get("total_units"))),
-        ),
-        (
-            "remainingUnits",
-            number(bucket.get("remaining_units")).or_else(|| number(totals.get("remaining_units"))),
-        ),
-        ("unlimited", flag(bucket.get("unlimited"))),
-        ("resetsAt", label(bucket.get("expires_at"))),
-    ]);
+    let bucket =
+        if totals.contains_key("subscription_bucket") || totals.contains_key("addon_buckets") {
+            object(totals.get("subscription_bucket"))
+        } else {
+            totals
+        };
+    let balance = |bucket: &Object, deadline: &str| {
+        defined([
+            ("usedUnits", number(bucket.get("used_units"))),
+            ("totalUnits", number(bucket.get("total_units"))),
+            ("remainingUnits", number(bucket.get("remaining_units"))),
+            ("unlimited", flag(bucket.get("unlimited"))),
+            (deadline, label(bucket.get("expires_at"))),
+        ])
+    };
+    let credits = balance(bucket, "resetsAt");
+    let top_ups = totals
+        .get("addon_buckets")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object)
+        .map(|bucket| {
+            let mut pack = balance(bucket, "expiresAt");
+            if let Some(status) = label(bucket.get("status")) {
+                pack.insert("status".into(), status);
+            }
+            Value::Object(pack)
+        })
+        .collect();
     let windows: Vec<Value> = bucket
         .get("window_states")
         .and_then(Value::as_array)
@@ -171,10 +184,19 @@ pub(super) fn project_usage(envelope: &Body) -> Result<Usage, ManagedError> {
             (!credits.is_empty()).then_some(Value::Object(credits)),
         ),
     ]);
+    usage.insert("topUps".into(), Value::Array(top_ups));
     usage.insert("windows".into(), Value::Array(windows));
     usage.insert("features".into(), Value::Array(features));
     let mut usage: Usage =
         serde_json::from_value(Value::Object(usage)).map_err(|_| ManagedError::InvalidResponse)?;
+    for pack in &mut usage.top_ups {
+        if pack.unlimited != Some(true) && pack.remaining_units.is_none() {
+            pack.remaining_units = pack
+                .total_units
+                .zip(pack.used_units)
+                .and_then(|(total, used)| total.checked_sub(used));
+        }
+    }
     usage.subscription_id =
         safe_integer(object(subscription.get("subscription")).get("id")).filter(|id| *id > 0);
     usage.resets = body.get("resets").map(project_resets).transpose()?;

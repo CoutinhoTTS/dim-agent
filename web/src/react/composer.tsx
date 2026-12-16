@@ -21,7 +21,7 @@ import { FileMentions, useFileMentions } from "./file-mentions"
 import { CommandPalette, commandOrder, contextCommand, goalCommand, loopCommand, takesWords, useCommandPalette, type CommandChoice, type CommandName, type SkillChoice } from "./composer-commands"
 import { ModelPicker, PermissionPicker, type PickerHandle } from "./composer-controls"
 import { PromptEditor, type PromptEditorHandle } from "./prompt-editor"
-import { chat, connection, errorMessage, useStoreValue } from "./stores"
+import { chat, connection, errorMessage, readFixedModelConfig, useStoreValue } from "./stores"
 import { randomId } from "../uuid"
 
 const composerSettings = useComposerStore()
@@ -96,6 +96,7 @@ export function Composer({ session, connected, branchId, active = true, readOnly
   const branch = branchId === session.defaultBranchId ? session : session.branches[branchId]
   const enabled = connected && session.status === "ready" && branch?.status === "ready"
   const sendMode = useStoreValue(readSendMode)
+  const fixedModelConfig = useStoreValue(readFixedModelConfig)
   const alternate = composerSettings.alternate()
   const approval = session.approvals.find((request) => request.branchId === branchId)
   const questions = session.questions.filter((ask) => ask.branchId === branchId)
@@ -598,6 +599,7 @@ export function Composer({ session, connected, branchId, active = true, readOnly
       {uploadProgress !== undefined && <ProgressBar className="rw-upload-progress" aria-label="Uploading attachments" value={uploadProgress}>
         <ProgressBar.Track><ProgressBar.Fill /></ProgressBar.Track>
       </ProgressBar>}
+      {fixedModelConfig && <p className="rw-muted">{translate("composer.fixedModelConfig")}</p>}
       <div className="rw-composer-bar">
         {hasAttachment && <>
           <input ref={picker} type="file" accept="image/*" multiple hidden onChange={(event) => {

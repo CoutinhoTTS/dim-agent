@@ -281,18 +281,97 @@ async fn a_session_without_a_capability_snapshot_adopts_the_catalog_entry() {
     .expect("the capability adoption flow");
 }
 
-fn configured_models(directory: &Path) -> Arc<AimuxModels> {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn opening_a_stored_session_reports_only_missing_providers_as_profile_mismatches() {
+    let directory = tempfile::tempdir_in("/tmp").unwrap();
+    let root = directory.path();
+    let home = root.join("product");
+    let config = root.join("models.json");
+    let file_profile = ["--model-config", config.to_str().unwrap()];
+    let product = ["--product-home", home.to_str().unwrap()];
+    write_config(root, "file-only", MODEL_ID);
+    let server = launch(root, &file_profile).await;
+    let mut client = connect(&server).await;
+    let created = client.rpc("session.create", json!({"cwd":root})).await;
+    assert_ok(&created);
+    let params = json!({"sessionId":created["result"]["sessionId"]});
+    drop(client);
+    shutdown(server).await;
+
+    write_config(root, "other", MODEL_ID);
+    for profile in [&product, &file_profile] {
+        let server = launch(root, profile).await;
+        let reply = connect(&server)
+            .await
+            .rpc("session.attach", params.clone())
+            .await;
+        let message = reply["error"]["message"].as_str().expect("attach failed");
+        assert_eq!(
+            reply["error"]["data"]["appError"], "session_invalid_input",
+            "{reply}"
+        );
+        for hint in ["profile mismatch", "file-only", "--model-config", "--home"] {
+            assert!(message.contains(hint), "{reply}");
+        }
+        shutdown(server).await;
+    }
+
+    write_config(root, "file-only", "other-model");
+    let server = launch(root, &file_profile).await;
+    let reply = connect(&server)
+        .await
+        .rpc("session.attach", params.clone())
+        .await;
+    let message = reply["error"]["message"].as_str().expect("attach failed");
+    assert_eq!(
+        reply["error"]["data"]["appError"], "session_read_failed",
+        "{reply}"
+    );
+    assert!(!message.contains("profile mismatch"), "{reply}");
+    shutdown(server).await;
+
+    write_config(root, "file-only", MODEL_ID);
+    let server = launch(root, &file_profile).await;
+    assert_ok(&connect(&server).await.rpc("session.attach", params).await);
+    shutdown(server).await;
+
+    // A real file profile can use the same model ID as an unbound import.
+    let default = AgentConfig::default().model;
+    write_config(root, &default.provider_id, &default.model_id);
+    let server = launch(root, &file_profile).await;
+    let created = connect(&server)
+        .await
+        .rpc("session.create", json!({"cwd":root}))
+        .await;
+    assert_ok(&created);
+    shutdown(server).await;
+    let server = launch(root, &product).await;
+    let reply = connect(&server)
+        .await
+        .rpc(
+            "session.attach",
+            json!({"sessionId":created["result"]["sessionId"]}),
+        )
+        .await;
+    assert_eq!(
+        reply["error"]["data"]["appError"], "session_invalid_input",
+        "{reply}"
+    );
+    shutdown(server).await;
+}
+
+fn write_config(directory: &Path, provider: &str, model: &str) {
     let path = directory.join("models.json");
     std::fs::write(
         &path,
         json!({
-            "defaultModel":{"providerId":PROVIDER_ID,"modelId":MODEL_ID},
+            "defaultModel":{"providerId":provider,"modelId":model},
             "providers":[{
-                "id":PROVIDER_ID,
+                "id":provider,
                 "kind":"openai-compatible",
                 "baseUrl":"http://127.0.0.1:1/v1",
                 "models":[{
-                    "id":MODEL_ID,
+                    "id":model,
                     "contextWindow":PROFILE_WINDOW,
                     "maxOutputTokens":4_096,
                     "config":{"maxTokens":4_096}
@@ -302,7 +381,14 @@ fn configured_models(directory: &Path) -> Arc<AimuxModels> {
         .to_string(),
     )
     .unwrap();
-    Arc::new(AimuxModels::from_config(ModelConfigFile::load(&path).unwrap()).unwrap())
+}
+
+fn configured_models(directory: &Path) -> Arc<AimuxModels> {
+    write_config(directory, PROVIDER_ID, MODEL_ID);
+    Arc::new(
+        AimuxModels::from_config(ModelConfigFile::load(&directory.join("models.json")).unwrap())
+            .unwrap(),
+    )
 }
 
 async fn launch_configured(native: &Path, models: Arc<AimuxModels>) -> RunningServer {

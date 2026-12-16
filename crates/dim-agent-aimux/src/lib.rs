@@ -23,6 +23,14 @@ use aimux_provider::AiMuxError;
 use dim_agent_capabilities::host::HostError;
 use tokio_util::sync::CancellationToken;
 
+pub fn session_profile_mismatch(provider_id: &str) -> dim_agent_runtime::AgentError {
+    dim_agent_runtime::AgentError::InvalidInput(format!(
+        "Session profile mismatch: stored providerId '{provider_id}' is absent from the active catalog. \
+         Reopen with the original profile (including --model-config if used). \
+         Use a separate --home for each profile."
+    ))
+}
+
 pub fn failure(error: AiMuxError, cancel: &CancellationToken) -> HostError {
     stream::error(error, cancel)
 }

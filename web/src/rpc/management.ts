@@ -28,11 +28,13 @@ export type ManagementProvider = ManagementInfo & {
 export type ManagementView = { next: string | null; drivers: { driverKind: string; authTypes: string[]; remoteModelList: boolean }[]; providers: ManagementProvider[]; errors: { providerId: string; message: string }[] }
 export type ManagementPage = Omit<ManagementView, "providers"> & { providers: ManagementInfo[]; next: string | null }
 export type LoginAttempt = { attemptId: string; expiresAt: number; authorizationUrl?: string; verificationUri?: string; verificationUriComplete?: string; userCode?: string }
+type CreditBalance = { usedUnits?: number; totalUnits?: number; remainingUnits?: number; unlimited?: boolean }
 export type AccountUsage = {
   subscriptionUrl?: string; pricingUrl?: string; subscriptionId?: number
   resets?: { window: { availableCount: number; nearestExpiresAt?: string }; monthlyFull: { availableCount: number; nearestExpiresAt?: string } }
   plan?: { name?: string; status?: string; priceAmount?: number; priceCurrency?: string; priceInterval?: string; expiresAt?: string; cancelAtPeriodEnd?: boolean; currentTermStart?: string; lastTermStatus?: string; lastTermStart?: string; lastTermEnd?: string }
-  credits?: { usedUnits?: number; totalUnits?: number; remainingUnits?: number; unlimited?: boolean; resetsAt?: string }
+  credits?: CreditBalance & { resetsAt?: string }
+  topUps: (CreditBalance & { expiresAt?: string; status?: string })[]
   windows: { durationHours: number; tokenUsed: number; tokenCap: number; expiresAt?: string }[]
   features: { key: string; used?: number; allowance?: number; remaining?: number; unit?: string; unlimited?: boolean; periodEnd?: string }[]
 }
@@ -157,13 +159,17 @@ export function readLoginStatus(value: unknown): string {
   if (!["pending", "completed", "failed", "cancelled", "expired"].includes(status)) throw new ProtocolError("Invalid login status")
   return status
 }
+function readBalance(c: Json): CreditBalance {
+  return { usedUnits: optional(c.usedUnits, number), totalUnits: optional(c.totalUnits, number), remainingUnits: optional(c.remainingUnits, number), unlimited: optional(c.unlimited, boolean) }
+}
 export function readUsage(value: unknown): AccountUsage {
   const v = object(value)
   return {
     subscriptionUrl: optional(v.subscriptionUrl, httpUrl), pricingUrl: optional(v.pricingUrl, httpUrl), subscriptionId: optional(v.subscriptionId, number),
     resets: optional(v.resets, (item) => { const r = object(item); const readKind = (item: unknown) => { const k = object(item); return { availableCount: number(k.availableCount), nearestExpiresAt: optional(k.nearestExpiresAt, string) } }; return { window: readKind(r.window), monthlyFull: readKind(r.monthlyFull) } }),
     plan: optional(v.plan, (item) => { const p = object(item); return { name: optional(p.name, string), status: optional(p.status, string), priceAmount: optional(p.priceAmount, number), priceCurrency: optional(p.priceCurrency, string), priceInterval: optional(p.priceInterval, string), expiresAt: optional(p.expiresAt, string), cancelAtPeriodEnd: optional(p.cancelAtPeriodEnd, boolean), currentTermStart: optional(p.currentTermStart, string), lastTermStatus: optional(p.lastTermStatus, string), lastTermStart: optional(p.lastTermStart, string), lastTermEnd: optional(p.lastTermEnd, string) } }),
-    credits: optional(v.credits, (item) => { const c = object(item); return { usedUnits: optional(c.usedUnits, number), totalUnits: optional(c.totalUnits, number), remainingUnits: optional(c.remainingUnits, number), unlimited: optional(c.unlimited, boolean), resetsAt: optional(c.resetsAt, string) } }),
+    credits: optional(v.credits, (item) => { const c = object(item); return { ...readBalance(c), resetsAt: optional(c.resetsAt, string) } }),
+    topUps: list(v.topUps ?? [], (item) => { const c = object(item); return { ...readBalance(c), expiresAt: optional(c.expiresAt, string), status: optional(c.status, string) } }),
     windows: list(v.windows, (item) => { const w = object(item); return { durationHours: number(w.durationHours), tokenUsed: number(w.tokenUsed), tokenCap: number(w.tokenCap), expiresAt: optional(w.expiresAt, string) } }),
     features: list(v.features, (item) => { const f = object(item); return { key: string(f.key), used: optional(f.used, number), allowance: optional(f.allowance, number), remaining: optional(f.remaining, number), unit: optional(f.unit, string), unlimited: optional(f.unlimited, boolean), periodEnd: optional(f.periodEnd, string) } }),
   }

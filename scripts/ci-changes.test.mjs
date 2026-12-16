@@ -97,8 +97,10 @@ test('Windows-native flows follow their storage, host and named pipe paths',()=>
     'crates/dim-app-server/src/worktrees.rs',
     'crates/dim-app-server/tests/app_server_flow.rs',
     'crates/dim-app-server/tests/named_pipe_flow.rs',
+    'crates/dim-app-server/tests/storage_flow.rs',
     'crates/dim-app-server/tests/worktree_removal_flow.rs',
     'crates/dim-app-server/tests/windows_output_isolation_flow.rs',
+    'crates/dim-app-server/src/storage/migrate.rs',
     'crates/dim-app-server/src/storage/timeline.rs',
     'scripts/test-windows-native.mjs',
   ]) assert.equal(classify([file]).windows_native,true,file);
@@ -253,6 +255,7 @@ test('the moved job scripts select the jobs that run them', () => {
     only('rust', 'scripts'),
     'the helper runs in the verify step that hands it the workspace job',
   );
+  assert.deepEqual(classify(['scripts/ci-sharing-modules.mjs']), only('rust', 'scripts', 'sharing'));
   assert.deepEqual(classify(['scripts/ci-web-check.ps1']), only('scripts', 'web'));
   assert.deepEqual(classify(['scripts/ci-windows-target.ps1']), only('scripts', 'windows'));
   assert.deepEqual(

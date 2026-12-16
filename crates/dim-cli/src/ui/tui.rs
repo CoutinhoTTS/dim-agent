@@ -5849,7 +5849,35 @@ impl App {
             }
             Effect::FocusLine(line) => {
                 self.prompt = None;
-                self.host.send(Command::FocusLine(line));
+                if let Some(snapshot) = &self.snapshot
+                    && let Some(failed) = snapshot.lines.iter().find(|item| {
+                        item.id == line && item.state == LineState::CreationInterrupted
+                    })
+                    && let (Some(parent), Some(at)) = (&failed.parent, failed.branch_point)
+                {
+                    if parent != &snapshot.focus {
+                        self.set_notice(format!(
+                            "Open parent {parent} in /lines first, then retry {line}"
+                        ));
+                    } else if self.has_active_draft() || self.has_stashed_draft() {
+                        self.set_notice("Finish the current draft before retrying the branch");
+                    } else {
+                        let title = failed.title.clone();
+                        self.draft_line(at, "");
+                        if self.line_draft.is_some() {
+                            if let Some(title) = title
+                                && self.branch_create_title_supported()
+                            {
+                                self.line_title.paste(&title);
+                            }
+                            self.set_notice(format!(
+                                "Retry {line}: enter the task or press Up for history"
+                            ));
+                        }
+                    }
+                } else {
+                    self.host.send(Command::FocusLine(line));
+                }
             }
             Effect::Timeline { row_id, action } => {
                 if action != TimelineAction::Fork {
@@ -22052,19 +22080,19 @@ mod tests {
         ),
         (
             9,
-            "cbf29ce484222325,208ddc85f0e63506,211ab586916432e5,58392f9e9e7ebf69,278d2453ce5a2df7,09d80ab96e310fae,dd435c8a54eb8272,163e9e0bb2ad520d,0016be587cf0b95d,42d253eb4a40e16d,69578886b8f23681,138fce58fabc1748,db28d32ba0dc2bf8,236d15536a850810,be5fa90ae47f1c2a,cbf29ce484222325",
+            "cbf29ce484222325,208ddc85f0e63506,211ab586916432e5,58392f9e9e7ebf69,278d2453ce5a2df7,09d80ab96e310fae,185779ad4ea41afb,163e9e0bb2ad520d,0016be587cf0b95d,42d253eb4a40e16d,69578886b8f23681,138fce58fabc1748,db28d32ba0dc2bf8,236d15536a850810,be5fa90ae47f1c2a,cbf29ce484222325",
         ),
         (
             10,
-            "cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,63c86a62d9323fbf,cbf29ce484222325,8711b27e445f75e6,cbf29ce484222325,45988b98c95686ec,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,caa5809629d2ee8c,cbf29ce484222325,cbf29ce484222325",
+            "cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,63c86a62d9323fbf,cbf29ce484222325,5e3ee1ef8bec9939,cbf29ce484222325,45988b98c95686ec,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,caa5809629d2ee8c,cbf29ce484222325,cbf29ce484222325",
         ),
         (
             11,
-            "cbf29ce484222325,0e35dfdbd660f945,eefd602fabe3d3f0,1218bdaa78cd0b15,e5f159f2f22f5fd9,3b10b55ca48c1add,cbf29ce484222325",
+            "cbf29ce484222325,0e35dfdbd660f945,eefd602fabe3d3f0,a998578f4c6f0502,e5f159f2f22f5fd9,3b10b55ca48c1add,cbf29ce484222325",
         ),
         (
             12,
-            "cbf29ce484222325,032819e6cdc309fb,ce50b2d837a31996,a4372f212b343d1b,77fd9501fd17407b,90d3649592f1daef,0d6dc56a2e517969,cbf29ce484222325,31856adf8a43cef2,cbf29ce484222325",
+            "cbf29ce484222325,032819e6cdc309fb,ce50b2d837a31996,a4372f212b343d1b,77fd9501fd17407b,90d3649592f1daef,0d6dc56a2e517969,cbf29ce484222325,8e82eea0a3330499,cbf29ce484222325",
         ),
         (
             13,
@@ -31139,6 +31167,60 @@ mod tests {
                 },
             ],
             ..ViewSnapshot::default()
+        }
+    }
+
+    #[test]
+    fn interrupted_branch_retry_opens_a_draft_at_the_original_cut() {
+        for fullscreen in [false, true] {
+            let (mut app, sent, _home) = isolated_line_app(fullscreen);
+            let mut snapshot = line_title_snapshot(true, false);
+            let mut history = crate::projection::Projection::default();
+            for event in [
+                serde_json::json!({
+                    "id":"create", "sequence": 6, "create_at": 1000, "type":"branch", "name":"create",
+                    "data": {"branch":"b-titled", "at":{"kind":"sequence", "sequence":4},
+                        "title":"Parser regression", "prompt":"Original task",
+                        "source":{"kind":"user", "operation_id":"op"}}
+                }),
+                serde_json::json!({
+                    "id":"failed", "sequence": 7, "create_at": 2000, "type":"branch", "name":"create-failed",
+                    "data":{"branch":"b-titled", "status":"cancelled", "createEvent":6,
+                        "reason":dim_agent_types::BRANCH_CREATE_SESSION_CLOSED}
+                }),
+            ] {
+                history.replay("main", &serde_json::from_value(event).unwrap());
+            }
+            snapshot.lines[1] = history.line_views()[0].clone();
+            app.apply(Update::Snapshot(Box::new(snapshot)));
+            let press = |app: &mut App, code| {
+                app.handle(InputEvent::Key(crate::ui::terminal::KeyEvent::new(
+                    code,
+                    Modifiers::NONE,
+                )));
+            };
+            for cancel in [true, false] {
+                for c in "/lines".chars() {
+                    press(&mut app, KeyCode::Char(c));
+                }
+                press(&mut app, KeyCode::Enter);
+                press(&mut app, KeyCode::Down);
+                press(&mut app, KeyCode::Enter);
+                assert_eq!(app.line_title.text(), "Parser regression");
+                assert!(sent.borrow().is_empty());
+                if cancel {
+                    press(&mut app, KeyCode::Esc);
+                    assert!(app.line_draft.is_none());
+                } else {
+                    for c in "retry task".chars() {
+                        press(&mut app, KeyCode::Char(c));
+                    }
+                    press(&mut app, KeyCode::Enter);
+                }
+            }
+            assert!(
+                matches!(sent.borrow().as_slice(), [Command::OpenLine { parent, at: 4, prompt, title, .. }] if parent == "main" && prompt == "retry task" && title.as_deref() == Some("Parser regression"))
+            );
         }
     }
 

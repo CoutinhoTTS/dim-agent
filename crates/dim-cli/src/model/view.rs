@@ -228,6 +228,7 @@ pub enum LineState {
     EndedByOperation,
     EndedWith(String),
     CreationFailed,
+    CreationInterrupted,
 }
 
 #[derive(Debug, Clone, PartialEq)]

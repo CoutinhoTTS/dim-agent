@@ -4677,6 +4677,12 @@ pub enum CallChannelError {
 }
 
 impl CallChannelError {
+    fn gone(connection: &str) -> Self {
+        Self::Gone {
+            message: format!("connection {connection} is closed or was not served by this row"),
+        }
+    }
+
     fn from_notify(method: &str, connection: &str, error: NotifyError) -> Self {
         match error {
             NotifyError::Undeclared => Self::Undeclared {
@@ -4684,9 +4690,7 @@ impl CallChannelError {
                     "notification {method} is not declared by a namespace the calling row registered"
                 ),
             },
-            NotifyError::Gone => Self::Gone {
-                message: format!("connection {connection} is closed or was not served by this row"),
-            },
+            NotifyError::Gone => Self::gone(connection),
             NotifyError::TooLarge => Self::TooLarge {
                 message: format!("notification {method} exceeds the frame limit"),
             },
@@ -4711,15 +4715,16 @@ impl CallChannel {
             })
     }
 
-    /// Resolves when the connection closes or its admitting RPC load unloads,
-    /// or immediately if it is already closed.
-    pub async fn closed(&self, caller: &Ctx, request: ClosedRequest) {
-        if let Some(closed) = self
-            .callers
+    pub async fn closed(
+        &self,
+        caller: &Ctx,
+        request: ClosedRequest,
+    ) -> Result<(), CallChannelError> {
+        self.callers
             .closed(caller.instance(), &request.connection_id)
-        {
-            closed.await;
-        }
+            .ok_or_else(|| CallChannelError::gone(&request.connection_id))?
+            .await;
+        Ok(())
     }
 }
 

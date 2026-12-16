@@ -504,7 +504,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          CHANNEL: ${{ needs.preflight.outputs.channel }}
           RELEASE_TAG: ${{ needs.preflight.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.preflight.outputs.version }}
           SOURCE_SHA: ${{ needs.preflight.outputs.sha }}
         shell: bash
         run: |
@@ -516,14 +518,24 @@ jobs:
           fi
           flags=()
           if [[ "$RELEASE_TAG" == *-* ]]; then flags+=(--prerelease); fi
+          if [[ "$CHANNEL" == beta ]]; then
+            node scripts/release-notes.mjs --channel "$CHANNEL" --version "$RELEASE_VERSION" --output staging/release-notes-preamble.md
+            [[ -s staging/release-notes-preamble.md ]]
+            flags+=(--notes "$(cat staging/release-notes-preamble.md)")
+          fi
           gh release create "$RELEASE_TAG" staging/complete/native/* staging/complete/npm/*.tgz --draft --verify-tag --generate-notes --title "Dim $RELEASE_TAG" --target "$SOURCE_SHA" "${flags[@]}"
-          gh release view "$RELEASE_TAG" --json isDraft,tagName,assets > staging/draft.json
+          gh release view "$RELEASE_TAG" --json isDraft,tagName,assets,body > staging/draft.json
           node --input-type=module <<'NODE'
           import assert from 'node:assert/strict';
           import { readFileSync, readdirSync, statSync } from 'node:fs';
           const release = JSON.parse(readFileSync('staging/draft.json'));
           assert.equal(release.isDraft, true);
           assert.equal(release.tagName, process.env.RELEASE_TAG);
+          if (process.env.CHANNEL === 'beta') {
+            const preamble = readFileSync('staging/release-notes-preamble.md', 'utf8').trim();
+            assert(preamble.length > 0, 'Beta release notes preamble must not be empty');
+            assert(release.body.includes(preamble), 'Beta draft release notes must include the install and migration preamble');
+          }
           const directory = 'staging/complete/native';
           const expected = new Map([
             ...readdirSync(directory).map(name => [name, `${directory}/${name}`]),

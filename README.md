@@ -27,7 +27,7 @@ npm install -g dimcode@beta
 dim
 ```
 
-If you used the legacy v2 CLI, beta shows a one-time notice when it finds a legacy database. You can keep using beta and postpone the import indefinitely. When ready, close the legacy CLI and Desktop, then run `dimcode migration`. Use `dimcode migration list` to check progress or `dimcode migration retry TASK` to resume an interrupted import.
+If you used the legacy v2 CLI, upgrading with `npm install -g dimcode@beta` shows a one-time notice when beta finds a legacy database. You can keep using beta and postpone the import indefinitely. When ready, close the legacy CLI and Desktop, then run `dimcode migration`. Use `dimcode migration list` to check progress or `dimcode migration retry TASK` to resume an interrupted import.
 
 When Dim starts its bundled App Server and the native store needs an offline rewrite, it asks before starting the rewrite. Press Ctrl+C to leave the store unchanged. In a noninteractive environment, startup stops and asks you to run `dimcode daemon migrate` separately. An App Server selected explicitly or started separately keeps its own migration behavior.
 
@@ -40,7 +40,7 @@ dima
 
 The bare npm package name `dim` is an unrelated package and does not install Dim; the beta is published as `dimcode` and the alpha as `dimcode-alpha`.
 
-Alpha keeps its data under `~/.dimcode-alpha`; beta uses `~/.dimcode`. `dima` stays on alpha when it updates, and beta does not move alpha sessions or account files.
+Alpha keeps its data under `~/.dimcode-alpha`; beta uses `~/.dimcode`. By design, `dima` stays on alpha when it updates and does not automatically switch to beta, and beta does not move alpha sessions or account files.
 
 For the independent nightly build on macOS or GNU/Linux, run the curl installer (see [nightly release rules](docs/rules/release.md#2-nightly-channel-curl)) and launch `dim-nightly` (or `dimn` if the shortcut is available). Rerun the same command to upgrade without changing your npm alpha installation:
 

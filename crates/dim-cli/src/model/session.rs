@@ -835,6 +835,8 @@ pub struct Usage {
     pub plan: Option<UsagePlan>,
     pub credits: Option<UsageCredits>,
     #[serde(default)]
+    pub top_ups: Vec<UsageCredits>,
+    #[serde(default)]
     pub windows: Vec<UsageWindow>,
     #[serde(default)]
     pub features: Vec<UsageFeature>,
@@ -857,6 +859,8 @@ pub struct UsageCredits {
     pub remaining_units: Option<u64>,
     pub unlimited: Option<bool>,
     pub resets_at: Option<String>,
+    pub status: Option<String>,
+    pub expires_at: Option<String>,
 }
 #[derive(Debug, Clone, Default, PartialEq, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]

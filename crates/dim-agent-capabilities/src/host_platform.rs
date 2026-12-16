@@ -54,13 +54,9 @@ const SHELL_COMMAND_STOP_WAIT_MS: u64 = 2_000;
 const WINDOWS_SANDBOX_UNAVAILABLE: &str =
     "The sandbox has no backend on Windows; select Off in /settings > Process isolation";
 
-pub(crate) const ISOLATION_SUMMARY: Option<&str> = if cfg!(target_os = "macos") {
+pub(crate) const ISOLATION_SUMMARY: Option<&str> = if cfg!(unix) {
     Some(
         "Isolation: the user selects Process isolation in /settings. When sandboxed, commands can write only inside the session workspace and $TMPDIR, read only there and in system directories, and have no network access unless Network allowed is selected. You cannot change the boundary; retrying or an approval does not lift it.",
-    )
-} else if cfg!(unix) {
-    Some(
-        "Isolation: the user selects Process isolation in /settings. When sandboxed, commands can write only inside the session workspace, read only there and in system directories, and have no network access unless Network allowed is selected. You cannot change the boundary; retrying or an approval does not lift it.",
     )
 } else {
     None
@@ -469,17 +465,10 @@ impl Isolation {
             "getaddrinfo",
             "network is unreachable",
         ];
-        let reach = if cfg!(target_os = "macos") {
-            "the workspace, $TMPDIR and system directories"
-        } else {
-            "the workspace and system directories"
-        };
         let lower = output.to_lowercase();
         DENIALS.iter().any(|denial| lower.contains(denial)).then(
             || {
-                format!(
-                    "This command ran under the sandbox the user turned on, which may have caused the failure. It blocks network access and file access outside {reach}. Retrying or an approval does not lift it. Ask the user to change Process isolation in /settings."
-                )
+                "This command ran under the sandbox the user turned on, which may have caused the failure. It blocks network access and file access outside the workspace, $TMPDIR and system directories. Retrying or an approval does not lift it. Ask the user to change Process isolation in /settings.".into()
             },
         )
     }

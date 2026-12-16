@@ -4014,7 +4014,7 @@ async fn close_releases_an_unconsumed_create_without_waiting_for_dispatch() {
     assert!(matches!(
         &failures[0],
         BranchCreateFailedData::Cancelled { reason, .. }
-            if reason == "branch creation cancelled"
+            if reason == BRANCH_CREATE_SESSION_CLOSED
     ));
     soon(agent.close()).await.unwrap();
 }
@@ -5284,6 +5284,73 @@ async fn session_close_cancels_an_active_build_and_waits_for_rollback() {
     assert!(soon(waiting).await.unwrap().is_err());
     assert_eq!(probe.child_cleanups.load(Ordering::SeqCst), 1);
     soon(agent.close()).await.unwrap();
+}
+
+#[tokio::test]
+async fn agent_shutdown_settles_an_in_flight_branch_once_before_reopen() {
+    for source in [
+        BranchSource::Host {
+            operation_id: "operation".into(),
+        },
+        BranchSource::User {
+            operation_id: "operation".into(),
+        },
+    ] {
+        let log = CapturedLog::default();
+        let _guard = tracing::subscriber::set_default(log.clone());
+        let probe = Arc::new(Probe::default());
+        let builder = builder_with_store(&probe, Arc::new(MemoryTimelineStore::default()));
+        let agent = MinimalHost::start(&builder).await.unwrap();
+        let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
+            .await
+            .unwrap();
+        let id = session.id().to_owned();
+        probe.delay_child.store(true, Ordering::SeqCst);
+        let caller = session.clone();
+        let waiting = tokio::spawn(async move {
+            caller
+                .branch(
+                    "main".into(),
+                    0,
+                    BranchOptions {
+                        source,
+                        ..options("child")
+                    },
+                )
+                .await
+        });
+        soon(probe.child_entered.notified()).await;
+        let create = create_event(&branch_events(&session, "main", ..).await.unwrap());
+        let EventKind::BranchCreate(data) = &create.kind else {
+            unreachable!()
+        };
+        soon(agent.close()).await.unwrap();
+        assert!(soon(waiting).await.unwrap().is_err());
+        let expected = BranchCreateFailedData::Cancelled {
+            branch: data.branch.clone(),
+            create_event: create.sequence,
+            reason: BRANCH_CREATE_SESSION_CLOSED.into(),
+        };
+        assert!(expected.retryable());
+        assert_eq!(
+            create_failures(&session, "main").await,
+            std::slice::from_ref(&expected)
+        );
+        let agent = MinimalHost::start(&builder).await.unwrap();
+        let restored = soon(agent.restore_session(id.clone(), Default::default()))
+            .await
+            .unwrap();
+        soon(restored.idle("main")).await.unwrap();
+        assert_eq!(create_failures(&restored, "main").await, [expected]);
+        assert_eq!(probe.child_builds.load(Ordering::SeqCst), 1);
+        let logged = failure_logs(&log, &data.branch);
+        assert_eq!(logged.len(), 1);
+        assert_eq!(logged[0]["session_id"], id);
+        assert_eq!(logged[0]["operation_id"], "operation");
+        assert_eq!(logged[0]["reason"], BRANCH_CREATE_SESSION_CLOSED);
+        assert!(!logged[0]["error"].is_empty());
+        soon(agent.close()).await.unwrap();
+    }
 }
 
 async fn open_line(session: &Session, purpose: &str) -> String {
@@ -15816,7 +15883,7 @@ async fn closing_after_create_dispatch_records_cancellation_not_failure() {
         matches!(
             &failures[0],
             BranchCreateFailedData::Cancelled { reason, .. }
-                if reason == "branch creation cancelled"
+                if reason == BRANCH_CREATE_SESSION_CLOSED
         ),
         "the close cancels the creation instead of failing it: {failures:?}"
     );
@@ -16007,6 +16074,44 @@ fn failure_logs(
         })
         .map(|event| event.fields.clone())
         .collect()
+}
+
+#[tokio::test]
+async fn a_restart_makes_interrupted_branch_operations_retryable_once() {
+    for source in [
+        BranchSource::Host {
+            operation_id: "operation".into(),
+        },
+        BranchSource::User {
+            operation_id: "operation".into(),
+        },
+    ] {
+        let log = CapturedLog::default();
+        let _guard = tracing::subscriber::set_default(log.clone());
+        let store = Arc::new(MemoryTimelineStore::default());
+        let create_event = seed_interrupted_create(store.clone(), source).await;
+        let probe = Arc::new(Probe::default());
+        let mut builder = builder(&probe);
+        builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store));
+        for _ in 0..2 {
+            let agent = MinimalHost::start(&builder).await.unwrap();
+            let session = soon(agent.restore_session("saved".into(), Default::default()))
+                .await
+                .unwrap();
+            soon(session.idle("main")).await.unwrap();
+            let failures = create_failures(&session, "main").await;
+            assert!(
+                matches!(failures.as_slice(), [BranchCreateFailedData::Failed { branch, create_event: anchor, error }] if branch == "interrupted" && *anchor == create_event && error.contains("host restart") && error.contains("retry"))
+            );
+            assert!(failures[0].retryable());
+            let logged = failure_logs(&log, "interrupted");
+            assert_eq!(logged.len(), 1);
+            assert_eq!(logged[0]["session_id"], "saved");
+            assert_eq!(logged[0]["operation_id"], "operation");
+            assert!(logged[0]["error"].contains("process restart"));
+            soon(agent.close()).await.unwrap();
+        }
+    }
 }
 
 #[tokio::test]

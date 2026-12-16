@@ -340,10 +340,163 @@ pub(super) fn has_pending_cutover(path: &Path) -> bool {
     commit_path(path).is_file()
 }
 
-fn remove_sqlite_files(path: &Path) {
+#[cfg(windows)]
+fn get_file_info_windows(
+    file: &File,
+) -> std::io::Result<windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+
+    let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::zeroed();
+    // SAFETY: `file` is a valid open handle and `info` points to writable `BY_HANDLE_FILE_INFORMATION` storage.
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) != 0 };
+    if !ok {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `GetFileInformationByHandle` succeeded and initialized `info`.
+    Ok(unsafe { info.assume_init() })
+}
+
+#[cfg(windows)]
+fn set_file_attributes_windows(file: &File, attributes: u32) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_NORMAL, FILE_BASIC_INFO, FileBasicInfo, SetFileInformationByHandle,
+    };
+
+    let basic = FILE_BASIC_INFO {
+        CreationTime: 0,
+        LastAccessTime: 0,
+        LastWriteTime: 0,
+        ChangeTime: 0,
+        FileAttributes: if attributes == 0 {
+            FILE_ATTRIBUTE_NORMAL
+        } else {
+            attributes
+        },
+    };
+    // SAFETY: `file` is an open handle with `FILE_WRITE_ATTRIBUTES` access and `basic` matches `FileBasicInfo`.
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileBasicInfo,
+            (&raw const basic).cast(),
+            std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+        ) != 0
+    };
+    if !ok {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn open_exclusive_regular_attributes_windows(path: &Path) -> Result<(File, u32)> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FILE_WRITE_ATTRIBUTES,
+    };
+
+    let file = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .map_err(error)?;
+    let info = get_file_info_windows(&file).map_err(error)?;
+    if (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0
+        || info.nNumberOfLinks != 1
+    {
+        return Err(error(format!(
+            "refusing to change attributes on non-exclusive or non-regular path {}",
+            path.display()
+        )));
+    }
+    Ok((file, info.dwFileAttributes))
+}
+
+#[cfg(windows)]
+fn clear_readonly_on_regular_file(path: &Path) -> Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_READONLY;
+
+    let (file, attributes) = open_exclusive_regular_attributes_windows(path)?;
+    if (attributes & FILE_ATTRIBUTE_READONLY) != 0 {
+        set_file_attributes_windows(&file, attributes & !FILE_ATTRIBUTE_READONLY).map_err(error)?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn remove_readonly_temp_file_windows(path: &Path) {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+        FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO_EX,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, FileDispositionInfoEx, SetFileInformationByHandle,
+    };
+
+    let Ok(file) = std::fs::OpenOptions::new()
+        .access_mode(DELETE | FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+    else {
+        return;
+    };
+    let Ok(info) = get_file_info_windows(&file) else {
+        return;
+    };
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+        return;
+    }
+    let disposition = FILE_DISPOSITION_INFO_EX {
+        Flags: FILE_DISPOSITION_FLAG_DELETE
+            | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS
+            | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+    };
+    // SAFETY: `file` is an open handle with `DELETE` access and `disposition` matches `FileDispositionInfoEx`.
+    let unlinked = unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileDispositionInfoEx,
+            (&raw const disposition).cast(),
+            std::mem::size_of::<FILE_DISPOSITION_INFO_EX>() as u32,
+        ) != 0
+    };
+    if unlinked {
+        drop(file);
+        return;
+    }
+    let exclusive_regular =
+        (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 && info.nNumberOfLinks == 1;
+    drop(file);
+    if exclusive_regular && clear_readonly_on_regular_file(path).is_ok() {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+fn remove_owned_temp_file(path: &Path) {
+    #[cfg(windows)]
+    if let Err(failure) = std::fs::remove_file(path)
+        && failure.kind() != std::io::ErrorKind::NotFound
+    {
+        remove_readonly_temp_file_windows(path);
+    }
+    #[cfg(not(windows))]
     let _ = std::fs::remove_file(path);
-    let _ = std::fs::remove_file(wal_path(path));
-    let _ = std::fs::remove_file(shm_path(path));
+}
+
+fn remove_sqlite_files(path: &Path) {
+    remove_owned_temp_file(path);
+    remove_owned_temp_file(&wal_path(path));
+    remove_owned_temp_file(&shm_path(path));
 }
 
 fn remove_sidecars(path: &Path, progress: &MigrationProgress) -> Result<()> {
@@ -497,7 +650,7 @@ fn replace_in_two_steps(
     progress: &MigrationProgress,
 ) -> Result<()> {
     if path.is_file() {
-        let _ = std::fs::remove_file(old_path);
+        remove_owned_temp_file(old_path);
         std::fs::rename(path, old_path).map_err(error)?;
         sync_parent_dir(path, progress)?;
     }
@@ -505,7 +658,7 @@ fn replace_in_two_steps(
     progress.cancel().checkpoint()?;
     std::fs::rename(staging, path).map_err(error)?;
     sync_parent_dir(path, progress)?;
-    let _ = std::fs::remove_file(old_path);
+    remove_owned_temp_file(old_path);
     sync_parent_dir(path, progress)?;
     Ok(())
 }
@@ -550,7 +703,7 @@ fn finish_cutover_with_replace_mode(
         } else {
             std::fs::rename(&staging_v62, path).map_err(error)?;
             sync_parent_dir(path, progress)?;
-            let _ = std::fs::remove_file(&old_path);
+            remove_owned_temp_file(&old_path);
         }
     } else if path.is_file() {
         let installed_digest = file_sha256(path, progress)?;
@@ -561,7 +714,7 @@ fn finish_cutover_with_replace_mode(
                 cutover.backup.display()
             )));
         }
-        let _ = std::fs::remove_file(&old_path);
+        remove_owned_temp_file(&old_path);
     } else {
         return Err(error(format!(
             "interrupted migration at {} is missing both staged and canonical files; source backup is preserved at {}",
@@ -575,7 +728,7 @@ fn finish_cutover_with_replace_mode(
     remove_sidecars(path, progress)?;
     verify_installed_database(path, fault, progress)?;
     remove_sqlite_files(&staging_v61);
-    let _ = std::fs::remove_file(&old_path);
+    remove_owned_temp_file(&old_path);
     let _ = std::fs::remove_file(startup_note_path(path));
     if let Err(failure) = std::fs::remove_file(&commit_file)
         && failure.kind() != std::io::ErrorKind::NotFound
@@ -595,6 +748,46 @@ fn finish_cutover_with_replace_mode(
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BackupCopyOutcome {
+    Created,
+    AlreadyExists,
+}
+
+#[cfg(windows)]
+fn sync_file(path: &Path, progress: &MigrationProgress) -> Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_READONLY, FILE_FLAG_OPEN_REPARSE_POINT,
+    };
+
+    let (attr_file, original_attributes) = open_exclusive_regular_attributes_windows(path)?;
+    let was_readonly = (original_attributes & FILE_ATTRIBUTE_READONLY) != 0;
+    if was_readonly {
+        set_file_attributes_windows(&attr_file, original_attributes & !FILE_ATTRIBUTE_READONLY)
+            .map_err(error)?;
+    }
+    let sync_outcome = (|| -> Result<()> {
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .map_err(error)?;
+        let bytes = file.metadata().map_err(error)?.len();
+        let _lease = progress.lease(bytes);
+        file.sync_all().map_err(error)
+    })();
+    let restore_outcome = if was_readonly {
+        set_file_attributes_windows(&attr_file, original_attributes).map_err(error)
+    } else {
+        Ok(())
+    };
+    sync_outcome?;
+    restore_outcome?;
+    Ok(())
+}
+
+#[cfg(not(windows))]
 fn sync_file(path: &Path, progress: &MigrationProgress) -> Result<()> {
     let file = File::open(path).map_err(error)?;
     let bytes = file.metadata().map_err(error)?.len();
@@ -602,25 +795,285 @@ fn sync_file(path: &Path, progress: &MigrationProgress) -> Result<()> {
     file.sync_all().map_err(error)
 }
 
-fn copy_and_sync(source: &Path, destination: &Path, progress: &MigrationProgress) -> Result<()> {
-    progress.cancel().checkpoint()?;
-    let bytes = std::fs::metadata(source).map_err(error)?.len();
-    {
-        let _lease = progress.lease(bytes);
-        std::fs::copy(source, destination).map_err(error)?;
+fn path_is_absent(path: &Path) -> Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(false),
+        Err(failure) if failure.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(failure) => Err(error(failure)),
     }
-    sync_file(destination, progress)
 }
 
-fn choose_backup_path(path: &Path, from: u32) -> PathBuf {
-    let default = sibling_with_suffix(path, &format!(".v{from}.bak"));
-    if !default.exists() {
-        return default;
+fn backup_slot_is_free(candidate: &Path) -> Result<bool> {
+    Ok(path_is_absent(candidate)?
+        && path_is_absent(&wal_path(candidate))?
+        && path_is_absent(&shm_path(candidate))?)
+}
+
+#[cfg(windows)]
+fn copy_new_file(
+    source: &Path,
+    destination: &Path,
+    preserve_readonly: bool,
+    progress: &MigrationProgress,
+) -> Result<BackupCopyOutcome> {
+    use std::os::windows::ffi::OsStrExt;
+
+    progress.cancel().checkpoint()?;
+    let bytes = std::fs::metadata(source).map_err(error)?.len();
+    let source_wide: Vec<u16> = source
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let destination_wide: Vec<u16> = destination
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    {
+        let _lease = progress.lease(bytes);
+        // SAFETY: both pointers reference NUL-terminated UTF-16 buffers that stay valid for the duration of the call.
+        let copied = unsafe {
+            windows_sys::Win32::Storage::FileSystem::CopyFileW(
+                source_wide.as_ptr(),
+                destination_wide.as_ptr(),
+                1,
+            )
+        };
+        if copied == 0 {
+            let failure = std::io::Error::last_os_error();
+            if failure.kind() == std::io::ErrorKind::AlreadyExists {
+                return Ok(BackupCopyOutcome::AlreadyExists);
+            }
+            return Err(error(failure));
+        }
     }
-    sibling_with_suffix(
-        path,
-        &format!(".v{from}.{}.bak", dim_agent_runtime::core::unix_millis()),
-    )
+    let finish = (|| -> Result<()> {
+        if !preserve_readonly {
+            clear_readonly_on_regular_file(destination)?;
+        }
+        sync_file(destination, progress)
+    })();
+    if let Err(failure) = finish {
+        remove_owned_temp_file(destination);
+        return Err(failure);
+    }
+    Ok(BackupCopyOutcome::Created)
+}
+
+#[cfg(not(windows))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CopyPhase {
+    DuringCopy,
+    BeforeSync,
+}
+
+#[cfg(not(windows))]
+type CopyPhaseHook<'a> = &'a mut dyn FnMut(CopyPhase, &Path) -> Result<()>;
+
+#[cfg(not(windows))]
+fn copy_new_file(
+    source: &Path,
+    destination: &Path,
+    preserve_readonly: bool,
+    progress: &MigrationProgress,
+) -> Result<BackupCopyOutcome> {
+    copy_new_file_with_hook(source, destination, preserve_readonly, progress, None)
+}
+
+#[cfg(not(windows))]
+fn copy_new_file_with_hook(
+    source: &Path,
+    destination: &Path,
+    preserve_readonly: bool,
+    progress: &MigrationProgress,
+    mut on_phase: Option<CopyPhaseHook<'_>>,
+) -> Result<BackupCopyOutcome> {
+    progress.cancel().checkpoint()?;
+    let mut input = File::open(source).map_err(error)?;
+    let source_meta = input.metadata().map_err(error)?;
+    let bytes = source_meta.len();
+    #[cfg(unix)]
+    let final_permissions = {
+        use std::os::unix::fs::PermissionsExt;
+        let source_mode = source_meta.permissions().mode() & 0o777;
+        let mode = if preserve_readonly {
+            source_mode & 0o600
+        } else {
+            0o600
+        };
+        std::fs::Permissions::from_mode(mode)
+    };
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut output = match options.open(destination) {
+        Ok(file) => file,
+        Err(failure) if failure.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Ok(BackupCopyOutcome::AlreadyExists);
+        }
+        Err(failure) => return Err(error(failure)),
+    };
+    let finish = (|| -> Result<()> {
+        let _lease = progress.lease(bytes);
+        let mut buffer = [0u8; 64 * 1024];
+        let mut notified_copy = false;
+        loop {
+            progress.cancel().checkpoint()?;
+            let count = input.read(&mut buffer).map_err(error)?;
+            if count == 0 {
+                break;
+            }
+            output.write_all(&buffer[..count]).map_err(error)?;
+            if !notified_copy {
+                notified_copy = true;
+                if let Some(hook) = on_phase.as_deref_mut() {
+                    hook(CopyPhase::DuringCopy, destination)?;
+                }
+            }
+            progress.report();
+        }
+        if !notified_copy && let Some(hook) = on_phase.as_deref_mut() {
+            hook(CopyPhase::DuringCopy, destination)?;
+        }
+        #[cfg(unix)]
+        output.set_permissions(final_permissions).map_err(error)?;
+        #[cfg(not(unix))]
+        {
+            let mut permissions = source_meta.permissions();
+            if !preserve_readonly && permissions.readonly() {
+                #[allow(
+                    clippy::permissions_set_readonly_false,
+                    reason = "non-Unix fallback clears readonly on a staging copy"
+                )]
+                permissions.set_readonly(false);
+            }
+            output.set_permissions(permissions).map_err(error)?;
+        }
+        if let Some(hook) = on_phase {
+            hook(CopyPhase::BeforeSync, destination)?;
+        }
+        output.sync_all().map_err(error)?;
+        Ok(())
+    })();
+    if let Err(failure) = finish {
+        drop(output);
+        let _ = std::fs::remove_file(destination);
+        return Err(failure);
+    }
+    Ok(BackupCopyOutcome::Created)
+}
+
+fn copy_staging_and_sync(
+    source: &Path,
+    destination: &Path,
+    progress: &MigrationProgress,
+) -> Result<()> {
+    match copy_new_file(source, destination, false, progress)? {
+        BackupCopyOutcome::Created => Ok(()),
+        BackupCopyOutcome::AlreadyExists => Err(error(format!(
+            "refusing to overwrite occupied staging file at {}",
+            destination.display()
+        ))),
+    }
+}
+
+fn create_backup_for_migration(
+    path: &Path,
+    from: u32,
+    fault: Option<fn(&str) -> Result<()>>,
+    progress: &MigrationProgress,
+) -> Result<PathBuf> {
+    create_backup_for_migration_with_timestamp(path, from, None, fault, progress)
+}
+
+fn create_backup_for_migration_with_timestamp(
+    path: &Path,
+    from: u32,
+    fixed_timestamp_ms: Option<u64>,
+    fault: Option<fn(&str) -> Result<()>>,
+    progress: &MigrationProgress,
+) -> Result<PathBuf> {
+    const BACKUP_SLOT_ATTEMPTS: usize = 16;
+    for _ in 0..BACKUP_SLOT_ATTEMPTS {
+        let backup_path = match fixed_timestamp_ms {
+            Some(timestamp_ms) => choose_backup_path_with_timestamp(path, from, timestamp_ms)?,
+            None => choose_backup_path(path, from)?,
+        };
+        migration_fault_point(fault, "after_choose_backup")?;
+        match copy_new_file(path, &backup_path, true, progress)? {
+            BackupCopyOutcome::AlreadyExists => continue,
+            BackupCopyOutcome::Created => {}
+        }
+        migration_fault_point(fault, "after_backup_db_copy")?;
+        let source_wal = wal_path(path);
+        let backup_wal = wal_path(&backup_path);
+        let backup_shm = shm_path(&backup_path);
+        let copied_wal = if source_wal.is_file() {
+            match copy_new_file(&source_wal, &backup_wal, true, progress) {
+                Ok(BackupCopyOutcome::Created) => true,
+                Ok(BackupCopyOutcome::AlreadyExists) => {
+                    remove_owned_temp_file(&backup_path);
+                    continue;
+                }
+                Err(failure) => {
+                    remove_owned_temp_file(&backup_path);
+                    return Err(failure);
+                }
+            }
+        } else {
+            false
+        };
+        migration_fault_point(fault, "after_backup_copy")?;
+        let sidecars_clean = if copied_wal {
+            path_is_absent(&backup_shm)?
+        } else {
+            path_is_absent(&backup_wal)? && path_is_absent(&backup_shm)?
+        };
+        if !sidecars_clean {
+            remove_owned_temp_file(&backup_path);
+            if copied_wal {
+                remove_owned_temp_file(&backup_wal);
+            }
+            continue;
+        }
+        sync_parent_dir(&backup_path, progress)?;
+        return Ok(backup_path);
+    }
+    Err(error(format!(
+        "could not allocate an uncontested backup slot for {}",
+        path.display()
+    )))
+}
+
+fn choose_backup_path(path: &Path, from: u32) -> Result<PathBuf> {
+    choose_backup_path_with_timestamp(path, from, dim_agent_runtime::core::unix_millis())
+}
+
+fn choose_backup_path_with_timestamp(path: &Path, from: u32, timestamp_ms: u64) -> Result<PathBuf> {
+    let default = sibling_with_suffix(path, &format!(".v{from}.bak"));
+    if backup_slot_is_free(&default)? {
+        return Ok(default);
+    }
+    let stamped = sibling_with_suffix(path, &format!(".v{from}.{timestamp_ms}.bak"));
+    if backup_slot_is_free(&stamped)? {
+        return Ok(stamped);
+    }
+    for sequence in 1u64..=u64::MAX {
+        let candidate =
+            sibling_with_suffix(path, &format!(".v{from}.{timestamp_ms}.{sequence}.bak"));
+        if backup_slot_is_free(&candidate)? {
+            return Ok(candidate);
+        }
+    }
+    Err(error(format!(
+        "could not allocate a free backup slot for {}",
+        path.display()
+    )))
 }
 
 #[cfg(unix)]
@@ -1252,10 +1705,10 @@ fn migrate_store_run(
     let heartbeat = MigrationHeartbeat::start(path, from);
 
     let v61_source_path = if from < LEGACY_V61_FORMAT {
-        copy_and_sync(path, &staging_v61, progress)?;
+        copy_staging_and_sync(path, &staging_v61, progress)?;
         let source_wal = wal_path(path);
         if source_wal.is_file() {
-            copy_and_sync(&source_wal, &wal_path(&staging_v61), progress)?;
+            copy_staging_and_sync(&source_wal, &wal_path(&staging_v61), progress)?;
         }
         let mut staged = Connection::open(&staging_v61).map_err(error)?;
         progress.watch(&mut staged)?;
@@ -1492,13 +1945,7 @@ fn migrate_store_run(
     migration_fault_point(fault, "before_swap")?;
     progress.cancel().checkpoint()?;
 
-    let backup_path = choose_backup_path(path, from);
-    copy_and_sync(path, &backup_path, progress)?;
-    let source_wal = wal_path(path);
-    if source_wal.is_file() {
-        copy_and_sync(&source_wal, &wal_path(&backup_path), progress)?;
-    }
-    sync_parent_dir(&backup_path, progress)?;
+    let backup_path = create_backup_for_migration(path, from, fault, progress)?;
 
     let pending = PendingCutover {
         from,
@@ -1613,7 +2060,10 @@ fn copy_and_sync_reports_progress_and_preserves_the_copy() {
     let progress = MigrationProgress::new(Some(external.clone()));
 
     let destination = directory.path().join("destination.bin");
-    copy_and_sync(&source, &destination, &progress).unwrap();
+    assert!(matches!(
+        copy_new_file(&source, &destination, true, &progress).unwrap(),
+        BackupCopyOutcome::Created
+    ));
 
     assert!(
         external.last().is_some(),
@@ -1623,6 +2073,498 @@ fn copy_and_sync_reports_progress_and_preserves_the_copy() {
         std::fs::read(&destination).unwrap(),
         contents,
         "the copy must be byte identical"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn choose_backup_path_skips_occupied_sidecars_and_timestamp_collisions() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("dimcode.sqlite");
+    let timestamp_ms = 1_700_000_000_000u64;
+
+    assert_eq!(
+        choose_backup_path_with_timestamp(&path, 61, timestamp_ms).unwrap(),
+        sibling_with_suffix(&path, ".v61.bak")
+    );
+
+    let default_wal = sibling_with_suffix(&path, ".v61.bak-wal");
+    std::fs::write(&default_wal, b"existing-wal").unwrap();
+    assert_eq!(
+        choose_backup_path_with_timestamp(&path, 61, timestamp_ms).unwrap(),
+        sibling_with_suffix(&path, &format!(".v61.{timestamp_ms}.bak"))
+    );
+
+    std::fs::remove_file(&default_wal).unwrap();
+    let default_shm = sibling_with_suffix(&path, ".v61.bak-shm");
+    std::fs::write(&default_shm, b"existing-shm").unwrap();
+    assert_eq!(
+        choose_backup_path_with_timestamp(&path, 61, timestamp_ms).unwrap(),
+        sibling_with_suffix(&path, &format!(".v61.{timestamp_ms}.bak"))
+    );
+
+    let stamped_wal = sibling_with_suffix(&path, &format!(".v61.{timestamp_ms}.bak-wal"));
+    let first_seq_shm = sibling_with_suffix(&path, &format!(".v61.{timestamp_ms}.1.bak-shm"));
+    std::fs::write(&stamped_wal, b"stamped-wal").unwrap();
+    std::fs::write(&first_seq_shm, b"seq1-shm").unwrap();
+    assert_eq!(
+        choose_backup_path_with_timestamp(&path, 61, timestamp_ms).unwrap(),
+        sibling_with_suffix(&path, &format!(".v61.{timestamp_ms}.2.bak"))
+    );
+
+    #[cfg(unix)]
+    {
+        std::fs::remove_file(&default_shm).unwrap();
+        let dangling = directory.path().join("missing-target");
+        std::os::unix::fs::symlink(&dangling, &default_wal).unwrap();
+        assert_eq!(
+            choose_backup_path_with_timestamp(&path, 61, timestamp_ms).unwrap(),
+            sibling_with_suffix(&path, &format!(".v61.{timestamp_ms}.2.bak"))
+        );
+        assert!(
+            std::fs::symlink_metadata(&default_wal).is_ok(),
+            "slot selection must not delete a pre-existing dangling symlink"
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn copy_and_sync_backup_preserves_readonly_and_refuses_to_overwrite() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("source.bin");
+    std::fs::write(&source, b"readonly-source-bytes").unwrap();
+    let mut readonly = std::fs::metadata(&source).unwrap().permissions();
+    readonly.set_readonly(true);
+    std::fs::set_permissions(&source, readonly).unwrap();
+
+    let progress = MigrationProgress::new(None);
+    let backup = directory.path().join("backup.bin");
+    assert!(matches!(
+        copy_new_file(&source, &backup, true, &progress).unwrap(),
+        BackupCopyOutcome::Created
+    ));
+    assert_eq!(std::fs::read(&backup).unwrap(), b"readonly-source-bytes");
+    assert!(
+        std::fs::metadata(&source).unwrap().permissions().readonly(),
+        "copying must not alter source read-only attributes"
+    );
+    assert!(
+        std::fs::metadata(&backup).unwrap().permissions().readonly(),
+        "backup copy must preserve read-only attributes"
+    );
+
+    let staging = directory.path().join("staging.bin");
+    copy_staging_and_sync(&source, &staging, &progress).unwrap();
+    assert!(
+        !std::fs::metadata(&staging)
+            .unwrap()
+            .permissions()
+            .readonly(),
+        "staging copy must be writable for subsequent SQLite upgrade"
+    );
+
+    let occupied = directory.path().join("occupied.bin");
+    std::fs::write(&occupied, b"pre-existing-bytes").unwrap();
+    assert!(
+        matches!(
+            copy_new_file(&source, &occupied, true, &progress).unwrap(),
+            BackupCopyOutcome::AlreadyExists
+        ),
+        "backup copy must atomically refuse to overwrite an existing file"
+    );
+    assert_eq!(
+        std::fs::read(&occupied).unwrap(),
+        b"pre-existing-bytes",
+        "pre-existing file contents must stay intact"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::set_permissions(&backup, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        clear_readonly_on_regular_file(&source).unwrap();
+        clear_readonly_on_regular_file(&backup).unwrap();
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn remove_owned_temp_file_unlinks_symlink_without_changing_readonly_target() {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("readonly-target.sqlite");
+        std::fs::write(&target, b"preserve-readonly-target").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o444)).unwrap();
+
+        let staging_link = directory.path().join("dimcode.sqlite.migrate-v61");
+        let old_link = directory.path().join("dimcode.sqlite.migrate-old");
+        std::os::unix::fs::symlink(&target, &staging_link).unwrap();
+        std::os::unix::fs::symlink(&target, &old_link).unwrap();
+
+        remove_sqlite_files(&staging_link);
+        remove_owned_temp_file(&old_link);
+
+        assert!(
+            std::fs::symlink_metadata(&staging_link).is_err(),
+            "stale staging symlink must be unlinked"
+        );
+        assert!(
+            std::fs::symlink_metadata(&old_link).is_err(),
+            "stale .migrate-old symlink must be unlinked"
+        );
+        assert_eq!(
+            std::fs::read(&target).unwrap(),
+            b"preserve-readonly-target",
+            "unlinking a stale symlink must not alter the target file's bytes"
+        );
+        assert_eq!(
+            std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o444,
+            "unlinking a stale symlink must not make a read-only target writable"
+        );
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn remove_owned_temp_file_unlinks_hard_link_without_changing_readonly_target() {
+    let directory = tempfile::tempdir().unwrap();
+    let target = directory.path().join("readonly-hardlink-target.sqlite");
+    std::fs::write(&target, b"preserve-readonly-hardlink-target").unwrap();
+    let mut readonly = std::fs::metadata(&target).unwrap().permissions();
+    readonly.set_readonly(true);
+    std::fs::set_permissions(&target, readonly).unwrap();
+
+    let staging_link = directory.path().join("dimcode.sqlite.migrate-v61");
+    let staging_wal_link = wal_path(&staging_link);
+    let old_link = directory.path().join("dimcode.sqlite.migrate-old");
+    std::fs::hard_link(&target, &staging_link).unwrap();
+    std::fs::hard_link(&target, &staging_wal_link).unwrap();
+    std::fs::hard_link(&target, &old_link).unwrap();
+
+    remove_sqlite_files(&staging_link);
+    remove_owned_temp_file(&old_link);
+
+    assert!(
+        std::fs::symlink_metadata(&staging_link).is_err(),
+        "stale staging hard link must be unlinked"
+    );
+    assert!(
+        std::fs::symlink_metadata(&staging_wal_link).is_err(),
+        "stale staging WAL hard link must be unlinked"
+    );
+    assert!(
+        std::fs::symlink_metadata(&old_link).is_err(),
+        "stale .migrate-old hard link must be unlinked"
+    );
+    assert_eq!(
+        std::fs::read(&target).unwrap(),
+        b"preserve-readonly-hardlink-target",
+        "unlinking hard links must leave the surviving file's bytes intact"
+    );
+    assert!(
+        std::fs::metadata(&target).unwrap().permissions().readonly(),
+        "unlinking hard links must keep the surviving file's read-only metadata"
+    );
+    let root_user = {
+        #[cfg(unix)]
+        {
+            // SAFETY: geteuid reads process credentials with no preconditions.
+            unsafe { libc::geteuid() == 0 }
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    };
+    if !root_user {
+        let open_write = std::fs::OpenOptions::new().write(true).open(&target);
+        assert!(
+            matches!(
+                open_write,
+                Err(ref failure) if failure.kind() == std::io::ErrorKind::PermissionDenied
+            ),
+            "surviving linked file must stay effectively read-only: {open_write:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    #[cfg(windows)]
+    clear_readonly_on_regular_file(&target).unwrap();
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn copy_new_file_keeps_private_permissions_during_copy_after_interruption_and_on_completion() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = tempfile::tempdir().unwrap();
+    let payload = vec![0x5au8; 128 * 1024];
+    let private_source = directory.path().join("private.sqlite");
+    std::fs::write(&private_source, &payload).unwrap();
+    std::fs::set_permissions(&private_source, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let readonly_source = directory.path().join("readonly.sqlite");
+    std::fs::write(&readonly_source, &payload).unwrap();
+    std::fs::set_permissions(&readonly_source, std::fs::Permissions::from_mode(0o400)).unwrap();
+
+    let wide_source = directory.path().join("wide.sqlite");
+    std::fs::write(&wide_source, &payload).unwrap();
+    std::fs::set_permissions(&wide_source, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    let progress = MigrationProgress::new(None);
+    for (label, source, preserve_readonly, expected_final) in [
+        ("staging-private", &private_source, false, 0o600),
+        ("staging-readonly", &readonly_source, false, 0o600),
+        ("staging-wide", &wide_source, false, 0o600),
+        ("backup-private", &private_source, true, 0o600),
+        ("backup-readonly", &readonly_source, true, 0o400),
+        ("backup-wide", &wide_source, true, 0o600),
+    ] {
+        let destination = directory.path().join(format!("{label}.out"));
+        let mut saw_during = false;
+        let mut saw_before_sync = false;
+        let mut inspect = |phase: CopyPhase, path: &Path| -> Result<()> {
+            let meta = std::fs::symlink_metadata(path).map_err(error)?;
+            let mode = meta.permissions().mode() & 0o777;
+            match phase {
+                CopyPhase::DuringCopy => {
+                    saw_during = true;
+                    assert!(meta.len() > 0, "{label}: bytes must be written during copy");
+                    assert_eq!(
+                        mode, 0o600,
+                        "{label}: destination must be strictly 0600 while copying bytes"
+                    );
+                }
+                CopyPhase::BeforeSync => {
+                    saw_before_sync = true;
+                    assert_eq!(
+                        mode, expected_final,
+                        "{label}: final mode must be applied before sync_all"
+                    );
+                }
+            }
+            Ok(())
+        };
+        assert_eq!(
+            copy_new_file_with_hook(
+                source,
+                &destination,
+                preserve_readonly,
+                &progress,
+                Some(&mut inspect),
+            )
+            .unwrap(),
+            BackupCopyOutcome::Created
+        );
+        assert!(saw_during, "{label}: must observe permissions during copy");
+        assert!(
+            saw_before_sync,
+            "{label}: must observe final permissions before sync_all"
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(&destination)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            expected_final,
+            "{label}: completed copy must hold expected final permissions"
+        );
+        assert_eq!(std::fs::read(&destination).unwrap(), payload);
+
+        let interrupted = directory.path().join(format!("{label}.interrupted"));
+        let mut observed_interrupted_mode = None;
+        let mut interrupt = |phase: CopyPhase, path: &Path| -> Result<()> {
+            if phase == CopyPhase::DuringCopy {
+                let mode = std::fs::symlink_metadata(path)
+                    .map_err(error)?
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                observed_interrupted_mode = Some(mode);
+                return Err(error("injected mid-copy interruption"));
+            }
+            Ok(())
+        };
+        assert!(
+            copy_new_file_with_hook(
+                source,
+                &interrupted,
+                preserve_readonly,
+                &progress,
+                Some(&mut interrupt),
+            )
+            .is_err(),
+            "{label}: mid-copy interruption must surface an error"
+        );
+        assert_eq!(
+            observed_interrupted_mode,
+            Some(0o600),
+            "{label}: partial file on disk at interruption must be strictly 0600"
+        );
+        assert!(
+            std::fs::symlink_metadata(&interrupted).is_err(),
+            "{label}: interrupted partial copy must be cleaned up"
+        );
+    }
+
+    std::fs::set_permissions(&readonly_source, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let readonly_backup = directory.path().join("backup-readonly.out");
+    std::fs::set_permissions(&readonly_backup, std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn create_backup_for_migration_retries_after_post_selection_db_wal_and_shm_collisions() {
+    static HOOK_TARGET: Mutex<Option<(PathBuf, &'static str, &'static [u8])>> = Mutex::new(None);
+    static HOOK_FIRED: AtomicBool = AtomicBool::new(false);
+
+    struct ResetHook;
+    impl Drop for ResetHook {
+        fn drop(&mut self) {
+            *HOOK_TARGET.lock().unwrap() = None;
+            HOOK_FIRED.store(false, Ordering::SeqCst);
+        }
+    }
+
+    fn collide_once(stage: &str) -> Result<()> {
+        let guard = HOOK_TARGET.lock().unwrap();
+        if let Some((path, expected_stage, contents)) = guard.as_ref()
+            && stage == *expected_stage
+            && !HOOK_FIRED.swap(true, Ordering::SeqCst)
+        {
+            std::fs::write(path, contents).map_err(error)?;
+        }
+        Ok(())
+    }
+
+    let _reset = ResetHook;
+    let progress = MigrationProgress::new(None);
+
+    let db_race_dir = tempfile::tempdir().unwrap();
+    let db = db_race_dir.path().join("dimcode.sqlite");
+    std::fs::write(&db, b"source-db-bytes").unwrap();
+    let default_backup = sibling_with_suffix(&db, ".v61.bak");
+    *HOOK_TARGET.lock().unwrap() = Some((
+        default_backup.clone(),
+        "after_choose_backup",
+        b"racing-db-bytes",
+    ));
+    HOOK_FIRED.store(false, Ordering::SeqCst);
+    let chosen = create_backup_for_migration(&db, 61, Some(collide_once), &progress).unwrap();
+    assert_ne!(chosen, default_backup);
+    assert_eq!(
+        std::fs::read(&default_backup).unwrap(),
+        b"racing-db-bytes",
+        "post-selection DB collision must leave the pre-existing file untouched"
+    );
+    assert_eq!(std::fs::read(&chosen).unwrap(), b"source-db-bytes");
+
+    let wal_race_dir = tempfile::tempdir().unwrap();
+    let db = wal_race_dir.path().join("dimcode.sqlite");
+    std::fs::write(&db, b"source-db-with-wal").unwrap();
+    std::fs::write(wal_path(&db), b"source-wal-bytes").unwrap();
+    let default_backup = sibling_with_suffix(&db, ".v61.bak");
+    let default_wal = wal_path(&default_backup);
+    *HOOK_TARGET.lock().unwrap() = Some((
+        default_wal.clone(),
+        "after_backup_db_copy",
+        b"racing-wal-bytes",
+    ));
+    HOOK_FIRED.store(false, Ordering::SeqCst);
+    let chosen = create_backup_for_migration(&db, 61, Some(collide_once), &progress).unwrap();
+    assert_ne!(chosen, default_backup);
+    assert!(
+        !default_backup.exists(),
+        "abandoned backup DB from a WAL collision must be cleaned up"
+    );
+    assert_eq!(
+        std::fs::read(&default_wal).unwrap(),
+        b"racing-wal-bytes",
+        "post-selection WAL collision must leave the racing WAL file untouched"
+    );
+    assert_eq!(std::fs::read(&chosen).unwrap(), b"source-db-with-wal");
+    assert_eq!(
+        std::fs::read(wal_path(&chosen)).unwrap(),
+        b"source-wal-bytes"
+    );
+
+    let shm_race_dir = tempfile::tempdir().unwrap();
+    let db = shm_race_dir.path().join("dimcode.sqlite");
+    std::fs::write(&db, b"source-db-shm-case").unwrap();
+    let default_backup = sibling_with_suffix(&db, ".v61.bak");
+    let default_shm = shm_path(&default_backup);
+    *HOOK_TARGET.lock().unwrap() = Some((
+        default_shm.clone(),
+        "after_backup_copy",
+        b"racing-shm-bytes",
+    ));
+    HOOK_FIRED.store(false, Ordering::SeqCst);
+    let chosen = create_backup_for_migration(&db, 61, Some(collide_once), &progress).unwrap();
+    assert_ne!(chosen, default_backup);
+    assert!(
+        !default_backup.exists(),
+        "abandoned backup DB from a late SHM appearance must be cleaned up"
+    );
+    assert_eq!(
+        std::fs::read(&default_shm).unwrap(),
+        b"racing-shm-bytes",
+        "late SHM file must remain untouched"
+    );
+    assert_eq!(std::fs::read(&chosen).unwrap(), b"source-db-shm-case");
+    assert!(!shm_path(&chosen).exists());
+
+    let exhausted_dir = tempfile::tempdir().unwrap();
+    let db = exhausted_dir.path().join("dimcode.sqlite");
+    std::fs::write(&db, b"source-db-exhausted").unwrap();
+    const FIXED_TS: u64 = 1_700_000_000_000;
+    static EXHAUST_DB: Mutex<Option<PathBuf>> = Mutex::new(None);
+    fn collide_every_slot(stage: &str) -> Result<()> {
+        if stage == "after_choose_backup"
+            && let Some(db) = EXHAUST_DB.lock().unwrap().as_ref()
+        {
+            let next = choose_backup_path_with_timestamp(db, 61, FIXED_TS)?;
+            std::fs::write(&next, b"occupied-every-attempt").map_err(error)?;
+        }
+        Ok(())
+    }
+    *EXHAUST_DB.lock().unwrap() = Some(db.clone());
+    let exhausted = create_backup_for_migration_with_timestamp(
+        &db,
+        61,
+        Some(FIXED_TS),
+        Some(collide_every_slot),
+        &progress,
+    );
+    *EXHAUST_DB.lock().unwrap() = None;
+    assert!(
+        exhausted
+            .expect_err("persistent collisions must abort before cutover")
+            .to_string()
+            .contains("uncontested backup slot")
+    );
+    assert!(
+        !commit_path(&db).exists(),
+        "exhausted backup allocation must stop before publishing cutover"
+    );
+    assert_eq!(
+        std::fs::read(sibling_with_suffix(&db, ".v61.bak")).unwrap(),
+        b"occupied-every-attempt",
+        "colliding backup slot contents must stay intact"
     );
 }
 
@@ -1662,7 +2604,7 @@ fn copy_and_sync_refuses_to_start_when_already_cancelled() {
     let cancel = MigrationCancel::default();
     cancel.cancel();
     let progress = MigrationProgress::with_cancel(None, cancel);
-    let failure = copy_and_sync(&source, &destination, &progress)
+    let failure = copy_new_file(&source, &destination, true, &progress)
         .expect_err("a pre-cancelled copy must fail before starting");
     assert!(
         failure.to_string().contains("cancelled"),

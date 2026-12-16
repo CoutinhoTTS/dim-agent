@@ -56,6 +56,7 @@ vi.hoisted(() => {
 })
 
 import type { LineView } from "../lines"
+import { readHello } from "../rpc/read"
 import { BRANCH_CREATE_TITLE_FEATURE, ROOT_BRANCH_ID, type SessionSummary } from "../rpc/protocol"
 import type { SessionView } from "../stores/chat"
 import { readDelegationInventory } from "./delegations"
@@ -121,7 +122,7 @@ async function waitForDom(rootNode: Node, check: () => boolean): Promise<void> {
   await act(async () => {})
 }
 
-describe("branch title UI", () => {
+describe("workspace UI", () => {
   let container: HTMLDivElement
   let root: Root
 
@@ -174,6 +175,36 @@ describe("branch title UI", () => {
       root.render(node)
     })
   }
+
+  it("explains a fixed file profile in the new composer and Agent settings only without catalog switching", async () => {
+    const daemonProfile = { kind: "configured", modelConfigSha256: "a".repeat(64) }
+    connection.hello = readHello({ ...makeHello([]), daemonProfile })
+    window.history.replaceState(null, "", "/chat/new")
+    await render(createElement(WorkspaceApp))
+    expect(container.querySelector(".rw-home-composer")?.textContent).toContain("fixed by --model-config")
+    expect(container.querySelector(".rw-model-trigger")).toBeNull()
+
+    await act(async () => {
+      connection.hello = readHello({ ...makeHello(["provider.models.query"]), daemonProfile })
+    })
+    expect(container.textContent).not.toContain("--model-config")
+    expect(container.querySelector(".rw-model-trigger")).not.toBeNull()
+
+    window.history.replaceState(null, "", "/settings/agent")
+    await act(async () => {
+      connection.hello = readHello({ ...makeHello([]), daemonProfile })
+      window.dispatchEvent(new PopStateEvent("popstate"))
+    })
+    expect(container.querySelector(".rw-settings")?.textContent).toContain("fixed by --model-config")
+    expect(container.querySelector('[role="alert"]')).toBeNull()
+    expect(container.textContent).not.toContain("Reload defaults")
+
+    await act(async () => {
+      connection.hello = readHello({ ...makeHello([]), daemonProfile: { kind: "product" } })
+    })
+    expect(container.textContent).not.toContain("--model-config")
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain("unavailable")
+  })
 
   it("wires the real new-line modal through BranchConversation to session.branch_create with verbatim prompt and optional title", async () => {
     const rpcCalls: Array<{ method: string; params: Record<string, unknown> }> = []
@@ -489,6 +520,7 @@ describe("branch title UI", () => {
     const failReadDone = deferred()
     const rawExpected = "🎉".repeat(116)
     const trimmedCapped = `${rawExpected}TAIL`
+    connection.hello = readHello({ ...connection.hello, daemonProfile: { kind: "configured", modelConfigSha256: "a".repeat(64) } })
     const summary: SessionSummary = {
       sessionId: "s-1",
       cwd: "/repo/dim",
@@ -602,6 +634,10 @@ describe("branch title UI", () => {
     const overviewShortcuts = [...container.querySelectorAll<HTMLButtonElement>(".rw-branch-shortcut")]
       .map((button) => button.querySelector("span")?.textContent)
     expect(overviewShortcuts).toEqual(["Root branch", "CI watch", rawExpected, "Untitled branch"])
+    const composer = container.querySelector(".rw-conversation-slot .rw-composer")
+    expect(composer?.textContent).toContain("fixed by --model-config")
+    expect(composer?.querySelector(".rw-model")?.textContent).toBe("m")
+    expect(composer?.querySelector(".rw-model-trigger")).toBeNull()
     const sidebarAfterOpen = [...container.querySelectorAll<HTMLButtonElement>(".rw-directory-member")]
       .map((button) => button.textContent?.trim())
     expect(sidebarAfterOpen).toEqual(["CI watch", rawExpected, "Untitled branch"])

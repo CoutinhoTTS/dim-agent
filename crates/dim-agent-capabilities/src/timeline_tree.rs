@@ -272,6 +272,13 @@ pub mod testing {
 type Ready = watch::Sender<Option<Result<Arc<BranchRuntime>>>>;
 type ReadyWait = watch::Receiver<Option<Result<Arc<BranchRuntime>>>>;
 
+#[derive(Clone, Copy)]
+enum CreationPhase {
+    Running,
+    SessionClosing,
+    Recovery,
+}
+
 enum Opening {
     Start {
         start: BranchStartData,
@@ -671,26 +678,63 @@ async fn open_page(
 }
 
 impl TimelineTree {
-    fn create_failed(info: &TimelineInfo, error: &AgentError) -> BranchCreateFailedData {
+    fn create_failed(
+        info: &TimelineInfo,
+        error: &AgentError,
+        phase: CreationPhase,
+    ) -> BranchCreateFailedData {
         let branch = info.id.clone();
         let create_event = info.create_anchor.expect("child creation anchor");
+        let operation = matches!(
+            info.source,
+            Some(BranchSource::Host { .. } | BranchSource::User { .. })
+        );
         match error {
             AgentError::Cancelled(_) | AgentError::Closed(_) => BranchCreateFailedData::Cancelled {
                 branch,
                 create_event,
-                reason: "branch creation cancelled".into(),
+                reason: if operation && matches!(phase, CreationPhase::SessionClosing) {
+                    BRANCH_CREATE_SESSION_CLOSED
+                } else {
+                    "branch creation cancelled"
+                }
+                .into(),
             },
             _ => BranchCreateFailedData::Failed {
                 branch,
                 create_event,
-                error: "branch creation failed".into(),
+                error: if operation && matches!(phase, CreationPhase::Recovery) {
+                    BRANCH_CREATE_RESTARTED
+                } else {
+                    "branch creation failed"
+                }
+                .into(),
             },
         }
     }
-    fn log_create_settled(&self, info: &TimelineInfo, parent: &str, error: &AgentError) {
-        let cancelled = matches!(error, AgentError::Cancelled(_) | AgentError::Closed(_));
+    fn log_create_settled(
+        &self,
+        info: &TimelineInfo,
+        parent: &str,
+        error: &AgentError,
+        failure: &BranchCreateFailedData,
+    ) {
+        let cancelled = matches!(failure, BranchCreateFailedData::Cancelled { .. });
         let create_event = info.create_anchor.expect("child creation anchor");
         match (&info.source, cancelled) {
+            (
+                Some(BranchSource::Host { operation_id } | BranchSource::User { operation_id }),
+                true,
+            ) if failure.retryable() => tracing::error!(
+                session_id = %self.session_id,
+                branch = %info.id,
+                parent,
+                operation_id,
+                create_event,
+                %error,
+                reason = BRANCH_CREATE_SESSION_CLOSED,
+                "branch creation cancelled"
+            ),
             (
                 Some(BranchSource::Tool {
                     turn_id,
@@ -769,15 +813,21 @@ impl TimelineTree {
             ),
         }
     }
-    fn record_create_failed(&self, info: &TimelineInfo, error: &AgentError) -> Result<()> {
+    fn record_create_failed(
+        &self,
+        info: &TimelineInfo,
+        error: &AgentError,
+        phase: CreationPhase,
+    ) -> Result<()> {
         let parent = info.parent.as_deref().expect("failed child has parent");
-        self.log_create_settled(info, parent, error);
+        let failure = Self::create_failed(info, error, phase);
+        self.log_create_settled(info, parent, error, &failure);
         let parent = self
             .owned_context(parent)
             .ok_or_else(|| AgentError::UnknownBranch(parent.into()))?;
         parent
             .timeline()
-            .append(EventKind::BranchCreateFailed(Self::create_failed(info, error)).into())?;
+            .append(EventKind::BranchCreateFailed(failure).into())?;
         Ok(())
     }
     fn complete_end(&self, info: &TimelineInfo, end_event: u64, data: BranchEndData) -> Result<()> {
@@ -1057,8 +1107,13 @@ impl TimelineTree {
         wait.await.expect("the store publishes each append once")?;
         Ok(sequence)
     }
-    fn settle_failed(&self, info: &TimelineInfo, error: AgentError) -> AgentError {
-        match self.record_create_failed(info, &error) {
+    fn settle_failed(
+        &self,
+        info: &TimelineInfo,
+        error: AgentError,
+        phase: CreationPhase,
+    ) -> AgentError {
+        match self.record_create_failed(info, &error, phase) {
             Ok(()) => error,
             Err(record_error) => {
                 self.state
@@ -1368,6 +1423,11 @@ impl TimelineTree {
                 drop(state);
                 outcome = Err(AgentError::Cancelled("branch creation".into()));
             }
+            let phase = if owner.factory.session_closing() {
+                CreationPhase::SessionClosing
+            } else {
+                CreationPhase::Running
+            };
             if let (Err(error), Some(context)) = (&outcome, acquired) {
                 let cleanup = AssertUnwindSafe(async { context.close().await })
                     .catch_unwind()
@@ -1387,7 +1447,7 @@ impl TimelineTree {
                 && !started
                 && let Err(error) = &outcome
             {
-                outcome = Err(owner.settle_failed(&info, error.clone()));
+                outcome = Err(owner.settle_failed(&info, error.clone(), phase));
             }
             let mut state = owner.state.lock().unwrap();
             if let Some(error) = cleanup_failure {
@@ -2691,10 +2751,10 @@ impl TimelineTree {
         });
         cancelled
     }
-    fn settle_cancelled(&self, cancelled: Vec<(TimelineInfo, Ready)>) {
+    fn settle_cancelled(&self, cancelled: Vec<(TimelineInfo, Ready)>, phase: CreationPhase) {
         for (info, ready) in cancelled {
             let error = AgentError::Cancelled("branch creation closed before dispatch".into());
-            let outcome = self.settle_failed(&info, error);
+            let outcome = self.settle_failed(&info, error, phase);
             ready.send_replace(Some(Err(outcome)));
         }
     }
@@ -2921,7 +2981,7 @@ impl TimelineLifecycle for TimelineTree {
         state.closing = true;
         let cancelled = Self::cancel_pending(&mut state, None);
         drop(state);
-        self.settle_cancelled(cancelled);
+        self.settle_cancelled(cancelled, CreationPhase::SessionClosing);
         self.cancel.cancel();
     }
     fn create_main(&self) -> BoxFuture<'_, Result<()>> {
@@ -3166,7 +3226,7 @@ impl TimelineLifecycle for TimelineTree {
                             };
                             self.step_finished().await;
                             next.source = source.ok().flatten();
-                            self.record_create_failed(&next, &error)?;
+                            self.record_create_failed(&next, &error, CreationPhase::Recovery)?;
                         }
                         remaining.remove(&next.id);
                         inactive.insert(next.id);
@@ -3318,7 +3378,7 @@ impl DynPlugin for TreeTimelinePlugin {
                         &mut tree.state.lock().unwrap(),
                         Some(&parent),
                     );
-                    tree.settle_cancelled(cancelled);
+                    tree.settle_cancelled(cancelled, CreationPhase::Running);
                 }
                 Ok(())
             })?;

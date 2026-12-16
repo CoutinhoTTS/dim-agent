@@ -191,6 +191,7 @@ const en = {
   "composer.noModels": "No models available",
   "composer.providers": "Providers",
   "composer.notConfigured": "Default model",
+  "composer.fixedModelConfig": "The model is fixed by --model-config.",
   "composer.loadMoreModels": "Load more models",
   "composer.searchModels": "Search models...",
   "composer.searchingFiles": "Searching files…",
