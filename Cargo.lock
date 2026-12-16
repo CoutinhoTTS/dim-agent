@@ -1303,6 +1303,7 @@ dependencies = [
  "dim-app-server",
  "dim-client",
  "dim-codemode",
+ "dim-endpoint",
  "dim-modality",
  "encoding_rs",
  "flate2",
@@ -1432,6 +1433,21 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "dim-endpoint"
+version = "0.1.0-alpha.35"
+dependencies = [
+ "dim-agent-capabilities",
+ "libc",
+ "rutis",
+ "rutis-bridge",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.20",
+ "tokio",
  "uuid",
 ]
 

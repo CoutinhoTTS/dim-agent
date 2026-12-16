@@ -1,0 +1,30 @@
+[package]
+name = "dim-endpoint"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Lightweight Dim execution endpoint exposing fsHost, hostPlatform, and envManifest over Rutis stdio"
+
+[[bin]]
+name = "dim-endpoint"
+path = "src/main.rs"
+
+[dependencies]
+dim-agent-capabilities.workspace = true
+rutis.workspace = true
+rutis-bridge.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+uuid.workspace = true
+
+[lints]
+workspace = true
