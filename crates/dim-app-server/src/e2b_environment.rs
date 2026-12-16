@@ -622,26 +622,44 @@ impl E2bEnvironments {
     }
 
     pub async fn disconnect_all(&self) {
-        let pending: Vec<FiberView> = {
+        {
             let mut state = self.state.lock().unwrap();
             state.closing = true;
             let slots = std::mem::take(&mut state.slots);
-            let mut out = Vec::new();
-            for (_, slot) in slots {
+            for (target, slot) in slots {
                 match slot {
-                    TargetSlot::Connected(entry) => out.push(entry.view),
+                    TargetSlot::Connected(entry) => {
+                        let _ = spawn_cleaning(
+                            &mut state,
+                            &self.state,
+                            target,
+                            entry.view,
+                            &self.environments,
+                            &self.cleanup_tasks,
+                            &self.runtime,
+                        );
+                    }
                     TargetSlot::Connecting {
                         view: Some(view), ..
-                    } => out.push(view),
-                    TargetSlot::Connecting { view: None, .. } | TargetSlot::Cleaning { .. } => {}
+                    } => {
+                        let _ = spawn_cleaning(
+                            &mut state,
+                            &self.state,
+                            target,
+                            view,
+                            &self.environments,
+                            &self.cleanup_tasks,
+                            &self.runtime,
+                        );
+                    }
+                    TargetSlot::Connecting { view: None, .. } => {}
+                    TargetSlot::Cleaning { done } => {
+                        state.slots.insert(target, TargetSlot::Cleaning { done });
+                    }
                 }
             }
-            out
-        };
-        for view in pending {
-            let _ = view.dispose().await;
+            self.cleanup_tasks.close();
         }
-        self.cleanup_tasks.close();
         self.cleanup_tasks.wait().await;
     }
 }

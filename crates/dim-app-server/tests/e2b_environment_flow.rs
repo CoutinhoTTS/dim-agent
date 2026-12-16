@@ -1101,6 +1101,144 @@ async fn cancelled_rollback_and_disconnect_finish_cleaning_and_reconnect() {
 }
 
 #[tokio::test]
+async fn cancelled_disconnect_all_finishes_both_targets_and_repeat_waits() {
+    let home = scratch_dir("batch-cancel-home");
+    let remote_dir = scratch_dir("batch-cancel-remote");
+    let (api_url, sandbox_url, mock) = start_mock_e2b(remote_dir.clone()).await;
+
+    let config = ServerConfig {
+        product_home: Some(home.clone()),
+        target_home: Some(home.join("rust")),
+        platform_home: Some(home.clone()),
+        websocket_address: Some(([127, 0, 0, 1], 0).into()),
+        startup_timeout: Duration::from_secs(30),
+        ..ServerConfig::default()
+    };
+    let builder = dim_agent_runtime::AgentBuilder::new(dim_agent_runtime::AgentConfig::default());
+    let server = serve(builder, config).await.expect("start app server");
+
+    let settings = server.service::<Settings>().unwrap();
+    let sandbox_settings = server.service::<SandboxSettings>().unwrap();
+    let envs = server.service::<ExecutionEnvironments>().unwrap();
+    let e2b = server.service::<E2bEnvironments>().unwrap();
+
+    apply_sandbox_settings(
+        &settings,
+        &sandbox_settings,
+        json!({
+            "e2b": {
+                "apiUrl": api_url,
+                "sandboxUrl": sandbox_url,
+                "apiKey": TEST_API_KEY,
+                "template": "base",
+                "timeoutSeconds": 10,
+                "renewIntervalSeconds": 1,
+                "renewTimeoutSeconds": 60,
+                "remoteRoot": remote_dir.to_string_lossy()
+            }
+        }),
+        true,
+    )
+    .await;
+
+    let first_target = MountTarget::remote("first").unwrap();
+    let second_target = MountTarget::remote("second").unwrap();
+    e2b.connect(E2bConnectRequest {
+        name: "first".into(),
+        template: None,
+        timeout_seconds: None,
+        remote_root: None,
+        endpoint_binary: None,
+        remote_binary_path: None,
+        ready_timeout_seconds: Some(15),
+    })
+    .await
+    .expect("connect first target");
+    e2b.connect(E2bConnectRequest {
+        name: "second".into(),
+        template: None,
+        timeout_seconds: None,
+        remote_root: None,
+        endpoint_binary: None,
+        remote_binary_path: None,
+        ready_timeout_seconds: Some(15),
+    })
+    .await
+    .expect("connect second target");
+    assert_eq!(mock.created.load(Ordering::SeqCst), 2);
+    assert!(envs.has_target(&first_target));
+    assert!(envs.has_target(&second_target));
+    assert_eq!(e2b.status().await.len(), 2);
+
+    mock.pause_next_kill.store(true, Ordering::SeqCst);
+    let e2b_batch_one = e2b.clone();
+    let batch_one = tokio::spawn(async move {
+        e2b_batch_one.disconnect_all().await;
+    });
+
+    tokio::time::timeout(WAIT_TIMEOUT, mock.kill_paused.notified())
+        .await
+        .expect("disconnect_all must start sandbox teardown before waiting");
+    assert!(
+        !batch_one.is_finished(),
+        "disconnect_all must wait while first sandbox kill is paused"
+    );
+
+    batch_one.abort();
+    let _ = batch_one.await;
+    assert!(mock.killed.load(Ordering::SeqCst) < 2);
+
+    let e2b_batch_two = e2b.clone();
+    let batch_two = tokio::spawn(async move {
+        e2b_batch_two.disconnect_all().await;
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !batch_two.is_finished(),
+        "repeat disconnect_all must wait for outstanding cleanup tasks"
+    );
+
+    mock.resume_kill.notify_one();
+    tokio::time::timeout(WAIT_TIMEOUT, batch_two)
+        .await
+        .expect("repeat disconnect_all must complete after paused kill resumes")
+        .expect("repeat disconnect_all task join");
+
+    assert_eq!(
+        mock.killed.load(Ordering::SeqCst),
+        2,
+        "both sandboxes must be killed once while root stays running"
+    );
+    assert!(
+        !envs.has_target(&first_target),
+        "first mount must be withdrawn"
+    );
+    assert!(
+        !envs.has_target(&second_target),
+        "second mount must be withdrawn"
+    );
+    assert!(e2b.status().await.is_empty());
+
+    let renewals_after = mock.renewals.lock().unwrap().len();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(
+        mock.renewals.lock().unwrap().len(),
+        renewals_after,
+        "both renewal tasks must stop while root stays running"
+    );
+
+    server.shutdown();
+    server.join().await.unwrap();
+    assert_eq!(
+        mock.killed.load(Ordering::SeqCst),
+        2,
+        "root shutdown must not kill already-disposed sandboxes again"
+    );
+    let _ = std::fs::remove_dir_all(&home);
+    let _ = std::fs::remove_dir_all(&remote_dir);
+}
+
+#[tokio::test]
 #[ignore = "requires E2B_API_KEY, E2B_API_URL, E2B_SANDBOX_URL, and DIM_E2B_ENDPOINT_BINARY"]
 async fn live_e2b_sandbox_full_dim_remote_execution_environment() {
     let api_key = std::env::var("E2B_API_KEY").expect("E2B_API_KEY must be set");
