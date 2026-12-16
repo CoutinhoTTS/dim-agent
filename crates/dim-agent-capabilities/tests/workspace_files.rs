@@ -1202,6 +1202,31 @@ fn definitions_match_the_ts_tool_contracts() {
         definitions[0].description,
         "Read a file from the filesystem. Text comes back with line numbers; use offset and limit for large files. A PNG, JPEG, WebP or GIF image comes back with one line giving its path and pixel size, and as an image itself when the model accepts images in that format; otherwise it comes back as an img: reference or an omission placeholder."
     );
+    let edit = definitions
+        .iter()
+        .find(|definition| definition.name == "edit")
+        .unwrap();
+    assert!(
+        edit.description.contains("10000 UTF-16 code units"),
+        "{}",
+        edit.description
+    );
+    assert!(
+        edit.description.contains("multiple edit calls"),
+        "{}",
+        edit.description
+    );
+    assert!(edit.description.contains("write"), "{}", edit.description);
+    let edits_schema =
+        serde_json::to_value(&edit.input_schema.properties.as_ref().unwrap()["edits"]).unwrap();
+    let edits_description = edits_schema["description"].as_str().unwrap();
+    assert!(
+        edits_description.contains("10000 UTF-16 code units"),
+        "{edits_description}"
+    );
+    let item_properties = edits_schema["items"]["properties"].as_object().unwrap();
+    assert!(item_properties["oldText"].get("maxLength").is_none());
+    assert!(item_properties["newText"].get("maxLength").is_none());
 }
 
 #[tokio::test]
@@ -1890,22 +1915,50 @@ async fn edit_reads_a_recorded_single_pair_and_refuses_two_shapes_at_once() {
 async fn the_replacement_list_is_bounded_by_one_total() {
     let workspace = Workspace::new();
     let reads = branch();
-    workspace.put("long.txt", b"value\n");
-    ok(&workspace.read(&reads, "long.txt").await);
+    workspace.put("exact.txt", b"a\nb\n");
+    ok(&workspace.read(&reads, "exact.txt").await);
 
-    let half = "x".repeat(6_000);
+    let emoji_fit = "😀".repeat(2_499);
+    let ascii_fit = "x".repeat(5_000);
+    ok(&workspace
+        .edits(
+            &reads,
+            "exact.txt",
+            json!([
+                { "oldText": "a", "newText": emoji_fit },
+                { "oldText": "b", "newText": ascii_fit },
+            ]),
+        )
+        .await);
+    assert_eq!(
+        workspace.bytes("exact.txt"),
+        format!("{emoji_fit}\n{ascii_fit}\n").into_bytes()
+    );
+
+    workspace.put("over.txt", b"a\nb\n");
+    ok(&workspace.read(&reads, "over.txt").await);
+
+    let emoji_over = "😀".repeat(2_500);
+    let ascii_over = "x".repeat(4_999);
     let too_large = workspace
         .edits(
             &reads,
-            "long.txt",
+            "over.txt",
             json!([
-                { "oldText": "never", "newText": half },
-                { "oldText": "value", "newText": half },
+                { "oldText": "a", "newText": emoji_over },
+                { "oldText": "b", "newText": ascii_over },
             ]),
         )
         .await;
     assert_eq!(code(&too_large), "input_too_large");
-    assert_eq!(workspace.bytes("long.txt"), b"value\n");
+    assert_eq!(structured(&too_large)["chars"], 10_001);
+    assert_eq!(structured(&too_large)["limit"], 10_000);
+    let message = text(&too_large);
+    assert!(message.contains("10001 UTF-16 code units"), "{message}");
+    assert!(message.contains("10000 UTF-16 code units"), "{message}");
+    assert!(message.contains("multiple edit calls"), "{message}");
+    assert!(message.contains("write"), "{message}");
+    assert_eq!(workspace.bytes("over.txt"), b"a\nb\n");
 }
 
 #[tokio::test]

@@ -39,7 +39,9 @@ impl ResolvedEol {
 pub(super) fn definition() -> Value {
     json!({
         "name": "edit",
-        "description": "Edit an existing file by replacing exact text matches. Read the file first, then derive oldText and newText from the latest read result. Use this tool for ordinary incremental text edits instead of shell commands or Python. `edits` holds the replacements for one file; they apply in order, each against the text the previous one produced, and nothing is written if any of them fails.",
+        "description": format!(
+            "Edit an existing file by replacing exact text matches. Read the file first, then derive oldText and newText from the latest read result. Use this tool for ordinary incremental text edits instead of shell commands or Python. `edits` holds the replacements for one file; they apply in order, each against the text the previous one produced, and nothing is written if any of them fails. Combined oldText and newText across all replacements in one call may not exceed {EDIT_INPUT_MAX_UTF16_UNITS} UTF-16 code units; split larger changes into multiple edit calls, or use write only when replacing the entire file."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -47,7 +49,9 @@ pub(super) fn definition() -> Value {
                 "edits": {
                     "type": "array",
                     "minItems": 1,
-                    "description": "The replacements to apply, in order.",
+                    "description": format!(
+                        "The replacements to apply, in order. Combined oldText and newText across all replacements may not exceed {EDIT_INPUT_MAX_UTF16_UNITS} UTF-16 code units."
+                    ),
                     "items": {
                         "type": "object",
                         "properties": {
@@ -154,7 +158,7 @@ pub(super) async fn run(
     if chars > EDIT_INPUT_MAX_UTF16_UNITS {
         return Ok(failed(
             format!(
-                "edit input too large: the replacements' oldText and newText total {chars} chars, limit is {EDIT_INPUT_MAX_UTF16_UNITS} chars."
+                "edit input too large: the replacements' oldText and newText total {chars} UTF-16 code units, limit is {EDIT_INPUT_MAX_UTF16_UNITS} UTF-16 code units. Split the change into multiple edit calls, or use write only when replacing the entire file."
             ),
             json!({ "code": "input_too_large", "chars": chars, "limit": EDIT_INPUT_MAX_UTF16_UNITS }),
         ));
