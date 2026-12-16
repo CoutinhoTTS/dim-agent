@@ -414,31 +414,61 @@ impl LinkRegistry {
             .collect()
     }
 
-    fn take_by_owner(&self, owner_id: u64) -> Vec<FiberView> {
-        let mut inner = self.inner.lock().unwrap();
-        let peers: Vec<PeerId> = inner
-            .active
-            .iter()
-            .filter(|(_, active)| active.owner_id == owner_id)
-            .map(|(peer, _)| peer.clone())
-            .collect();
-        let mut sessions = Vec::with_capacity(peers.len());
-        for peer in peers {
-            if let Some(active) = inner.active.remove(&peer) {
-                sessions.push(active.session);
+    async fn retire_peer_if_generation(&self, peer: &PeerId, generation: u64) {
+        let peer_lock = self.peer_lock(peer);
+        let _guard = peer_lock.lock().await;
+        let session = {
+            let mut inner = self.inner.lock().unwrap();
+            if inner
+                .active
+                .get(peer)
+                .is_some_and(|active| active.generation == generation)
+            {
+                inner.active.remove(peer).map(|active| active.session)
+            } else {
+                None
             }
+        };
+        if let Some(session) = session {
+            let _ = session.dispose().await;
         }
-        sessions
     }
 
-    fn begin_close_all(&self) -> Vec<FiberView> {
-        let mut inner = self.inner.lock().unwrap();
-        inner.closing = true;
-        inner
-            .active
-            .drain()
-            .map(|(_, active)| active.session)
-            .collect()
+    async fn retire_owner(&self, owner_id: u64) {
+        loop {
+            let mut candidates: Vec<(PeerId, u64)> = {
+                let inner = self.inner.lock().unwrap();
+                inner
+                    .active
+                    .iter()
+                    .filter(|(_, active)| active.owner_id == owner_id)
+                    .map(|(peer, active)| (peer.clone(), active.generation))
+                    .collect()
+            };
+            if candidates.is_empty() {
+                return;
+            }
+            candidates.sort_by(|left, right| left.0.cmp(&right.0));
+            for (peer, generation) in candidates {
+                self.retire_peer_if_generation(&peer, generation).await;
+            }
+        }
+    }
+
+    async fn retire_all(&self) {
+        let mut candidates: Vec<(PeerId, u64)> = {
+            let mut inner = self.inner.lock().unwrap();
+            inner.closing = true;
+            inner
+                .active
+                .iter()
+                .map(|(peer, active)| (peer.clone(), active.generation))
+                .collect()
+        };
+        candidates.sort_by(|left, right| left.0.cmp(&right.0));
+        for (peer, generation) in candidates {
+            self.retire_peer_if_generation(&peer, generation).await;
+        }
     }
 }
 
@@ -456,9 +486,7 @@ impl Plugin for LinkRegistryPlugin {
         let registry = Arc::new(LinkRegistry::new());
         let cleanup_registry = registry.clone();
         ctx.effect(move || async move {
-            for session in cleanup_registry.begin_close_all() {
-                let _ = session.dispose().await;
-            }
+            cleanup_registry.retire_all().await;
             Ok(())
         })?;
         ctx.provide_as::<LinkRegistry>(registry)?;
@@ -480,22 +508,18 @@ struct LinkState {
 }
 
 impl LinkState {
-    fn reset_for_apply(&self, registry: Arc<LinkRegistry>) -> (u64, Vec<FiberView>) {
-        let previous = {
-            let mut inner = self.inner.lock().unwrap();
-            inner.local_addr = None;
-            inner.closing = false;
-            let prev = inner.owner_id.zip(inner.registry.take());
-            let owner_id = registry.allocate_owner();
-            inner.owner_id = Some(owner_id);
-            inner.registry = Some(registry);
-            (owner_id, prev)
-        };
-        let stale = match previous.1 {
-            Some((prev_owner, prev_registry)) => prev_registry.take_by_owner(prev_owner),
-            None => Vec::new(),
-        };
-        (previous.0, stale)
+    fn reset_for_apply(
+        &self,
+        registry: Arc<LinkRegistry>,
+    ) -> (u64, Option<(u64, Arc<LinkRegistry>)>) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.local_addr = None;
+        inner.closing = false;
+        let previous = inner.owner_id.zip(inner.registry.take());
+        let owner_id = registry.allocate_owner();
+        inner.owner_id = Some(owner_id);
+        inner.registry = Some(registry);
+        (owner_id, previous)
     }
 
     fn set_local_addr(&self, addr: SocketAddr) {
@@ -506,17 +530,11 @@ impl LinkState {
         self.inner.lock().unwrap().closing
     }
 
-    fn begin_close(&self) -> Vec<FiberView> {
-        let owner = {
-            let mut inner = self.inner.lock().unwrap();
-            inner.closing = true;
-            inner.local_addr = None;
-            inner.owner_id.zip(inner.registry.clone())
-        };
-        match owner {
-            Some((owner_id, registry)) => registry.take_by_owner(owner_id),
-            None => Vec::new(),
-        }
+    fn begin_close(&self) -> Option<(u64, Arc<LinkRegistry>)> {
+        let mut inner = self.inner.lock().unwrap();
+        inner.closing = true;
+        inner.local_addr = None;
+        inner.owner_id.zip(inner.registry.clone())
     }
 }
 
@@ -588,9 +606,9 @@ impl DynPlugin for LinkPlugin {
             }
             let registry = ctx.require::<LinkRegistry>()?;
             let activity = ctx.require::<ProcessActivity>()?;
-            let (owner_id, stale) = self.state.reset_for_apply(registry.clone());
-            for session in stale {
-                let _ = session.dispose().await;
+            let (owner_id, previous) = self.state.reset_for_apply(registry.clone());
+            if let Some((prev_owner, prev_registry)) = previous {
+                prev_registry.retire_owner(prev_owner).await;
             }
             let stop = ctx.cancellation_token().child_token();
             let tracker = TaskTracker::new();
@@ -698,8 +716,8 @@ fn spawn_closing_watcher(
             _ = stop.cancelled() => {}
             _ = activity.closing() => {
                 stop.cancel();
-                for session in state.begin_close() {
-                    let _ = session.dispose().await;
+                if let Some((owner_id, registry)) = state.begin_close() {
+                    registry.retire_owner(owner_id).await;
                 }
             }
         }
@@ -724,9 +742,8 @@ fn register_cleanup(
     ctx.effect(move || async move {
         stop.cancel();
         drop(listener);
-        let sessions = state.begin_close();
-        for session in sessions {
-            let _ = session.dispose().await;
+        if let Some((owner_id, registry)) = state.begin_close() {
+            registry.retire_owner(owner_id).await;
         }
         tracker.close();
         tracker.wait().await;
@@ -965,8 +982,9 @@ async fn mount_and_watch(
     );
     drop(peer_guard);
     wait_session_end(&session, &stop).await;
-    registry.remove_if_current(&peer_id, generation);
-    let _ = session.dispose().await;
+    registry
+        .retire_peer_if_generation(&peer_id, generation)
+        .await;
     true
 }
 

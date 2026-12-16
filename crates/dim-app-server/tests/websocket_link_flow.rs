@@ -1387,3 +1387,205 @@ async fn dial_and_listen_respect_host_publication_rollback_and_closing() {
     host_reg_fiber.dispose().await.unwrap();
     remote_listen.dispose().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cross_direction_concurrent_retirement_serializes_disposal_before_replacement() {
+    let main_root = Ctx::root().expect("create main root");
+    main_root
+        .provide(LocalId(PeerId::new("main-kernel").unwrap()))
+        .unwrap();
+    main_root
+        .provide_as::<ProcessActivity>(Arc::new(ProcessActivity::default()))
+        .unwrap();
+    let registry_fiber = main_root.plugin(LinkRegistryPlugin);
+    wait_fiber_active(&registry_fiber, WAIT_TIMEOUT)
+        .await
+        .unwrap();
+    let registry = main_root
+        .get::<LinkRegistry>()
+        .expect("LinkRegistry provided on main root");
+
+    let (main_listen_fiber, main_listen_handle, main_addr) = start_listener(
+        &main_root,
+        ListenConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            path: "/rutis".into(),
+            tls: None,
+            credentials: vec![AdmittedCredential::Bearer("retire-token".into())],
+        },
+    )
+    .await;
+
+    let peer_b_root = kernel_root("peer-b");
+    wait_fiber_active(
+        &peer_b_root.plugin(CounterPlugin {
+            service_name: "peerBCounter",
+            start: 500,
+        }),
+        WAIT_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    let (peer_b_dial, _) = start_dialer(
+        &peer_b_root,
+        DialConfig {
+            address: format!("ws://{main_addr}/rutis"),
+            credential: Credential::Bearer("retire-token".into()),
+            trust: Trust::default(),
+            expected_peer: Some(PeerId::new("main-kernel").unwrap()),
+            reconnect: FAST_RECONNECT,
+        },
+    )
+    .await;
+    let peer_a = PeerId::new("peer-a").unwrap();
+    let peer_b = PeerId::new("peer-b").unwrap();
+    wait_until("main listener mounts peer-b", || {
+        registry.generation(&peer_b) == Some(1)
+            && main_root
+                .get_at::<dyn HostDispatch>(&host_key("peerBCounter"))
+                .is_some()
+    })
+    .await;
+
+    let peer_a_gen1_root = kernel_root("peer-a");
+    wait_fiber_active(
+        &peer_a_gen1_root.plugin(CounterPlugin {
+            service_name: "peerCounter",
+            start: 1,
+        }),
+        WAIT_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    let (peer_a_gen1_listen, _, peer_a_addr) = start_listener(
+        &peer_a_gen1_root,
+        ListenConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            path: "/rutis".into(),
+            tls: None,
+            credentials: vec![AdmittedCredential::Bearer("retire-token".into())],
+        },
+    )
+    .await;
+    let (main_dial_fiber, main_dial_handle) = start_dialer(
+        &main_root,
+        DialConfig {
+            address: format!("ws://{peer_a_addr}/rutis"),
+            credential: Credential::Bearer("retire-token".into()),
+            trust: Trust::default(),
+            expected_peer: Some(peer_a.clone()),
+            reconnect: ReconnectPolicy {
+                base_delay: Duration::from_secs(30),
+                max_delay: Duration::from_secs(30),
+            },
+        },
+    )
+    .await;
+    wait_until("main dials peer-a generation 2", || {
+        registry.generation(&peer_a) == Some(2)
+            && main_dial_handle.generation(&peer_a) == Some(2)
+            && main_root
+                .get_at::<dyn HostDispatch>(&host_key("peerCounter"))
+                .is_some()
+    })
+    .await;
+    let first: u64 = call_service(&main_root, "peerCounter", "next", ())
+        .await
+        .unwrap();
+    assert_eq!(first, 1);
+
+    let protocol = format!("rutis.{}", rutis_bridge::session::ENDPOINT_PROTOCOL);
+    let peer_a_gen2_root = kernel_root("peer-a");
+    wait_fiber_active(
+        &peer_a_gen2_root.plugin(CounterPlugin {
+            service_name: "peerCounter",
+            start: 100,
+        }),
+        WAIT_TIMEOUT,
+    )
+    .await
+    .unwrap();
+
+    let (dispose_result, dial_two_result) = tokio::join!(main_dial_fiber.dispose(), async {
+        let channel = websocket::dial(
+            &format!("ws://{main_addr}/rutis"),
+            &protocol,
+            Some(&Credential::Bearer("retire-token".into())),
+            &Trust::default(),
+            &Limits::default(),
+        )
+        .await
+        .expect("single-shot peer-a gen2 dial");
+        peer_a_gen2_root.plugin(Session::new(channel))
+    });
+    dispose_result.expect("dispose main dial link");
+    let session_two = dial_two_result;
+
+    wait_until("listener mounts peer-a gen2 without collision", || {
+        registry.generation(&peer_a) == Some(3)
+            && main_listen_handle.generation(&peer_a) == Some(3)
+            && main_dial_handle.generation(&peer_a).is_none()
+            && main_root
+                .get_at::<dyn HostDispatch>(&host_key("peerCounter"))
+                .is_some()
+    })
+    .await;
+    let second: u64 = call_service(&main_root, "peerCounter", "next", ())
+        .await
+        .expect("call peerCounter from gen2 after concurrent owner retirement");
+    assert_eq!(second, 100);
+
+    let peer_a_gen3_root = kernel_root("peer-a");
+    wait_fiber_active(
+        &peer_a_gen3_root.plugin(CounterPlugin {
+            service_name: "peerCounter",
+            start: 200,
+        }),
+        WAIT_TIMEOUT,
+    )
+    .await
+    .unwrap();
+
+    let (session_two_dispose, dial_three_result) = tokio::join!(session_two.dispose(), async {
+        let channel = websocket::dial(
+            &format!("ws://{main_addr}/rutis"),
+            &protocol,
+            Some(&Credential::Bearer("retire-token".into())),
+            &Trust::default(),
+            &Limits::default(),
+        )
+        .await
+        .expect("single-shot peer-a gen3 dial");
+        peer_a_gen3_root.plugin(Session::new(channel))
+    });
+    session_two_dispose.expect("dispose peer-a gen2 session");
+    let session_three = dial_three_result;
+
+    wait_until(
+        "listener mounts peer-a gen3 after watcher retirement",
+        || {
+            registry.generation(&peer_a) == Some(4)
+                && main_listen_handle.generation(&peer_a) == Some(4)
+                && main_root
+                    .get_at::<dyn HostDispatch>(&host_key("peerCounter"))
+                    .is_some()
+        },
+    )
+    .await;
+    let third: u64 = call_service(&main_root, "peerCounter", "next", ())
+        .await
+        .expect("call peerCounter from gen3 after concurrent watcher retirement");
+    assert_eq!(third, 200);
+
+    assert_eq!(registry.generation(&peer_b), Some(1));
+    let peer_b_val: u64 = call_service(&main_root, "peerBCounter", "next", ())
+        .await
+        .expect("peer-b stays callable across concurrent retirements");
+    assert_eq!(peer_b_val, 500);
+
+    session_three.dispose().await.unwrap();
+    peer_b_dial.dispose().await.unwrap();
+    peer_a_gen1_listen.dispose().await.unwrap();
+    main_listen_fiber.dispose().await.unwrap();
+    registry_fiber.dispose().await.unwrap();
+}
