@@ -622,22 +622,27 @@ async fn runtime_defaults_preserve_explicit_user_and_preset_choices() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn runtime_defaults_report_how_to_recover_from_system_acquisition_failures() {
-    let defaults = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime/default-plugins.json");
-    let home = tempfile::tempdir().unwrap();
-    let search = home.path().join("bin");
-    std::fs::create_dir(&search).unwrap();
-    write_script(&search, "node", "echo v24.0.0");
-    write_script(&search, "python3", "echo 3.10.0");
-    write_script(&search, "uv", "echo uv 0.13.7");
-    let runtimes = load_runtimes(
-        home.path(),
-        &defaults,
-        Some(environment(search.clone().into_os_string())),
+    let explicit_home = tempfile::tempdir().unwrap();
+    let explicit_search = explicit_home.path().join("bin");
+    std::fs::create_dir(&explicit_search).unwrap();
+    write_script(&explicit_search, "node", "echo v16.18.0");
+    write_script(&explicit_search, "python3", "echo 3.10.0");
+    write_script(&explicit_search, "uv", "echo uv 0.13.7");
+    let explicit_defaults = write_defaults(
+        explicit_home.path(),
+        r#"{"node": {"source": "system", "auto": false},
+            "python": {"source": "system", "auto": false},
+            "uv": {"source": "system", "auto": false}}"#,
     );
-    let server = serve(home.path(), runtimes).await;
+    let runtimes = load_runtimes(
+        explicit_home.path(),
+        &explicit_defaults,
+        Some(environment(explicit_search.clone().into_os_string())),
+    );
+    let server = serve(explicit_home.path(), runtimes).await;
     let mut client = Client::new_version(&server, false, 3).await;
     for (index, name, diagnostic) in [
-        (0, "node", "has no bundled npm at"),
+        (0, "node", "16.18.0, 22.19 or later is required"),
         (1, "python", "3.10.0, 3.12 or later is required"),
         (2, "uv", "has no uvx at"),
     ] {
@@ -651,17 +656,49 @@ async fn runtime_defaults_report_how_to_recover_from_system_acquisition_failures
             reason.contains(&format!("dimcode runtime config {name} --source download")),
             "{failed}"
         );
+        assert!(
+            !reason.contains("managed download failed"),
+            "explicit system source must not fall back to download: {failed}"
+        );
     }
+    write_script(&explicit_search, "node", "echo v24.0.0");
+    assert_ok(&client.rpc("runtime.install", json!({"name": "node"})).await);
+    let failed = status(&mut client, 0, "failed").await;
+    assert_eq!(failed["source"], "system", "{failed}");
+    let reason = failed["reason"].as_str().unwrap();
+    assert!(reason.contains("has no bundled npm at"), "{failed}");
+    assert!(
+        reason.contains("dimcode runtime config node --source download"),
+        "{failed}"
+    );
+    assert!(!explicit_home.path().join("runtimes/config.json").exists());
+    assert!(!explicit_home.path().join("runtimes/runtimes.json").exists());
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let defaults = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime/default-plugins.json");
+    let home = tempfile::tempdir().unwrap();
+    let search = home.path().join("bin");
+    std::fs::create_dir(&search).unwrap();
     write_script(
         &search,
         "python3",
         "if [ \"$1\" = -c ]; then echo 3.12.0; else echo 'No module named pip' >&2; exit 1; fi",
     );
+    let runtimes = load_runtimes(
+        home.path(),
+        &defaults,
+        Some(environment(search.into_os_string())),
+    );
+    let server = serve(home.path(), runtimes).await;
+    let mut client = Client::new_version(&server, false, 3).await;
     let install = client
         .rpc("runtime.install", json!({"name": "python"}))
         .await;
     assert_ok(&install);
     let failed = status(&mut client, 1, "failed").await;
+    assert_eq!(failed["source"], "system", "{failed}");
     let reason = failed["reason"].as_str().unwrap();
     assert!(reason.contains("No module named pip"), "{failed}");
     assert!(
@@ -673,6 +710,137 @@ async fn runtime_defaults_report_how_to_recover_from_system_acquisition_failures
     drop(client);
     server.shutdown();
     server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn runtime_defaults_fall_back_to_download_when_unset_system_interpreter_is_incompatible() {
+    use std::process::Stdio;
+
+    let defaults = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime/default-plugins.json");
+    let home = tempfile::tempdir().unwrap();
+    let search = home.path().join("bin");
+    std::fs::create_dir(&search).unwrap();
+    let node_checked = home.path().join("node-checked");
+    write_script(
+        &search,
+        "node",
+        &format!("echo checked > {:?}; echo v16.18.0", node_checked),
+    );
+    write_script(&search, "python3", "echo 3.10.0");
+    write_script(&search, "uv", "echo uv 0.13.7");
+
+    let socket = home.path().join("ipc/server.sock");
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_dim-app-server"))
+        .args(["--mock-model", "--no-ws", "--unix"])
+        .arg(&socket)
+        .arg("--home")
+        .arg(home.path())
+        .arg("--defaults")
+        .arg(&defaults)
+        .env_clear()
+        .env("PATH", &search)
+        .env("HOME", home.path())
+        .env("DIMCODE_HOME", home.path())
+        .env("HTTPS_PROXY", "http://127.0.0.1:0")
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        BufReader::new(child.stdout.take().unwrap()).read_line(&mut line),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(line.contains("unixPath"), "{line}");
+    let mut client = Client {
+        transport: Transport::Unix(BufReader::new(UnixStream::connect(&socket).await.unwrap())),
+        id: 0,
+        notices: vec![],
+        instance: Value::Null,
+        features: Value::Null,
+    };
+    assert_ok(
+        &client
+            .rpc(
+                "hello",
+                json!({"protocolVersion": 3, "clientKind": "other"}),
+            )
+            .await,
+    );
+
+    let listed = client.rpc("runtime.list", json!({})).await;
+    assert_ok(&listed);
+    for index in 0..3 {
+        assert_eq!(listed["result"][index]["source"], "system", "{listed}");
+        assert_eq!(listed["result"][index]["status"], "off", "{listed}");
+    }
+    let probe = client.rpc("compat_marketplace.list", json!({})).await;
+    assert_eq!(
+        probe["error"]["data"]["appError"], "unknown_method",
+        "passive compat read must not bootstrap Node: {probe}"
+    );
+    assert!(
+        !node_checked.exists(),
+        "passive reads must not run or download runtimes"
+    );
+
+    for (index, name, system_diagnostic, checksum_marker) in [
+        (
+            0,
+            "node",
+            "16.18.0, 22.19 or later is required",
+            "SHASUMS256.txt",
+        ),
+        (
+            1,
+            "python",
+            "3.10.0, 3.12 or later is required",
+            "SHA256SUMS",
+        ),
+        (2, "uv", "has no uvx at", "sha256.sum"),
+    ] {
+        assert_ok(&client.rpc("runtime.install", json!({"name": name})).await);
+        let failed = status(&mut client, index, "failed").await;
+        assert_eq!(
+            failed["source"], "download",
+            "unset source must fall back to managed download: {failed}"
+        );
+        let reason = failed["reason"].as_str().unwrap();
+        assert!(reason.contains(system_diagnostic), "{failed}");
+        assert!(reason.contains("managed download failed:"), "{failed}");
+        assert!(reason.contains(checksum_marker), "{failed}");
+    }
+    assert!(node_checked.exists());
+    assert!(!home.path().join("runtimes/config.json").exists());
+    assert!(!home.path().join("runtimes/runtimes.json").exists());
+
+    let explicit = client
+        .rpc(
+            "runtime.configure",
+            json!({"name": "node", "source": "system"}),
+        )
+        .await;
+    assert_ok(&explicit);
+    let failed = status(&mut client, 0, "failed").await;
+    assert_eq!(failed["source"], "system", "{failed}");
+    let reason = failed["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("16.18.0, 22.19 or later is required"),
+        "{failed}"
+    );
+    assert!(
+        reason.contains("dimcode runtime config node --source download"),
+        "{failed}"
+    );
+    assert!(
+        !reason.contains("managed download failed"),
+        "explicit system source must not fall back: {failed}"
+    );
+
+    child.kill().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
