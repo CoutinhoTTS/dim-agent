@@ -5,8 +5,10 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use http::Uri;
-use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, ErrorKind, FiberState, FiberView};
-use rutis::{Ctx, Error};
+use rutis::host::{
+    BoxFuture, CtxHost, DynPlugin, Effect, ErrorKind, FiberState, FiberView, Key, TypeKey,
+};
+use rutis::{Ctx, Error, Plugin};
 use rutis_bridge::channel::{Channel, Close, PeerId};
 use rutis_bridge::websocket::{
     self, Admitted, Credential, Limits, ListenerConfig, Refused, ServerTls, Trust, Upgrade,
@@ -17,6 +19,8 @@ use tokio::sync::{Mutex as AsyncMutex, mpsc};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tracing::{info, warn};
+
+use crate::control::{ProcessActivity, is_ready};
 
 const SESSION_START_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_RECONNECT_BASE_DELAY: Duration = Duration::from_secs(1);
@@ -170,6 +174,9 @@ impl LinkConfig {
         }
         if config.reconnect.base_delay.is_zero()
             || config.reconnect.max_delay < config.reconnect.base_delay
+            || tokio::time::Instant::now()
+                .checked_add(config.reconnect.max_delay)
+                .is_none()
         {
             return Err(LinkConfigError::InvalidReconnectPolicy);
         }
@@ -293,38 +300,53 @@ fn failed(message: impl Into<String>) -> Error {
 }
 
 struct ActivePeer {
+    owner_id: u64,
     generation: u64,
     session: FiberView,
 }
 
 #[derive(Default)]
-struct LinkInner {
-    local_addr: Option<SocketAddr>,
+struct RegistryInner {
     closing: bool,
+    next_owner_id: u64,
     next_generation: u64,
     active: HashMap<PeerId, ActivePeer>,
     peer_locks: HashMap<PeerId, Weak<AsyncMutex<()>>>,
 }
 
 #[derive(Default)]
-struct LinkState {
-    inner: Mutex<LinkInner>,
+pub struct LinkRegistry {
+    inner: Mutex<RegistryInner>,
 }
 
-impl LinkState {
-    fn reset_for_apply(&self) -> Vec<FiberView> {
-        let mut inner = self.inner.lock().unwrap();
-        inner.local_addr = None;
-        inner.closing = false;
-        inner
+impl LinkRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn generation(&self, peer: &PeerId) -> Option<u64> {
+        self.inner
+            .lock()
+            .unwrap()
             .active
-            .drain()
-            .map(|(_, active)| active.session)
+            .get(peer)
+            .map(|active| active.generation)
+    }
+
+    pub fn connected_peers(&self) -> BTreeMap<PeerId, u64> {
+        self.inner
+            .lock()
+            .unwrap()
+            .active
+            .iter()
+            .map(|(peer, active)| (peer.clone(), active.generation))
             .collect()
     }
 
-    fn set_local_addr(&self, addr: SocketAddr) {
-        self.inner.lock().unwrap().local_addr = Some(addr);
+    fn allocate_owner(&self) -> u64 {
+        let mut inner = self.inner.lock().unwrap();
+        inner.next_owner_id += 1;
+        inner.next_owner_id
     }
 
     fn peer_lock(&self, peer: &PeerId) -> Arc<AsyncMutex<()>> {
@@ -342,7 +364,7 @@ impl LinkState {
         self.inner.lock().unwrap().active.remove(peer)
     }
 
-    fn record_connected(&self, peer: PeerId, session: FiberView) -> Option<u64> {
+    fn record_connected(&self, owner_id: u64, peer: PeerId, session: FiberView) -> Option<u64> {
         let mut inner = self.inner.lock().unwrap();
         if inner.closing {
             return None;
@@ -352,6 +374,7 @@ impl LinkState {
         inner.active.insert(
             peer,
             ActivePeer {
+                owner_id,
                 generation,
                 session,
             },
@@ -370,15 +393,130 @@ impl LinkState {
         }
     }
 
-    fn begin_close(&self) -> Vec<FiberView> {
+    fn generation_for_owner(&self, owner_id: u64, peer: &PeerId) -> Option<u64> {
+        self.inner
+            .lock()
+            .unwrap()
+            .active
+            .get(peer)
+            .filter(|active| active.owner_id == owner_id)
+            .map(|active| active.generation)
+    }
+
+    fn connected_peers_for_owner(&self, owner_id: u64) -> BTreeMap<PeerId, u64> {
+        self.inner
+            .lock()
+            .unwrap()
+            .active
+            .iter()
+            .filter(|(_, active)| active.owner_id == owner_id)
+            .map(|(peer, active)| (peer.clone(), active.generation))
+            .collect()
+    }
+
+    fn take_by_owner(&self, owner_id: u64) -> Vec<FiberView> {
+        let mut inner = self.inner.lock().unwrap();
+        let peers: Vec<PeerId> = inner
+            .active
+            .iter()
+            .filter(|(_, active)| active.owner_id == owner_id)
+            .map(|(peer, _)| peer.clone())
+            .collect();
+        let mut sessions = Vec::with_capacity(peers.len());
+        for peer in peers {
+            if let Some(active) = inner.active.remove(&peer) {
+                sessions.push(active.session);
+            }
+        }
+        sessions
+    }
+
+    fn begin_close_all(&self) -> Vec<FiberView> {
         let mut inner = self.inner.lock().unwrap();
         inner.closing = true;
-        inner.local_addr = None;
         inner
             .active
             .drain()
             .map(|(_, active)| active.session)
             .collect()
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+pub struct LinkRegistryPlugin;
+
+impl Plugin for LinkRegistryPlugin {
+    type Deps = ();
+
+    fn name(&self) -> &str {
+        "WebSocketLinkRegistry"
+    }
+
+    async fn apply(&self, ctx: &Ctx, (): Self::Deps) -> rutis::Result {
+        let registry = Arc::new(LinkRegistry::new());
+        let cleanup_registry = registry.clone();
+        ctx.effect(move || async move {
+            for session in cleanup_registry.begin_close_all() {
+                let _ = session.dispose().await;
+            }
+            Ok(())
+        })?;
+        ctx.provide_as::<LinkRegistry>(registry)?;
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct InstanceInner {
+    local_addr: Option<SocketAddr>,
+    closing: bool,
+    owner_id: Option<u64>,
+    registry: Option<Arc<LinkRegistry>>,
+}
+
+#[derive(Default)]
+struct LinkState {
+    inner: Mutex<InstanceInner>,
+}
+
+impl LinkState {
+    fn reset_for_apply(&self, registry: Arc<LinkRegistry>) -> (u64, Vec<FiberView>) {
+        let previous = {
+            let mut inner = self.inner.lock().unwrap();
+            inner.local_addr = None;
+            inner.closing = false;
+            let prev = inner.owner_id.zip(inner.registry.take());
+            let owner_id = registry.allocate_owner();
+            inner.owner_id = Some(owner_id);
+            inner.registry = Some(registry);
+            (owner_id, prev)
+        };
+        let stale = match previous.1 {
+            Some((prev_owner, prev_registry)) => prev_registry.take_by_owner(prev_owner),
+            None => Vec::new(),
+        };
+        (previous.0, stale)
+    }
+
+    fn set_local_addr(&self, addr: SocketAddr) {
+        self.inner.lock().unwrap().local_addr = Some(addr);
+    }
+
+    fn is_closing(&self) -> bool {
+        self.inner.lock().unwrap().closing
+    }
+
+    fn begin_close(&self) -> Vec<FiberView> {
+        let owner = {
+            let mut inner = self.inner.lock().unwrap();
+            inner.closing = true;
+            inner.local_addr = None;
+            inner.owner_id.zip(inner.registry.clone())
+        };
+        match owner {
+            Some((owner_id, registry)) => registry.take_by_owner(owner_id),
+            None => Vec::new(),
+        }
     }
 }
 
@@ -393,24 +531,21 @@ impl LinkHandle {
     }
 
     pub fn generation(&self, peer: &PeerId) -> Option<u64> {
-        self.state
-            .inner
-            .lock()
-            .unwrap()
-            .active
-            .get(peer)
-            .map(|active| active.generation)
+        let (owner_id, registry) = {
+            let inner = self.state.inner.lock().unwrap();
+            (inner.owner_id?, inner.registry.clone()?)
+        };
+        registry.generation_for_owner(owner_id, peer)
     }
 
     pub fn connected_peers(&self) -> BTreeMap<PeerId, u64> {
-        self.state
-            .inner
-            .lock()
-            .unwrap()
-            .active
-            .iter()
-            .map(|(peer, active)| (peer.clone(), active.generation))
-            .collect()
+        let Some((owner_id, registry)) = ({
+            let inner = self.state.inner.lock().unwrap();
+            inner.owner_id.zip(inner.registry.clone())
+        }) else {
+            return BTreeMap::new();
+        };
+        registry.connected_peers_for_owner(owner_id)
     }
 }
 
@@ -439,13 +574,23 @@ impl DynPlugin for LinkPlugin {
         "WebSocketLink"
     }
 
+    fn injects(&self) -> Vec<TypeKey> {
+        vec![
+            Key::<LinkRegistry>::of().erase(),
+            Key::<ProcessActivity>::of().erase(),
+        ]
+    }
+
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             if ctx.get::<LocalId>().is_none() {
                 return Err(failed("the host provides no LocalId for its sessions"));
             }
-            for stale in self.state.reset_for_apply() {
-                let _ = stale.dispose().await;
+            let registry = ctx.require::<LinkRegistry>()?;
+            let activity = ctx.require::<ProcessActivity>()?;
+            let (owner_id, stale) = self.state.reset_for_apply(registry.clone());
+            for session in stale {
+                let _ = session.dispose().await;
             }
             let stop = ctx.cancellation_token().child_token();
             let tracker = TaskTracker::new();
@@ -453,11 +598,15 @@ impl DynPlugin for LinkPlugin {
             match &self.config.mode {
                 ValidatedMode::Dial(dial) => {
                     register_cleanup(ctx, stop.clone(), None, state.clone(), tracker.clone())?;
+                    spawn_closing_watcher(&tracker, activity.clone(), stop.clone(), state.clone());
                     let driver_ctx = ctx.clone();
                     let dial = dial.clone();
                     let limits = self.config.limits.clone();
                     tracker.spawn(async move {
-                        dial_loop(driver_ctx, state, dial, limits, stop).await;
+                        dial_loop(
+                            driver_ctx, registry, owner_id, state, activity, dial, limits, stop,
+                        )
+                        .await;
                     });
                 }
                 ValidatedMode::Listen {
@@ -474,12 +623,13 @@ impl DynPlugin for LinkPlugin {
                         listener_config = listener_config.tls(tls);
                     }
                     let admit_stop = stop.clone();
+                    let admit_activity = activity.clone();
                     let admitted_credentials = credentials.clone();
                     let expected_protocol = protocol();
                     let admit: websocket::Admit = Arc::new(move |upgrade: Upgrade<'_>| {
-                        if admit_stop.is_cancelled() {
+                        if admit_stop.is_cancelled() || !is_ready(&admit_activity) {
                             return Err(Refused::Unavailable(
-                                "the websocket link is closing".to_owned(),
+                                "the websocket link is not accepting connections".to_owned(),
                             ));
                         }
                         if !admitted_credentials
@@ -513,15 +663,54 @@ impl DynPlugin for LinkPlugin {
                         state.clone(),
                         tracker.clone(),
                     )?;
+                    spawn_closing_watcher(&tracker, activity.clone(), stop.clone(), state.clone());
                     let driver_ctx = ctx.clone();
                     let driver_tracker = tracker.clone();
                     tracker.spawn(async move {
-                        accept_loop(driver_ctx, state, accepted, driver_tracker, stop).await;
+                        accept_loop(
+                            driver_ctx,
+                            registry,
+                            owner_id,
+                            state,
+                            activity,
+                            accepted,
+                            driver_tracker,
+                            stop,
+                        )
+                        .await;
                     });
                 }
             }
             Ok(Effect::Done)
         })
+    }
+}
+
+fn spawn_closing_watcher(
+    tracker: &TaskTracker,
+    activity: Arc<ProcessActivity>,
+    stop: CancellationToken,
+    state: Arc<LinkState>,
+) {
+    tracker.spawn(async move {
+        tokio::select! {
+            biased;
+            _ = stop.cancelled() => {}
+            _ = activity.closing() => {
+                stop.cancel();
+                for session in state.begin_close() {
+                    let _ = session.dispose().await;
+                }
+            }
+        }
+    });
+}
+
+async fn wait_published(activity: &ProcessActivity, stop: &CancellationToken) -> bool {
+    tokio::select! {
+        biased;
+        _ = stop.cancelled() => false,
+        published = activity.activated() => published && !stop.is_cancelled() && is_ready(activity),
     }
 }
 
@@ -546,13 +735,27 @@ fn register_cleanup(
     Ok(())
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "accept loop needs the host context, shared registry, owner id, lifecycle gates, and task tracker"
+)]
 async fn accept_loop(
     ctx: Ctx,
+    registry: Arc<LinkRegistry>,
+    owner_id: u64,
     state: Arc<LinkState>,
+    activity: Arc<ProcessActivity>,
     mut accepted: mpsc::UnboundedReceiver<Channel>,
     tracker: TaskTracker,
     stop: CancellationToken,
 ) {
+    if !wait_published(&activity, &stop).await {
+        accepted.close();
+        while let Some(channel) = accepted.recv().await {
+            channel.closer.close(Close::Done);
+        }
+        return;
+    }
     loop {
         let next = tokio::select! {
             biased;
@@ -562,15 +765,27 @@ async fn accept_loop(
         let Some(channel) = next else {
             break;
         };
-        if stop.is_cancelled() {
+        if stop.is_cancelled() || !is_ready(&activity) {
             channel.closer.close(Close::Done);
             break;
         }
         let task_ctx = ctx.clone();
+        let task_registry = registry.clone();
         let task_state = state.clone();
+        let task_activity = activity.clone();
         let task_stop = stop.clone();
         tracker.spawn(async move {
-            let _ = mount_and_watch(task_ctx, task_state, channel, None, task_stop).await;
+            let _ = mount_and_watch(
+                task_ctx,
+                task_registry,
+                owner_id,
+                task_state,
+                task_activity,
+                channel,
+                None,
+                task_stop,
+            )
+            .await;
         });
     }
     accepted.close();
@@ -579,16 +794,26 @@ async fn accept_loop(
     }
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "dial loop needs the host context, shared registry, owner id, lifecycle gates, and dial configuration"
+)]
 async fn dial_loop(
     ctx: Ctx,
+    registry: Arc<LinkRegistry>,
+    owner_id: u64,
     state: Arc<LinkState>,
+    activity: Arc<ProcessActivity>,
     config: DialConfig,
     limits: Limits,
     stop: CancellationToken,
 ) {
+    if !wait_published(&activity, &stop).await {
+        return;
+    }
     let expected_protocol = protocol();
     let mut delay = config.reconnect.base_delay;
-    while !stop.is_cancelled() {
+    while !stop.is_cancelled() && is_ready(&activity) {
         let dialed = tokio::select! {
             biased;
             _ = stop.cancelled() => break,
@@ -606,13 +831,16 @@ async fn dial_loop(
                 info!(address = %config.address, "websocket link connected");
                 let established = mount_and_watch(
                     ctx.clone(),
+                    registry.clone(),
+                    owner_id,
                     state.clone(),
+                    activity.clone(),
                     channel,
                     config.expected_peer.as_ref(),
                     stop.clone(),
                 )
                 .await;
-                if stop.is_cancelled() {
+                if stop.is_cancelled() || !is_ready(&activity) {
                     break;
                 }
                 if established && connected_at.elapsed() >= config.reconnect.base_delay {
@@ -620,14 +848,14 @@ async fn dial_loop(
                     config.reconnect.base_delay
                 } else {
                     let current = delay;
-                    delay = (delay * 2).min(config.reconnect.max_delay);
+                    delay = delay.saturating_mul(2).min(config.reconnect.max_delay);
                     current
                 }
             }
             Err(error) => {
                 warn!(address = %config.address, %error, "websocket link dial failed");
                 let current = delay;
-                delay = (delay * 2).min(config.reconnect.max_delay);
+                delay = delay.saturating_mul(2).min(config.reconnect.max_delay);
                 current
             }
         };
@@ -639,14 +867,25 @@ async fn dial_loop(
     }
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "session mounting coordinates handshake, host-wide peer replacement, lifecycle gating, and cleanup"
+)]
 async fn mount_and_watch(
     ctx: Ctx,
+    registry: Arc<LinkRegistry>,
+    owner_id: u64,
     state: Arc<LinkState>,
+    activity: Arc<ProcessActivity>,
     channel: Channel,
     expected_peer: Option<&PeerId>,
     stop: CancellationToken,
 ) -> bool {
     let closer = channel.closer.clone();
+    if stop.is_cancelled() || state.is_closing() || !is_ready(&activity) {
+        closer.close(Close::Done);
+        return false;
+    }
     let greeted = tokio::select! {
         biased;
         _ = stop.cancelled() => {
@@ -678,19 +917,19 @@ async fn mount_and_watch(
         );
         return false;
     }
-    let peer_lock = state.peer_lock(&peer_id);
+    let peer_lock = registry.peer_lock(&peer_id);
     let peer_guard = tokio::select! {
         biased;
         _ = stop.cancelled() => return false,
         guard = peer_lock.lock() => guard,
     };
-    if stop.is_cancelled() {
+    if stop.is_cancelled() || state.is_closing() || !is_ready(&activity) {
         return false;
     }
-    if let Some(previous) = state.take_active(&peer_id) {
+    if let Some(previous) = registry.take_active(&peer_id) {
         let _ = previous.session.dispose().await;
     }
-    if stop.is_cancelled() {
+    if stop.is_cancelled() || state.is_closing() || !is_ready(&activity) {
         return false;
     }
     let session = ctx.plugin(greeted);
@@ -706,21 +945,27 @@ async fn mount_and_watch(
             false
         }
     };
-    if !started || stop.is_cancelled() {
+    if !started || stop.is_cancelled() || state.is_closing() || !is_ready(&activity) {
         let _ = session.dispose().await;
         return false;
     }
-    let Some(generation) = state.record_connected(peer_id.clone(), session.clone()) else {
+    let Some(generation) = registry.record_connected(owner_id, peer_id.clone(), session.clone())
+    else {
         let _ = session.dispose().await;
         return false;
     };
+    if stop.is_cancelled() || state.is_closing() || !is_ready(&activity) {
+        registry.remove_if_current(&peer_id, generation);
+        let _ = session.dispose().await;
+        return false;
+    }
     info!(
         peer = peer_id.as_str(),
         generation, "websocket link session mounted"
     );
     drop(peer_guard);
     wait_session_end(&session, &stop).await;
-    state.remove_if_current(&peer_id, generation);
+    registry.remove_if_current(&peer_id, generation);
     let _ = session.dispose().await;
     true
 }

@@ -99,6 +99,23 @@ impl ProcessActivity {
     }
 }
 
+pub struct ProcessPublication(Arc<ProcessActivity>);
+
+impl ProcessPublication {
+    pub fn pending() -> (Arc<ProcessActivity>, Self) {
+        let activity = Arc::new(ProcessActivity::new());
+        (activity.clone(), Self(activity))
+    }
+
+    pub fn publish(&self) {
+        open(&self.0);
+    }
+
+    pub fn close(&self) {
+        let _ = request_shutdown(&self.0, false);
+    }
+}
+
 pub(crate) fn open(activity: &ProcessActivity) {
     activity.ready.send_replace(true);
 }

@@ -79,8 +79,8 @@ pub use control::AssemblyProbe;
 pub use control::PublicationHold;
 use control::ServerControlPlugin;
 pub use control::{
-    ProcessActivity, ProcessActivityError, ProcessFault, ShutdownError, ShutdownReply,
-    ShutdownRequest,
+    ProcessActivity, ProcessActivityError, ProcessFault, ProcessPublication, ShutdownError,
+    ShutdownReply, ShutdownRequest,
 };
 use dim_agent_runtime::{
     Agent, AgentBuilder, AgentError, Modules, SessionConfig, StartupProgress, register_part,
