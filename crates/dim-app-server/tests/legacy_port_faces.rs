@@ -182,14 +182,16 @@ async fn call_channel_binding_and_wire_enforces_declarations_limits_and_close() 
     assert!(matches!(gone, CallChannelError::Gone { .. }));
     assert_eq!(serde_json::to_value(&gone).unwrap()["code"], "gone");
 
-    channel
+    let closed_error = channel
         .closed(
             &root,
             ClosedRequest {
                 connection_id: "missing".into(),
             },
         )
-        .await;
+        .await
+        .unwrap_err();
+    assert_eq!(closed_error, gone);
 
     let big: Arc<dyn CallerConnection> = Arc::new(StubConnection {
         id: "conn-big",
@@ -242,7 +244,7 @@ async fn call_channel_binding_and_wire_enforces_declarations_limits_and_close() 
         "open connection keeps closed pending"
     );
     closed.cancel();
-    waiting.await.unwrap();
+    waiting.await.unwrap().unwrap();
 
     let no_caller = call_service::<()>(
         &root,

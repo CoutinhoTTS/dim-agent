@@ -1277,3 +1277,158 @@ test('the Alpha platform archive includes the sharing processes, mobile plugin a
     assert.equal(files[file], createHash('sha256').update(readFileSync(path.join(stage, file))).digest('hex'));
   }
 });
+
+test('beta release notes preamble documents new, legacy v2, and isolated alpha user paths', async (t) => {
+  const { releaseNotesPreamble } = await import('./release-notes.mjs');
+  const betaNotes = releaseNotesPreamble('beta', '0.6.0-beta.0');
+  for (const phrase of [
+    '0.6.0-beta.0',
+    'npm install -g dimcode@beta',
+    'dimcode@latest',
+    'detects a legacy database file',
+    'dimcode migration',
+    'dimcode migration list',
+    'dimcode migration retry TASK',
+    'dimcode daemon migrate',
+    'dimcode-alpha',
+    '`dima`',
+    '`~/.dimcode-alpha`',
+    '`~/.dimcode`',
+  ]) {
+    assert(betaNotes.includes(phrase), `beta release notes must mention ${phrase}`);
+  }
+  assert.equal(releaseNotesPreamble('alpha', '0.1.0-alpha.36'), '');
+  assert.throws(() => releaseNotesPreamble('stable', '1.0.0'), /Unsupported release channel/);
+
+  const temporary = fixture(t);
+  const out = path.join(temporary, 'preamble.md');
+  const betaCli = run('release-notes.mjs', ['--channel', 'beta', '--version', '0.6.0-beta.0', '--output', out]);
+  assert.equal(betaCli.status, 0, betaCli.stderr);
+  assert.equal(readFileSync(out, 'utf8'), betaNotes);
+
+  const alphaOut = path.join(temporary, 'alpha-preamble.md');
+  const alphaCli = run('release-notes.mjs', ['--channel', 'alpha', '--version', '0.1.0-alpha.36', '--output', alphaOut]);
+  assert.equal(alphaCli.status, 0, alphaCli.stderr);
+  assert.equal(readFileSync(alphaOut, 'utf8'), '');
+});
+
+test('draft release step recovers older alpha checkouts without release-notes.mjs and enforces beta preamble', { skip: process.platform === 'win32' }, async (t) => {
+  const { releaseNotesPreamble } = await import('./release-notes.mjs');
+  const workflow = readFileSync(path.join(root, '.github/workflows/release.yml'), 'utf8');
+  const stepStart = workflow.indexOf('- name: Create draft release and upload release packages');
+  assert.notEqual(stepStart, -1, 'draft release step must exist in release.yml');
+  const runStart = workflow.indexOf('run: |\n', stepStart);
+  assert.notEqual(runStart, -1, 'draft release step must define a run block');
+  const scriptLines = [];
+  for (const line of workflow.slice(runStart + 'run: |\n'.length).split('\n')) {
+    if (line.length > 0 && !line.startsWith('          ')) break;
+    scriptLines.push(line.slice(10));
+  }
+  const draftStepScript = `${scriptLines.join('\n')}\n`;
+
+  const stubGh = [
+    '#!/usr/bin/env node',
+    "import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';",
+    "import path from 'node:path';",
+    'const args = process.argv.slice(2);',
+    'const stateFile = process.env.STUB_GH_STATE;',
+    "if (args[0] === 'api') {",
+    '  process.stdout.write(`${process.env.SOURCE_SHA}\\n`);',
+    '  process.exit(0);',
+    '}',
+    "if (args[0] === 'release' && args[1] === 'view') {",
+    '  if (!existsSync(stateFile)) process.exit(1);',
+    '  process.stdout.write(readFileSync(stateFile, "utf8"));',
+    '  process.exit(0);',
+    '}',
+    "if (args[0] === 'release' && args[1] === 'create') {",
+    '  const tagName = args[2];',
+    '  const assets = [];',
+    "  let notes = '';",
+    '  let hasGenerateNotes = false;',
+    '  let hasNotesFlag = false;',
+    '  for (let i = 3; i < args.length; i += 1) {',
+    '    const arg = args[i];',
+    "    if (arg === '--notes') { hasNotesFlag = true; notes = args[++i] ?? ''; }",
+    "    else if (arg === '--title' || arg === '--target') { i += 1; }",
+    "    else if (arg === '--generate-notes') { hasGenerateNotes = true; }",
+    "    else if (arg.startsWith('--')) { }",
+    '    else { assets.push({ name: path.basename(arg), size: statSync(arg).size }); }',
+    '  }',
+    "  const generated = '## What\\x27s Changed\\n* auto-generated notes\\n';",
+    "  const body = process.env.STUB_GH_OMIT_NOTES === '1' ? generated : (notes ? `${notes}\\n${generated}` : generated);",
+    '  writeFileSync(stateFile, JSON.stringify({ isDraft: true, tagName, assets, body, hasGenerateNotes, hasNotesFlag }));',
+    '  process.exit(0);',
+    '}',
+    'process.stderr.write(`unexpected gh invocation: ${args.join(" ")}\\n`);',
+    'process.exit(2);',
+    '',
+  ].join('\n');
+
+  const runDraftStep = (name, { channel, tag, releaseVersion, includeHelper, omitNotes = false }) => {
+    const dir = path.join(fixture(t), name);
+    const bin = path.join(dir, 'bin');
+    const checkout = path.join(dir, 'checkout');
+    mkdirSync(bin, { recursive: true });
+    mkdirSync(path.join(checkout, 'staging/complete/native'), { recursive: true });
+    mkdirSync(path.join(checkout, 'staging/complete/npm'), { recursive: true });
+    writeFileSync(path.join(bin, 'gh'), stubGh, { mode: 0o755 });
+    writeFileSync(path.join(checkout, 'staging/complete/native/dimcode-linux-x64.tar.gz'), 'native-payload');
+    writeFileSync(path.join(checkout, 'staging/complete/npm/dimcode-0.6.0.tgz'), 'npm-payload');
+    if (includeHelper) {
+      mkdirSync(path.join(checkout, 'scripts'), { recursive: true });
+      cpSync(path.join(root, 'scripts/release-notes.mjs'), path.join(checkout, 'scripts/release-notes.mjs'));
+    }
+    const stateFile = path.join(dir, 'draft-state.json');
+    const result = spawnSync('bash', ['-c', draftStepScript], {
+      cwd: checkout,
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        PATH: `${bin}:${process.env.PATH}`,
+        GITHUB_REPOSITORY: 'arcships/dim',
+        CHANNEL: channel,
+        RELEASE_TAG: tag,
+        RELEASE_VERSION: releaseVersion,
+        SOURCE_SHA: commit,
+        STUB_GH_STATE: stateFile,
+        STUB_GH_OMIT_NOTES: omitNotes ? '1' : '0',
+      },
+    });
+    return { result, checkout, stateFile };
+  };
+
+  const alpha = runDraftStep('historical-alpha', {
+    channel: 'alpha',
+    tag: 'v0.1.0-alpha.35',
+    releaseVersion: '0.1.0-alpha.35',
+    includeHelper: false,
+  });
+  assert.equal(alpha.result.status, 0, alpha.result.stderr);
+  assert.equal(existsSync(path.join(alpha.checkout, 'staging/release-notes-preamble.md')), false);
+  const alphaDraft = JSON.parse(readFileSync(alpha.stateFile, 'utf8'));
+  assert.equal(alphaDraft.hasGenerateNotes, true);
+  assert.equal(alphaDraft.hasNotesFlag, false);
+
+  const beta = runDraftStep('beta-with-preamble', {
+    channel: 'beta',
+    tag: 'v0.6.0-beta.0',
+    releaseVersion: '0.6.0-beta.0',
+    includeHelper: true,
+  });
+  assert.equal(beta.result.status, 0, beta.result.stderr);
+  const betaDraft = JSON.parse(readFileSync(beta.stateFile, 'utf8'));
+  assert.equal(betaDraft.hasGenerateNotes, true);
+  assert.equal(betaDraft.hasNotesFlag, true);
+  assert(betaDraft.body.includes(releaseNotesPreamble('beta', '0.6.0-beta.0').trim()));
+
+  const betaMissingNotes = runDraftStep('beta-missing-notes', {
+    channel: 'beta',
+    tag: 'v0.6.0-beta.0',
+    releaseVersion: '0.6.0-beta.0',
+    includeHelper: true,
+    omitNotes: true,
+  });
+  assert.notEqual(betaMissingNotes.result.status, 0);
+  assert.match(betaMissingNotes.result.stderr, /Beta draft release notes must include the install and migration preamble/);
+});

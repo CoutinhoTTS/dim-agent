@@ -8,7 +8,7 @@ import {
 } from "../rpc/general-settings"
 import type { ModelId } from "../rpc/protocol"
 import { ModelPicker } from "./composer-controls"
-import { connection, errorMessage, readPhase, readWorkspaces, useDirtyGuard, useStoreValue } from "./stores"
+import { connection, errorMessage, readFixedModelConfig, readPhase, readWorkspaces, useDirtyGuard, useStoreValue } from "./stores"
 
 type Defaults = { cwd: string; selection?: DefaultSelection; policy?: ModelPolicyView; shell?: ExecShellView }
 
@@ -21,6 +21,7 @@ export function AgentSettings({ text, onDirty }: {
   onDirty: (dirty: boolean) => void
 }) {
   const phase = useStoreValue(readPhase)
+  const fixedModelConfig = useStoreValue(readFixedModelConfig)
   const workspaces = useStoreValue(readWorkspaces)
   const [defaults, setDefaults] = useState<Defaults>()
   const [model, setModel] = useState<ModelId>()
@@ -75,8 +76,19 @@ export function AgentSettings({ text, onDirty }: {
   }
 
   useEffect(() => {
-    if (connected && !dirty) void load()
-  }, [connected])
+    if (connected && !fixedModelConfig && !dirty) void load()
+  }, [connected, fixedModelConfig])
+
+  if (fixedModelConfig) return <article className="rw-settings">
+    <h1>{text("Agent", "代理")}</h1>
+    <section className="rw-settings-card">
+      <h2>{text("Default model", "默认模型")}</h2>
+      <p>{text(
+        "The model is fixed by --model-config. To change it, edit the configuration file and restart the server.",
+        "模型由 --model-config 指定的配置文件固定。如需更换模型，请编辑该文件并重启服务器。",
+      )}</p>
+    </section>
+  </article>
 
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()

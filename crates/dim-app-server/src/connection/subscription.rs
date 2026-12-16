@@ -775,11 +775,13 @@ impl Connection {
         let mut scoped_admission = None;
         let mut catalog_model = None;
         if let Some(provider) = rpc.ctx.get::<crate::provider::ProviderService>() {
-            let current = session
+            let root = session
                 .line(ROOT_BRANCH_ID)
-                .map(|owner| owner.get::<PromptSnapshot>())
-                .map_err(RpcError::from_session_read)?
+                .map_err(RpcError::from_session_read)?;
+            let current = root
+                .get::<PromptSnapshot>()
                 .and_then(|snapshot| snapshot.configuration);
+            let has_adopted_model = current.is_some();
             let pre_adoption = current.map_or_else(
                 || session.config().model.clone(),
                 |model| dim_agent_types::ModelSelection {
@@ -790,6 +792,37 @@ impl Connection {
                     metadata: model.metadata,
                 },
             );
+            if session.is_restored()
+                && pre_adoption
+                    .metadata
+                    .as_ref()
+                    .and_then(|metadata| metadata.startup.as_ref())
+                    .is_none_or(|startup| startup.connection.is_none())
+                && !provider
+                    .has_provider(pre_adoption.provider_id.clone(), &self.closed)
+                    .await
+                    .map_err(provider_error)?
+            {
+                // Offline imports without a selected model retain the runtime default.
+                // A file profile can explicitly select the same pair, so check provenance.
+                let unbound_import = !has_adopted_model
+                    && pre_adoption == dim_agent_runtime::SessionConfig::default().model
+                    && rpc
+                        .index
+                        .history_page(&session_id, ROOT_BRANCH_ID, 0, 1, root.sequence())
+                        .await
+                        .map_err(RpcError::from_session_read)?
+                        .first()
+                        .is_some_and(|event| {
+                            matches!(event.kind.key(), "import/imported" | "migration/imported")
+                        });
+                if !unbound_import {
+                    return Err(dim_agent_aimux::session_profile_mismatch(
+                        &pre_adoption.provider_id,
+                    )
+                    .into());
+                }
+            }
             let model = provider
                 .adopt_capabilities(pre_adoption.clone(), &self.closed)
                 .await;

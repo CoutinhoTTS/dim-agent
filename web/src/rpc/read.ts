@@ -170,7 +170,15 @@ function readRetryProgress(value: unknown, at: string): ModelRetryProgress | und
 
 export function readHello(value: unknown): HelloResult {
   const source = obj(value, "hello")
+  let daemonProfile: HelloResult["daemonProfile"]
+  if (source.daemonProfile !== undefined) {
+    const profile = obj(source.daemonProfile, "hello.daemonProfile")
+    const kind = str(profile, "kind", "hello.daemonProfile")
+    if (kind === "configured") daemonProfile = { kind, modelConfigSha256: str(profile, "modelConfigSha256", "hello.daemonProfile") }
+    else if (kind === "product" || kind === "mock") daemonProfile = { kind }
+  }
   return {
+    ...(daemonProfile && { daemonProfile }),
     instanceId: str(source, "instanceId", "hello"),
     serverVersion: str(source, "serverVersion", "hello"),
     protocolVersion: num(source, "protocolVersion", "hello"),

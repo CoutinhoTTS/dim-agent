@@ -1293,7 +1293,33 @@ pub struct McpPluginDocument {
     #[serde(flatten)]
     pub servers: McpSettings,
 }
+type PluginIdentity<'a> = std::result::Result<(&'a str, &'a str), McpEntryError>;
+
 impl McpPluginServers {
+    fn identities(&self) -> BTreeMap<String, PluginIdentity<'_>> {
+        let mut identities = BTreeMap::new();
+        for (plugin, document) in &self.plugins {
+            let servers = &document.servers;
+            for id in servers
+                .entries()
+                .keys()
+                .chain(servers.invalid_entries().keys())
+            {
+                let run_id = format!("{plugin}:{id}");
+                identities
+                    .entry(run_id.clone())
+                    .and_modify(|identity| {
+                        *identity = Err(entry_error(&run_id, None, "a unique plugin/server pair"));
+                    })
+                    .or_insert_with(|| match servers.invalid_error(id) {
+                        Some(error) => Err(error.clone()),
+                        None => Ok((plugin.as_str(), id.as_str())),
+                    });
+            }
+        }
+        identities
+    }
+
     pub(crate) fn entries(self) -> BTreeMap<String, McpServerSettings> {
         self.into_entries().0
     }
@@ -1306,18 +1332,23 @@ impl McpPluginServers {
     ) {
         let mut servers = BTreeMap::new();
         let mut invalid = BTreeMap::new();
-        for (plugin, document) in self.plugins {
-            let dir = document.dir;
-            let (entries, broken) = document.servers.into_parts();
-            for (id, mut config) in entries {
-                if let McpServerSettings::Stdio { cwd, .. } = &mut config {
-                    let path = cwd.as_ref().map_or(dir.clone(), |cwd| dir.join(cwd));
-                    *cwd = Some(path.to_string_lossy().into_owned());
+        for (run_id, identity) in self.identities() {
+            match identity {
+                Ok((plugin, id)) => {
+                    let document = &self.plugins[plugin];
+                    let mut config = document.servers.entries()[id].clone();
+                    if let McpServerSettings::Stdio { cwd, .. } = &mut config {
+                        let dir = &document.dir;
+                        let path = cwd
+                            .as_ref()
+                            .map_or_else(|| dir.clone(), |cwd| dir.join(cwd));
+                        *cwd = Some(path.to_string_lossy().into_owned());
+                    }
+                    servers.insert(run_id, config);
                 }
-                servers.insert(format!("{plugin}:{id}"), config);
-            }
-            for (id, error) in broken {
-                invalid.insert(format!("{plugin}:{id}"), error);
+                Err(error) => {
+                    invalid.insert(run_id, error);
+                }
             }
         }
         (servers, invalid)
@@ -1327,20 +1358,11 @@ impl McpPluginServers {
         self,
         run_id: &str,
     ) -> std::result::Result<Option<McpServerSettings>, McpEntryError> {
-        for (plugin, document) in self.plugins {
-            let (entries, broken) = document.servers.into_parts();
-            for (id, config) in entries {
-                if format!("{plugin}:{id}") == run_id {
-                    return Ok(Some(config));
-                }
-            }
-            for (id, error) in broken {
-                if format!("{plugin}:{id}") == run_id {
-                    return Err(error);
-                }
-            }
-        }
-        Ok(None)
+        Ok(self
+            .identities()
+            .remove(run_id)
+            .transpose()?
+            .map(|(plugin, id)| self.plugins[plugin].servers.entries()[id].clone()))
     }
 }
 impl BusinessDocument for McpPluginServers {

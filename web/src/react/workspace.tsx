@@ -32,7 +32,7 @@ import { ModalitySettings } from "./modality-settings"
 import { PermissionsSettings } from "./permissions-settings"
 import { PluginSettings } from "./plugin-settings"
 import { ProviderSettings } from "./provider-settings"
-import { archive, chat, connection, errorMessage, readHiddenBranches, readLocale, readPhase, sessions, useStoreValue } from "./stores"
+import { archive, chat, connection, errorMessage, readFixedModelConfig, readHiddenBranches, readLocale, readPhase, sessions, useStoreValue } from "./stores"
 import { SessionDirectory, titleFor, type BranchDirectory } from "./sidebar"
 import { BRANCH_TITLE_LIMIT, lineDisplayName, Lines, prepareBranchTitle } from "../lines"
 import { readBranchDetail, readBranches, readDisplayHistory } from "../rpc/read"
@@ -1027,6 +1027,7 @@ function NewSession({ workspaces, preferredWorkspace, enabled, onCreated, openSc
   const text = linkMentions(draft.trim(), fileMentions)
   const canSend = enabled && absolute && (text !== "" || files.length > 0)
   const setupLocked = busy || created !== undefined
+  const fixedModelConfig = useStoreValue(readFixedModelConfig)
   const canChooseModel = connection.supports("provider.models.query")
   const canReadSkills = enabled && absolute && connection.supports("skills.catalog")
   const autocomplete = enabled && !busy && !composing
@@ -1168,6 +1169,7 @@ function NewSession({ workspaces, preferredWorkspace, enabled, onCreated, openSc
       {!absolute && <p className="rw-muted">{translate("newThread.workspaceRequired")}</p>}
       {resolution.state === "failed" && <p className="rw-muted">{resolution.message}</p>}
       {error && <p className="rw-error" role="alert">{error}</p>}
+      {fixedModelConfig && <p className="rw-muted">{translate("composer.fixedModelConfig")}</p>}
       <div className="rw-composer-bar rw-new-toolbar">
         <input ref={picker} type="file" multiple hidden onChange={(event) => {
           addFiles(event.target.files)

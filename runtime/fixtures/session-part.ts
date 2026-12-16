@@ -193,12 +193,15 @@ export const part = definePlugin({
             }
           }
           if (call.method.endsWith('.channel_unknown')) {
-            try {
-              await callChannel.notify({ connectionId: 'unknown-connection', callId: call.callId, method: `${namespace}.changed`, params: {} })
-              return { kind: 'value', value: { code: null } }
-            } catch (error) {
-              return { kind: 'value', value: { code: (error as { code?: string }).code ?? null } }
-            }
+            const connectionId = 'unknown-connection'
+            const [notify, closed] = await Promise.allSettled([
+              callChannel.notify({ connectionId, callId: call.callId, method: `${namespace}.changed`, params: {} }),
+              callChannel.closed({ connectionId }),
+            ])
+            return { kind: 'value', value: {
+              notify: notify.status === 'rejected' ? notify.reason.code : null,
+              closed: closed.status === 'rejected' ? closed.reason.code : null,
+            } }
           }
           if (call.method.endsWith('.channel_too_large')) {
             const connectionId = call.origin?.connectionId

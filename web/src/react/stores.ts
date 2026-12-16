@@ -15,6 +15,9 @@ export const chat = useChatStore()
 
 export const readOnline = () => connection.phase === "connected"
 export const readPhase = () => connection.phase
+export const readFixedModelConfig = () => connection.hello?.daemonProfile?.kind === "configured"
+  && !connection.supports("provider.models.query") && !connection.supports("provider.selection")
+  && !connection.supports("provider.catalog")
 export const readLocale = () => appLocale.value
 export const readTheme = () => appearance.resolvedTheme
 export const readWorkspaces = () => sessions.workspaces

@@ -119,7 +119,7 @@ impl ModelDriver for HiddenCallModel {
 
 struct ScriptedModel {
     scripts: Vec<Vec<(String, serde_json::Value)>>,
-    rounds: std::sync::atomic::AtomicUsize,
+    requests: std::sync::Mutex<Vec<Arc<ModelRequest>>>,
 }
 
 impl ScriptedModel {
@@ -141,7 +141,7 @@ impl ScriptedModel {
                         .collect()
                 })
                 .collect(),
-            rounds: std::sync::atomic::AtomicUsize::new(0),
+            requests: Default::default(),
         }
     }
 }
@@ -149,13 +149,16 @@ impl ScriptedModel {
 impl ModelDriver for ScriptedModel {
     fn invoke(
         &self,
-        _: Arc<ModelRequest>,
+        request: Arc<ModelRequest>,
         _: ModelConnection,
         _: CancellationToken,
     ) -> HostFuture<'_, ModelStream> {
-        let round = self
-            .rounds
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let round = {
+            let mut requests = self.requests.lock().unwrap();
+            let round = requests.len();
+            requests.push(request);
+            round
+        };
         let chunks = match self.scripts.get(round) {
             Some(batch) if !batch.is_empty() => {
                 let mut chunks = vec![Ok(ModelChunk::MessageStart {
@@ -193,6 +196,158 @@ impl ModelDriver for ScriptedModel {
         };
         Box::pin(async move { Ok(Box::pin(futures_util::stream::iter(chunks)) as ModelStream) })
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn codemode_preserves_the_session_file_and_routes_its_image_like_read() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use dim_agent_capabilities::{
+        host::SessionFiles,
+        workspace_tools::{self, WorkspaceToolsConfig},
+    };
+    use dim_agent_runtime::{SessionConfig, SessionLines};
+    use dim_agent_types::{
+        ImageSourceType, InputMode, MessageContent, MessagePart, ModelCapabilities,
+        ModelCapabilitySnapshot, ToolContent, ToolContentBlock, ToolMode,
+    };
+    use sha2::{Digest, Sha256};
+
+    let home = Home::new();
+    let gif = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff\
+        \x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x44\x01\x00\x3b";
+    std::fs::write(home.work().join("pixel.gif"), gif).unwrap();
+    let reference = format!("img:{}", &format!("{:x}", Sha256::digest(gif))[..16]);
+    let cases = [true, false]
+        .into_iter()
+        .flat_map(|vision| [(vision, ToolMode::Normal), (vision, ToolMode::Codemode)]);
+    let read = json!({"path": "pixel.gif"});
+    let code = format!("return (await tools.call('read', {read})).content;");
+    let model = Arc::new(ScriptedModel {
+        scripts: cases
+            .clone()
+            .flat_map(|(_, mode)| {
+                let call = if mode == ToolMode::Normal {
+                    ("read".into(), read.clone())
+                } else {
+                    ("codemode".into(), json!({"code": code}))
+                };
+                [vec![call], vec![]]
+            })
+            .collect(),
+        requests: Default::default(),
+    });
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    defaults::install(&mut builder);
+    defaults::mock_model_hosts_with_model(&mut builder, HistoryRenderer::default(), model.clone());
+    workspace_tools::install(
+        &mut builder,
+        WorkspaceToolsConfig {
+            boundary: None,
+            output_root: home.0.join("command-output"),
+        },
+    );
+    dim_codemode::install(&mut builder);
+    let server = launch_with(&home, builder).await;
+    let files = server.service::<SessionFiles>().unwrap();
+    for (vision, mode) in cases {
+        let mut config = SessionConfig {
+            cwd: home.work().to_str().unwrap().into(),
+            tools: Some(vec!["codemode".into(), "read".into()]),
+            tool_mode: mode,
+            ..Default::default()
+        };
+        config.model.capability_snapshot = Some(ModelCapabilitySnapshot {
+            target: AgentConfig::default().model,
+            capabilities: ModelCapabilities {
+                vision,
+                ..ModelCapabilities::with_limits(128_000, 16_384)
+            },
+            reasoning: None,
+            service_tier: None,
+        });
+        let session = server
+            .agent()
+            .unwrap()
+            .create_session(config, Default::default())
+            .await
+            .unwrap();
+        session
+            .submit("read".into(), InputMode::Queue, "main")
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), session.idle("main"))
+            .await
+            .unwrap()
+            .unwrap();
+        let events = chain_events(&session, "main", ..).await.unwrap();
+        let result = |parent: Option<&str>| {
+            events
+                .iter()
+                .find_map(|event| match &event.kind {
+                    EventKind::ToolResult(batch) if event.parent_call_id.as_deref() == parent => {
+                        batch.results.first()
+                    }
+                    _ => None,
+                })
+                .expect("the read result was recorded")
+        };
+        let outer = result(None);
+        let ToolContent::Blocks(blocks) = &outer.result.content else {
+            panic!("{:?}", outer.result)
+        };
+        let ToolContentBlock::Image { source } = &blocks[1] else {
+            panic!("{blocks:?}")
+        };
+        assert_eq!(source.source_type, ImageSourceType::File);
+        assert_eq!(source.media_type, "image/gif");
+        assert!(source.data.is_none());
+        if mode == ToolMode::Codemode {
+            let child = result(Some(&outer.call_id));
+            assert_eq!(child.result.content, outer.result.content);
+        }
+        let bytes = files
+            .0
+            .read(
+                session.id().into(),
+                source.file_id.clone().unwrap(),
+                0,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bytes, gif);
+        // The driver sees the routed request after the timeline records the file reference.
+        let request = model.requests.lock().unwrap().last().unwrap().clone();
+        let delivered = request
+            .messages
+            .iter()
+            .find_map(|message| {
+                let MessageContent::Parts(parts) = &message.content else {
+                    return None;
+                };
+                parts.iter().find_map(|part| match part {
+                    MessagePart::ToolResult {
+                        tool_use_id,
+                        content: ToolContent::Blocks(blocks),
+                        ..
+                    } if tool_use_id == &outer.call_id => Some(blocks),
+                    _ => None,
+                })
+            })
+            .unwrap();
+        if vision {
+            let ToolContentBlock::Image { source } = &delivered[1] else {
+                panic!("{delivered:?}")
+            };
+            assert_eq!(STANDARD.decode(source.data.as_ref().unwrap()).unwrap(), gif);
+        } else {
+            assert!(delivered.iter().all(|block| block.text().is_some()));
+            assert_eq!(delivered[1].text(), Some(reference.as_str()));
+        }
+        session.close().await.unwrap();
+    }
+    server.shutdown();
+    server.join().await.unwrap();
 }
 
 async fn scripted_turn(
@@ -378,7 +533,7 @@ async fn a_call_to_the_former_minted_name_recovers_as_unoffered() {
             .iter()
             .map(|name| vec![(name.to_string(), serde_json::json!({}))])
             .collect(),
-        rounds: std::sync::atomic::AtomicUsize::new(0),
+        requests: Default::default(),
     };
     let home = Home::new();
     let server = launch_scripted(&home, scripted(&[&legacy, "x2", "x3", "x4"])).await;
