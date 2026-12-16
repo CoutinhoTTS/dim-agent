@@ -550,6 +550,40 @@ impl OauthView {
                 ));
             }
         }
+        for (index, pack) in usage.top_ups.iter().enumerate() {
+            let mut label = t("Top-up").to_owned();
+            if usage.top_ups.len() > 1 {
+                label.push_str(&format!(" {}", index + 1));
+            }
+            let used = pack
+                .used_units
+                .or_else(|| Some(pack.total_units?.saturating_sub(pack.remaining_units?)));
+            let amount = used.zip(pack.total_units).filter(|(_, total)| *total > 0);
+            let deadline = pack
+                .expires_at
+                .as_deref()
+                .and_then(|value| value.parse::<jiff::Timestamp>().ok());
+            let expired = pack
+                .status
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case("expired"))
+                || deadline.is_some_and(|at| at <= jiff::Timestamp::now());
+            let unlimited = pack.unlimited == Some(true);
+            let date =
+                deadline.map(|at| at.to_zoned(jiff::tz::TimeZone::system()).date().to_string());
+            let detail = match (expired, date) {
+                (true, Some(date)) => Some(format!("{} · {date}", t("Expired"))),
+                (true, None) => Some(t("Expired").to_owned()),
+                (false, Some(date)) => Some(tf("expires {date}", &[("date", &date)])),
+                (false, None) => None,
+            };
+            meters.push((
+                label,
+                amount.filter(|_| !unlimited),
+                unlimited && !expired,
+                detail,
+            ));
+        }
         for window in &usage.windows {
             let expires = window
                 .expires_at
@@ -594,37 +628,38 @@ impl OauthView {
             .min(width);
         let gap = " ".repeat(width.saturating_sub(label_width).min(2));
         let room = width.saturating_sub(label_width + gap.len());
-        for (label, amount, unlimited, when) in meters {
+        for (label, amount, unlimited, detail) in meters {
             rows.push(String::new());
             let label = truncate_cells(&label, label_width);
             let label = format!("{label}{}", " ".repeat(label_width - width_of(&label)));
-            let Some((used, total)) = amount.filter(|_| !unlimited) else {
-                rows.push(format!(
-                    "{}{gap}{}",
-                    fg(&label, &p.text),
-                    fg(&truncate_cells(t("unlimited"), room), &p.muted)
-                ));
-                continue;
-            };
-            let ratio = if total == 0 {
-                0.0
-            } else {
-                (used as f64 / total as f64).clamp(0.0, 1.0)
-            };
-            let mut tail = format!("{} / {}  {:.0}%", count(used), count(total), ratio * 100.0);
-            if let Some(when) = when {
-                tail.push_str(" · ");
-                tail.push_str(&when);
+            let mut parts = Vec::new();
+            let mut progress = None;
+            if unlimited {
+                parts.push(t("unlimited").to_owned());
+            } else if let Some((used, total)) = amount {
+                let percent =
+                    (u128::from(used.min(total)) * 100 / u128::from(total.max(1))) as usize;
+                parts.push(format!("{} / {}  {percent}%", count(used), count(total)));
+                progress = Some(percent);
             }
-            let tail = crate::sanitize::safe(&tail).replace(['\n', '\t'], " ");
+            parts.extend(detail);
+            let tail = crate::sanitize::safe(&parts.join(" · ")).replace(['\n', '\t'], " ");
+            let mut lines = wrap_cells(&tail, room).into_iter();
             rows.push(format!(
                 "{}{gap}{}",
                 fg(&label, &p.text),
-                fg(&truncate_cells(&tail, room), &p.muted)
+                fg(&lines.next().unwrap_or_default(), &p.muted)
             ));
+            let indent = " ".repeat(width - room);
+            rows.extend(lines.map(|line| format!("{indent}{}", fg(&line, &p.muted))));
+            let Some(percent) = progress else { continue };
             let bar_width = width.min(40);
-            let filled = (ratio * bar_width as f64).round() as usize;
-            let tone = if ratio >= 0.9 { &p.danger } else { &p.accent };
+            let filled = if percent == 100 {
+                bar_width
+            } else {
+                ((percent * bar_width + 50) / 100).min(bar_width.saturating_sub(1))
+            };
+            let tone = if percent >= 90 { &p.danger } else { &p.accent };
             rows.push(format!(
                 "{}{}",
                 fg(&"█".repeat(filled), tone),
@@ -1549,7 +1584,9 @@ mod tests {
                 remaining_units: None,
                 unlimited: None,
                 resets_at: Some("2026-10-28T00:00:00Z".into()),
+                ..Default::default()
             }),
+            top_ups: Vec::new(),
             windows: vec![UsageWindow {
                 duration_hours: 5,
                 token_used: 9500,

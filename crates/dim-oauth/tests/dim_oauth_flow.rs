@@ -919,7 +919,8 @@ async fn device_login_publishes_identity_catalog_usage_and_leases() {
     assert_eq!(plan.last_term_status.as_deref(), Some("expired"));
     let credits = usage.credits.unwrap();
     assert_eq!(credits.total_units, Some(300000));
-    assert_eq!(credits.remaining_units, Some(275000));
+    assert_eq!(credits.remaining_units, None);
+    assert!(usage.top_ups.is_empty());
     assert_eq!(credits.resets_at.as_deref(), Some("2026-10-28T00:00:00Z"));
     assert_eq!(usage.windows.len(), 1);
     assert_eq!(usage.features.len(), 1);
@@ -1344,7 +1345,16 @@ async fn exhausted_preview_leaves_expiration_to_the_shared_account_read() {
     *fixture.service.models.lock().unwrap() = Some(json!({"data": []}));
     *fixture.service.usage_response.lock().unwrap() = Some((
         reqwest::StatusCode::OK,
-        json!({"data":{"subscription":{"subscription":{"status":"canceled"},"last_term":{"status":"ended"}}}}),
+        json!({"data":{
+            "subscription":{"subscription":{"status":"canceled"},"last_term":{"status":"ended"}},
+            "credits":{"remaining_units":35,"subscription_bucket":null,"addon_buckets":[
+                {"total_units":50,"remaining_units":35,"expires_at":"2099-02-01T00:00:00Z"},
+                {"remaining_units":0}, {"total_units":20},
+                {"total_units":1000,"used_units":999},
+                {"status":"expired","remaining_units":12},
+                {"unlimited":true,"used_units":0,"total_units":0}
+            ]}
+        }}),
     ));
     let capture = Arc::new(OnceLock::new());
     let mut builder = AgentBuilder::new(AgentConfig::default());
@@ -1484,6 +1494,17 @@ async fn exhausted_preview_leaves_expiration_to_the_shared_account_read() {
         .unwrap();
     assert_eq!(expired["planExpired"], true);
     assert_eq!(expired["plan"]["status"], "canceled");
+    assert!(expired.get("credits").is_none());
+    assert_eq!(
+        expired["topUps"],
+        json!([
+            {"totalUnits":50,"remainingUnits":35,"expiresAt":"2099-02-01T00:00:00Z"},
+            {"remainingUnits":0}, {"totalUnits":20},
+            {"totalUnits":1000,"usedUnits":999,"remainingUnits":1},
+            {"status":"expired","remainingUnits":12},
+            {"unlimited":true,"usedUnits":0,"totalUnits":0}
+        ])
+    );
 
     for current_term in [json!({}), json!({"end_at":"2099-01-01T00:00:00Z"})] {
         *fixture.service.usage_response.lock().unwrap() = Some((

@@ -66,6 +66,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Checking usage…" => "Comprobando uso…",
         "Usage: {reason}" => "Uso: {reason}",
         "Credits" => "Créditos",
+        "Top-up" => "Recarga",
+        "Expired" => "Caducada",
         "unlimited" => "ilimitado",
         "{hours}h window" => "ventana de {hours} h",
         "/month" => "/mes",
