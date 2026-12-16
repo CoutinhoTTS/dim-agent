@@ -89,6 +89,8 @@ pub struct Usage {
     pub plan: Option<UsagePlan>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credits: Option<UsageCredits>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub top_ups: Vec<UsageCredits>,
     #[serde(default)]
     pub windows: Vec<UsageWindow>,
     #[serde(default)]
@@ -133,6 +135,10 @@ pub struct UsageCredits {
     pub unlimited: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resets_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

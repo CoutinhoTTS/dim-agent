@@ -6,6 +6,7 @@ import { readManagementPage, readUsage, type AccountUsage } from "../rpc/managem
 import type { ProviderPresentation } from "../rpc/protocol"
 import { translate } from "./i18n"
 import { connection, readLocale, useStoreValue } from "./stores"
+import { topUpsDepleted } from "./top-ups"
 
 const copy = {
   quota_exhausted: ["Plan credits used up", "额度已用完", "Buy a top-up or upgrade your plan to continue.", "购买加油包或升级套餐后重试。"],
@@ -52,7 +53,10 @@ export function PlanFailure({ row, presentation, usage, readOnly }: {
   const text = (en: string, zh: string) => locale === "zh-CN" ? zh : en
   const reason = presentation.reason
   const wording = Object.hasOwn(copy, reason) ? copy[reason as keyof typeof copy] : undefined
-  const detail = wording ? text(wording[2], wording[3]) : row.text
+  const suggestTopUp = reason === "quota_exhausted" && usage && topUpsDepleted(usage)
+  const detail = reason === "quota_exhausted" && !suggestTopUp
+    ? text("Check your plan and top-up balances before retrying.", "请核对套餐和加油包额度后重试。")
+    : wording ? text(wording[2], wording[3]) : row.text
   const summary = wording ? text(wording[0], wording[1]) : undefined
   const actionable = !readOnly && presentation.action === "view_plan"
   const exhausted = actionable && reason === "quota_exhausted"
@@ -68,7 +72,7 @@ export function PlanFailure({ row, presentation, usage, readOnly }: {
   const details = [detail, presentation.serverMessage !== undefined && presentation.serverMessage !== detail ? presentation.serverMessage : undefined,
     presentation.requestId && text(`Request ID: ${presentation.requestId}`, `请求 ID：${presentation.requestId}`), ...(row.details ? failureDetails(row.details) : [])].filter(Boolean)
   const entries = [
-    ...(exhausted ? [{ label: text("Top-up pack", "加油包"), action: text("Buy", "购买"), href: subscriptionUrl }]
+    ...(suggestTopUp ? [{ label: text("Top-up pack", "加油包"), action: text("Buy", "购买"), href: subscriptionUrl }]
       : expired ? [{ label: text("Renew current plan", "续费当前套餐"), action: text("Renew", "续费"), href: subscriptionUrl }] : []),
     { label: exhausted ? text("Upgrade plan", "升级套餐") : expired ? text("Choose another plan", "选择其他套餐") : text("Subscribe to a plan", "订阅套餐"),
       action: text("View plans", "查看套餐"), href: pricingUrl },
